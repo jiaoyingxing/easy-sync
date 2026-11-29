@@ -27,17 +27,35 @@
 import type { DataAdapter } from "obsidian";
 import type { ProviderCapabilities } from "../../sync/provider-capabilities";
 import type { SyncProvider } from "../../sync/sync-provider";
-import type { OneDriveMetadataReason } from "../../onedrive/client";
 import type {
   DeltaPageCallback,
   DeltaResponse,
   DriveItem,
   DriveItemVersion,
+  OneDriveMetadataReason,
   RemoteVaultScope,
   UploadResult,
-} from "../../onedrive/types";
+} from "../../sync/provider-types";
+import type {
+  LanContentHint,
+  LanContentSource,
+  LanSourceProvider,
+} from "../../sync/lan-content-source";
+import {
+  normalizeLanRouteType,
+  type LanDiagnosticReason,
+  type LanDiagnostics,
+  type LanRouteType,
+} from "../../sync/lan-diagnostics";
+import { lanAccelerationThresholdBytes } from "../../sync/lan-acceleration";
 import { RemoteError, RemoteErrorType } from "../../remote/errors";
 import { sha256Hex } from "../../crypto";
+import { compatSetTimeout } from "../../obsidian-compat";
+import {
+  webDavRemoteError,
+  webDavUploadExhaustedError,
+  webDavUploadRetryDelayMs,
+} from "./webdav-errors";
 import {
   isWeakETag,
   joinWebDavPath,
@@ -47,6 +65,8 @@ import {
   WebDavClient,
   WebDavPaginationError,
   WebDavPreconditionFailedError,
+  WebDavRangeMismatchError,
+  WebDavReadbackMismatchError,
   WebDavRootMissingError,
   WebDavTargetExistsError,
   WebDavUnsafeDeleteError,
@@ -70,6 +90,79 @@ import {
 
 /** 根条目的合成 ID；顶层条目的父 ID 也用同一个哨兵。 */
 const WEBDAV_ROOT_ID = "/";
+
+/**
+ * 全量扫描同一层目录的并发 PROPFIND 上限。
+ *
+ * 2026-11-29 现场（手机 → Tailscale → OpenList/夸克）：六条并发 Depth-1
+ * PROPFIND 合计 0.83 秒，串行 1.8 秒；零动作一轮的 85–140 秒几乎全部是
+ * 约 45 条串行 PROPFIND。6 与实测样本一致，再高只会挤压后端的连接闸门。
+ * 只用于读；上传并发由引擎池决定，本常量不碰写入。
+ */
+const WEBDAV_LIST_CONCURRENCY = 6;
+
+/**
+ * Parent-directory aggregation threshold for `getFileMetadataByPaths`.
+ *
+ * A Depth-1 listing returns every child of the parent, so it only beats one
+ * Depth-0 stat per path when several requested paths share that parent. Three
+ * is the smallest group where the listing's extra bytes are paid back by
+ * fewer round trips (2026-11-29 request-budget audit W10).
+ */
+const WEBDAV_METADATA_BATCH_MIN_PATHS = 3;
+
+/**
+ * Opaque enumeration checkpoint token. The engine persists it as
+ * `RemoteEnumCheckpoint.nextUrl` and hands it back verbatim; only this
+ * provider parses it, so the shape stays internal.
+ *
+ * `frontier` is the current BFS level not yet listed; `next` is the next
+ * level's folders discovered so far. Both are kept in serial-BFS order, so a
+ * resumed run produces exactly the same item order as an uninterrupted one.
+ */
+const WEBDAV_ENUMERATION_TOKEN_PREFIX = "webdav-enumeration-v1:";
+
+interface WebDavEnumerationSession {
+  readonly frontier: readonly string[];
+  readonly next: readonly string[];
+}
+
+function encodeWebDavEnumerationToken(
+  rootPath: string,
+  session: WebDavEnumerationSession,
+): string {
+  return `${WEBDAV_ENUMERATION_TOKEN_PREFIX}${encodeURIComponent(
+    JSON.stringify({
+      root: rootPath,
+      frontier: session.frontier,
+      next: session.next,
+    }),
+  )}`;
+}
+
+function decodeWebDavEnumerationToken(
+  rootPath: string,
+  token: string | undefined,
+): WebDavEnumerationSession | null {
+  if (!token || !token.startsWith(WEBDAV_ENUMERATION_TOKEN_PREFIX)) return null;
+  try {
+    const raw = decodeURIComponent(
+      token.slice(WEBDAV_ENUMERATION_TOKEN_PREFIX.length),
+    );
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return null;
+    }
+    const record = parsed as { root?: unknown; frontier?: unknown; next?: unknown };
+    if (record.root !== rootPath) return null;
+    if (!Array.isArray(record.frontier) || !Array.isArray(record.next)) return null;
+    if (!record.frontier.every((entry) => typeof entry === "string")) return null;
+    if (!record.next.every((entry) => typeof entry === "string")) return null;
+    return { frontier: record.frontier, next: record.next };
+  } catch {
+    return null;
+  }
+}
 
 /** Cloud Bootstrap V2 控制文件（vault 相对路径）。 */
 export const WEBDAV_CLOUD_BOOTSTRAP_V2_PATH =
@@ -117,6 +210,24 @@ export class WebDavUploadTooLargeError extends Error {
   }
 }
 
+/**
+ * 桌面 WebDAV 可续传下载的固定块大小（W6，2026-11-29）。
+ *
+ * 生产传输是宿主 `requestUrl` 整包缓冲，单次 GET 中断拿不到半截字节，所以
+ * 只能把大文件切成固定块逐块 Range 读取并 append 到 `.part`。8 MiB 是设计
+ * 拍板值，不是测量出的最优值；后续有 live 读数再评估，本切片不做自适应。
+ */
+export const DESKTOP_RESUMABLE_DOWNLOAD_CHUNK_BYTES = 8 * 1024 * 1024;
+
+/** `<localPath>.resume.json` 的续传侧车：版本、远端大小与已落盘字节数。 */
+const WEBDAV_RESUME_SIDECAR_SUFFIX = ".resume.json";
+
+interface WebDavResumeSidecar {
+  readonly eTag: string;
+  readonly remoteSize: number;
+  readonly received: number;
+}
+
 /** 落盘后 SHA-256 与调用方提供的期望值不一致。 */
 export class WebDavDownloadHashMismatchError extends Error {
   constructor(
@@ -128,6 +239,25 @@ export class WebDavDownloadHashMismatchError extends Error {
       `WebDAV download hash mismatch for ${path}: expected ${expectedSha256}, got ${actualSha256}`,
     );
     this.name = "WebDavDownloadHashMismatchError";
+  }
+}
+
+/**
+ * 调用方的 `shouldContinue()` 在块边界返回 false：本次下载主动停止。
+ *
+ * `.part` 与侧车保留，下一轮可从已完成块继续；`name` 用 `AbortError` 与
+ * 引擎既有的取消识别口径一致。
+ */
+export class WebDavResumableDownloadCancelledError extends Error {
+  constructor(
+    readonly path: string,
+    readonly received: number,
+    readonly total: number,
+  ) {
+    super(
+      `WebDAV resumable download cancelled for ${path} at ${received}/${total} bytes; partial file kept`,
+    );
+    this.name = "AbortError";
   }
 }
 
@@ -163,6 +293,18 @@ export interface WebDavProviderOptions {
   readonly now?: () => Date;
 }
 
+/** WebDAV 409 on a write means the parent collection is missing; only that
+ *  failure makes the ensured-chain cache stale. 5xx/423/network do not. */
+function isMissingParentUploadError(error: unknown): boolean {
+  return error instanceof RemoteError && error.statusCode === 409;
+}
+
+/** 416（Content-Range 不可满足）：分块路径用它触发「丢弃前缀从 0 重来」。 */
+function isWebDavRangeNotSatisfiable(error: unknown): boolean {
+  return error instanceof RemoteError
+    && (error.type === RemoteErrorType.RangeNotSatisfiable || error.statusCode === 416);
+}
+
 /**
  * WebDAV 的 `SyncProvider` 实现（W2a）。
  *
@@ -188,6 +330,23 @@ export class WebDavProvider implements SyncProvider {
    * the next run instead of being trusted forever.
    */
   private ensuredCollectionIds = new Set<string>();
+  /**
+   * `.easy-sync/tmp` cleanup is a once-per-session best effort: staged-MOVE
+   * leaves a temp file only when the process dies or a MOVE fails, and a
+   * 24 h threshold means current writes are never touched. Wiring it here
+   * (before the first upload) keeps the control directory from accumulating
+   * crash residue without adding a request to every round.
+   */
+  private temporaryCleanupDone = false;
+  // ---- 局域网加速（实验性；S2 接线 2026-11-29）----
+  // 与 OneDriveClient 的 LAN 面同形：开关/阈值/源/连接 provider/诊断五件套，
+  // 云端权威与回退语义逐字一致。字段本身不发起任何连接；连接只由 main 装进
+  // 来的 LanSourceProvider 发起。
+  private lanContentSource: LanContentSource | null = null;
+  private lanSourceProvider: LanSourceProvider | null = null;
+  private lanDiagnostics: LanDiagnostics | null = null;
+  private lanAccelerationEnabled = false;
+  private lanAccelerationThresholdBytes = lanAccelerationThresholdBytes(8);
 
   constructor(options: WebDavProviderOptions) {
     this.client = options.client;
@@ -208,6 +367,71 @@ export class WebDavProvider implements SyncProvider {
 
   setAbortSignal(signal: AbortSignal | null): void {
     this.abortSignal = signal;
+  }
+
+  // ---- 局域网加速安装面（与 OneDriveClient 同形）----
+
+  /** Install/remove the experimental LAN source for the next downloads. */
+  setLanContentSource(source: LanContentSource | null): void {
+    this.lanContentSource = source;
+  }
+
+  /**
+   * S5a: register the automatic connection provider.
+   *
+   * The provider never starts a connection itself; it only asks this seam for
+   * a source when a download is about to try LAN. Passing `null` (setting off,
+   * or switching to the other cloud) also drops the cached source so a stale
+   * channel can never serve downloads it was not installed for.
+   */
+  setLanSourceProvider(provider: LanSourceProvider | null): void {
+    this.lanSourceProvider = provider;
+    if (provider === null) {
+      this.lanContentSource = null;
+    }
+  }
+
+  /**
+   * Start a background acquisition early. A hint only: no source, no wait and
+   * no cloud-call change happens here, so an upload-only machine stays silent.
+   */
+  prewarmLanSource(expectDownloads: boolean): void {
+    if (!expectDownloads) return;
+    if (!this.lanAccelerationEnabled) return;
+    if (this.lanContentSource !== null) return;
+    this.lanSourceProvider?.prewarm?.();
+  }
+
+  /** S4: apply the setting immediately; no restart and no extra I/O. */
+  setLanAcceleration(config: {
+    enabled: boolean;
+    thresholdBytes: number;
+  } | null): void {
+    this.lanAccelerationEnabled = config?.enabled === true;
+    this.lanAccelerationThresholdBytes = config === null
+      || !Number.isFinite(config.thresholdBytes)
+      || config.thresholdBytes < 0
+      ? lanAccelerationThresholdBytes(8)
+      : config.thresholdBytes;
+  }
+
+  setLanDiagnostics(diagnostics: LanDiagnostics | null): void {
+    this.lanDiagnostics = diagnostics;
+  }
+
+  /**
+   * Gate shared with the executor: the switch, an installed source (or a
+   * registered provider that can install one) and the per-file threshold must
+   * all agree before a LAN attempt is created. The executor uses this so
+   * disabled/below-threshold downloads keep the exact cloud call shape.
+   *
+   * Stays synchronous: a provider is only a promise to try, not a channel.
+   */
+  shouldAttemptLan(fileSize: number): boolean {
+    return this.lanAccelerationEnabled
+      && (this.lanContentSource !== null || this.lanSourceProvider !== null)
+      && Number.isFinite(fileSize)
+      && fileSize >= this.lanAccelerationThresholdBytes;
   }
 
   beginRunMetrics(): void {
@@ -281,11 +505,75 @@ export class WebDavProvider implements SyncProvider {
     _vaultName: string,
     filePaths: readonly string[],
     _metadataReason?: OneDriveMetadataReason,
+    options: { chunkConcurrency?: number } = {},
   ): Promise<Map<string, DriveItem | null>> {
     const result = new Map<string, DriveItem | null>();
+    const byParent = new Map<string, string[]>();
+    const singletons: string[] = [];
     for (const filePath of new Set(filePaths)) {
       if (filePath.length === 0) continue;
-      result.set(filePath, await this.metadataAt(filePath));
+      const id = relativeId(filePath);
+      const parent = parentIdOf(id);
+      const absolute = joinWebDavPath(this.client.rootPath, id);
+      const parentAbsolute = joinWebDavPath(
+        this.client.rootPath,
+        parent === WEBDAV_ROOT_ID ? "" : parent,
+      );
+      // A parent listing deliberately excludes the control plane; aggregating
+      // a control object would turn a real file into a false "absent".
+      if (
+        isWebDavControlPlanePath(this.client.rootPath, absolute)
+        || isWebDavControlPlanePath(this.client.rootPath, parentAbsolute)
+      ) {
+        singletons.push(filePath);
+        continue;
+      }
+      const paths = byParent.get(parent) ?? [];
+      paths.push(filePath);
+      byParent.set(parent, paths);
+    }
+    for (const [parent, paths] of [...byParent]) {
+      if (paths.length < WEBDAV_METADATA_BATCH_MIN_PATHS) {
+        singletons.push(...paths);
+        byParent.delete(parent);
+      }
+    }
+    const groups = [...byParent];
+    const concurrency = Math.max(
+      1,
+      Math.min(
+        Math.floor(options.chunkConcurrency ?? 1) || 1,
+        groups.length || 1,
+      ),
+    );
+    let nextGroup = 0;
+    const readGroup = async (): Promise<void> => {
+      for (;;) {
+        const group = groups[nextGroup];
+        nextGroup += 1;
+        if (!group) return;
+        const [parent, paths] = group;
+        try {
+          const children = await this.listFolder(parent);
+          const byId = new Map(children.map((child) => [child.id, child]));
+          for (const path of paths) {
+            result.set(path, byId.get(relativeId(path)) ?? null);
+          }
+        } catch {
+          // A parent listing that cannot be proven complete falls back to the
+          // per-path read; the caller still gets a definite answer or the
+          // same error the per-path read would have raised.
+          for (const path of paths) {
+            result.set(path, await this.metadataAt(path));
+          }
+        }
+      }
+    };
+    await Promise.all(
+      Array.from({ length: concurrency }, () => readGroup()),
+    );
+    for (const path of singletons) {
+      result.set(path, await this.metadataAt(path));
     }
     return result;
   }
@@ -413,33 +701,127 @@ export class WebDavProvider implements SyncProvider {
     if (totalBytes > singlePutLimit) {
       throw new WebDavUploadTooLargeError(totalBytes, singlePutLimit);
     }
+    if (!this.temporaryCleanupDone) {
+      this.temporaryCleanupDone = true;
+      try {
+        await this.client.cleanupStaleTemporaryFiles();
+      } catch {
+        // Best effort: residual temp files must never fail a user upload.
+      }
+    }
     const targetId = relativeId(
       driveItemId && driveItemId.length > 0 ? driveItemId : filePath,
     );
     const parentId = parentIdOf(targetId);
+    const bytes = new Uint8Array(content);
+    // Bounded in-round retry (2026-11-28 field evidence). A WebDAV upload is
+    // a conditional write (`If-None-Match: *` for a new file, `If-Match` for
+    // an update), so re-sending the same bytes cannot silently overwrite a
+    // newer remote version — a racing writer makes the retry answer 412. The
+    // whole attempt is retried, which also re-runs the parent MKCOL chain:
+    // OpenList returned `423 webdav: locked` for MKCOL as well as PUT.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.uploadFileAttempt(
+          targetId,
+          parentId,
+          bytes,
+          totalBytes,
+          eTag,
+          onProgress,
+        );
+      } catch (error) {
+        // OpenList's Quark driver can answer a create with 500 after the
+        // object was already written. A same-size file at the target is the
+        // same read-only evidence the executor uses after retries; settling
+        // it here avoids two more full five-call uploads. Updates keep their
+        // conditional path (a 500 there is not proof our bytes landed).
+        if (
+          eTag === undefined
+          && error instanceof RemoteError
+          && error.statusCode === 500
+        ) {
+          const recovered = await this.recoverAmbiguousCreate(targetId, totalBytes);
+          if (recovered !== null) {
+            onProgress?.(totalBytes, totalBytes);
+            return recovered;
+          }
+        }
+        const delayMs = webDavUploadRetryDelayMs(error, attempt);
+        if (delayMs === null) throw webDavUploadExhaustedError(error);
+        // Do NOT drop the parent-chain cache for a transient failure: a 5xx /
+        // 423 / network error says nothing about the parent. 2026-11-29 field
+        // evidence (OpenList + Quark): the retry loop re-ensured `.obsidian`
+        // and `.obsidian/plugins` on every failed PUT, producing 325 MKCOLs
+        // for 43 folders (`.obsidian` alone 40 times), each ~1.8 s. Only a
+        // WebDAV 409 (missing parent) is proof that the chain must be rebuilt;
+        // `uploadFileAttempt` clears the cache for that case.
+        await new Promise<void>((resolve) =>
+          compatSetTimeout(() => resolve(), delayMs));
+      }
+    }
+  }
+
+  /** One upload attempt: parent chain, conditional create/update, readback. */
+  private async uploadFileAttempt(
+    targetId: string,
+    parentId: string,
+    bytes: Uint8Array,
+    totalBytes: number,
+    eTag: string | undefined,
+    onProgress: ((uploadedBytes: number, totalBytes: number) => void) | undefined,
+  ): Promise<UploadResult> {
+    // Each attempt re-sends the whole file, so the progress bar restarts from
+    // zero instead of inheriting the failed attempt's partial position.
+    onProgress?.(0, totalBytes);
     if (parentId !== WEBDAV_ROOT_ID) {
       // W2b-4：远端集合必须真实存在，且服务器不会替我们递归——MKCOL 只建
       // 最后一级，父级缺失返回 409（坚果云 L2 已核证）。多级新目录里首批
       // 上传正好踩这一步，所以按层级从浅到深补齐。
       await this.ensureCollectionChain(parentId);
     }
-    const bytes = new Uint8Array(content);
-    onProgress?.(0, totalBytes);
     let result: Awaited<ReturnType<WebDavClient["createFile"]>>;
     try {
       result = eTag
         ? await this.client.updateFile(this.clientPath(targetId), bytes, eTag)
         : await this.client.createFile(this.clientPath(targetId), bytes);
     } catch (error) {
-      // A failed write may mean a cached parent collection disappeared or is
-      // no longer writable. Drop the round cache so the next run re-ensures
-      // the whole chain instead of trusting this run's earlier success.
-      this.ensuredCollectionIds.clear();
+      // Only a missing parent proves the ensured-chain cache stale. Clearing
+      // it on every failed write (2026-11-28 retry fix) made the retry re-run
+      // the whole MKCOL chain on transient 5xx/423 errors and multiplied a
+      // high-latency backend's per-file cost.
+      if (isMissingParentUploadError(error)) {
+        this.ensuredCollectionIds.clear();
+      }
       throw error;
     }
     const writtenId = relativeId(result.stat.relativePath || targetId);
     onProgress?.(totalBytes, totalBytes);
     return this.toUploadResult(result.stat, writtenId, totalBytes);
+  }
+
+  /**
+   * A 500 on a create can mean "bytes landed, response failed" (OpenList's
+   * Quark create-new pre-check). One stat is the only read this shortcut
+   * spends; a missing object, a folder, or a different size falls through to
+   * the existing bounded retry. The executor's failed-upload observation
+   * applies the same size-only rule, so this does not widen the accepted
+   * evidence for path-identity servers.
+   */
+  private async recoverAmbiguousCreate(
+    targetId: string,
+    totalBytes: number,
+  ): Promise<UploadResult | null> {
+    let stat: WebDavResourceStat | null;
+    try {
+      stat = await this.client.stat(this.clientPath(targetId));
+    } catch {
+      return null;
+    }
+    if (stat === null || stat.kind !== "file" || stat.size !== totalBytes) {
+      return null;
+    }
+    return this.toUploadResult(stat, targetId, totalBytes);
   }
 
   async downloadFile(
@@ -451,10 +833,17 @@ export class WebDavProvider implements SyncProvider {
     onProgress?: (downloaded: number, total: number) => void,
   ): Promise<ArrayBuffer> {
     const id = relativeId(filePath);
+    // 派发前报到：GET 整包返回时才拿得到字节，调用方要知道「文件大小已知、
+    // 传输从这里开始」才能把忙碌窗口画在真实请求上（否则忙时≈0，测速
+    // 样本被丢弃 —— 侧栏整轮不出读数，2026-11-29）。
+    const declaredSize = _fileSize !== undefined && _fileSize > 0
+      ? _fileSize
+      : null;
+    if (declaredSize !== null) onProgress?.(0, declaredSize);
     const { bytes, stat } = await this.client.readFile(this.clientPath(id));
     const buffer = toArrayBuffer(bytes);
     const total = stat.size ?? buffer.byteLength;
-    onProgress?.(0, total);
+    if (declaredSize === null) onProgress?.(0, total);
     onProgress?.(total, total);
     return buffer;
   }
@@ -471,18 +860,600 @@ export class WebDavProvider implements SyncProvider {
     onProgress?: (downloaded: number, total: number) => void,
   ): Promise<{ size: number; hash: string }> {
     const id = relativeId(filePath);
+    const declaredSize = _fileSize !== undefined && _fileSize > 0
+      ? _fileSize
+      : null;
+    if (declaredSize !== null) onProgress?.(0, declaredSize);
     const { bytes, stat } = await this.client.readFile(this.clientPath(id));
     const buffer = toArrayBuffer(bytes);
     const total = stat.size ?? buffer.byteLength;
-    onProgress?.(0, total);
+    if (declaredSize === null) onProgress?.(0, total);
+    // 字节已到手：进度先收口，磁盘写入与哈希属于本地提交，不冒充传输时间。
+    onProgress?.(total, total);
     await adapter.writeBinary(localPath, buffer);
     const hash = await sha256Hex(buffer);
     const expected = expectedSha256?.trim().toLowerCase() ?? "";
     if (expected.length > 0 && hash !== expected) {
       throw new WebDavDownloadHashMismatchError(id, expected, hash);
     }
-    onProgress?.(total, total);
     return { size: buffer.byteLength, hash };
+  }
+
+  /**
+   * 桌面 WebDAV 大文件的可续传下载（W6 C2；执行器接线在 C3，本方法暂不接
+   * `SyncProvider` 合同面）。
+   *
+   * `localPath` 就是 `.part` 载体：每块 Range 读取后 append，成功时整文件落
+   * 在 `localPath`，调用方再走既有提交门。`<localPath>.resume.json` 记录强
+   * ETag、远端大小与已写字节；只有侧车与当前 stat 的 eTag／尺寸一致且
+   * `.part` 大小在 1..remoteSize 时才续传，否则丢弃两者从 0 开始。
+   *
+   * 没有强 ETag、远端大小未知或空文件时不做 Range：删除残留后走一次整包
+   * GET。服务器忽略 Range（200）或拒绝区间（416）分别按「整包重写」与
+   * 「丢弃前缀从 0 重来」处理；416 在 0 起点仍出现时退回整包。
+   *
+   * 失败时保留已完成的 `.part` 与侧车（取消也是）；最终大小／哈希／远端
+   * eTag 复核不过时删除两者——坏前缀不能续。
+   */
+  async downloadFileResumableToPath(
+    _vaultName: string,
+    filePath: string,
+    localPath: string,
+    adapter: DataAdapter,
+    _downloadUrl?: string,
+    _driveItemId?: string,
+    fileSize?: number,
+    expectedSha256?: string,
+    onProgress?: (downloaded: number, total: number) => void,
+    shouldContinue?: () => boolean,
+  ): Promise<{ size: number; hash: string }> {
+    const id = relativeId(filePath);
+    const clientPath = this.clientPath(id);
+    const stat = await this.client.stat(clientPath);
+    if (!stat) {
+      throw webDavRemoteError({ status: 404, now: this.now() });
+    }
+    if (stat.kind !== "file") {
+      throw webDavRemoteError({ status: 405, now: this.now() });
+    }
+    const declaredSize = fileSize !== undefined && fileSize > 0 ? fileSize : null;
+    const total = stat.size ?? declaredSize;
+    const sidecarPath = `${localPath}${WEBDAV_RESUME_SIDECAR_SUFFIX}`;
+    const strongETag = stat.weakETag === false
+      && stat.eTag !== null
+      && stat.eTag.trim().length > 0
+      ? stat.eTag.trim()
+      : null;
+
+    // 没有可版本化的强 ETag、不知道总长或是空文件：Range 续传没有意义，
+    // 删除残留后整包写一次（空文件也由整包路径落成 0 字节）。
+    if (strongETag === null || total === null || total <= 0) {
+      await this.removeResumeArtifacts(adapter, localPath, sidecarPath);
+      return await this.downloadWholeFileToPath(
+        id,
+        localPath,
+        adapter,
+        stat,
+        declaredSize,
+        expectedSha256,
+        onProgress,
+      );
+    }
+
+    const sidecar = await this.readResumeSidecar(adapter, sidecarPath);
+    const partBytes = await this.existingPartBytes(adapter, localPath);
+    // `.part` 的实际大小才是磁盘事实；侧车里记的 received 只作诊断。
+    const canResume = sidecar !== null
+      && sidecar.eTag === strongETag
+      && sidecar.remoteSize === total
+      && partBytes !== null
+      && partBytes > 0
+      && partBytes <= total;
+    if (!canResume) {
+      await this.removeResumeArtifacts(adapter, localPath, sidecarPath);
+    }
+    let received = canResume && partBytes !== null ? partBytes : 0;
+
+    while (received < total) {
+      if (shouldContinue !== undefined && !shouldContinue()) {
+        // 块边界取消：已完成的块与侧车保留，下一轮可从同一 offset 续。
+        throw new WebDavResumableDownloadCancelledError(id, received, total);
+      }
+      onProgress?.(received, total);
+      const chunkEnd = Math.min(
+        total,
+        received + DESKTOP_RESUMABLE_DOWNLOAD_CHUNK_BYTES,
+      ) - 1;
+      try {
+        const chunk = await this.client.readFileRange(
+          clientPath,
+          { start: received, end: chunkEnd, ifRangeETag: strongETag },
+          { stat },
+        );
+        if (chunk.status === 200) {
+          // 服务器忽略 Range 或 If-Range 不匹配：body 是整包，旧前缀作废。
+          if (chunk.bytes.byteLength !== total) {
+            await this.removeResumeArtifacts(adapter, localPath, sidecarPath);
+            throw new WebDavReadbackMismatchError(id, total, chunk.bytes.byteLength);
+          }
+          await adapter.writeBinary(localPath, toArrayBuffer(chunk.bytes));
+          received = chunk.bytes.byteLength;
+        } else {
+          if (
+            chunk.contentRange !== null
+            && chunk.contentRange.total !== null
+            && chunk.contentRange.total !== total
+          ) {
+            await this.removeResumeArtifacts(adapter, localPath, sidecarPath);
+            throw new WebDavRangeMismatchError(
+              id,
+              `total ${total} bytes`,
+              `Content-Range total ${chunk.contentRange.total} bytes`,
+            );
+          }
+          const buffer = toArrayBuffer(chunk.bytes);
+          if (received === 0) {
+            // 第一块用 writeBinary：顺带截断可能残留的更长旧前缀。
+            await adapter.writeBinary(localPath, buffer);
+          } else {
+            await adapter.appendBinary(localPath, buffer);
+          }
+          received += chunk.bytes.byteLength;
+        }
+        await this.writeResumeSidecar(adapter, sidecarPath, {
+          eTag: strongETag,
+          remoteSize: total,
+          received,
+        });
+        onProgress?.(received, total);
+      } catch (error) {
+        if (isWebDavRangeNotSatisfiable(error)) {
+          if (received === 0) {
+            // 从 0 都拒绝：服务器不按区间供字节，退回整包 GET。
+            await this.removeResumeArtifacts(adapter, localPath, sidecarPath);
+            return await this.downloadWholeFileToPath(
+              id,
+              localPath,
+              adapter,
+              stat,
+              declaredSize,
+              expectedSha256,
+              onProgress,
+              strongETag,
+            );
+          }
+          // 416：`.part` 长度与服务端不一致（旧前缀），丢弃后从 0 重来。
+          await this.removeResumeArtifacts(adapter, localPath, sidecarPath);
+          received = 0;
+          continue;
+        }
+        if (
+          error instanceof WebDavRangeMismatchError
+          || error instanceof WebDavReadbackMismatchError
+        ) {
+          // 混版本／长度不符的前缀不能留给下一轮续。
+          await this.removeResumeArtifacts(adapter, localPath, sidecarPath);
+        }
+        throw error;
+      }
+    }
+
+    const partSize = await this.existingPartBytes(adapter, localPath);
+    if (partSize !== total) {
+      await this.removeResumeArtifacts(adapter, localPath, sidecarPath);
+      throw new WebDavReadbackMismatchError(id, total, partSize);
+    }
+    // 本切片用整文件读取计算哈希（已知简化）：内存峰值与旧整包路径同量级。
+    const buffer = await adapter.readBinary(localPath);
+    if (buffer.byteLength !== total) {
+      await this.removeResumeArtifacts(adapter, localPath, sidecarPath);
+      throw new WebDavReadbackMismatchError(id, total, buffer.byteLength);
+    }
+    const hash = await sha256Hex(buffer);
+    const expected = expectedSha256?.trim().toLowerCase() ?? "";
+    if (expected.length > 0 && hash !== expected) {
+      await this.removeResumeArtifacts(adapter, localPath, sidecarPath);
+      throw new WebDavDownloadHashMismatchError(id, expected, hash);
+    }
+    // 最后再复核远端版本：下载期间被别的客户端改写时，`.part` 不能交付。
+    const after = await this.client.stat(clientPath);
+    if (
+      !after
+      || after.kind !== "file"
+      || after.weakETag
+      || (after.eTag ?? "").trim() !== strongETag
+      || (after.size !== null && after.size !== total)
+    ) {
+      await this.removeResumeArtifacts(adapter, localPath, sidecarPath);
+      throw new RemoteError(
+        RemoteErrorType.PreconditionFailed,
+        `WebDAV download source changed during transfer: ${id}`,
+        412,
+        null,
+        "webdav-resumable-source-changed",
+      );
+    }
+    // 成功：只删侧车，`.part` 留在 localPath 交给执行器提交。
+    await this.removePathQuietly(adapter, sidecarPath);
+    onProgress?.(total, total);
+    return { size: total, hash };
+  }
+
+  /** 整包 GET 写入 `localPath`；用于无强 ETag／未知大小／416 回退。 */
+  private async downloadWholeFileToPath(
+    id: string,
+    localPath: string,
+    adapter: DataAdapter,
+    stat: WebDavResourceStat,
+    declaredSize: number | null,
+    expectedSha256: string | undefined,
+    onProgress?: (downloaded: number, total: number) => void,
+    expectedETag: string | null = null,
+  ): Promise<{ size: number; hash: string }> {
+    if (declaredSize !== null) onProgress?.(0, declaredSize);
+    const read = await this.client.readFile(this.clientPath(id), { stat });
+    const buffer = toArrayBuffer(read.bytes);
+    const total = read.stat.size ?? buffer.byteLength;
+    if (declaredSize === null) onProgress?.(0, total);
+    onProgress?.(total, total);
+    await adapter.writeBinary(localPath, buffer);
+    const hash = await sha256Hex(buffer);
+    const expected = expectedSha256?.trim().toLowerCase() ?? "";
+    if (expected.length > 0 && hash !== expected) {
+      await this.removePathQuietly(adapter, localPath);
+      throw new WebDavDownloadHashMismatchError(id, expected, hash);
+    }
+    if (expectedETag !== null) {
+      const after = await this.client.stat(this.clientPath(id));
+      if (
+        !after
+        || after.kind !== "file"
+        || (after.eTag ?? "").trim() !== expectedETag
+        || (after.size !== null && after.size !== total)
+      ) {
+        await this.removePathQuietly(adapter, localPath);
+        throw new RemoteError(
+          RemoteErrorType.PreconditionFailed,
+          `WebDAV download source changed during transfer: ${id}`,
+          412,
+          null,
+          "webdav-resumable-source-changed",
+        );
+      }
+    }
+    return { size: buffer.byteLength, hash };
+  }
+
+  /** 读取续传侧车；缺失／非法／字段不完整一律当不存在。 */
+  private async readResumeSidecar(
+    adapter: DataAdapter,
+    sidecarPath: string,
+  ): Promise<WebDavResumeSidecar | null> {
+    try {
+      const parsed = JSON.parse(await adapter.read(sidecarPath)) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+      const record = parsed as Record<string, unknown>;
+      if (typeof record.eTag !== "string" || record.eTag.trim().length === 0) return null;
+      if (!Number.isSafeInteger(record.remoteSize) || (record.remoteSize as number) < 0) {
+        return null;
+      }
+      if (!Number.isSafeInteger(record.received) || (record.received as number) < 0) {
+        return null;
+      }
+      return {
+        eTag: record.eTag.trim(),
+        remoteSize: record.remoteSize as number,
+        received: record.received as number,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private async existingPartBytes(
+    adapter: DataAdapter,
+    localPath: string,
+  ): Promise<number | null> {
+    try {
+      const stat = await adapter.stat(localPath);
+      return stat !== null && Number.isFinite(stat.size) ? stat.size : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async writeResumeSidecar(
+    adapter: DataAdapter,
+    sidecarPath: string,
+    sidecar: WebDavResumeSidecar,
+  ): Promise<void> {
+    await adapter.write(sidecarPath, JSON.stringify(sidecar));
+  }
+
+  /** 删除 `.part` 与侧车；不存在或不可删都按已清理处理。 */
+  private async removeResumeArtifacts(
+    adapter: DataAdapter,
+    localPath: string,
+    sidecarPath: string,
+  ): Promise<void> {
+    await this.removePathQuietly(adapter, localPath);
+    await this.removePathQuietly(adapter, sidecarPath);
+  }
+
+  private async removePathQuietly(adapter: DataAdapter, path: string): Promise<void> {
+    try {
+      await adapter.remove(path);
+    } catch {
+      // 残留不影响正确性（版本侧车不匹配即丢弃），下一次同路径下载会覆盖；
+      // 这里不把「删不掉」升级成下载失败。
+    }
+  }
+
+  // ---- 局域网加速下载（S2；与 OneDriveClient 同语义）----
+  //
+  // 云端仍是唯一权威：LAN 命中的唯一额外证据是发送端 V2 base 证明的 sha256
+  // 加字节长度（WebDAV 没有云端 sha256，`expectedSha256` 为 undefined，这与
+  // OneDrive 的「同账号设备互信＋V2 base」是同一信任模型）。任何源失败、
+  // 长度或哈希不符、relay 路由都原样回退云端下载，不改变最终提交。
+
+  /** Why this call cannot try LAN; null means "go ahead". */
+  private lanSkipReason(hint: LanContentHint): LanDiagnosticReason | null {
+    if (!this.lanAccelerationEnabled) return "disabled";
+    if (this.lanContentSource === null && this.lanSourceProvider === null) {
+      return "no-source";
+    }
+    if (!(hint.size >= this.lanAccelerationThresholdBytes)) {
+      return "below-threshold";
+    }
+    return null;
+  }
+
+  /**
+   * Resolve the source for one attempt: the installed one, or one acquired by
+   * the provider within its own bounded window. A provider failure is a normal
+   * fallback, never an error for the caller; no retry loop lives here.
+   */
+  private async resolveLanSource(
+    hint: LanContentHint,
+  ): Promise<LanContentSource | null> {
+    if (this.lanContentSource !== null) return this.lanContentSource;
+    const provider = this.lanSourceProvider;
+    if (provider === null) return null;
+    try {
+      const acquired = await provider.acquire(hint);
+      if (acquired === null) {
+        this.recordLanAttempt({
+          outcome: "skipped",
+          reason: "no-source",
+          route: "unknown",
+          bytes: 0,
+          elapsedMs: 0,
+        });
+        return null;
+      }
+      // The provider may already have injected the source; adopting it here
+      // keeps later files from asking again.
+      this.lanContentSource = acquired;
+      return acquired;
+    } catch {
+      this.recordLanAttempt({
+        outcome: "fallback",
+        reason: "source-error",
+        route: "unknown",
+        bytes: 0,
+        elapsedMs: 0,
+      });
+      return null;
+    }
+  }
+
+  private recordLanAttempt(snapshot: {
+    outcome: "hit" | "fallback" | "rejected" | "skipped";
+    reason?: LanDiagnosticReason;
+    route: LanRouteType;
+    bytes: number;
+    elapsedMs: number;
+  }): void {
+    this.lanDiagnostics?.record({
+      ...snapshot,
+      at: Date.now(),
+    });
+  }
+
+  private async readLanRoute(
+    source: LanContentSource,
+  ): Promise<LanRouteType> {
+    try {
+      return normalizeLanRouteType(await source.getRouteType?.());
+    } catch {
+      return "unknown";
+    }
+  }
+
+  /**
+   * S2: LAN-first buffered download. Same fallback rule as OneDrive; the LAN
+   * attempt runs before the cloud read so request budgets stay clean.
+   */
+  async downloadFileWithLan(
+    vaultName: string,
+    filePath: string,
+    downloadUrl: string | undefined,
+    driveItemId: string | undefined,
+    fileSize: number,
+    onProgress: ((downloaded: number, total: number) => void) | undefined,
+    lanHint: LanContentHint,
+  ): Promise<ArrayBuffer> {
+    const skipReason = this.lanSkipReason(lanHint);
+    if (skipReason !== null) {
+      // Settings are off or the file is below the threshold: no LAN log and no
+      // cloud-call change, only the bounded in-memory diagnostic snapshot.
+      this.recordLanAttempt({
+        outcome: "skipped",
+        reason: skipReason,
+        route: "unknown",
+        bytes: 0,
+        elapsedMs: 0,
+      });
+    } else {
+      const source = await this.resolveLanSource(lanHint);
+      if (source !== null) {
+        const startedAt = Date.now();
+        try {
+          const result = await source.downloadFile(
+            lanHint,
+            onProgress,
+            this.abortSignal ?? undefined,
+          );
+          const actual = await sha256Hex(result.bytes);
+          const elapsedMs = Date.now() - startedAt;
+          const route = await this.readLanRoute(source);
+          if (result.bytes.byteLength === lanHint.size
+            && actual === result.sha256.toLowerCase()
+            && (lanHint.expectedSha256 === undefined
+              || actual === lanHint.expectedSha256.toLowerCase())) {
+            if (route === "relay") {
+              // A relay is not the same-LAN path this feature promises; the
+              // cloud download is the fallback, not a slower detour.
+              this.recordLanAttempt({
+                outcome: "fallback",
+                reason: "route-relay",
+                route,
+                bytes: result.bytes.byteLength,
+                elapsedMs,
+              });
+            } else {
+              this.recordLanAttempt({
+                outcome: "hit",
+                route,
+                bytes: result.bytes.byteLength,
+                elapsedMs,
+              });
+              return result.bytes;
+            }
+          } else {
+            this.recordLanAttempt({
+              outcome: "rejected",
+              reason: "hash-mismatch",
+              route,
+              bytes: result.bytes.byteLength,
+              elapsedMs,
+            });
+          }
+        } catch {
+          this.recordLanAttempt({
+            outcome: "fallback",
+            reason: "source-error",
+            route: await this.readLanRoute(source),
+            bytes: 0,
+            elapsedMs: Date.now() - startedAt,
+          });
+        }
+      }
+    }
+    return this.downloadFile(
+      vaultName,
+      filePath,
+      downloadUrl,
+      driveItemId,
+      fileSize,
+      onProgress,
+    );
+  }
+
+  /**
+   * S2: LAN-first temp-file download. Same fallback rule; a failed LAN prefix
+   * is removed before the cloud writer.
+   */
+  async downloadFileToPathWithLan(
+    vaultName: string,
+    filePath: string,
+    localPath: string,
+    adapter: DataAdapter,
+    downloadUrl: string | undefined,
+    driveItemId: string | undefined,
+    fileSize: number,
+    expectedSha256: string | undefined,
+    onProgress: ((downloaded: number, total: number) => void) | undefined,
+    lanHint: LanContentHint,
+  ): Promise<{ size: number; hash: string }> {
+    const skipReason = this.lanSkipReason(lanHint);
+    if (skipReason !== null) {
+      this.recordLanAttempt({
+        outcome: "skipped",
+        reason: skipReason,
+        route: "unknown",
+        bytes: 0,
+        elapsedMs: 0,
+      });
+    } else {
+      const source = await this.resolveLanSource(lanHint);
+      if (source !== null) {
+        const startedAt = Date.now();
+        try {
+          const result = await source.downloadFileToPath(
+            lanHint,
+            localPath,
+            adapter,
+            onProgress,
+            this.abortSignal ?? undefined,
+          );
+          const elapsedMs = Date.now() - startedAt;
+          const route = await this.readLanRoute(source);
+          if (result.size === lanHint.size
+            && result.hash.length > 0
+            && (lanHint.expectedSha256 === undefined
+              || result.hash.toLowerCase() === lanHint.expectedSha256.toLowerCase())) {
+            if (route === "relay") {
+              await adapter.remove(localPath).catch(() => undefined);
+              this.recordLanAttempt({
+                outcome: "fallback",
+                reason: "route-relay",
+                route,
+                bytes: result.size,
+                elapsedMs,
+              });
+            } else {
+              this.recordLanAttempt({
+                outcome: "hit",
+                route,
+                bytes: result.size,
+                elapsedMs,
+              });
+              return result;
+            }
+          } else {
+            await adapter.remove(localPath).catch(() => undefined);
+            this.recordLanAttempt({
+              outcome: "rejected",
+              reason: "hash-mismatch",
+              route,
+              bytes: result.size,
+              elapsedMs,
+            });
+          }
+        } catch {
+          await adapter.remove(localPath).catch(() => undefined);
+          this.recordLanAttempt({
+            outcome: "fallback",
+            reason: "source-error",
+            route: await this.readLanRoute(source),
+            bytes: 0,
+            elapsedMs: Date.now() - startedAt,
+          });
+        }
+      }
+    }
+    return this.downloadFileToPath(
+      vaultName,
+      filePath,
+      localPath,
+      adapter,
+      downloadUrl,
+      driveItemId,
+      fileSize,
+      expectedSha256,
+      onProgress,
+    );
   }
 
   /**
@@ -502,7 +1473,6 @@ export class WebDavProvider implements SyncProvider {
   ): Promise<void> {
     const id = relativeId(driveItemId ?? itemPath);
     this.assertUserPath(id, "delete");
-    const eTag = this.requireMutationEtag(id, matchTag);
 
     let stat: WebDavResourceStat | null;
     try {
@@ -526,6 +1496,7 @@ export class WebDavProvider implements SyncProvider {
           }
           return;
         }
+        const eTag = this.requireMutationEtag(id, matchTag);
         await this.client.deleteEmptyCollection(this.clientPath(id), {
           confirmed: true,
           ifMatch: eTag,
@@ -535,6 +1506,7 @@ export class WebDavProvider implements SyncProvider {
           if (cached.startsWith(`${id}/`)) this.ensuredCollectionIds.delete(cached);
         }
       } else {
+        const eTag = this.requireMutationEtag(id, matchTag);
         await this.client.deleteFile(this.clientPath(id), {
           confirmed: true,
           ifMatch: eTag,
@@ -649,6 +1621,20 @@ export class WebDavProvider implements SyncProvider {
   get identityLedgerConfirmed(): boolean {
     return this.identityLedgerTrusted;
   }
+
+  /**
+   * This provider identifies files by their current path: a rename performed by
+   * another client is indistinguishable from delete + create. The planner uses
+   * this to keep one-way cloud deletions as confirmation rows (2026-11-28 B).
+   */
+  readonly usesPathIdentity = true;
+
+  /**
+   * 单次 GET/PUT 整包收发：字节回调只有派发前的 `(0, size)` 与落地后的
+   * `(size, size)`，`requestUrl` 没有中途块进度。活体测速因此走整包累计
+   * 口径（`WholeBodyRateWindow`），不能按 tick 差分（2026-11-29）。
+   */
+  readonly transferByteSignal = "whole-body" as const;
 
   /**
    * Ledger facts for the local trust decision (W2b-2).
@@ -802,13 +1788,23 @@ export class WebDavProvider implements SyncProvider {
 
   // ---- Delta 与全量扫描 ----
 
+  /**
+   * WebDAV has no server-side delta cursor, so the only enumeration token is
+   * this provider's own checkpoint: a BFS queue of folders not yet listed.
+   * A malformed or foreign token is treated as "no token" — enumeration is
+   * read-only, restarting is safe, and the engine's projection deduplicates
+   * by identity.
+   */
   async getDelta(
-    vaultName: string,
-    _deltaToken?: string,
-    _onPage?: DeltaPageCallback,
+    _vaultName: string,
+    deltaToken?: string,
+    onPage?: DeltaPageCallback,
   ): Promise<DeltaResponse> {
-    // WebDAV 没有增量游标（deltaCursor=false）；退化为一次完整扫描，不伪造 deltaLink。
-    return { value: await this.fullScan(vaultName) };
+    const session = decodeWebDavEnumerationToken(
+      this.client.rootPath,
+      deltaToken,
+    );
+    return { value: await this.enumerateAllFolders(session, onPage) };
   }
 
   async getDeltaByFolderId(
@@ -819,15 +1815,73 @@ export class WebDavProvider implements SyncProvider {
     return { value: await this.listFolder(folderId) };
   }
 
+  /**
+   * Depth-1 BFS over the whole scope.
+   *
+   * The frontier of one BFS level is listed through a bounded pool of
+   * `WEBDAV_LIST_CONCURRENCY` PROPFINDs, and the accumulated children are
+   * then appended **in frontier order**. Output is therefore identical to the
+   * historical serial queue (same items, same order) while a many-folder
+   * vault stops paying one round trip per collection in sequence: six
+   * concurrent Depth-1 PROPFINDs measured 0.83 s versus 1.8 s serial, and the
+   * zero-action round is dominated by this scan (2026-11-29).
+   */
   async fullScan(_vaultName: string): Promise<DriveItem[]> {
+    return await this.enumerateAllFolders(null);
+  }
+
+  /**
+   * BFS over every collection.
+   *
+   * One BFS level is listed through a bounded pool of
+   * `WEBDAV_LIST_CONCURRENCY` PROPFINDs, and each completed batch is one
+   * checkpoint page: `values` are that batch's children in frontier order,
+   * and `nextLink` encodes the remaining frontier plus the next level's
+   * folders discovered so far. A resumed run therefore produces exactly the
+   * same item order as an uninterrupted one, while a failure loses at most
+   * one batch instead of the whole scan. The final page has no `nextLink`,
+   * which tells the engine the checkpoint is no longer needed.
+   */
+  private async enumerateAllFolders(
+    session: WebDavEnumerationSession | null,
+    onPage?: DeltaPageCallback,
+  ): Promise<DriveItem[]> {
+    let frontier = session ? [...session.frontier] : [WEBDAV_ROOT_ID];
+    let next = session ? [...session.next] : [];
     const items: DriveItem[] = [];
-    const queue: string[] = [WEBDAV_ROOT_ID];
-    for (let index = 0; index < queue.length; index += 1) {
-      const children = await this.listFolder(queue[index]);
-      for (const child of children) {
-        items.push(child);
-        if (child.folder) queue.push(child.id);
+    let pageUrl = encodeWebDavEnumerationToken(this.client.rootPath, {
+      frontier,
+      next,
+    });
+    while (frontier.length > 0) {
+      const batch = frontier.splice(0, WEBDAV_LIST_CONCURRENCY);
+      const listings = await mapWithConcurrency(
+        batch,
+        WEBDAV_LIST_CONCURRENCY,
+        async (folderId) => await this.listFolder(folderId),
+      );
+      const children: DriveItem[] = [];
+      for (const listing of listings) {
+        for (const child of listing) {
+          children.push(child);
+          if (child.folder) next.push(child.id);
+        }
       }
+      items.push(...children);
+      if (frontier.length === 0) {
+        frontier = next;
+        next = [];
+      }
+      if (!onPage) continue;
+      const nextLink = frontier.length > 0
+        ? encodeWebDavEnumerationToken(this.client.rootPath, { frontier, next })
+        : undefined;
+      await onPage({
+        url: pageUrl,
+        values: children,
+        ...(nextLink !== undefined ? { nextLink } : {}),
+      });
+      if (nextLink !== undefined) pageUrl = nextLink;
     }
     return items;
   }
@@ -1066,20 +2120,21 @@ export class WebDavProvider implements SyncProvider {
   }
 
   /**
-   * Depth 1 列一个目录的直接子项。
-   *
-   * 列表 `complete=false` 一律抛错（不得把截断当完整，也不得据此推断删除）；
-   * 控制面 `.easy-sync/**` 与 `.easy-sync-scope.json` 在此整棵排除。
-   *
-   * 根集合 404 必须与普通子目录 404 区分：引擎的 `tryDeltaOrFullScan` 会把
-   * `RemoteError(NotFound)` 当成「远端为空／新建」并持久化空快照；根被删除
-   * 时那会直接变成删除本地基线的确认计划。因此根 404 改抛
-   * `WebDavRootMissingError`（非 `RemoteError`），让整轮失败而不是产生删除。
+   * Depth 1 列表完整性纪律：`complete=false` 一律抛错（不得把截断当完整，
+   * 也不得据此推断删除）；控制面 `.easy-sync/**` 与 `.easy-sync-scope.json`
+   * 整棵排除。根集合 404 必须与普通子目录 404 区分：引擎的
+   * `tryDeltaOrFullScan` 会把 `RemoteError(NotFound)` 当成「远端为空／新建」
+   * 并持久化空快照；根被删除时那会直接变成删除本地基线的确认计划。
+   * 因此根 404 改抛 `WebDavRootMissingError`（非 `RemoteError`），让整轮失败
+   * 而不是产生删除。
    */
   private async listFolder(folderId: string): Promise<DriveItem[]> {
     const id = relativeId(folderId);
     let listing: Awaited<ReturnType<WebDavClient["list"]>>;
     try {
+      // 423/5xx 是服务器临时状态（例如 `webdav: locked`），按既有 WebDAV
+      // 重试分类退避重发；预算耗尽后照旧上抛，由引擎整轮失败而不是把
+      // 截断／缺页的列表当成完整列表。
       listing = await this.client.list(this.clientPath(id));
     } catch (error) {
       if (id === WEBDAV_ROOT_ID && isNotFoundError(error)) {
@@ -1163,6 +2218,9 @@ export class WebDavProvider implements SyncProvider {
    * 真实创建集合（MKCOL）后回读 PROPFIND，返回服务器元数据。
    *
    * 已存在由客户端按幂等处理；父级缺失时 MKCOL 的 409 原样上抛，不合成。
+   * 423 与普通 5xx 是服务器的临时状态，按既有 WebDAV 重试分类退避重发；
+   * 预算耗尽后原样上抛，引擎按「该项失败」结算，不会拖住整轮（2026-11-29：
+   * OpenList 的 `webdav: locked` 过去让一次建夹直接失败）。
    */
   private async createFolderAt(id: string): Promise<DriveItem> {
     if (id !== WEBDAV_ROOT_ID) {
@@ -1246,6 +2304,54 @@ function decodeBytes(bytes: Uint8Array): string {
 function isNotFoundError(error: unknown): boolean {
   return error instanceof RemoteError
     && (error.type === RemoteErrorType.NotFound || error.statusCode === 404);
+}
+
+/**
+ * Run `worker` over `items` with at most `limit` calls in flight.
+ *
+ * Results keep the input order regardless of completion order, so a parallel
+ * scan still yields the serial BFS output. The first failure (lowest input
+ * index) is rethrown after the in-flight calls settle; no new item is pulled
+ * once a failure is known, which keeps the serial fail-fast shape without
+ * abandoning already-dispatched requests.
+ */
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  const state: { failure: { index: number; error: unknown } | null } = {
+    failure: null,
+  };
+  const recordFailure = (index: number, error: unknown): void => {
+    if (state.failure === null || index < state.failure.index) {
+      state.failure = { index, error };
+    }
+  };
+  let next = 0;
+  const runner = async (): Promise<void> => {
+    for (;;) {
+      if (state.failure !== null) return;
+      const index = next;
+      next += 1;
+      if (index >= items.length) return;
+      try {
+        results[index] = await worker(items[index]);
+      } catch (error) {
+        recordFailure(index, error);
+        return;
+      }
+    }
+  };
+  await Promise.all(
+    Array.from(
+      { length: Math.min(Math.max(1, limit), items.length) },
+      () => runner(),
+    ),
+  );
+  if (state.failure !== null) throw state.failure.error;
+  return results;
 }
 
 // ---- 编译期合同断言 ----

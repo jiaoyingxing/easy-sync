@@ -14,20 +14,26 @@
  *   拒绝把凭据放进 URL，拒绝匿名访问。
  *
  * 设计依据：`docs/temp/20261117-145947 S3与WebDAV V1切片设计.md` §13.2；
- * 能力位矩阵见该单 §3.1。探针结果**非权威**：可丢弃、每会话重探，任何一项
- * 没有观察到预期语义就降级为 false，不把「先查再写」伪装成条件写。
+ * 能力位矩阵见该单 §3.1。探针结果**非权威**：可丢弃、每会话重探。任何一项
+ * 没有观察到预期语义就降级为 false，不把「先查再写」伪装成条件写；但
+ * 「网络没答上来」不等于「服务器说不支持」——后者才是 `false` 的证据，
+ * 前者把相关能力记为**待确认**，由写入路径重探（2026-11-29 现场判据）。
  *
- * 本模块只交付 W1 的最小探针，不包含 §13.2 的完整错误映射表、429
- * Retry-After 处置、Range 探测与 sidecar 身份账本；这些仍属 W1 后续切片。
+ * 本模块只交付 W1 的最小探针，不包含 §13.2 的完整错误映射表、Range 探测
+ * 与 sidecar 身份账本；这些仍属 W1 后续切片。
  *
  * XML 走 `src/providers/xml.ts`（S3 与 WebDAV 共用同一窄解析器），生产与
  * 测试不各用一套。传输通过 `WebDavTransport` 注入：生产用
  * `createRequestUrlWebDavTransport`（宿主 `requestUrl`），测试用 Node `fetch`
- * 适配器；本模块不包含重试规则。
+ * 适配器。重试只覆盖读取与「确定未执行」的短暂失败（见 `send`）。
  */
 import { requestUrl, type RequestUrlParam, type RequestUrlResponse } from "obsidian";
 import { compatClearTimeout, compatSetTimeout, type TimeoutHandle } from "../../obsidian-compat";
 import type { ProviderCapabilities } from "../../sync/provider-capabilities";
+import {
+  isWebDavTransientStatus,
+  webDavRequestRetryDelayMs,
+} from "./webdav-errors";
 import {
   childText,
   decodeXmlBytes,
@@ -411,6 +417,24 @@ export interface WebDavProbeObservation {
   readonly passed: boolean;
 }
 
+/**
+ * Capability bits the probe actually tries to prove. A bit left `false` by a
+ * transient failure is *not* evidence that the server lacks it; the client
+ * re-probes before a write that depends on it.
+ */
+export type WebDavProbedCapability =
+  | "conditionalCreate"
+  | "conditionalUpdate"
+  | "conditionalDelete"
+  | "serverSideMove";
+
+const WEBDAV_PROBED_CAPABILITIES: readonly WebDavProbedCapability[] = [
+  "conditionalCreate",
+  "conditionalUpdate",
+  "conditionalDelete",
+  "serverSideMove",
+];
+
 export interface WebDavProbeSecurityFacts {
   /** 客户端强制使用的协议；不是对服务端证书的观测。 */
   readonly clientScheme: "https";
@@ -420,12 +444,269 @@ export interface WebDavProbeSecurityFacts {
   readonly anonymousRejected: boolean;
 }
 
+/** 本次能力结论来自完整探针还是「缓存画像＋安全子集复核」。 */
+export type WebDavProbeProfileMode = "full" | "cached";
+
 export interface WebDavProbeResult {
   readonly capabilities: Readonly<ProviderCapabilities>;
   readonly protocolFacts: Readonly<WebDavProtocolFacts>;
   readonly security: Readonly<WebDavProbeSecurityFacts>;
   readonly observations: readonly WebDavProbeObservation[];
+  /**
+   * Probed bits that stayed `false` while at least one probe request failed
+   * transiently. Their `false` means "not proven", not "server said no".
+   */
+  readonly uncertainCapabilities: readonly WebDavProbedCapability[];
+  /**
+   * The root itself could not be read because of transient failures; this
+   * probe is not a usable base for a sync session (retry the connection).
+   */
+  readonly inconclusive: boolean;
   readonly probedAt: string;
+  /** 本次结论对应的能力画像（可直接持久化）。 */
+  readonly profile: WebDavCapabilityProfile;
+  readonly profileMode: WebDavProbeProfileMode;
+}
+
+// ---- 能力画像（跨启动缓存） ----
+
+/**
+ * 画像 schema 版本；结构变化时递增。旧版本文件一律按「没有缓存」处理。
+ */
+export const WEBDAV_CAPABILITY_PROFILE_VERSION = 1;
+
+/**
+ * 一台服务器（身份＝origin＋根路径＋用户名）的能力画像。
+ *
+ * 刻意不是用户设置：它是可丢弃、可重算的缓存，写在本账本 sidecar 目录，
+ * 不进 `data.json`，也不进远端同步范围。
+ *
+ * **没有任何时间有效期**（2026-11-29 用户定案）。判据只有「是不是同一台
+ * 服务器、这套插件、这个平台」，以及有没有被运行期反证过（`stale`）。把画像
+ * 里的事实分成两类就清楚为什么不需要时效：
+ *
+ * - **安全位**（条件创建／条件更新／强 ETag／条件删除／服务端移动＋拒绝覆盖）
+ *   决定「文件怎么建、怎么改、怎么移、怎么删」。它们**每次连接都由
+ *   `probeSafetySubset` 重新实测**，与画像不符即回落完整探针。既然每次都在
+ *   实测，就没有「过期」这回事，也不需要任何时间闸。
+ * - **纯观测事实**（Depth 层级、HEAD 长度、MKCOL 单级、编码往返）不进任何
+ *   安全判定（全仓除探针外无消费者，只进诊断）。它们没有时效性可言：一个
+ *   三年前的编码结论错不了数据，真的变了也不影响写入正确性。
+ *
+ * 所以「到期就重跑」既没有守住任何东西，又要用户白白等一次几十请求的验证。
+ * 曾经出现过的 7 天 TTL 是早期草稿的产物，已删除。
+ */
+export interface WebDavCapabilityProfile {
+  readonly version: number;
+  /** `buildWebDavCapabilityIdentity` 的折叠结果。 */
+  readonly identity: string;
+  /** 写入画像时的插件版本；升级后能力结论可能变化，必须重探。 */
+  readonly pluginVersion: string;
+  /** 平台不同则 `maxSinglePutBytes` 不同，不能跨端复用。 */
+  readonly platform: WebDavPlatform;
+  /** 最近一次完整探针时间（观测事实的 TTL 锚点）。 */
+  readonly probedAt: string;
+  /** 最近一次安全子集复核时间；只用于诊断。 */
+  readonly verifiedAt: string;
+  /** 运行期出现反证后置 true；下一次构建必须重探。 */
+  readonly stale: boolean;
+  readonly staleReason: string | null;
+  readonly capabilities: Readonly<ProviderCapabilities>;
+  readonly protocolFacts: Readonly<WebDavProtocolFacts>;
+  readonly security: Readonly<WebDavProbeSecurityFacts>;
+}
+
+/**
+ * 画像身份＝origin＋根集合路径＋用户名。
+ *
+ * 与 `buildWebDavScopeFields` 覆盖同一组身份字段（密码刻意不参与：改密码
+ * 不该让一个仍然成立的服务器结论作废）。本地磁盘目录名另有一个非加密哈希
+ * （`cloudBookDirectory`），两者一一对应但不是同一个串。
+ */
+export function buildWebDavCapabilityIdentity(input: {
+  readonly endpoint: string;
+  readonly rootPath: string;
+  readonly username: string;
+}): string {
+  return [
+    "easysync/webdav-capability/v1",
+    new URL(input.endpoint).origin,
+    normalizeWebDavPath(input.rootPath),
+    input.username.trim(),
+  ].join("|");
+}
+
+/**
+ * 画像可替代完整探针的判据。调用方只通过 `webDavCapabilityProfileUsable`
+ * 使用它，不单独持有这个形状。
+ */
+interface WebDavCapabilityProfileCheck {
+  readonly identity: string;
+  readonly pluginVersion: string;
+  readonly platform: WebDavPlatform;
+  readonly now: Date;
+}
+
+/**
+ * 画像可替代完整探针的判据。
+ *
+ * 只看「这份画像属于这台服务器、这套插件、这个平台，且不是被反证过」：
+ * 结构版本、身份、插件版本、平台、`stale` 标记。**不含任何有效期**——
+ * 时效性不是靠时间闸，而是靠「安全位每次连接都实测」：见
+ * `WEBDAV_CAPABILITY_PROFILE_VERSION` 上方的分类说明。
+ *
+ * `now` 保留在形状里只为诊断与日志；它不参与可判定。
+ *
+ * 任何读取／解析失败都由调用方折成「没有缓存」。
+ */
+export function webDavCapabilityProfileUsable(
+  profile: WebDavCapabilityProfile | null | undefined,
+  check: WebDavCapabilityProfileCheck,
+): boolean {
+  if (!profile) return false;
+  if (profile.version !== WEBDAV_CAPABILITY_PROFILE_VERSION) return false;
+  if (profile.stale === true) return false;
+  if (profile.identity !== check.identity) return false;
+  if (profile.pluginVersion !== check.pluginVersion) return false;
+  if (profile.platform !== check.platform) return false;
+  return Number.isFinite(Date.parse(profile.probedAt));
+}
+
+/**
+ * 解析持久化画像。
+ *
+ * 磁盘内容是不可信输入：只接受已知字段与已知能力位，任何缺项／类型不符都
+ * 返回 null（＝没有缓存），绝不把半份画像当成事实。
+ */
+export function parseWebDavCapabilityProfile(
+  raw: unknown,
+): WebDavCapabilityProfile | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  if (record.version !== WEBDAV_CAPABILITY_PROFILE_VERSION) return null;
+  const identity = stringField(record.identity);
+  const pluginVersion = stringField(record.pluginVersion);
+  const platform = record.platform === "desktop" || record.platform === "mobile"
+    ? record.platform
+    : null;
+  const probedAt = stringField(record.probedAt);
+  const verifiedAt = stringField(record.verifiedAt);
+  if (
+    identity === null
+    || pluginVersion === null
+    || platform === null
+    || probedAt === null
+    || verifiedAt === null
+  ) {
+    return null;
+  }
+  const capabilities = parseProfileCapabilities(record.capabilities);
+  const protocolFacts = parseProfileProtocolFacts(record.protocolFacts);
+  const security = parseProfileSecurity(record.security);
+  if (!capabilities || !protocolFacts || !security) return null;
+  return {
+    version: WEBDAV_CAPABILITY_PROFILE_VERSION,
+    identity,
+    pluginVersion,
+    platform,
+    probedAt,
+    verifiedAt,
+    stale: record.stale === true,
+    staleReason: stringField(record.staleReason),
+    capabilities,
+    protocolFacts,
+    security,
+  };
+}
+
+function stringField(value: unknown): string | null {
+  return typeof value === "string" ? value : null;
+}
+
+function boolField(
+  record: Record<string, unknown>,
+  key: string,
+): boolean | null {
+  const value = record[key];
+  return typeof value === "boolean" ? value : null;
+}
+
+function parseProfileCapabilities(raw: unknown): Readonly<ProviderCapabilities> | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  const keys = [
+    "stableIdentity",
+    "conditionalCreate",
+    "conditionalUpdate",
+    "conditionalDelete",
+    "serverSideMove",
+    "deltaCursor",
+    "folderEntity",
+    "contentChecksum",
+    "contentVersionToken",
+    "versionHistory",
+    "recycleBin",
+    "rangeDownload",
+    "resumableUpload",
+  ] as const;
+  const parsed: Record<string, boolean> = {};
+  for (const key of keys) {
+    const value = boolField(record, key);
+    if (value === null) return null;
+    parsed[key] = value;
+  }
+  const maxSinglePutBytes = record.maxSinglePutBytes;
+  if (typeof maxSinglePutBytes !== "number" || !Number.isFinite(maxSinglePutBytes)) {
+    return null;
+  }
+  return Object.freeze({
+    ...(parsed as unknown as Omit<ProviderCapabilities, "maxSinglePutBytes">),
+    maxSinglePutBytes,
+  });
+}
+
+function parseProfileProtocolFacts(
+  raw: unknown,
+): Readonly<WebDavProtocolFacts> | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  const keys = [
+    "rootReadable",
+    "depthZero",
+    "depthOne",
+    "depthInfinity",
+    "head",
+    "etagPresent",
+    "weakETag",
+    "moveOverwriteReject",
+    "moveDestinationEncoding",
+    "mkcolSingleLevel",
+    "pathEncodingRoundTrip",
+  ] as const;
+  const parsed: Record<string, boolean> = {};
+  for (const key of keys) {
+    const value = boolField(record, key);
+    if (value === null) return null;
+    parsed[key] = value;
+  }
+  return Object.freeze(parsed as unknown as WebDavProtocolFacts);
+}
+
+function parseProfileSecurity(
+  raw: unknown,
+): Readonly<WebDavProbeSecurityFacts> | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  if (record.clientScheme !== "https" || record.clientAuthentication !== "basic") {
+    return null;
+  }
+  const anonymousRejected = boolField(record, "anonymousRejected");
+  if (anonymousRejected === null) return null;
+  return Object.freeze({
+    clientScheme: "https",
+    clientAuthentication: "basic",
+    anonymousRejected,
+  } as const);
 }
 
 export interface WebDavHttpRequest {
@@ -495,6 +776,31 @@ function emptyResponse(status: number): WebDavHttpResponse {
   return { status, headers: {}, body: new ArrayBuffer(0) };
 }
 
+/**
+ * 探针阶段：只用于告诉用户「现在在做哪一步」（2026-11-29 用户要求）。
+ *
+ * 粒度刻意是**整段**而非逐请求：一次完整探针约 63 次 HTTP 请求，逐请求报数
+ * 只会变成滚屏噪音；用户要知道的是「还在动、还差几步」。
+ *
+ * 两组阶段对应两条**不同长度**的流程，编号互不沿用：
+ * - `root`…`cleanup`：完整探针（首次配置），界面写「(2/6)」；
+ * - `reuse:verify`／`reuse:done`：命中画像后的安全复核（约 24 次请求），
+ *   界面写「正在复核上次已测过的服务器…」。
+ *
+ * 不复用同一套编号是因为：让复用显示「1/6→6/6」会像跳步或漏测，而它本来就
+ * 只做五项安全位的确认，不该假装自己在走完整流程。
+ */
+export type WebDavProbeStage =
+  | "root"
+  | "depth"
+  | "etag"
+  | "move"
+  | "mkcol"
+  | "encoding"
+  | "cleanup"
+  | "reuse:verify"
+  | "reuse:done";
+
 export interface WebDavProbeConfig {
   /** 服务器 origin；若 URL 自带路径且未给 `rootPath`，该路径作为集合根。 */
   readonly endpoint: string;
@@ -507,6 +813,18 @@ export interface WebDavProbeConfig {
   readonly platform?: WebDavPlatform;
   readonly now?: () => Date;
   readonly randomSuffix?: () => string;
+  /**
+   * 上次持久化的能力画像。身份／插件版本／平台／TTL 全部命中且未标 stale
+   * 时只跑安全子集复核（mini-probe）；否则跑完整探针。
+   */
+  readonly cachedProfile?: WebDavCapabilityProfile | null;
+  /** 插件版本；参与画像校验。缺省空串（只与同样缺省的调用方匹配）。 */
+  readonly pluginVersion?: string;
+  /**
+   * 阶段回调。进入某个阶段**之前**触发一次；不参与任何判定，回调抛错也不
+   * 影响探针本身——展示面出错不能把「界面没刷新」变成「服务器探测失败」。
+   */
+  readonly onStage?: (stage: WebDavProbeStage) => void;
 }
 
 interface ProbeState {
@@ -539,6 +857,16 @@ interface ProbeContext {
   readonly prefixPath: string;
   readonly created: string[];
   readonly observations: WebDavProbeObservation[];
+  /** Any request exhausted its retries while still failing transiently. */
+  transientFailure: boolean;
+  /**
+   * Cleanup and residual checks run after the capability facts are fixed;
+   * their transient failures must not turn a conclusive `false` into
+   * "uncertain".
+   */
+  trackTransientFailures: boolean;
+  /** Clock for `Retry-After` parsing; production is the wall clock. */
+  readonly now: () => Date;
 }
 
 interface PropfindResult {
@@ -565,6 +893,9 @@ const PROBE_REQUEST_DEADLINE_MS = 30_000;
 /**
  * 逐会话探针。任何一步失败都只降级对应能力并留下 observation，不中断整组；
  * 探针对象在 `finally` 中尽力清理，清理后复扫一次根集合确认没有残留。
+ *
+ * 有可用画像时只跑安全子集复核（条件创建／条件更新／强 ETag）；复核结果与
+ * 画像冲突、或复核本身跑不起来时，退回完整探针并用新结果替换画像。
  */
 export async function probeWebDavCapabilities(
   config: WebDavProbeConfig,
@@ -575,8 +906,18 @@ export async function probeWebDavCapabilities(
       ? config.rootPath
       : decodeWebDavHref(endpointUrl.pathname === "" ? "/" : endpointUrl.pathname, endpointUrl.origin),
   );
-  const suffix = config.randomSuffix ? config.randomSuffix() : randomSuffix();
-  const prefix = `.easy-sync-probe-${suffix}`;
+  const platform = config.platform ?? "desktop";
+  const pluginVersion = config.pluginVersion ?? "";
+  const identity = buildWebDavCapabilityIdentity({
+    endpoint: config.endpoint,
+    rootPath,
+    username: config.credentials.username,
+  });
+  // 前缀先算出来再进 ctx：`ProbeContext` 是只读视图，不在构造后回写字段
+  // （清理与残留复扫都按 `prefixPath` 判归属，写错一次就会漏清探针对象）。
+  const prefix = `.easy-sync-probe-${
+    config.randomSuffix ? config.randomSuffix() : randomSuffix()
+  }`;
   const ctx: ProbeContext = {
     baseUrl: endpointUrl.origin,
     rootPath,
@@ -592,7 +933,66 @@ export async function probeWebDavCapabilities(
     prefixPath: joinWebDavPath(rootPath, prefix),
     created: [],
     observations: [],
+    transientFailure: false,
+    trackTransientFailures: true,
+    now: config.now ?? (() => new Date()),
   };
+
+  const cached = webDavCapabilityProfileUsable(config.cachedProfile, {
+    identity,
+    pluginVersion,
+    platform,
+    now: config.now ? config.now() : new Date(),
+  })
+    ? config.cachedProfile ?? null
+    : null;
+  if (cached) {
+    // 复用路径只跑安全子集（五项安全位，约 24 次请求）。它**不是**完整流程
+    // 的子集编号：如果沿用 1/6→6/6，用户会看到「1/6」立刻跳到「6/6」，
+    // 像是跳步或漏测。所以这里报独立的复用阶段，由界面翻成「正在复核上次
+    // 已测过的服务器…」，与完整流程的六段区分开。
+    notifyStage(config, "reuse:verify");
+    const verified = await probeSafetySubset(ctx, cached, config.now ?? (() => new Date()));
+    if (verified) {
+      notifyStage(config, "reuse:done");
+      return verified;
+    }
+    // 复核失败 → 回落完整探针，阶段从这里重新按完整流程报。
+  }
+  return await probeFullCapabilities(ctx, config, {
+    identity,
+    pluginVersion,
+    platform,
+  });
+}
+
+/**
+ * 阶段通知：绝不让展示面影响探测。
+ *
+ * 回调由界面提供（弹窗状态行）；它自己抛错时吞掉——「界面没刷新」不是
+ * 「连接测试失败」，两者混在一起会让一个纯显示 bug 变成用户以为服务器坏了。
+ */
+function notifyStage(config: WebDavProbeConfig, stage: WebDavProbeStage): void {
+  if (!config.onStage) return;
+  try {
+    config.onStage(stage);
+  } catch {
+    // 展示面异常一律忽略。
+  }
+}
+
+interface ProfileStamp {
+  readonly identity: string;
+  readonly pluginVersion: string;
+  readonly platform: WebDavPlatform;
+}
+
+/** 完整探针；结果构成一份新的画像（`stale=false`）。 */
+async function probeFullCapabilities(
+  ctx: ProbeContext,
+  config: WebDavProbeConfig,
+  stamp: ProfileStamp,
+): Promise<WebDavProbeResult> {
   const state: ProbeState = {
     anonymousRejected: false,
     rootReadable: false,
@@ -614,50 +1014,565 @@ export async function probeWebDavCapabilities(
   };
 
   try {
+    notifyStage(config, "root");
     await runRootChecks(ctx, state);
     if (state.rootReadable) {
+      notifyStage(config, "etag");
       await runEtagChecks(ctx, state);
+      notifyStage(config, "move");
       await runMoveChecks(ctx, state);
+      notifyStage(config, "mkcol");
       await runMkcolChecks(ctx, state);
+      notifyStage(config, "encoding");
       await runEncodingChecks(ctx, state);
     }
   } finally {
+    // Residual cleanup happens after every capability fact is already fixed;
+    // its own transient failures must not widen the uncertainty set.
+    ctx.trackTransientFailures = false;
     await cleanupProbeResources(ctx);
   }
 
   if (state.rootReadable) {
+    notifyStage(config, "cleanup");
     await recordResiduals(ctx);
   }
 
+  const capabilities = Object.freeze({
+    ...webdavCapabilities(config.platform),
+    conditionalCreate: state.conditionalCreate,
+    conditionalUpdate: state.conditionalUpdate,
+    conditionalDelete: state.conditionalDelete,
+    serverSideMove: state.serverSideMove,
+  });
+  const protocolFacts = Object.freeze({
+    rootReadable: state.rootReadable,
+    depthZero: state.depthZero,
+    depthOne: state.depthOne,
+    depthInfinity: state.depthInfinity,
+    head: state.head,
+    etagPresent: state.etagPresent,
+    weakETag: state.weakETag,
+    moveOverwriteReject: state.moveOverwriteReject,
+    moveDestinationEncoding: state.moveDestinationEncoding,
+    mkcolSingleLevel: state.mkcolSingleLevel,
+    pathEncodingRoundTrip: state.pathEncodingRoundTrip,
+  });
+  const security = Object.freeze({
+    clientScheme: "https",
+    clientAuthentication: "basic",
+    anonymousRejected: state.anonymousRejected,
+  } as const);
+  const probedAt = (config.now ? config.now() : new Date()).toISOString();
+  const uncertainCapabilities = ctx.transientFailure
+    ? WEBDAV_PROBED_CAPABILITIES.filter((key) => !capabilities[key])
+    : [];
   return {
-    capabilities: Object.freeze({
-      ...webdavCapabilities(config.platform),
-      conditionalCreate: state.conditionalCreate,
-      conditionalUpdate: state.conditionalUpdate,
-      conditionalDelete: state.conditionalDelete,
-      serverSideMove: state.serverSideMove,
-    }),
-    protocolFacts: Object.freeze({
-      rootReadable: state.rootReadable,
-      depthZero: state.depthZero,
-      depthOne: state.depthOne,
-      depthInfinity: state.depthInfinity,
-      head: state.head,
-      etagPresent: state.etagPresent,
-      weakETag: state.weakETag,
-      moveOverwriteReject: state.moveOverwriteReject,
-      moveDestinationEncoding: state.moveDestinationEncoding,
-      mkcolSingleLevel: state.mkcolSingleLevel,
-      pathEncodingRoundTrip: state.pathEncodingRoundTrip,
-    }),
-    security: Object.freeze({
-      clientScheme: "https",
-      clientAuthentication: "basic",
-      anonymousRejected: state.anonymousRejected,
-    } as const),
+    capabilities,
+    protocolFacts,
+    security,
     observations: [...ctx.observations],
-    probedAt: (config.now ? config.now() : new Date()).toISOString(),
+    probedAt,
+    uncertainCapabilities,
+    inconclusive: ctx.transientFailure && !state.rootReadable,
+    profile: Object.freeze({
+      version: WEBDAV_CAPABILITY_PROFILE_VERSION,
+      identity: stamp.identity,
+      pluginVersion: stamp.pluginVersion,
+      platform: stamp.platform,
+      probedAt,
+      verifiedAt: probedAt,
+      // A probe that could not prove a bit (network gap) must not be reused
+      // across startups as if the server had said "unsupported".
+      stale: uncertainCapabilities.length > 0,
+      staleReason: uncertainCapabilities.length > 0
+        ? "transient-uncertainty"
+        : null,
+      capabilities,
+      protocolFacts,
+      security,
+    }),
+    profileMode: "full",
   };
+}
+
+interface SafetyProbeState {
+  /** 第一步 create-only PUT 是否真的执行成功；false＝复核跑不起来。 */
+  ran: boolean;
+  conditionalCreate: boolean;
+  conditionalUpdate: boolean;
+  etagPresent: boolean;
+  weakETag: boolean;
+  /** null＝没有强 ETag，无法观测内容变化是否换 ETag。 */
+  etagChangesWithContent: boolean | null;
+  /**
+   * 服务端移动 + 拒绝覆盖（2026-11-29 修正）。
+   *
+   * **这是安全位，不是观测事实**：`createFile` 在 `conditionalCreate=false`
+   * 的服务器（坚果云画像）上完全依赖它；`moveFile` 更是无条件依赖它。
+   * 曾经它只存在于缓存里，配合「过期降级为 false」会让这类服务器直接
+   * 变成「连新文件都传不上去」。现在每次连接都实测。
+   */
+  movedOverwriteRejected: boolean;
+  moveSupported: boolean;
+  /** 条件删除（`If-Match` 在 DELETE 上被尊重）。同样每次实测。 */
+  conditionalDelete: boolean;
+  /** 复核是否真的跑到了「移动」这一段（前面的步骤失败则没有）。 */
+  moveChecked: boolean;
+  /** 复核是否真的跑到了「条件删除」这一段。 */
+  deleteChecked: boolean;
+}
+
+/**
+ * 安全子集复核（mini-probe）。
+ *
+ * 验证**全部会决定写法的安全事实**，只有纯观测事实才取自画像：
+ * 1. 条件创建：`If-None-Match: *` 能建、第二次创建被 412/409 拒绝且旧字节未变；
+ * 2. 条件更新：`If-Match: <当前 ETag>` 能写、陈旧 ETag 被 412 拒绝
+ *    （只认 RFC 4918 `If` 的服务器按同一条回退路径复核）；
+ * 3. 强 ETag：ETag 存在、不是 `W/`，且内容变化后 ETag 随之变化；
+ * 4. 服务端移动 + 拒绝覆盖：目标是新名字时 MOVE 成功、目标已存在时被拒且
+ *    目标字节未变（2026-11-29 补：这一项曾被误当观测事实）；
+ * 5. 条件删除：DELETE 上的陈旧 `If-Match` 被拒（同样曾被误当观测事实）。
+ *
+ * 返回 null 表示「不能只靠画像」——复核跑不起来、或结果与画像冲突——调用方
+ * 必须退回完整探针。任何分支都先清理探针对象并复扫残留。
+ */
+async function probeSafetySubset(
+  ctx: ProbeContext,
+  cached: WebDavCapabilityProfile,
+  now: () => Date,
+): Promise<WebDavProbeResult | null> {
+  const state: SafetyProbeState = {
+    ran: false,
+    conditionalCreate: false,
+    conditionalUpdate: false,
+    etagPresent: false,
+    weakETag: false,
+    etagChangesWithContent: null,
+    movedOverwriteRejected: false,
+    moveSupported: false,
+    conditionalDelete: false,
+    moveChecked: false,
+    deleteChecked: false,
+  };
+  try {
+    await runSafetyChecks(ctx, state);
+  } finally {
+    await cleanupProbeResources(ctx);
+  }
+  await recordResiduals(ctx);
+
+  if (!state.ran) {
+    record(
+      ctx,
+      "profile:mini-probe",
+      "safety subset re-verified against the cached profile",
+      "could not run; falling back to the full probe",
+      false,
+    );
+    return null;
+  }
+  const mismatch = safetySubsetMismatch(cached, state);
+  if (mismatch !== null) {
+    record(
+      ctx,
+      "profile:mini-probe",
+      "safety subset matches the cached profile",
+      `${mismatch}; falling back to the full probe`,
+      false,
+    );
+    return null;
+  }
+
+  // 五条**安全位**全部来自本次实测，一个都不取自缓存——
+  // 它们决定文件怎么建、怎么改、怎么移、怎么删，不能靠「上次测过」。
+  // 弱 ETag 下条件删除同样不可用（RFC 7232 强比较）。
+  const staticCapabilities = webdavCapabilities(cached.platform);
+  const capabilities = Object.freeze({
+    ...staticCapabilities,
+    conditionalCreate: state.conditionalCreate,
+    conditionalUpdate: state.conditionalUpdate,
+    conditionalDelete: state.conditionalDelete,
+    serverSideMove: state.moveSupported,
+  });
+  // 纯观测事实（Depth、HEAD、MKCOL 单级、编码往返）继续取自画像：它们不进
+  // 任何安全判定，只进诊断，所以没有理由每次重测——这也是复用省下的大头。
+  const protocolFacts = Object.freeze({
+    ...cached.protocolFacts,
+    // 本次实测的两项覆盖画像。
+    rootReadable: true,
+    etagPresent: state.etagPresent,
+    weakETag: state.weakETag,
+    // 移动拒绝覆盖本次也实测了（与 serverSideMove 同一次 MOVE）。
+    moveOverwriteReject: state.movedOverwriteRejected,
+  });
+  const verifiedAt = now().toISOString();
+  const profile = Object.freeze({
+    ...cached,
+    verifiedAt,
+    stale: false,
+    staleReason: null,
+    capabilities,
+    protocolFacts,
+  });
+  return {
+    capabilities,
+    protocolFacts,
+    security: cached.security,
+    observations: [...ctx.observations],
+    probedAt: verifiedAt,
+    uncertainCapabilities: [],
+    inconclusive: false,
+    profile,
+    profileMode: "cached",
+  };
+}
+
+/** 关键位与画像不一致时给出可诊断的原因；一致返回 null。 */
+function safetySubsetMismatch(
+  cached: WebDavCapabilityProfile,
+  state: SafetyProbeState,
+): string | null {
+  const facts = cached.protocolFacts;
+  const capabilities = cached.capabilities;
+  if (facts.etagPresent !== state.etagPresent) {
+    return `etagPresent ${facts.etagPresent} -> ${state.etagPresent}`;
+  }
+  if (facts.weakETag !== state.weakETag) {
+    return `weakETag ${facts.weakETag} -> ${state.weakETag}`;
+  }
+  if (capabilities.conditionalCreate !== state.conditionalCreate) {
+    return `conditionalCreate ${capabilities.conditionalCreate} -> ${state.conditionalCreate}`;
+  }
+  if (capabilities.conditionalUpdate !== state.conditionalUpdate) {
+    return `conditionalUpdate ${capabilities.conditionalUpdate} -> ${state.conditionalUpdate}`;
+  }
+  // 2026-11-29 修正：这两项是安全位（决定新建与移动能否发生），
+  // 与画像不一致说明服务器行为变了、整份画像不可信。
+  if (state.moveChecked && capabilities.serverSideMove !== state.moveSupported) {
+    return `serverSideMove ${capabilities.serverSideMove} -> ${state.moveSupported}`;
+  }
+  if (
+    state.deleteChecked
+    && capabilities.conditionalDelete !== state.conditionalDelete
+  ) {
+    return `conditionalDelete ${capabilities.conditionalDelete} -> ${state.conditionalDelete}`;
+  }
+  if (state.etagChangesWithContent === false) {
+    return "ETag did not change with the content";
+  }
+  return null;
+}
+
+/**
+ * mini-probe 的实测主体。与完整探针共用 `tryConditionalUpdate`／`readETag`，
+ * 保证两条路径看到的是同一套证据口径。
+ */
+async function runSafetyChecks(
+  ctx: ProbeContext,
+  state: SafetyProbeState,
+): Promise<void> {
+  const basePath = joinWebDavPath(ctx.rootPath, `${ctx.prefix}-base.md`);
+  const create = await send(ctx, "PUT", basePath, {
+    headers: { "If-None-Match": "*", "Content-Type": "text/plain; charset=utf-8" },
+    body: toArrayBuffer(FIRST_BODY),
+  });
+  if (!isSuccess(create.status)) {
+    record(
+      ctx,
+      "safety:create",
+      "201/204 for a fresh create-only PUT",
+      `HTTP ${create.status}`,
+      false,
+    );
+    return;
+  }
+  ctx.created.push(basePath);
+  state.ran = true;
+  record(ctx, "safety:create", "201/204 for a fresh create-only PUT", `HTTP ${create.status}`, true);
+
+  const collision = await send(ctx, "PUT", basePath, {
+    headers: { "If-None-Match": "*", "Content-Type": "text/plain; charset=utf-8" },
+    body: toArrayBuffer(COLLISION_BODY),
+  });
+  if (collision.status === 412) {
+    const readBack = await send(ctx, "GET", basePath);
+    state.conditionalCreate = readBack.status === 200 && textBody(readBack) === FIRST_BODY;
+    record(
+      ctx,
+      "safety:create-collision",
+      "HTTP 412 and the existing bytes unchanged",
+      `HTTP ${collision.status}; bytes ${state.conditionalCreate ? "unchanged" : "changed"}`,
+      state.conditionalCreate,
+    );
+  } else {
+    state.conditionalCreate = false;
+    record(
+      ctx,
+      "safety:create-collision",
+      "HTTP 412",
+      `HTTP ${collision.status}; the server accepted the collision write`,
+      false,
+    );
+  }
+
+  const baseETag = await readETag(ctx, basePath);
+  state.etagPresent = baseETag !== null;
+  state.weakETag = baseETag !== null && isWeakETag(baseETag);
+  if (baseETag === null || state.weakETag) {
+    state.conditionalUpdate = false;
+    record(
+      ctx,
+      "safety:etag",
+      "a strong ETag from PROPFIND",
+      baseETag === null ? "missing" : `weak ETag ${baseETag}`,
+      false,
+    );
+    // 「条件更新不可用」是确定结论，但**移动与删除还没测**。这两项与 ETag
+    // 强度无关（移动靠 Overwrite: F），不能因为提前返回就当成不支持——
+    // 那会让弱 ETag 服务器被误判成「无法安全新建文件」。
+    await runSafetyMoveCheck(ctx, state);
+    await runSafetyDeleteCheck(ctx, state);
+    return;
+  }
+  record(ctx, "safety:etag", "a strong ETag from PROPFIND", `ETag ${baseETag}`, true);
+
+  const ifMatchUpdate = await tryConditionalUpdate(ctx, basePath, "If-Match", baseETag);
+  record(
+    ctx,
+    "safety:update-stale",
+    "HTTP 412 for stale If-Match",
+    ifMatchUpdate.staleRejected ? "HTTP 412" : ifMatchUpdate.observed,
+    ifMatchUpdate.staleRejected,
+  );
+  if (ifMatchUpdate.applied) {
+    record(ctx, "safety:update-current", "2xx and updated bytes read back", ifMatchUpdate.observed, true);
+  }
+  state.conditionalUpdate = ifMatchUpdate.applied;
+
+  // 只认 RFC 4918 If 头的服务器：与完整探针走同一条回退路径。
+  if (!state.conditionalUpdate) {
+    const fallbackETag = await readETag(ctx, basePath);
+    if (fallbackETag === null) {
+      record(ctx, "safety:update-rfc4918-if", "ETag from PROPFIND", "no ETag", false);
+    } else {
+      const ifUpdate = await tryConditionalUpdate(ctx, basePath, "If", fallbackETag);
+      state.conditionalUpdate = ifUpdate.applied;
+      record(
+        ctx,
+        "safety:update-rfc4918-if",
+        "stale If rejected and current If applies with updated bytes",
+        ifUpdate.observed,
+        ifUpdate.applied,
+      );
+    }
+  }
+
+  if (state.conditionalUpdate) {
+    const updatedETag = await readETag(ctx, basePath);
+    const changed = updatedETag !== null
+      && updatedETag !== baseETag
+      && !isWeakETag(updatedETag);
+    state.etagChangesWithContent = changed;
+    if (!changed) state.conditionalUpdate = false;
+    record(
+      ctx,
+      "safety:etag-change",
+      "the ETag changes when the content changes",
+      changed
+        ? `ETag changed to ${updatedETag}`
+        : updatedETag === null
+          ? "no ETag after the update"
+          : `ETag still ${updatedETag}`,
+      changed,
+    );
+  }
+
+  // ── 4. 服务端移动 + 拒绝覆盖（安全位）────────────────────────────
+  //
+  // 这一项决定两件事：`createFile` 在无条件创建的服务器上走 staged-MOVE；
+  // `moveFile` 无条件依赖它。它曾被归为「观测事实」，配合过期降级会把坚果云
+  // 画像的服务器变成「新文件传不上去」。现在每次连接实测。
+  await runSafetyMoveCheck(ctx, state);
+
+  // ── 5. 条件删除（安全位）────────────────────────────────────────
+  //
+  // 删除的 `If-Match` 是否被尊重，决定「先复核版本再删」还是「原子条件删」。
+  await runSafetyDeleteCheck(ctx, state);
+}
+
+/**
+ * 移动安全位实测：在探针自己的前缀下建源/目标，先验「目标已存在时被拒且
+ * 目标字节未变」，再验「目标不存在时移动成功、源消失、目标出现」。
+ *
+ * 与完整探针的 `runMoveChecks` 同一套证据口径，但只保留安全位所需的部分
+ * （不测编码往返），请求数更少。
+ */
+async function runSafetyMoveCheck(
+  ctx: ProbeContext,
+  state: SafetyProbeState,
+): Promise<void> {
+  const sourcePath = joinWebDavPath(ctx.rootPath, `${ctx.prefix}-s-move-src.md`);
+  const targetPath = joinWebDavPath(ctx.rootPath, `${ctx.prefix}-s-move-dst.md`);
+  const freshPath = joinWebDavPath(ctx.rootPath, `${ctx.prefix}-s-move-fresh.md`);
+
+  const sourcePut = await send(ctx, "PUT", sourcePath, {
+    headers: { "If-None-Match": "*", "Content-Type": "text/plain; charset=utf-8" },
+    body: toArrayBuffer(MOVE_SOURCE_BODY),
+  });
+  if (!isSuccess(sourcePut.status)) {
+    // 探针文件都建不出来＝这一步没测成，不是「不支持」。不标 checked。
+    state.moveSupported = false;
+    state.movedOverwriteRejected = false;
+    record(ctx, "safety:move-setup", "2xx for the MOVE source PUT", `HTTP ${sourcePut.status}`, false);
+    return;
+  }
+  ctx.created.push(sourcePath);
+
+  const targetPut = await send(ctx, "PUT", targetPath, {
+    headers: { "If-None-Match": "*", "Content-Type": "text/plain; charset=utf-8" },
+    body: toArrayBuffer(MOVE_TARGET_BODY),
+  });
+  if (!isSuccess(targetPut.status)) {
+    state.moveSupported = false;
+    state.movedOverwriteRejected = false;
+    record(ctx, "safety:move-setup", "2xx for the MOVE target PUT", `HTTP ${targetPut.status}`, false);
+    return;
+  }
+  ctx.created.push(targetPath);
+  const blocked = await send(ctx, "MOVE", sourcePath, {
+    headers: { Destination: buildWebDavUrl(ctx.baseUrl, targetPath), Overwrite: "F" },
+  });
+  // 412 是 RFC 4918；坚果云用 409 表达同一拒绝。两者都必须回读目标字节。
+  if (blocked.status === 412 || blocked.status === 409) {
+    const targetRead = await send(ctx, "GET", targetPath);
+    const unchanged = targetRead.status === 200 && textBody(targetRead) === MOVE_TARGET_BODY;
+    state.movedOverwriteRejected = unchanged;
+    record(
+      ctx,
+      "safety:move-overwrite",
+      "HTTP 412/409 and the destination bytes unchanged",
+      `HTTP ${blocked.status}; destination ${unchanged ? "unchanged" : "was modified"}`,
+      unchanged,
+    );
+  } else if (isMoveSuccess(blocked.status)) {
+    // 服务器忽略了 Overwrite: F——目标被改写。`serverSideMove` 在本仓的语义是
+    // 「MOVE 可用**且**拒绝覆盖被证实」（完整探针同样把两者绑在一起，见
+    // `runMoveChecks`），因为它是 `createFile` 的「安全新建」原语：只证明能
+    // 移动、不证明不覆盖，就不足以安全地新建文件。所以这里判不支持。
+    state.movedOverwriteRejected = false;
+    state.moveSupported = false;
+    state.moveChecked = true;
+    record(
+      ctx,
+      "safety:move-overwrite",
+      "HTTP 412/409 when the destination exists",
+      `HTTP ${blocked.status}; Overwrite: F was ignored`,
+      false,
+    );
+    removeCreated(ctx, sourcePath);
+    return;
+  } else {
+    state.movedOverwriteRejected = false;
+    state.moveSupported = false;
+    state.moveChecked = true;
+    record(
+      ctx,
+      "safety:move-overwrite",
+      "HTTP 412/409 when the destination exists",
+      `HTTP ${blocked.status}`,
+      false,
+    );
+    return;
+  }
+  if (!state.movedOverwriteRejected) {
+    // 目标被改写：移动不能作为安全新建原语。
+    state.moveSupported = false;
+    state.moveChecked = true;
+    return;
+  }
+
+  const applied = await send(ctx, "MOVE", sourcePath, {
+    headers: { Destination: buildWebDavUrl(ctx.baseUrl, freshPath), Overwrite: "F" },
+  });
+  const movedOk = isMoveSuccess(applied.status);
+  if (movedOk) {
+    ctx.created.push(freshPath);
+    removeCreated(ctx, sourcePath);
+  }
+  const oldGone = movedOk && await isResourceAbsent(ctx, sourcePath);
+  const newThere = movedOk && (await propfind(ctx, freshPath, "0")).response.status === 207;
+  state.moveSupported = movedOk && oldGone && newThere;
+  state.moveChecked = true;
+  record(
+    ctx,
+    "safety:move-applied",
+    "2xx, source absent and destination present",
+    `HTTP ${applied.status}; source ${oldGone ? "absent" : "still present"}; destination ${
+      newThere ? "present" : "missing"
+    }`,
+    state.moveSupported,
+  );
+}
+
+/**
+ * 条件删除安全位实测：陈旧 `If-Match` 必须被 412 拒绝，当前 ETag 能删掉。
+ *
+ * 建一个独立对象做（不能复用上面那些还要继续用的探针文件）。
+ * 服务器没有强 ETag 时直接判 false——没有 ETag 就没有条件删除。
+ */
+async function runSafetyDeleteCheck(
+  ctx: ProbeContext,
+  state: SafetyProbeState,
+): Promise<void> {
+  if (!state.etagPresent || state.weakETag) {
+    // 没有强 ETag 就没有 If-Match 可构造：结论确定为「不支持」，且是**实测过**
+    // 的确定结论（ETag 强度本身就是本次实测的）。所以这里可以标 checked。
+    state.conditionalDelete = false;
+    state.deleteChecked = true;
+    record(
+      ctx,
+      "safety:delete",
+      "a strong ETag to build If-Match from",
+      state.etagPresent ? "weak ETag only" : "no ETag",
+      false,
+    );
+    return;
+  }
+  const path = joinWebDavPath(ctx.rootPath, `${ctx.prefix}-s-del.md`);
+  const put = await send(ctx, "PUT", path, {
+    headers: { "If-None-Match": "*", "Content-Type": "text/plain; charset=utf-8" },
+    body: toArrayBuffer("easysync-safety-delete"),
+  });
+  if (!isSuccess(put.status)) {
+    // 探针对象建不出来＝这一步**没测成**，不是「不支持」。不标 checked，
+    // 让冲突判定跳过它，而不是拿 false 去和画像比对。
+    state.conditionalDelete = false;
+    record(ctx, "safety:delete", "2xx for the DELETE probe PUT", `HTTP ${put.status}`, false);
+    return;
+  }
+  ctx.created.push(path);
+  const eTag = await readETag(ctx, path);
+  if (eTag === null) {
+    state.conditionalDelete = false;
+    state.deleteChecked = true;
+    record(ctx, "safety:delete", "ETag from PROPFIND", "no ETag", false);
+    return;
+  }
+  const result = await tryConditionalDelete(ctx, path, "If-Match", eTag);
+  state.conditionalDelete = result.staleRejected && result.deleted;
+  state.deleteChecked = true;
+  record(
+    ctx,
+    "safety:delete",
+    "HTTP 412 for stale If-Match, then deleted with the current one",
+    result.observed,
+    state.conditionalDelete,
+  );
+  if (result.deleted || await isResourceAbsent(ctx, path)) {
+    removeCreated(ctx, path);
+  }
 }
 
 async function runRootChecks(ctx: ProbeContext, state: ProbeState): Promise<void> {
@@ -1441,6 +2356,29 @@ async function send(
   path: string,
   options: SendOptions = {},
 ): Promise<WebDavHttpResponse> {
+  const attempts = probeRequestAttempts(method);
+  for (let attempt = 0; ; attempt++) {
+    const response = await sendOnce(ctx, method, path, options);
+    const delayMs = attempt + 1 < attempts
+      ? probeRetryDelayMs(ctx, method, response, attempt)
+      : null;
+    if (delayMs === null) {
+      if (ctx.trackTransientFailures && isWebDavTransientStatus(response.status)) {
+        ctx.transientFailure = true;
+      }
+      return response;
+    }
+    await new Promise<void>((resolve) =>
+      compatSetTimeout(() => resolve(), delayMs));
+  }
+}
+
+async function sendOnce(
+  ctx: ProbeContext,
+  method: string,
+  path: string,
+  options: SendOptions,
+): Promise<WebDavHttpResponse> {
   const headers: Record<string, string> = options.includeAuthorization === false
     ? { ...options.headers }
     : { Authorization: ctx.authorization, ...options.headers };
@@ -1455,6 +2393,45 @@ async function send(
   } catch {
     return emptyResponse(0);
   }
+}
+
+/**
+ * Probe retry depth. Reads get one extra attempt. Mutations only get retries
+ * for statuses that prove the server rejected before executing: 423 lock,
+ * 429 rate limit, 503. A mutation that fails with 0/408/5xx is ambiguous
+ * (the write may have landed) and is *not* retried; the final failure marks
+ * the dependent capability "uncertain" instead of flipping it to `false`.
+ */
+function probeRequestAttempts(method: string): number {
+  const upper = method.toUpperCase();
+  if (upper === "PROPFIND" || upper === "GET" || upper === "HEAD") return 2;
+  return 3;
+}
+
+function probeRetryDelayMs(
+  ctx: ProbeContext,
+  method: string,
+  response: WebDavHttpResponse,
+  attempt: number,
+): number | null {
+  const upper = method.toUpperCase();
+  const read = upper === "PROPFIND" || upper === "GET" || upper === "HEAD";
+  const rejectedBeforeExecuting = response.status === 423
+    || response.status === 429
+    || response.status === 503;
+  if (!read && !rejectedBeforeExecuting) return null;
+  if (!isWebDavTransientStatus(response.status)) return null;
+  const maxRetries = read ? 1 : 2;
+  if (attempt >= maxRetries) return null;
+  return webDavRequestRetryDelayMs(
+    {
+      status: response.status,
+      headers: response.headers,
+      bodyText: bodyText(response),
+    },
+    attempt,
+    ctx.now(),
+  );
 }
 
 async function cleanupProbeResources(ctx: ProbeContext): Promise<void> {

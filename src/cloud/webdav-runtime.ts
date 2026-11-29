@@ -23,6 +23,7 @@ import {
   type WebDavSyncBootstrapResult,
 } from "../providers/webdav/webdav-sync-bootstrap";
 import type { WebDavTransport } from "../providers/webdav/webdav-probe";
+import type { WebDavCapabilityProfile } from "../providers/webdav/webdav-probe";
 import type { SyncScope } from "../sync/types";
 import { RemoteError, RemoteErrorType } from "../remote/errors";
 import type { WebDavCloudCoordinatesV1 } from "./cloud-settings";
@@ -75,6 +76,15 @@ interface WebDavRuntimeOptions {
    * （跨设备改名识别不打开）。接线方由 `main.ts` 从 `StateManager` 供端口。
    */
   readonly ledgerTrust?: WebDavRuntimeLedgerTrustPort;
+  /**
+   * 能力画像（2026-11-29）：保存配置时已经测过一次，引导不必重跑整套探测。
+   * 命中时只做安全子集复核。缺省 null＝完整探测。
+   */
+  readonly readCapabilityProfile?: () => Promise<WebDavCapabilityProfile | null>;
+  /** 引导得出新画像时回写（失败无害：下次重新探测）。 */
+  readonly writeCapabilityProfile?: (profile: WebDavCapabilityProfile) => Promise<void>;
+  /** 插件版本；参与画像校验（升级后能力结论可能变）。 */
+  readonly pluginVersion?: string;
 }
 
 /**
@@ -92,6 +102,8 @@ interface WebDavRuntimeLedgerTrustPort {
 /** 一次成功引导的结果里，执行器真正需要的部分。 */
 interface WebDavRuntimeConnection {
   readonly provider: WebDavSyncBootstrapResult["provider"];
+  /** 引导建立的安全客户端；LAN 信令传输按它建（S2 接线 2026-11-29）。 */
+  readonly client: WebDavSyncBootstrapResult["client"];
   readonly scope: SyncScope;
   /** 远端账本状态；`unverified` 时自动删除／改名保持关闭。 */
   readonly identityState: string;
@@ -170,6 +182,10 @@ export function createWebDavRuntime(options: WebDavRuntimeOptions): WebDavRuntim
     let bootstrapped: WebDavSyncBootstrapResult;
     let ledgerTrusted = false;
     try {
+      // 画像读不出来不影响引导：null 就是「没有缓存」，照旧完整探测。
+      const cachedCapabilityProfile = options.readCapabilityProfile
+        ? await options.readCapabilityProfile().catch(() => null)
+        : null;
       bootstrapped = await bootstrapWebDavSync({
         endpoint: coordinates.url,
         rootPath: resolveRootPath(coordinates),
@@ -182,10 +198,18 @@ export function createWebDavRuntime(options: WebDavRuntimeOptions): WebDavRuntim
         ledgerTrust: async (context) =>
           (await resolveTrust(context)) ? "trusted" : "unverified",
         ...(options.now ? { now: options.now } : {}),
+        ...(cachedCapabilityProfile ? { cachedCapabilityProfile } : {}),
+        ...(options.pluginVersion ? { pluginVersion: options.pluginVersion } : {}),
       });
       ledgerTrusted = bootstrapped.identityPolicy.autoDeleteAllowed;
     } catch (error) {
       throw toRuntimeError(error);
+    }
+    // 引导得出的新画像回写（可能来自完整探针，也可能只是安全子集复核）。
+    // 写失败无害：下一次引导或保存会重新探测。
+    if (bootstrapped.capabilityProfile && options.writeCapabilityProfile) {
+      await options.writeCapabilityProfile(bootstrapped.capabilityProfile)
+        .catch(() => undefined);
     }
     // 记账：本次引导真的重建了账本（uuid 全换）时，落一条待确认标记。这是
     // 「本机没见过一次成功同步」的唯一证据来源，必须先于任何同步轮。
@@ -214,6 +238,7 @@ export function createWebDavRuntime(options: WebDavRuntimeOptions): WebDavRuntim
     }
     const connection: WebDavRuntimeConnection = {
       provider: bootstrapped.provider,
+      client: bootstrapped.client,
       scope: bootstrapped.scope,
       identityState: bootstrapped.ledger.state,
       scopeId: bootstrapped.scopeId,

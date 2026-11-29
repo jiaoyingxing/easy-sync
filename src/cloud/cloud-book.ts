@@ -91,6 +91,11 @@ const CLOUD_BOOK_DATA_KEYS: ReadonlyArray<string> = [
   "easy-sync-sync-path-settings-fingerprint",
   // 接管另一个同步工具留下的远端状态：这是关于某一份远端的事实。
   "rs-adoption-marker",
+  // public 1.1.3 → V2 的一次性迁移落点：legacy 备份与它的标记都按账本存放。
+  // 标记若留在设备层，第二本账（WebDAV）会看到 OneDrive 那次的
+  // sourceStateDigest，首轮提交后被判「标记与本次迁移输入不符」，整本账进入
+  // public-1.1.3-cutover-marker-mismatch 加载受阻。
+  "easy-sync-public-1.1.3-cutover-v2",
   // 同步模式：单向的定义就是「云端删了本机也删」，必须跟着云端存，
   // 否则切到 WebDAV 会带着那条会删文件的方向跑。
   "sync-direction",
@@ -126,8 +131,13 @@ export function cloudBookDirectory(bookId: string): string | null {
  * 走 WebCrypto SHA-256、异步；这里只是本地目录名，必须同步可得——设置加载
  * 期就要用它决定账本路径，不能为了一个目录名把 WebDAV 客户端拉进启动面
  * （启动预算门）。两者一一对应，界面永不显示这个串。
+ *
+ * 2026-11-29 起它也是**能力画像的归属依据**：`main.ts` 按坐标推导账本目录
+ * 再写画像，而不是用当时的活动云端。保存配置那一刻活动云端还是 OneDrive
+ * （切换发生在测试通过之后），用活动账本会把画像写进 OneDrive 目录，切过去
+ * 读就落空、首次同步又完整探测一次——正好抵消复用的全部收益。
  */
-function webDavBookIdFromCoordinates(coordinates: {
+export function webDavBookIdFromCoordinates(coordinates: {
   readonly url: string;
   readonly username: string;
   readonly rootPrefix: string;

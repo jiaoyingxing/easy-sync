@@ -709,6 +709,56 @@ describe("LocalScanner large file boundary", () => {
     expect(result.skippedLarge).toEqual(["too-large.zip"]);
   });
 
+  it("keeps the installed self-sync bundle above the ceiling (self-sync has no switch)", async () => {
+    // manifest.dir may differ from the manifest id on a manual install, so the
+    // exemption must follow the real folder rather than the id-derived path.
+    const pluginDir = ".obsidian/plugins/EasySync";
+    const mainJs = `${pluginDir}/main.js`;
+    const oversized = new Uint8Array(2 * 1024 * 1024).buffer;
+    const adapter = {
+      exists: vi.fn(async () => true),
+      list: vi.fn(async (path: string) => path === pluginDir
+        ? { files: [mainJs], folders: [] }
+        : { files: [], folders: [] }),
+      stat: vi.fn(async (path: string) => ({
+        size: path === mainJs ? oversized.byteLength : 3 * 1024 * 1024,
+        mtime: 1,
+      })),
+      readBinary: vi.fn(async () => oversized),
+    };
+    const vault = {
+      configDir: ".obsidian",
+      adapter,
+      getFiles: vi.fn(() => [{
+        path: "huge.mp4",
+        stat: { size: 3 * 1024 * 1024, mtime: 1 },
+      }]),
+    } as unknown as Vault;
+    const scanner = new LocalScanner(vault, {
+      excludePaths: [".obsidian/"],
+      includePaths: [`${pluginDir}/`],
+      maxFileSize: 1024 * 1024,
+      includeOwnPluginCode: true,
+      includePluginCode: false,
+      includePluginData: false,
+    }, "easy-sync", pluginDir);
+
+    const result = await scanner.scanAll();
+
+    // The ordinary oversized file is still skipped visibly.
+    expect(result.skippedLarge).toEqual(["huge.mp4"]);
+    expect(result.entries.map((entry) => entry.path)).toEqual([mainJs]);
+    expect(result.entries[0].size).toBe(oversized.byteLength);
+    // Write-time inspection and the delete-wave stat probe use the same gate;
+    // a skipped bundle here would make its receipt unsettleable.
+    await expect(scanner.inspectFile(mainJs)).resolves.toMatchObject({
+      status: "present",
+    });
+    await expect(scanner.inspectFileStat(mainJs)).resolves.toMatchObject({
+      status: "present",
+    });
+  });
+
   it("stops the walk at the next file boundary when the round cancel aborts the scan", async () => {
     // First sync over a big vault reads every file whole; a cancel must end
     // the walk instead of running to completion (2026-11-23 field report: a

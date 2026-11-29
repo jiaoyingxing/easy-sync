@@ -119,7 +119,7 @@ describe("mobile status bar", () => {
   it("adds the shown class on enable and removes it on disable", () => {
     const { plugin, workspaceOn, workspaceOffref } = makePlugin();
 
-    plugin.applyMobileStatusBar();
+    plugin.applyStatusIcon();
 
     expect(statusBar.addClass).toHaveBeenCalledWith(
       "easy-sync-mobile-status-bar-shown",
@@ -133,11 +133,11 @@ describe("mobile status bar", () => {
 
     // Arm the retry by hand: a disable must drop it even when no retry is
     // currently scheduled. (The later layout-ready callback is actually stopped
-    // by its own `this.mobileStatusBar` check; this test only pins the flag.)
+    // by its own `this.statusIcon` check; this test only pins the flag.)
     (plugin as never as { mobileStatusBarLayoutRetryArmed: boolean })
       .mobileStatusBarLayoutRetryArmed = true;
-    plugin.mobileStatusBar = false;
-    plugin.applyMobileStatusBar();
+    plugin.statusIcon = false;
+    plugin.applyStatusIcon();
 
     expect(statusBar.removeClass).toHaveBeenCalledWith(
       "easy-sync-mobile-status-bar-shown",
@@ -154,7 +154,7 @@ describe("mobile status bar", () => {
     const enable = vi.spyOn(plugin as never, "enableMobileStatusBar");
     const disable = vi.spyOn(plugin as never, "disableMobileStatusBar");
 
-    plugin.applyMobileStatusBar();
+    plugin.applyStatusIcon();
 
     expect(enable).not.toHaveBeenCalled();
     expect(disable).not.toHaveBeenCalled();
@@ -194,7 +194,7 @@ describe("mobile status bar", () => {
     const { plugin, layoutReadyCallbacks } = makePlugin();
     const enable = vi.spyOn(plugin as never, "enableMobileStatusBar");
 
-    plugin.applyMobileStatusBar();
+    plugin.applyStatusIcon();
 
     expect(enable).toHaveBeenCalledOnce();
     expect(isRetryArmed(plugin)).toBe(true);
@@ -213,7 +213,7 @@ describe("mobile status bar", () => {
     statusBarPresent = false;
     const { plugin, layoutReadyCallbacks } = makePlugin();
 
-    plugin.applyMobileStatusBar();
+    plugin.applyStatusIcon();
     expect(statusBar.addClass).not.toHaveBeenCalled();
 
     statusBarPresent = true;

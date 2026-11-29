@@ -12,7 +12,7 @@
  * 本模块不写文件：调用方注入存储端口（S2 使用 `runtime/cache/s3-enum.json`）。
  * 缓存损坏不是同步权威，不得因为读失败就产生删除。
  */
-import { OneDriveErrorType } from "../../onedrive/types";
+import { RemoteErrorType } from "../../remote/errors";
 import { S3Error } from "./s3-errors";
 
 export interface S3ListedObject {
@@ -130,7 +130,7 @@ export async function runS3Enumeration(
 ): Promise<S3EnumerationResult> {
   if (!Number.isInteger(options.pageBudget) || options.pageBudget <= 0) {
     throw new S3Error({
-      type: OneDriveErrorType.Unknown,
+      type: RemoteErrorType.Unknown,
       code: "InvalidPageBudget",
       status: 0,
       retry: "none",

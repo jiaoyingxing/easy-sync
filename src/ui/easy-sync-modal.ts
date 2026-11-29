@@ -185,7 +185,13 @@ interface EasySyncFooterButtonOptions {
   /** Extra visual class on the button element (local/remote tinted actions). */
   className?: string;
   disabled?: boolean;
-  onClick: () => void;
+  /**
+   * Return the async work instead of `void`-ing it when the host should own
+   * the button's `mod-loading` state: `ButtonComponent.onClick` awaits the
+   * callback's return value and removes the class when it settles
+   * (2026-11-28 WebDAV save button regression).
+   */
+  onClick: () => void | Promise<unknown>;
 }
 
 /**

@@ -130,12 +130,31 @@ export async function public113MigrationInputDigest(
  * change. `easy-sync-transfer-rates-window` was retired on 2026-10-24 (no
  * writer remains); it stays masked here because existing stores still carry
  * the dead key on disk, and the mask is a harmless no-op for them.
+ *
+ * The plan-review family (2026-11-28 field incident, force reset + WebDAV
+ * first sync): confirming a reviewed migration runs
+ * `settleActiveV2MigrationHoldPlanReview` -> `clearPlanReview`, and a plan
+ * revision rewrites the bundle. Those six keys are derived decision state —
+ * `finalizePublic113PluginDataCutover` retires them and records only their
+ * counts — yet the run wrote them between the hold's source snapshot and the
+ * activation guard, so every such migration failed with "Public 1.1.3
+ * migration input changed before review" / "before IndexedDB planner
+ * preparation". The canonical plan identity/revision guard still invalidates
+ * a stale plan; binding this bookkeeping only made the migration invalidate
+ * its own authorization.
  */
 const PUBLIC_113_SELF_CHURNING_PLUGIN_DATA_KEYS = [
   "easy-sync-history",
   "easy-sync-last-sync-time",
   "easy-sync-transfer-rates-window",
   "auto-sync-paused",
+  "easy-sync-plan-review-active",
+  "easy-sync-plan-review-counts",
+  "easy-sync-plan-review-items",
+  "easy-sync-plan-review-digest",
+  "easy-sync-plan-review-revision",
+  "easy-sync-plan-review-scope",
+  "easy-sync-plan-review-canonical-identity-v2",
 ] as const;
 
 function runtimeStablePluginDataV2(

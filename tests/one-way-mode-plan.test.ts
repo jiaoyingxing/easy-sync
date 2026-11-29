@@ -241,6 +241,13 @@ function build(input: {
   });
 }
 
+/** Clone a candidate as a path-identity cloud (WebDAV) candidate. */
+function asPathIdentity(
+  candidate: CanonicalPlanCandidateV2,
+): CanonicalPlanCandidateV2 {
+  return { ...candidate, scope: { ...candidate.scope, providerKind: "webdav" } };
+}
+
 /** Finalize one candidate for a direction; the default direction is two-way. */
 function finalizeCanonicalPlan(input: {
   candidate: CanonicalPlanCandidateV2;
@@ -1544,7 +1551,7 @@ describe("one-way local-only pipeline wiring", () => {
       executor.indexOf("async resolveConflictKeepLocal("),
     );
     expect(action).toContain('this.syncDirection !== "one-way"');
-    expect(action).toContain("this.onedrive.uploadFile(");
+    expect(action).toContain("this.provider.uploadFile(");
     expect(action).toContain('expectedRemote: { exists: false }');
     expect(action).toContain("retireLocalOnlyEntries({");
     expect(action).toContain('this.notice("notice.localOnly.uploaded"');
@@ -1946,5 +1953,67 @@ describe("one-way config whitelist directory owners (themes/ snippets/)", () => 
     );
     expect(oneWay.items[0].requiresConfirmation).toBe(true);
     expect(oneWay.items[1].requiresConfirmation).toBe(false);
+  });
+});
+
+describe("one-way remote delete confirmation on path-identity clouds (2026-11-28 B)", () => {
+  it("keeps one-way cloud file deletions as confirmation rows on path-identity clouds (2026-11-28 B)", async () => {
+    const state = envelope({
+      files: [],
+      folderAnchors: [],
+      fileAnchors: [fileAnchor("removed", "removed.md")],
+    });
+    const candidate = asPathIdentity(build({
+      state,
+      localFiles: [localFile("removed.md")],
+    }));
+
+    const oneWay = await finalizeCanonicalPlan({
+      candidate,
+      envelope: state,
+      direction: "one-way",
+      policy: { ...TWO_WAY_POLICY },
+    });
+    // 路径身份：云端删除不自动跟随，保留确认行（与双向同形）。
+    expect(oneWay.items.map((item) => item.type))
+      .toEqual([SyncActionType.ConfirmLocalDelete]);
+
+    // 显式打开「自动跟随」也不能越过路径身份的安全闸。
+    const forced = await finalizeCanonicalPlan({
+      candidate,
+      envelope: state,
+      direction: "one-way",
+      policy: { ...FORCED_FOLLOW_POLICY },
+    });
+    expect(forced.items.map((item) => item.type))
+      .toEqual([SyncActionType.ConfirmLocalDelete]);
+  });
+
+  it("keeps the one-way folder delete confirm marker on path-identity clouds (2026-11-28 B)", async () => {
+    const state = envelope({
+      folders: [{ id: "notes", name: "notes" }],
+      folderAnchors: [
+        folderAnchor("notes", "notes"),
+        folderAnchor("notes-sub", "notes/sub", "notes"),
+        folderAnchor("notes-sub-inner", "notes/sub/inner", "notes-sub"),
+      ],
+    });
+    const candidate = asPathIdentity(build({
+      state,
+      localFiles: [],
+      localFolders: localFolders("notes", "notes/sub", "notes/sub/inner"),
+    }));
+
+    const oneWay = await finalizeCanonicalPlan({
+      candidate,
+      envelope: state,
+      direction: "one-way",
+    });
+    expect(itemKeys(oneWay.items)).toEqual([
+      "deleteLocalFolder:notes/sub/inner",
+      "deleteLocalFolder:notes/sub",
+    ]);
+    expect(oneWay.items.map((item) => item.requiresConfirmation))
+      .toEqual([true, true]);
   });
 });

@@ -835,6 +835,21 @@ export class LocalScanner {
     return this.config.maxFileSize;
   }
 
+  /** The device large-file ceiling never applies to EasySync's own bundle.
+   *  Self-sync is always on with no user switch (2026-09-23（二）); letting a
+   *  low local threshold hide the running bundle would silently cut the only
+   *  channel that delivers plugin fixes to this device. Called only after the
+   *  size comparison fails, so an ordinary round pays nothing extra. */
+  private exceedsMaxFileSize(path: string, size: number): boolean {
+    return size > this.config.maxFileSize
+      && !isEasySyncSelfSyncFilePath(
+        path,
+        this.configDir,
+        this.pluginId,
+        this.ownPluginDir,
+      );
+  }
+
   shouldSyncPath(path: string): boolean {
     return !this.isExcludedPath(path);
   }
@@ -1440,7 +1455,7 @@ export class LocalScanner {
         continue;
       }
 
-      if (stat.size > this.config.maxFileSize) {
+      if (this.exceedsMaxFileSize(path, stat.size)) {
         skippedLarge.push(path);
         continue;
       }
@@ -1481,7 +1496,7 @@ export class LocalScanner {
       const quickXorHash = quickXorHashBase64(content);
       this.scanHashMs += Date.now() - hashStartedAt;
       const size = resolveScannedFileSize(stat.size, content.byteLength);
-      if (size > this.config.maxFileSize) {
+      if (this.exceedsMaxFileSize(path, size)) {
         skippedLarge.push(path);
         continue;
       }
@@ -1578,7 +1593,7 @@ export class LocalScanner {
     observedFilePaths.add(filePath);
     this.statNullSinglePathWarned.delete(filePath);
 
-    if (stat.size > this.config.maxFileSize) {
+    if (this.exceedsMaxFileSize(filePath, stat.size)) {
       skippedLarge.push(filePath);
       return;
     }
@@ -1616,7 +1631,7 @@ export class LocalScanner {
     const quickXorHash = quickXorHashBase64(content);
     this.scanHashMs += Date.now() - hashStartedAt;
     const size = resolveScannedFileSize(stat.size, content.byteLength);
-    if (size > this.config.maxFileSize) {
+    if (this.exceedsMaxFileSize(filePath, size)) {
       skippedLarge.push(filePath);
       return;
     }
@@ -1763,7 +1778,7 @@ export class LocalScanner {
         continue;
       }
 
-      if (stat.size > this.config.maxFileSize) {
+      if (this.exceedsMaxFileSize(path, stat.size)) {
         skippedLarge.push(path);
         continue;
       }
@@ -1801,7 +1816,7 @@ export class LocalScanner {
       const quickXorHash = quickXorHashBase64(content);
       this.scanHashMs += Date.now() - hashStartedAt;
       const size = resolveScannedFileSize(stat.size, content.byteLength);
-      if (size > this.config.maxFileSize) {
+      if (this.exceedsMaxFileSize(path, size)) {
         skippedLarge.push(path);
         continue;
       }
@@ -1859,7 +1874,7 @@ export class LocalScanner {
       return { status: "uncertain", reason: "stat" };
     }
     if (!stat) return { status: "missing" };
-    if (stat.size > this.config.maxFileSize) {
+    if (this.exceedsMaxFileSize(path, stat.size)) {
       return { status: "uncertain", reason: "too-large" };
     }
 
@@ -1873,7 +1888,7 @@ export class LocalScanner {
     const hash = await sha256Hex(content);
     const quickXorHash = quickXorHashBase64(content);
     const size = resolveScannedFileSize(stat.size, content.byteLength);
-    if (size > this.config.maxFileSize) {
+    if (this.exceedsMaxFileSize(path, size)) {
       return { status: "uncertain", reason: "too-large" };
     }
     const binary = size > 0 ? isBinary(content) : false;
@@ -1907,7 +1922,7 @@ export class LocalScanner {
       return { status: "uncertain", reason: "stat" };
     }
     if (!stat) return { status: "missing" };
-    if (stat.size > this.config.maxFileSize) {
+    if (this.exceedsMaxFileSize(path, stat.size)) {
       return { status: "uncertain", reason: "too-large" };
     }
     return { status: "present", size: stat.size, mtime: stat.mtime ?? 0 };

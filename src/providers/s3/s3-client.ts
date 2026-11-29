@@ -17,7 +17,7 @@
 import { sha256Hex } from "../../crypto";
 import { compatSetTimeout } from "../../obsidian-compat";
 import { childText, decodeXmlBytes, findChildren, parseXml, type XmlElement } from "../xml";
-import { OneDriveErrorType } from "../../onedrive/types";
+import { RemoteErrorType } from "../../remote/errors";
 import {
   canonicalQueryString,
   canonicalUri,
@@ -344,7 +344,7 @@ export class S3Client {
       const ranged = await this.getObject(key, { range });
       if (ranged.rangeAccepted) return { ...ranged, fallbackToFull: false };
     } catch (error) {
-      if (!(error instanceof S3Error && error.type === OneDriveErrorType.RangeNotSatisfiable)) {
+      if (!(error instanceof S3Error && error.type === RemoteErrorType.RangeNotSatisfiable)) {
         throw error;
       }
     }
@@ -374,7 +374,7 @@ export class S3Client {
       // 不用 412 直接判失败：HEAD＋内容哈希证明目标就是本次上传的字节。
       if (
         error instanceof S3Error &&
-        (error.type === OneDriveErrorType.PreconditionFailed || error.type === OneDriveErrorType.Conflict) &&
+        (error.type === RemoteErrorType.PreconditionFailed || error.type === RemoteErrorType.Conflict) &&
         error.ambiguousPreviousAttempt
       ) {
         const provenETag = await this.proveObjectContent(key, body);
@@ -722,7 +722,7 @@ export class S3Client {
         }
       }
       if (attempt >= this.retry.maxAttempts || !plan.retryable || error.retry === "none") break;
-      if (error.type === OneDriveErrorType.NetworkError || error.type === OneDriveErrorType.ServerError) {
+      if (error.type === RemoteErrorType.NetworkError || error.type === RemoteErrorType.ServerError) {
         ambiguousPreviousAttempt = true;
       }
       const delay = error.retry === "respect-retry-after" && error.retryAfterMs !== undefined

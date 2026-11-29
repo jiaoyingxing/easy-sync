@@ -43,7 +43,7 @@ describe("folder delete after in-round child deletions", () => {
     // 核销仍读到删除前的版本（服务端回执/读副本尚未刷新）⇒ 判「未应用」并
     // 撤销意图，已提交索引保留这条子项。这里用一次性陈旧读复刻该窗口。
     const onedrive = (device.executor as unknown as {
-      onedrive: {
+      provider: {
         deleteItem: (
           vaultName: string,
           path: string,
@@ -64,7 +64,7 @@ describe("folder delete after in-round child deletions", () => {
           sha256Hash?: string;
         } | null>;
       };
-    }).onedrive;
+    }).provider;
     const originalDelete = onedrive.deleteItem.bind(onedrive);
     const originalMetadata = onedrive.getFileMetadata.bind(onedrive);
     const snapshot = world.snapshot();

@@ -5,6 +5,7 @@ import {
   formatTransferRate,
   transferDirectionKBps,
   TransferRateSampler,
+  WholeBodyRateWindow,
   type TransferRateFactsV1,
   type TransferRateTickSnapshot,
 } from "../src/sync/transfer-rate";
@@ -464,5 +465,90 @@ describe("busy wall clock (combined throughput, not per stream)", () => {
       expect(source, sourcePath).not.toContain("seedFromFacts");
       expect(source, sourcePath).not.toContain("transferRateSamplerSeeded");
     }
+  });
+});
+
+describe("整包传输（WebDAV）的活体读数", () => {
+  const BASE = 1_000_000;
+
+  it("并发整包传输按在飞墙钟并集折算，不按并发数除小链路", () => {
+    const window = new WholeBodyRateWindow();
+    // 4 个 1 MiB 传输同时在飞 4 秒；落地（结算）按 100 ms 错开。
+    for (let i = 0; i < 4; i++) {
+      expect(window.beginTransfer("download", MIB, BASE)).toBe(true);
+    }
+    for (let i = 0; i < 4; i++) {
+      window.endTransfer("download", true, MIB, BASE + 4_000 + i * 100);
+    }
+    const snapshot = window.snapshot(BASE + 5_000);
+    expect(snapshot.download.bytes).toBe(4 * MIB);
+    // 并集＝4.0–4.3 秒；按各调用时长相加会是 16 秒（读数被并发数除小）。
+    expect(snapshot.download.ms).toBe(4_300);
+
+    const sampler = new TransferRateSampler();
+    sampler.beginRun();
+    sampler.sampleWholeBodyCumulative(snapshot, BASE + 5_000);
+    const reading = sampler.getReading(BASE + 5_000);
+    // 4 MiB / 4.3 s ≈ 976 KB/s；逐 tick 差分读到的会是 4 MiB / 1 s。
+    expect(reading?.kbps ?? 0).toBeGreaterThan(900);
+    expect(reading?.kbps ?? 0).toBeLessThan(1_100);
+  });
+
+  it("单个长传落地读出真实平均，而不是整包除以最后一秒", () => {
+    const window = new WholeBodyRateWindow();
+    // 5 MiB 走 10 秒：逐 tick 差分读到 5 MiB / 1 s ≈ 5 MB/s。
+    window.beginTransfer("download", 5 * MIB, BASE);
+    window.endTransfer("download", true, 5 * MIB, BASE + 10_000);
+    const sampler = new TransferRateSampler();
+    sampler.beginRun();
+    sampler.sampleWholeBodyCumulative(window.snapshot(BASE + 10_000), BASE + 10_000);
+    const reading = sampler.getReading(BASE + 10_000);
+    expect(reading?.kbps ?? 0).toBeGreaterThan(480);
+    expect(reading?.kbps ?? 0).toBeLessThan(550);
+  });
+
+  it("低于样本门槛的小包累计不产生读数（不准确就不显示）", () => {
+    const window = new WholeBodyRateWindow();
+    for (let i = 0; i < 20; i++) {
+      const start = BASE + i * 1_000;
+      expect(window.beginTransfer("download", 8 * KIB, start)).toBe(false);
+      window.endTransfer("download", false, 8 * KIB, start + 500);
+    }
+    const snapshot = window.snapshot(BASE + 20_000);
+    expect(snapshot.download).toEqual({ bytes: 0, ms: 0 });
+    const sampler = new TransferRateSampler();
+    sampler.beginRun();
+    sampler.sampleWholeBodyCumulative(snapshot, BASE + 20_000);
+    expect(sampler.getReading(BASE + 20_000)).toBeNull();
+  });
+
+  it("读数按统一新鲜窗消失，新轮次累计倒退按新窗口处理", () => {
+    const sampler = new TransferRateSampler();
+    sampler.beginRun();
+    sampler.sampleWholeBodyCumulative(
+      { upload: { bytes: 0, ms: 0 }, download: { bytes: 2 * MIB, ms: 4_000 } },
+      BASE,
+    );
+    expect(sampler.getReading(BASE)?.kbps).toBe(512);
+    expect(sampler.getReading(BASE + 10_001)).toBeNull();
+
+    // 新一轮的累计从零重来：倒退是合法的新窗口，不能被当成「没有新字节」。
+    sampler.beginRun();
+    sampler.sampleWholeBodyCumulative(
+      { upload: { bytes: 0, ms: 0 }, download: { bytes: MIB, ms: 4_000 } },
+      BASE + 20_000,
+    );
+    expect(sampler.getReading(BASE + 20_000)?.kbps).toBe(256);
+  });
+
+  it("慢到填不满新鲜窗的整包链路保持隐藏", () => {
+    const sampler = new TransferRateSampler();
+    sampler.beginRun();
+    // 1 MiB / 60 s ≈ 17 KB/s，低于 25.6 KB/s 的逐请求成本门。
+    sampler.sampleWholeBodyCumulative(
+      { upload: { bytes: 0, ms: 0 }, download: { bytes: MIB, ms: 60_000 } },
+      BASE,
+    );
+    expect(sampler.getReading(BASE)).toBeNull();
   });
 });

@@ -4196,6 +4196,40 @@ export class StateManager {
   }
 
   /**
+   * 迁移输入漂移的开发向事实：只报「哪个顶层字段/键变了」，不含值。
+   * 2026-11-28 现场的两次拒绝只有一句「input changed」，无法从报告指认
+   * 变更来源；这条日志让下一次报告直接给出键名，避免继续靠猜。
+   */
+  private describePublic113MigrationInputDrift(
+    source: Readonly<Public113MigrationInput>,
+    current: Readonly<Public113MigrationInput>,
+  ): Record<string, unknown> {
+    const keys = new Set([
+      ...Object.keys(source.pluginData),
+      ...Object.keys(current.pluginData),
+    ]);
+    const changedKeys: string[] = [];
+    for (const key of keys) {
+      if (
+        JSON.stringify(source.pluginData[key])
+        !== JSON.stringify(current.pluginData[key])
+      ) changedKeys.push(key);
+    }
+    return {
+      lifecycleEpoch: source.lifecycleEpoch !== current.lifecycleEpoch,
+      remoteState:
+        JSON.stringify(source.remoteState) !== JSON.stringify(current.remoteState),
+      baseEntries:
+        JSON.stringify(source.baseEntries) !== JSON.stringify(current.baseEntries),
+      baseContent: source.baseContentRaw !== current.baseContentRaw,
+      baseContentStatus: source.baseContentStatus !== current.baseContentStatus,
+      pluginDataKeys: changedKeys.slice(0, 12).sort(),
+      pluginDataKeyCount: changedKeys.length,
+      mutations: 0,
+    };
+  }
+
+  /**
    * Distinguish real public-1.1.3 participation from current-version defaults.
    * Settings and account binding are deliberately not evidence because the
    * current build can persist both before its first sync.
@@ -4234,6 +4268,11 @@ export class StateManager {
       await public113MigrationInputDigestV2(currentSource)
       !== requestedSourceDigest
     ) {
+      this.plugin.diag?.warn(
+        "state",
+        "public 1.1.3 migration input drifted before IndexedDB planner preparation",
+        this.describePublic113MigrationInputDrift(source, currentSource),
+      );
       throw new Error(
         "Public 1.1.3 input changed before IndexedDB planner preparation",
       );
@@ -4348,6 +4387,11 @@ export class StateManager {
       public113MigrationInputDigestV2(currentSource),
     ]);
     if (sourceDigest !== currentDigest) {
+      this.plugin.diag?.warn(
+        "state",
+        "public 1.1.3 migration input drifted before review",
+        this.describePublic113MigrationInputDrift(input.source, currentSource),
+      );
       throw new Error("Public 1.1.3 migration input changed before review");
     }
 

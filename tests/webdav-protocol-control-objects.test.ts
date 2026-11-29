@@ -1,6 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { RemoteErrorType } from "../src/remote/errors";
-import { WebDavClient } from "../src/providers/webdav/webdav-client";
+import {
+  WebDavClient,
+  type WebDavListResult,
+  type WebDavResourceStat,
+} from "../src/providers/webdav/webdav-client";
 import {
   MAX_SHARED_PROTOCOL_BYTES,
   WEBDAV_SHARED_PROTOCOL_V2_PATH,
@@ -205,13 +209,14 @@ describe("W2b2b1 控制对象发现", () => {
 
   it("控制目录列表 complete=false 时抛错，不返回空观察", async () => {
     fixture.fake.seedCollection("/vault/.easy-sync");
-    for (let index = 0; index < 750; index += 1) {
-      fixture.fake.seedFile(
-        `/vault/.easy-sync/filler-${String(index).padStart(4, "0")}.json`,
-        "{}",
-      );
-    }
-    const { provider } = await createProvider();
+    const { provider, client } = await createProvider();
+    const incomplete = Object.assign([] as WebDavResourceStat[], {
+      complete: false,
+      responseEntryCount: 20_000,
+      entryLimit: 20_000,
+      pageCount: 1,
+    }) as WebDavListResult;
+    vi.spyOn(client, "list").mockResolvedValue(incomplete);
 
     await expect(
       provider.readSharedSyncProtocolObjects("vault"),

@@ -26,6 +26,7 @@ import {
   buildWebDavScopeFields,
   buildWebDavScopeId,
   decideWebDavScopeMarker,
+  isWebDavControlPlanePath,
   readWebDavScopeMarker,
 } from "../providers/webdav/webdav-scope";
 import { resolveRootPath } from "./cloud-connection-test";
@@ -102,14 +103,18 @@ export async function precheckWebDavRoot(
       return { action: "refuse", kind: "existing-content", entryCount: 0 };
     }
 
-    // ② 没有标记：看根里有没有内容（控制面与集合自身不算）。
+    // ② 没有标记：看根里有没有内容（控制面、集合自身与 EasySync 探针残留
+    // 不算；网关自己的覆盖备份按普通内容处理）。
     const listing = await io.list(rootPath);
     if (listing.status !== 207) return null;
-    const controlPlane = `${rootPath === "/" ? "" : rootPath}/.easy-sync`;
     const entryCount = listing.entries.filter((entry) => {
       if (entry.path === rootPath) return false;
-      return !(entry.path === controlPlane
-        || entry.path.startsWith(`${controlPlane}/`));
+      try {
+        return !isWebDavControlPlanePath(rootPath, entry.path);
+      } catch {
+        // 异常路径按用户内容处理，与 scope 初始化同一口径。
+        return true;
+      }
     }).length;
     // 列表被截断时只能证明「有这些」，不能证明「没有别的」——按可能有内容
     // 处理（与既有 750 项 fail-closed 同向）。

@@ -219,6 +219,24 @@ body.is-mobile .modal.easy-sync-webdav-config-modal {
   padding-inline: var(--input-border-width-focus, 2px);
 }
 
+/* 校验/提交状态行（2026-11-28）：弹窗内唯一常驻反馈——验证中写「正在验证
+   连接…」，失败写原因。预留一行高度，文字出现时不把底栏顶下去。错误色只复用
+   宿主 token，不自绘图标。 */
+.easy-sync-webdav-config-status {
+  flex: 0 0 auto;
+  min-height: 1.4em;
+  padding: 4px 2px 0;
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+  line-height: 1.4;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.easy-sync-webdav-config-status.is-error {
+  color: var(--text-error);
+}
+
 /* 动作段：滚动区之外的兄弟，占自己的高度，永不覆盖字段。
    按钮排布手机端改两键并排（见下），safe-area 内边距仍归宿主。 */
 body.is-mobile .easy-sync-webdav-config-actions {
@@ -1064,6 +1082,12 @@ body.theme-dark.is-mobile .view-content.easy-sync-view > .easy-sync-status-panel
   color: var(--color-orange);
 }
 
+/* 「待同步」(2026-11-29)：与状态栏同一份宽状态、同一个橙色组；侧栏的文字
+   一栏本来就承担说明，这里只换图标与状态词。 */
+.easy-sync-status-line.is-pendingChanges .easy-sync-status-icon {
+  color: var(--color-orange);
+}
+
 .easy-sync-status-line.is-cancelling .easy-sync-status-icon {
   color: var(--color-orange);
 }
@@ -1871,6 +1895,13 @@ body.is-mobile .easy-sync-local-only-batch-actions button {
   color: var(--color-orange);
 }
 
+/* 「待同步」(2026-11-29)：本机改动没有任何自动通道会接手时，状态栏用橙色
+   时钟（纯图标；「待同步」三个字只属侧栏，右下角不承接文字），橙色沿用
+   「需要你处理」语义：此刻只有手动同步能把它传上去。 */
+.easy-sync-status-bar-item.is-pendingChanges .status-bar-item-icon {
+  color: var(--color-orange);
+}
+
 .easy-sync-status-bar-item.is-cancelling .status-bar-item-icon {
   color: var(--color-orange);
 }
@@ -2352,6 +2383,76 @@ body.is-phone .setting-group.mod-list.easy-sync-settings-support-picks .setting-
   padding: 10px 16px;
 }
 
+/* 「显示」页「图标含义」说明组（2026-11-29 用户拍板）：复用「我的其他插件」
+   那组的紧凑行节奏（16px 横向、10px 纵向、行间细线、组标题一行），但按用户
+   点名的三条改成裸图标＋一行字：图标不带背景块、颜色按真实状态、每行只有
+   一行文字。着色类名与状态栏、侧栏状态行同一套 `.is-*`，所以三处永远同色：
+   绿＝正常、橙＝需要介入、红＝走不通、无类＝中性灰（连接中）。 */
+.setting-group.mod-list.easy-sync-status-legend {
+  --setting-items-padding-x: 16px;
+}
+
+.setting-group.mod-list.easy-sync-status-legend .setting-item.easy-sync-status-legend-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 16px;
+  border: none;
+  background: transparent;
+  cursor: default;
+}
+
+/* 组内首行不画额外分隔线（与支持页插件行同处理）。 */
+.setting-group.mod-list.easy-sync-status-legend .setting-item.easy-sync-status-legend-row:first-child::before {
+  content: none;
+}
+
+.easy-sync-status-legend-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--icon-s);
+  height: var(--icon-s);
+  flex: 0 0 auto;
+  /* 与状态栏同一组语义色；没有 is-* 类时继承行的默认文字色（中性灰）。 */
+  color: var(--text-muted);
+}
+
+.easy-sync-status-legend-icon svg {
+  display: block;
+  width: var(--icon-s);
+  height: var(--icon-s);
+}
+
+/* 状态色沿用状态栏同一套宿主变量。只写图例实际用到的四个组：success 永不进
+   状态栏（不进图例）、cancelling 是瞬时态不列、syncing 本就无着色规则（中性灰
+   ＋状态栏里的旋转），所以它们在这里没有分支。 */
+.easy-sync-status-legend-icon.is-ready {
+  color: var(--color-green);
+}
+
+.easy-sync-status-legend-icon.is-attention,
+.easy-sync-status-legend-icon.is-pendingChanges {
+  color: var(--color-orange);
+}
+
+.easy-sync-status-legend-icon.is-loggedOut,
+.easy-sync-status-legend-icon.is-offline {
+  color: var(--color-red);
+}
+
+.easy-sync-status-legend-text {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-normal);
+  font-size: var(--font-ui-small);
+  line-height: 1.4;
+}
+
+body.is-phone .setting-group.mod-list.easy-sync-status-legend .setting-item.easy-sync-status-legend-row {
+  padding: 8px 16px;
+}
+
 /* 支持页底部小字：复用根页页脚许可的样式，贴页面底部；页面内容用纵向 flex
    把这一组压到底，和根页页脚的「同构」一致。 */
 .setting-page:has(.easy-sync-settings-support-note-group) .setting-page-content {
@@ -2602,6 +2703,14 @@ body.is-mobile .easy-sync-recovery-shell {
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
+}
+
+/* WebDAV：云端不提供版本/回收站时的一行口径说明。 */
+.easy-sync-recovery-cloud-note {
+  padding: var(--size-4-2) var(--size-4-3);
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  line-height: 1.45;
 }
 
 .easy-sync-recovery-row {

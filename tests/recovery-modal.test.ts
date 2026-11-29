@@ -321,6 +321,8 @@ function openModal(input: {
   remoteEtags?: Record<string, string>;
   path?: string;
   pageSize?: number;
+  /** WebDAV 形态：云端不提供版本/回收站，弹框隐藏云端来源并显示说明。 */
+  cloudRecoveryAvailable?: boolean;
   /** stat 不吐 mtime 的变体：只服务于"图例兜底形态"一条用例。 */
   statNoMtime?: boolean;
 } = {}): Harness {
@@ -349,6 +351,9 @@ function openModal(input: {
     cloud: cloud as never,
     now: () => NOW,
     pageSize: input.pageSize ?? 50,
+    ...(input.cloudRecoveryAvailable === false
+      ? { cloudRecoveryAvailable: false }
+      : {}),
     ...(input.path === undefined ? {} : { path: input.path }),
   });
   instrument(modal.contentEl);
@@ -1190,5 +1195,54 @@ describe("RecoveryModal 搜索框归属（2026-10-20 用户判退死控件）", 
     const scoped = openModal({ path: NOTE_PATH });
     await waitForList(scoped.content, scoped.i18n);
     expect(SearchComponent.instances).toHaveLength(0);
+  });
+});
+
+describe("RecoveryModal WebDAV 云端能力门控（2026-11-29）", () => {
+  it("隐藏云端版本与回收站来源，保留本机留档并显示一行说明", async () => {
+    const { content, i18n } = openModal({
+      path: NOTE_PATH,
+      archives: { [ARCHIVE_PATH]: "留档内容" },
+      versions: [{
+        id: "1.0",
+        size: 18,
+        lastModifiedDateTime: new Date(NOW - 60_000).toISOString(),
+      }],
+      remoteIds: { [NOTE_PATH]: REMOTE_ID },
+      remoteEtags: { [NOTE_PATH]: '"etag"' },
+      ledger: [
+        { remoteId: REMOTE_ID, path: NOTE_PATH, deletedAt: DELETED_AT, kind: "file" },
+      ],
+      cloudRecoveryAvailable: false,
+    });
+    await waitForList(content, i18n);
+
+    const list = byClass(content, "easy-sync-recovery-list-scroll")!;
+    const rows = rowsOf(list);
+    expect(rows).toHaveLength(1);
+    expect(textOf(rows[0])).toContain(i18n.t("recovery.source.localArchive"));
+    expect(textOf(list)).not.toContain(i18n.t("recovery.source.cloudVersion"));
+    expect(textOf(list)).not.toContain(i18n.t("recovery.source.deletedRecord"));
+    expect(textOf(list)).toContain(i18n.t("recovery.cloudRecoveryUnavailable"));
+  });
+
+  it("只有云端来源时显示说明与空态，而不是可点的云端恢复", async () => {
+    const { content, i18n } = openModal({
+      path: NOTE_PATH,
+      versions: [{
+        id: "1.0",
+        size: 18,
+        lastModifiedDateTime: new Date(NOW - 60_000).toISOString(),
+      }],
+      remoteIds: { [NOTE_PATH]: REMOTE_ID },
+      remoteEtags: { [NOTE_PATH]: '"etag"' },
+      cloudRecoveryAvailable: false,
+    });
+    await waitForList(content, i18n);
+
+    const list = byClass(content, "easy-sync-recovery-list-scroll")!;
+    expect(rowsOf(list)).toHaveLength(0);
+    expect(textOf(list)).toContain(i18n.t("recovery.cloudRecoveryUnavailable"));
+    expect(textOf(list)).toContain(i18n.t("recovery.empty"));
   });
 });

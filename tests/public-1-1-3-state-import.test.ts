@@ -185,6 +185,15 @@ describe("public 1.1.3 state importer", () => {
         "easy-sync-last-sync-time": 123,
         "auto-sync-paused": true,
         "easy-sync-transfer-rates-window": { up: 42 },
+        // 2026-11-28 现场：确认迁移时 `clearPlanReview` 清空这组派生决定，
+        // 计划改版又会重写它；它不参与迁移候选，不能反过来作废迁移授权。
+        "easy-sync-plan-review-active": false,
+        "easy-sync-plan-review-counts": null,
+        "easy-sync-plan-review-items": [],
+        "easy-sync-plan-review-digest": "",
+        "easy-sync-plan-review-revision": 9,
+        "easy-sync-plan-review-scope": null,
+        "easy-sync-plan-review-canonical-identity-v2": null,
       },
       remoteState,
       baseEntries: [base],
@@ -217,6 +226,19 @@ describe("public 1.1.3 state importer", () => {
       baseContentEntries: { [base.path]: "a" },
     }));
     expect(ledgerChanged).not.toBe(digest);
+    // 待确认决定仍属迁移输入：它们描述「用户还没处理的本机/远端分歧」，
+    // 不在屏蔽单里；只有计划审阅的派生展示状态被屏蔽。
+    const pendingChanged = await public113MigrationInputDigestV2(createPublic113MigrationInput({
+      lifecycleEpoch: 7,
+      pluginData: {
+        ...semanticData,
+        "easy-sync-pending-conflicts": [{ path: "a.md" }],
+      },
+      remoteState,
+      baseEntries: [base],
+      baseContentEntries: { [base.path]: "a" },
+    }));
+    expect(pendingChanged).not.toBe(digest);
   });
 
   it("accepts a recorded digest under either definition and rejects real drift", async () => {

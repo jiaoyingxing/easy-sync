@@ -243,13 +243,58 @@ export function webDavScopeFallbackMarkerPath(rootPath: string): string {
   return root === "/" ? `/${WEBDAV_SCOPE_FALLBACK_FILE}` : `${root}/${WEBDAV_SCOPE_FALLBACK_FILE}`;
 }
 
-/** 控制命名空间与根标记不是用户内容；远端过滤层必须用它排除。 */
+/**
+ * EasySync 能力探针在根集合写入的临时对象前缀（`webdav-probe.ts` 的
+ * `.easy-sync-probe-<suffix>`）。清理是尽力而为：服务器的删除可能异步且
+ * 被缓存，DELETE 已返回成功时对象仍可能继续出现在 PROPFIND 里。
+ */
+const WEBDAV_CAPABILITY_PROBE_PREFIX = ".easy-sync-probe-";
+
+/** 根可写性探针的前缀（`WebDavClient.ensureRootWritable`）。 */
+const WEBDAV_ROOT_WRITABILITY_PROBE_PREFIX = ".easysync-root-probe-";
+
+/**
+ * 根集合直接子项的相对名；路径不是根集合的直接子项时返回 null。
+ * 探针只落在根集合这一层，因此嵌套的同名路径仍按用户内容处理。
+ */
+function rootEntryName(rootPath: string, path: string): string | null {
+  const root = normalizeWebDavRootPath(rootPath);
+  const normalized = normalizeWebDavPathForComparison(path);
+  if (normalized === root) return null;
+  const prefix = root === "/" ? "/" : `${root}/`;
+  if (!normalized.startsWith(prefix)) return null;
+  const name = normalized.slice(prefix.length);
+  return name.includes("/") ? null : name;
+}
+
+/**
+ * 是否是 EasySync 自己留在根集合的探针残留。
+ *
+ * 这些对象只用于能力探测，不是用户内容。探测清理是尽力而为，服务器可能
+ * 在 DELETE 成功后继续列出它们；若不排除，首次加入会把它们计成「已有
+ * 内容」并要求确认，等于让插件自己的探针挡住同步。
+ *
+ * 只匹配根集合的直接子项与完整前缀；`.easy-sync-probe.md` 这类相似名字
+ * 仍按用户内容处理。
+ */
+export function isEasySyncRootProbeArtifactPath(rootPath: string, path: string): boolean {
+  const name = rootEntryName(rootPath, path);
+  if (name === null) return false;
+  return name.startsWith(WEBDAV_CAPABILITY_PROBE_PREFIX)
+    || name.startsWith(WEBDAV_ROOT_WRITABILITY_PROBE_PREFIX);
+}
+
+/**
+ * 控制命名空间、根标记与 EasySync 探针残留不是用户内容；远端过滤层必须
+ * 用它排除。网关自己的覆盖备份不在此列：运行时不按品牌文件名判断。
+ */
 export function isWebDavControlPlanePath(rootPath: string, path: string): boolean {
   const normalized = normalizeWebDavPathForComparison(path);
   const controlDirectory = webDavControlDirectoryPath(rootPath);
   return normalized === controlDirectory
     || normalized.startsWith(`${controlDirectory}/`)
-    || normalized === webDavScopeFallbackMarkerPath(rootPath);
+    || normalized === webDavScopeFallbackMarkerPath(rootPath)
+    || isEasySyncRootProbeArtifactPath(rootPath, normalized);
 }
 
 // ---------------------------------------------------------------------------

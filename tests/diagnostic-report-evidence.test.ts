@@ -444,9 +444,10 @@ describe("diagnostic report evidence", () => {
       '**同步模式**: ${this.syncDirection === "one-way" ? "单向同步（本机不上传笔记与附件）" : "双向同步"}',
     );
     // 自动处理行：单向模式下删除跟随恒开，必须写"生效"口径而不是设置值，
-    // 否则报告与真实行为不符（此前读设置值会写成"关闭"）。
-    expect(source).toContain(
-      '将云端删除同步到本机 ${this.syncDirection === "one-way" ? "强制跟随（单向同步）"',
+    // 否则报告与真实行为不符（此前读设置值会写成"关闭"）。路径身份云端的
+    // 单向保留确认行（2026-11-28.03），行文改用「需确认」。
+    expect(source).toMatch(
+      /const oneWayDeleteFollowLabel = this\.syncDirection === "one-way"[\s\S]*?需确认（单向同步，路径识别）[\s\S]*?强制跟随（单向同步）[\s\S]*?将云端删除同步到本机 \$\{oneWayDeleteFollowLabel\}/u,
     );
   });
 });

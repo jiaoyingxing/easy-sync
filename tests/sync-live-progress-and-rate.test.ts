@@ -64,6 +64,8 @@ async function makeScenario(input: {
   scanAll?: (
     onProgress?: (current: number, total?: number) => void,
   ) => Promise<unknown>;
+  /** Extra provider facts, e.g. `transferByteSignal: "whole-body"` (WebDAV). */
+  providerOverrides?: Record<string, unknown>;
 }): Promise<{ executor: SyncExecutor; state: StateManager }> {
   const entries: LocalFileEntry[] = [];
   for (const file of input.files) {
@@ -88,6 +90,7 @@ async function makeScenario(input: {
         content: ArrayBuffer,
         report?: (moved: number, total: number) => void,
       ) => input.uploadFile({ path, content, report })),
+      ...(input.providerOverrides ?? {}),
     }),
     {
       vault: {
@@ -507,6 +510,49 @@ describe("transfer rate denominator", () => {
       expect(afterIdle?.upload.ms).toBe(settled?.upload.ms);
       sampler.sampleRunTick(afterIdle!, Date.now());
       expect(sampler.getReading()).toEqual(beforeIdle);
+    } finally {
+      restoreConcurrency();
+    }
+  });
+
+  it("reads a whole-body provider's real average instead of payload / last tick", async () => {
+    // WebDAV 的形状：整个 PUT 期间只有派发前的 (0, size)，字节在落地后
+    // 才报。逐 tick 差分会把两包 2 MiB 全记到结算后的那一秒；整包窗口
+    // 取在飞并集，读数是 2 MiB / 真实忙时。
+    const restoreConcurrency = pinUploadConcurrency(2);
+    const bytesEach = 1024 * KIB;
+    const files: ScenarioFile[] = [
+      { path: "whole-a.bin", size: bytesEach, content: new ArrayBuffer(bytesEach) },
+      { path: "whole-b.bin", size: bytesEach, content: new ArrayBuffer(bytesEach) },
+    ];
+    try {
+      const { executor } = await makeScenario({
+        files,
+        providerOverrides: { transferByteSignal: "whole-body" },
+        uploadFile: async ({ path, content, report }) => {
+          report?.(0, content.byteLength);
+          await sleep(500);
+          report?.(content.byteLength, content.byteLength);
+          return uploadResult(path);
+        },
+      });
+      expect(executor.providerReportsWholeBodyTransfers()).toBe(true);
+      const result = await executor.run("manual", {});
+      expect(result.success).toBe(true);
+
+      const facts = executor.getWholeBodyTransferFacts();
+      expect(facts.upload.bytes).toBe(2 * bytesEach);
+      // 两包并排 0.5 s：忙碌是并集，不是两次调用时长相加。
+      expect(facts.upload.ms).toBeGreaterThanOrEqual(400);
+      expect(facts.upload.ms).toBeLessThan(900);
+
+      const sampler = new TransferRateSampler();
+      sampler.beginRun();
+      sampler.sampleWholeBodyCumulative(facts, Date.now());
+      const reading = sampler.getReading();
+      // 2 MiB / ~0.5 s ≈ 4 MB/s。
+      expect(reading?.kbps ?? 0).toBeGreaterThan(3_000);
+      expect(reading?.kbps ?? 0).toBeLessThan(6_000);
     } finally {
       restoreConcurrency();
     }

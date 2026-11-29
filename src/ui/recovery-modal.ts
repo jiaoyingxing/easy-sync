@@ -73,6 +73,12 @@ interface RecoveryModalOptionsV1 {
   cloud: RecoveryIndexDepsV1["cloud"] & RecoveryRestoreCloudV1;
   /** 打开时预选的库内路径（文件菜单项进入）；缺省＝总列表（命令进入）。 */
   path?: string;
+  /**
+   * 当前云端是否提供版本历史／回收站。缺省 true（OneDrive 逐字不变）；
+   * WebDAV 传 false：云端来源（历史版本、回收站）整类隐藏，只留本机留档与
+   * 同步快照，并用一行说明解释为什么列表变短。
+   */
+  cloudRecoveryAvailable?: boolean;
   /** 本机时钟：列表读取的可找回窗口判定用（测试可钉住）。落名时刻不取这里。 */
   now?: () => number;
   pageSize?: number;
@@ -208,6 +214,13 @@ export class RecoveryModal extends EasySyncModal {
           : { path: this.options.path },
         now: this.now(),
       });
+      if (this.options.cloudRecoveryAvailable === false) {
+        // WebDAV: version history and recycle bin do not exist. Listing those
+        // sources would only offer an action that must fail; keep the local
+        // archive and sync-baseline sources, which still produce a copy.
+        this.entries = this.entries.filter((entry) =>
+          entry.source !== "cloud-version" && entry.source !== "deleted-record");
+      }
       this.listState = "ready";
     } catch {
       this.entries = [];
@@ -253,6 +266,15 @@ export class RecoveryModal extends EasySyncModal {
       if (this.listState === "error") {
         this.renderMessage(list, this.t("recovery.loadFailed"));
         return;
+      }
+      if (
+        this.listState === "ready"
+        && this.options.cloudRecoveryAvailable === false
+      ) {
+        list.createDiv({
+          cls: "easy-sync-recovery-cloud-note",
+          text: this.t("recovery.cloudRecoveryUnavailable"),
+        });
       }
       if (this.entries.length === 0) {
         this.renderMessage(list, this.t("recovery.empty"));

@@ -25,6 +25,7 @@ export interface LocaleStrings {
   "status.lastSync": string;
   "status.ready": string;
   "status.offline": string;
+  "status.pendingChanges": string;
 
   // ---- Ribbon ----
   "ribbon.loggedOut": string;
@@ -56,6 +57,7 @@ export interface LocaleStrings {
   "settings.syncContent.intro": string;
   "settings.loginPage.name": string;
   "settings.loginPage.value.loggedOut": string;
+  "settings.loginPage.value.webdavConnected": string;
   "settings.communityPluginsSyncPage.name": string;
   "settings.rootNav.value.autoSyncOn": string;
   "settings.rootNav.value.autoSyncOff": string;
@@ -67,6 +69,8 @@ export interface LocaleStrings {
   // ---- Settings ----
   "settings.account.name": string;
   "settings.account.desc.loggedIn": string;
+  "settings.account.desc.loggedInInactive": string;
+  "settings.account.switchTo": string;
   "settings.account.desc.notLoggedIn": string;
   "settings.account.desc.connecting": string;
   "settings.account.desc.pending": string;
@@ -112,11 +116,24 @@ export interface LocaleStrings {
   "settings.webdav.connection.name": string;
   "settings.webdav.connection.desc.unconfigured": string;
   "settings.webdav.connection.desc.connected": string;
+  "settings.webdav.connection.desc.connectedInactive": string;
   "notice.webdav.needsConfirmation": string;
   "settings.webdav.connection.desc.failed": string;
   "settings.webdav.connection.button.login": string;
+  "settings.webdav.connection.button.switch": string;
   "settings.webdav.connection.button.disable": string;
   "settings.webdav.config.title": string;
+  "settings.webdav.config.testing": string;
+  "settings.webdav.config.stage.root": string;
+  "settings.webdav.config.stage.etag": string;
+  "settings.webdav.config.stage.move": string;
+  "settings.webdav.config.stage.mkcol": string;
+  "settings.webdav.config.stage.encoding": string;
+  "settings.webdav.config.stage.cleanup": string;
+  "settings.webdav.config.stage.reuse:verify": string;
+  "settings.webdav.config.stage.reuse:done": string;
+  "settings.webdav.switchBlockedBeforeSave": string;
+  "settings.webdav.switchBlockedAfterTest": string;
   "settings.webdav.url.name": string;
   "settings.webdav.username.name": string;
   "settings.webdav.password.name": string;
@@ -142,15 +159,25 @@ export interface LocaleStrings {
   "settings.cloudTest.failed.service": string;
   "settings.cloudTest.failed.config": string;
   "settings.cloudTest.failed.unknown": string;
+  "settings.cloudTest.action.authRejected": string;
+  "settings.cloudTest.action.forbidden": string;
+  "settings.cloudTest.action.notFound": string;
+  "settings.cloudTest.action.network": string;
+  "settings.cloudTest.action.tls": string;
+  "settings.cloudTest.action.rateLimited": string;
+  "settings.cloudTest.action.service": string;
+  "settings.cloudTest.action.config": string;
+  "settings.cloudTest.action.unknown": string;
   "settings.syncMode.name": string;
   "settings.syncMode.option.twoway": string;
   "settings.syncMode.option.oneway": string;
   "settings.syncMode.hint.twoway": string;
   "settings.syncMode.hint.oneway": string;
-  "settings.syncMode.hint.onewayUnavailable": string;
+  "settings.syncMode.hint.onewayConfirmDeletes": string;
   "settings.syncMode.gate.title": string;
   "settings.syncMode.gate.message": string;
   "settings.syncMode.gate.point1": string;
+  "settings.syncMode.gate.point1.pathIdentity": string;
   "settings.syncMode.gate.point2": string;
   "settings.syncMode.gate.point3": string;
   "settings.syncMode.gate.tail": string;
@@ -265,8 +292,16 @@ export interface LocaleStrings {
   "settings.notificationPopups.hint.all": string;
   "settings.notificationPopups.hint.important": string;
   "settings.notificationPopups.hint.off": string;
-  "settings.mobileStatusBar.name": string;
-  "settings.mobileStatusBar.desc": string;
+  "settings.statusIcon.name": string;
+  "settings.statusIcon.desc": string;
+  "settings.statusIconLegend.heading": string;
+  "settings.statusIconLegend.row.ready": string;
+  "settings.statusIconLegend.row.connecting": string;
+  "settings.statusIconLegend.row.syncing": string;
+  "settings.statusIconLegend.row.attention": string;
+  "settings.statusIconLegend.row.pendingChanges": string;
+  "settings.statusIconLegend.row.loggedOut": string;
+  "settings.statusIconLegend.row.offline": string;
   "settings.maxFileSize.name": string;
   "settings.maxFileSize.desc": string;
   "settings.maxFileSize.descUnlimited": string;
@@ -503,6 +538,9 @@ export interface LocaleStrings {
   "syncView.pluginBundleReview.open": string;
   "syncView.selfBundleReview.title": string;
   "syncView.selfBundleReview.conflictSummary": string;
+  "syncView.selfBundleReview.unorderedHint": string;
+  "syncView.selfBundleReview.keepLocalAll": string;
+  "syncView.selfBundleReview.keepRemoteAll": string;
   "syncView.adoption.download": string;
   "syncView.adoption.skip": string;
   "syncView.adoption.desktopOnly": string;
@@ -660,6 +698,7 @@ export interface LocaleStrings {
 
   // ---- Sync Plan Reasons ----
   "reason.fileExceedsSizeLimit": string;
+  "reason.providerUploadLimit": string;
   "reason.fileNameNotSyncable": string;
   "reason.newFileBothSides": string;
   "reason.localDeletedRemoteModified": string;
@@ -885,6 +924,11 @@ export interface LocaleStrings {
   "syncView.failure.storageFull": string;
   "syncView.failure.authExpired": string;
   "syncView.failure.remote": string;
+  "syncView.failure.webdavListingIncomplete": string;
+  "syncView.failure.webdavUploadLocked": string;
+  "syncView.failure.webdavCapabilityInconclusive": string;
+  "syncView.failure.webdavUnsafeDelete": string;
+  "syncView.failure.webdavRootMissing": string;
   "syncView.failure.remoteInvalidNameChar": string;
   "syncView.failure.remoteInvalidNameTrailingDot": string;
   "syncView.failure.remoteInvalidNameTrailingSpace": string;
@@ -972,6 +1016,7 @@ export interface LocaleStrings {
   "syncView.status.synced": string;
   "syncView.status.offline": string;
   "syncView.status.awaitingLogin": string;
+  "syncView.status.pendingChanges": string;
   "syncView.status.mode.oneway": string;
   "syncView.recovery.checking": string;
   "syncView.recovery.checkingTop": string;
@@ -1156,6 +1201,7 @@ export interface LocaleStrings {
   "recovery.loadFailed": string;
   "recovery.empty": string;
   "recovery.noMatches": string;
+  "recovery.cloudRecoveryUnavailable": string;
   "recovery.selectHint": string;
   "recovery.showMore": string;
   "recovery.source.localArchive": string;

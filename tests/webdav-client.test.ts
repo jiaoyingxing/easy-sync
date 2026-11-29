@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { RemoteErrorType } from "../src/remote/errors";
 import { webdavCapabilities } from "../src/providers/webdav/webdav-probe";
 import {
+  WEBDAV_LIST_RESPONSE_HARD_CAP,
   WebDavClient,
   WebDavPreconditionFailedError,
   WebDavReadbackMismatchError,
@@ -98,6 +99,52 @@ describe("strict server round-trip", () => {
       type: RemoteErrorType.Conflict,
     });
   });
+});
+
+describe("listing completeness (2026-11-29)", () => {
+  it("treats a single no-Link page under the hard cap as complete", async () => {
+    const client = makeClient();
+    await client.initialize();
+    fixture.fake.seedCollection("/vault/big");
+    for (let index = 0; index < 1000; index += 1) {
+      fixture.fake.seedFile(`/vault/big/f-${String(index).padStart(4, "0")}.md`, "x");
+    }
+
+    const listing = await client.list("big");
+    expect(listing.complete).toBe(true);
+    expect(listing.pageCount).toBe(1);
+    expect(listing.responseEntryCount).toBe(1001);
+    expect(listing.entryLimit).toBe(WEBDAV_LIST_RESPONSE_HARD_CAP);
+  }, 60_000);
+
+  it("follows Link rel=next and treats the final page as complete", async () => {
+    const client = makeClient(["strict", "paginate-750"]);
+    await client.initialize();
+    fixture.fake.seedCollection("/vault/big");
+    for (let index = 0; index < 1001; index += 1) {
+      fixture.fake.seedFile(`/vault/big/f-${String(index).padStart(4, "0")}.md`, "x");
+    }
+
+    const listing = await client.list("big");
+    expect(listing.complete).toBe(true);
+    expect(listing.pageCount).toBe(2);
+    expect(listing).toHaveLength(1001);
+  }, 60_000);
+
+  it("fails closed at the response hard cap", async () => {
+    const client = makeClient();
+    await client.initialize();
+    fixture.fake.seedCollection("/vault/huge");
+    for (let index = 0; index < WEBDAV_LIST_RESPONSE_HARD_CAP; index += 1) {
+      fixture.fake.seedFile(`/vault/huge/f-${String(index).padStart(5, "0")}.md`, "x");
+    }
+
+    const listing = await client.list("huge");
+    expect(listing.complete).toBe(false);
+    expect(listing.responseEntryCount).toBeGreaterThanOrEqual(
+      WEBDAV_LIST_RESPONSE_HARD_CAP,
+    );
+  }, 180_000);
 });
 
 describe("Nutstore profile (real-server facts, 2026-11-19)", () => {

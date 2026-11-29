@@ -14,6 +14,7 @@ import {
   ExtraButtonComponent,
   FuzzySuggestModal,
   Notice,
+  setIcon,
   Setting,
   TFolder,
 } from "obsidian";
@@ -42,6 +43,7 @@ import {
 } from "../sync/local-scanner";
 import { getConfigDir } from "../obsidian-compat";
 import { ConfirmModal, type I18nFn } from "./confirm-modal";
+import type { StatusIconLegendRow } from "./status-icon-legend";
 import { ConfigSyncModal, isPluginRowHiddenByCloudCleanup } from "./config-sync-modal";
 
 /** 每个页面宿主自持一份的钩子（声明式页面用；弹框不经过本模块）。 */
@@ -895,35 +897,65 @@ export function applyNotificationPopupsRow(
     renderHint();
 }
 
-/** 移动端常驻状态图标开关行（按 UI 形态渲染与生效，含桌面 app.emulateMobile()；
- *  桌面常规 UI 不进强显路径）。 */
-export function applyMobileStatusBarRow(
+/** 状态图标开关行。跨端同一个开关：桌面常规 UI 控制本插件状态项显隐，移动端
+ *  UI 形态（含桌面 `app.emulateMobile()`）控制宿主隐藏状态栏的强显。 */
+export function applyStatusIconRow(
   setting: Setting,
   host: SettingsPageRowHost,
 ): void {
   const { plugin, t } = host;
   setting.controlEl.empty();
   setting
-    .setName(t("settings.mobileStatusBar.name"))
-    .setDesc(t("settings.mobileStatusBar.desc"))
+    .setName(t("settings.statusIcon.name"))
+    .setDesc(t("settings.statusIcon.desc"))
     .addToggle((toggle) => {
       toggle
-        .setValue(plugin.mobileStatusBar)
+        .setValue(plugin.statusIcon)
         .onChange(async (value) => {
-          const previous = plugin.mobileStatusBar;
-          plugin.mobileStatusBar = value;
+          const previous = plugin.statusIcon;
+          plugin.statusIcon = value;
           try {
             await plugin.saveSyncSettings();
           } catch {
             // 写入失败时内存已回滚，直接读现值把控件拨回。
-            plugin.mobileStatusBar = previous;
+            plugin.statusIcon = previous;
             toggle.setValue(previous);
             new Notice(t("notice.settingsSaveFailed"));
             return;
           }
-          plugin.applyMobileStatusBar();
+          plugin.applyStatusIcon();
         });
     });
+}
+
+/**
+ * 「图标含义」说明组里的一行（2026-11-29 用户拍板）：裸图标（着色按真实状态）
+ * ＋ 一行文字。
+ *
+ * 与「我的其他插件」那行的差别是用户点名的三条：**不带背景块**、**图标颜色
+ * 按实际状态**、**只有一行文字**（那行是图标＋名称／简介＋chevron 三件套）。
+ * 图标与着色组由 `STATUS_ICON_LEGEND_ROWS` 提供，本函数只负责画。
+ */
+export function renderStatusIconLegendRow(
+  setting: Setting,
+  row: StatusIconLegendRow,
+  t: I18nFn,
+): void {
+  setting.settingEl.empty();
+  setting.settingEl.addClass("easy-sync-status-legend-row");
+  setting.settingEl.setAttribute("aria-hidden", "false");
+  const iconEl = setting.settingEl.createSpan({
+    cls: "easy-sync-status-legend-icon",
+  });
+  // 着色组走与状态栏同一套 `.is-*` 类名：连接中不落组＝中性灰，与真实一致。
+  if (row.group) {
+    iconEl.addClass(`is-${row.group}`);
+  }
+  setIcon(iconEl, row.iconId);
+  setting.settingEl.createSpan({
+    cls: "easy-sync-status-legend-text",
+    text: t(`settings.statusIconLegend.row.${row.key}`),
+  });
 }
 
 /**

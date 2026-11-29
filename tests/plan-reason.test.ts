@@ -28,7 +28,7 @@ describe("plan reason vocabulary contract (刀 1)", () => {
   it("pins every reason literal byte-for-byte (digest safety)", () => {
     // 黄金快照：改任何一个字面值都会让此测试变红——那是摘要作废级改动，
     // 必须按方案单 §六.2 的在途计划策略另行走刀，不许顺手改。
-    expect(entries.length).toBe(40);
+    expect(entries.length).toBe(41);
     expect(PLAN_REASON.newFileBothSides).toBe("reason.newFileBothSides");
     expect(PLAN_REASON.bothSidesModified).toBe("reason.bothSidesModified");
     expect(PLAN_REASON.pluginDowngradeRemote).toBe("reason.pluginDowngradeRemote");
@@ -53,6 +53,7 @@ describe("plan reason vocabulary contract (刀 1)", () => {
     expect(PLAN_REASON.folderAnchoredFolderMissingRemote).toBe("reason.folder.anchored-folder-missing-remote");
     expect(PLAN_REASON.fileNameNotSyncable).toBe("reason.fileNameNotSyncable");
     expect(PLAN_REASON.fileExceedsSizeLimit).toBe("reason.fileExceedsSizeLimit");
+    expect(PLAN_REASON.providerUploadLimit).toBe("reason.providerUploadLimit");
     expect(PLAN_REASON.remoteScopeRecreate).toBe("reason.remoteScopeRecreate");
     expect(PLAN_REASON.folderAnchorsUninitialized).toBe("reason.folder.folder-anchors-uninitialized");
     expect(PLAN_REASON.folderAnchoredFolderMissingLocal).toBe("reason.folder.anchored-folder-missing-local");

@@ -86,6 +86,10 @@ interface StaleIdentityResolutionFactsV1 {
   skippedLarge: readonly string[];
   /** Device large-file exclusion threshold in bytes; absent disables the download gate. */
   maxFileSizeBytes?: number;
+  /** Hard single-upload limit for a provider without resumable upload. */
+  providerUploadLimitBytes?: number;
+  /** Installed EasySync plugin folder; exempt from the download size gate. */
+  ownPluginDir?: string;
   localMoveHints?: readonly LocalFolderMoveHintV1[];
   localFolderDeleteHints?: readonly LocalFolderDeleteHintV1[];
   includeFilePath?: (path: string) => boolean;

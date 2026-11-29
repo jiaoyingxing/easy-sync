@@ -38,6 +38,7 @@ import type { SyncResult } from "../src/sync/sync-executor";
 import { AuthError, AuthErrorType } from "../src/auth/types";
 import { OneDriveClient, ResponseByteBudgetError } from "../src/onedrive/client";
 import { OneDriveError, OneDriveErrorType, type DriveItem } from "../src/onedrive/types";
+import { RemoteError, RemoteErrorType } from "../src/remote/errors";
 import type { LocalScanner } from "../src/sync/local-scanner";
 import type { PendingIssue } from "../src/sync/types";
 import { generateFileDecisionPlanV2 } from "../src/sync/file-decision-planner-v2";
@@ -837,7 +838,28 @@ describe("network-class transfer failure marking (2026-10-16)", () => {
     const result = await executor.run("auto", {});
 
     expect(result.success).toBe(false);
-    expect(result.message).toBe("同步失败：OneDrive 存储空间不足");
+    expect(result.message).toBe("同步失败：云端存储空间不足");
+  });
+
+  it("presents a WebDAV graph code with its short reason", async () => {
+    const { executor, mockState } = makeFailingDownloadExecutor(
+      new OneDriveError(OneDriveErrorType.NetworkError, "offline"),
+      new I18n("zh-cn"),
+    );
+    mockState.reconcilePendingIssues = vi.fn().mockRejectedValue(
+      new RemoteError(
+        RemoteErrorType.ServerError,
+        "webdav: locked",
+        423,
+        null,
+        "webdav-upload-locked",
+      ),
+    );
+
+    const result = await executor.run("auto", {});
+
+    expect(result.success).toBe(false);
+    expect(result.message).toBe("同步失败：云端文件被锁住，稍后重试");
   });
 
   it("presents a run-level 408 with the network request reason", async () => {

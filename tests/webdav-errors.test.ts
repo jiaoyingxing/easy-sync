@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { RemoteErrorType } from "../src/remote/errors";
+import { RemoteError, RemoteErrorType } from "../src/remote/errors";
 import {
   classifyWebDavResponse,
   isWebDavCollectionExistsStatus,
@@ -7,6 +7,9 @@ import {
   isWebDavSuccessStatus,
   parseWebDavRetryAfter,
   webDavRemoteError,
+  webDavRequestRetryDelayMs,
+  webDavUploadExhaustedError,
+  webDavUploadRetryDelayMs,
 } from "../src/providers/webdav/webdav-errors";
 
 describe("WebDAV status classification (design §13.2)", () => {
@@ -20,6 +23,7 @@ describe("WebDAV status classification (design §13.2)", () => {
     [416, RemoteErrorType.RangeNotSatisfiable, "http-416"],
     [423, RemoteErrorType.Conflict, "locked"],
     [429, RemoteErrorType.RateLimited, "http-429"],
+    [509, RemoteErrorType.RateLimited, "bandwidth-limit"],
     [507, RemoteErrorType.InsufficientStorage, "http-507"],
     [0, RemoteErrorType.NetworkError, "network-error"],
     [500, RemoteErrorType.ServerError, "http-500"],
@@ -33,11 +37,93 @@ describe("WebDAV status classification (design §13.2)", () => {
     expect(classification.status).toBe(status);
   });
 
-  it("429 and 5xx carry the retry directive; 4xx does not", () => {
+  it("429 and 5xx carry the retry directive; a transient lock does too", () => {
     expect(classifyWebDavResponse({ status: 429 }).retry).toBe("respect-retry-after");
     expect(classifyWebDavResponse({ status: 500 }).retry).toBe("backoff");
     expect(classifyWebDavResponse({ status: 0 }).retry).toBe("backoff");
+    // 423 stays Conflict/locked for delete and move, but the lock itself is a
+    // transient server condition, not a permanent disagreement.
+    expect(classifyWebDavResponse({ status: 423 }).type).toBe(RemoteErrorType.Conflict);
+    expect(classifyWebDavResponse({ status: 423 }).retry).toBe("backoff");
     expect(classifyWebDavResponse({ status: 412 }).retry).toBe("none");
+    expect(classifyWebDavResponse({ status: 409 }).retry).toBe("none");
+    expect(classifyWebDavResponse({ status: 401 }).retry).toBe("none");
+  });
+
+  it("509 is a rate limit, not a plain 5xx, and is never retried inline", () => {
+    const classification = classifyWebDavResponse({ status: 509 });
+    expect(classification.type).toBe(RemoteErrorType.RateLimited);
+    expect(classification.code).toBe("bandwidth-limit");
+    expect(classification.retry).toBe("respect-retry-after");
+    expect(classification.retryAfterSeconds).toBeNull();
+    const now = new Date("2026-11-29T00:00:00Z");
+    // No server directive: the engine's rate-limit pool owns the pause.
+    expect(webDavRequestRetryDelayMs({ status: 509 }, 0, now)).toBeNull();
+    expect(webDavRequestRetryDelayMs({ status: 429 }, 0, now)).toBeNull();
+    // A short directive is honored inline; a long one is not.
+    expect(webDavRequestRetryDelayMs(
+      { status: 429, headers: { "retry-after": "2" } },
+      0,
+      now,
+    )).toBe(2_000);
+    expect(webDavRequestRetryDelayMs(
+      { status: 429, headers: { "retry-after": "60" } },
+      0,
+      now,
+    )).toBeNull();
+  });
+
+  it("upload retry schedule retries locks/5xx/transport and stops on permanent answers", () => {
+    const schedule = (status: number, attempt = 0) =>
+      webDavUploadRetryDelayMs(
+        new RemoteError(RemoteErrorType.ServerError, "x", status),
+        attempt,
+      );
+    expect(schedule(423)).toBe(400);
+    expect(schedule(423, 1)).toBe(1_200);
+    expect(schedule(423, 2)).toBeNull();
+    expect(schedule(502)).toBe(400);
+    expect(schedule(530, 1)).toBe(1_200);
+    expect(schedule(0)).toBe(400);
+    expect(schedule(408)).toBe(400);
+    // Permanent for this write: permission/path/precondition, quota and
+    // unsupported method.
+    expect(schedule(401)).toBeNull();
+    expect(schedule(403)).toBeNull();
+    expect(schedule(404)).toBeNull();
+    expect(schedule(409)).toBeNull();
+    expect(schedule(412)).toBeNull();
+    expect(schedule(501)).toBeNull();
+    expect(schedule(507)).toBeNull();
+    // Rate limits belong to the engine's upload pool, not to one file's slot.
+    expect(webDavUploadRetryDelayMs(
+      new RemoteError(RemoteErrorType.RateLimited, "x", 429, 7),
+      0,
+    )).toBeNull();
+    // Retry-After is authoritative when present, capped so one file cannot
+    // hold a pool slot for a blocked-temporarily cooldown.
+    expect(webDavUploadRetryDelayMs(
+      new RemoteError(RemoteErrorType.ServerError, "x", 503, 2),
+      0,
+    )).toBe(2_000);
+    expect(webDavUploadRetryDelayMs(
+      new RemoteError(RemoteErrorType.ServerError, "x", 503, 10_000),
+      0,
+    )).toBe(30_000);
+    // Non-remote failures are never retried by this schedule.
+    expect(webDavUploadRetryDelayMs(new Error("local"), 0)).toBeNull();
+  });
+
+  it("an exhausted lock leaves the upload boundary as a retryable server error", () => {
+    const locked = new RemoteError(RemoteErrorType.Conflict, "locked", 423, null, "locked");
+    const exhausted = webDavUploadExhaustedError(locked);
+    expect(exhausted).toBeInstanceOf(RemoteError);
+    expect((exhausted as RemoteError).type).toBe(RemoteErrorType.ServerError);
+    expect((exhausted as RemoteError).statusCode).toBe(423);
+    expect((exhausted as RemoteError).graphCode).toBe("webdav-upload-locked");
+    // Non-lock failures keep their classification untouched.
+    const conflict = new RemoteError(RemoteErrorType.Conflict, "conflict", 409);
+    expect(webDavUploadExhaustedError(conflict)).toBe(conflict);
   });
 
   it("parses Retry-After seconds and HTTP dates", () => {

@@ -42,6 +42,10 @@ interface SelectProvablyReplacedIdentityRetirementInputV2 {
   localFolderScanComplete: boolean;
   skippedLarge: readonly string[];
   maxFileSizeBytes?: number;
+  /** Hard single-upload limit for a provider without resumable upload. */
+  providerUploadLimitBytes?: number;
+  /** Installed EasySync plugin folder; exempt from the download size gate. */
+  ownPluginDir?: string;
   localMoveHints?: readonly LocalFolderMoveHintV1[];
   localFolderDeleteHints?: readonly LocalFolderDeleteHintV1[];
   remoteEntries: readonly RemoteFileEntry[];
@@ -144,6 +148,12 @@ export async function selectNextProvablyReplacedIdentityRetirementV2(
         skippedLarge: input.skippedLarge,
         ...(input.maxFileSizeBytes !== undefined
           ? { maxFileSizeBytes: input.maxFileSizeBytes }
+          : {}),
+        ...(input.providerUploadLimitBytes !== undefined
+          ? { providerUploadLimitBytes: input.providerUploadLimitBytes }
+          : {}),
+        ...(input.ownPluginDir !== undefined
+          ? { ownPluginDir: input.ownPluginDir }
           : {}),
         ...(input.localMoveHints
           ? { localMoveHints: input.localMoveHints }

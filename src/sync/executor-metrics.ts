@@ -245,6 +245,9 @@ export interface UploadTransferObservation {
   throttled: boolean;
   /** Retry-After of that rate limit; `null` when the response carried none. */
   retryAfterSeconds: number | null;
+  /** A file-level 409/412/500 must not lower the upload pool: it is the
+   *  gateway's own conflict/create-race answer, not a link-congestion signal. */
+  ignoreConcurrencyFailure: boolean;
 }
 
 /** Shared per-run execution state for `executePlan`'s phase methods: the

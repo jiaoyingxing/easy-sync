@@ -21,7 +21,11 @@ import {
 } from "./cloud-settings";
 import { CloudSecretStorageUnavailableError } from "./cloud-secrets";
 import { testWebDavConnection } from "./cloud-connection-test";
-import type { WebDavTransport } from "../providers/webdav/webdav-probe";
+import type {
+  WebDavCapabilityProfile,
+  WebDavProbeStage,
+  WebDavTransport,
+} from "../providers/webdav/webdav-probe";
 
 /** 状态词的对外别名（界面层按此选行说明与角标）。 */
 export type CloudConnectionStatus = ReturnType<typeof resolveWebDavConnectionStatus>;
@@ -37,7 +41,10 @@ export interface CloudDraft {
 
 /** 提交结果；`ok` 为真时连接记录已落盘且测试通过。 */
 type CloudSubmitResult =
-  | { readonly ok: true; readonly connection: WebDavCloudConnectionV1 }
+  | {
+    readonly ok: true;
+    readonly connection: WebDavCloudConnectionV1;
+  }
   | { readonly ok: false; readonly reason: CloudSubmitFailure };
 
 export type CloudSubmitFailure =
@@ -58,6 +65,19 @@ interface CloudConnectionPorts {
   readonly writePassword: (password: string) => Promise<void>;
   readonly transport: WebDavTransport;
   readonly now: () => number;
+  /**
+   * 能力画像的落盘端口（2026-11-29）。**可选**：没接线时每次完整探针，
+   * 行为与之前逐字相同；接上之后同一份配置的重复保存只跑安全子集复核。
+   *
+   * 读写都必须容错：read 抛错＝没有缓存（完整探针），write 抛错只记诊断
+   * ——画像丢了最多是下一次慢一点，绝不能让「保存配置」失败。
+   */
+  readonly readCapabilityProfile?: () => Promise<WebDavCapabilityProfile | null>;
+  readonly writeCapabilityProfile?: (profile: WebDavCapabilityProfile) => Promise<void>;
+  /** 插件版本；参与画像校验。 */
+  readonly pluginVersion?: string;
+  /** 探针阶段回调：界面按它显示「正在做什么」。 */
+  readonly onProbeStage?: (stage: WebDavProbeStage) => void;
 }
 
 interface CloudConnectionController {
@@ -132,12 +152,24 @@ export function createCloudConnectionController(
       }
 
       // 最后测试：失败也落盘（`ok:false` + 原因），冷启动能如实显示。
+      //
+      // 2026-11-29：测试前先读能力画像。坐标与凭据都没变、画像未过期时只跑
+      // 安全子集复核（几次请求），不再重复整套约 60 次请求的探测——这正是
+      // 用户要求的「没换配置就别把流程再走一遍」。
+      const cachedProfile = await readProfileQuietly(ports);
       const result = await testWebDavConnection({
         coordinates,
         password,
         transport: ports.transport,
         now: () => new Date(ports.now()),
+        cachedProfile,
+        ...(ports.pluginVersion ? { pluginVersion: ports.pluginVersion } : {}),
+        ...(ports.onProbeStage ? { onStage: ports.onProbeStage } : {}),
       });
+      // 画像落盘失败不能把已成功的连接测试变成失败：最坏是下次重探。
+      if (result.ok && result.profile) {
+        await writeProfileQuietly(ports, result.profile);
+      }
       const tested = markWebDavTested(next, {
         ok: result.ok,
         ...(result.failureKind ? { failureKind: result.failureKind } : {}),
@@ -152,4 +184,29 @@ export function createCloudConnectionController(
       return { ok: true, connection: tested };
     },
   };
+}
+
+/** 读画像：端口缺失或读失败都按「没有缓存」处理（完整探针）。 */
+async function readProfileQuietly(
+  ports: CloudConnectionPorts,
+): Promise<WebDavCapabilityProfile | null> {
+  if (!ports.readCapabilityProfile) return null;
+  try {
+    return await ports.readCapabilityProfile();
+  } catch {
+    return null;
+  }
+}
+
+/** 写画像：失败只影响下一次的速度，绝不让保存失败。 */
+async function writeProfileQuietly(
+  ports: CloudConnectionPorts,
+  profile: WebDavCapabilityProfile,
+): Promise<void> {
+  if (!ports.writeCapabilityProfile) return;
+  try {
+    await ports.writeCapabilityProfile(profile);
+  } catch {
+    // 丢弃即可：下一次保存会重新完整探测。
+  }
 }

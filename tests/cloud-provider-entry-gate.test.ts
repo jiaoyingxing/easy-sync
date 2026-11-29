@@ -8,7 +8,7 @@
  * 能力状态用「试验性」标注说明。
  *
  * 本文件钉四件事：
- * 1) 维护页「实验性」组无条件出现 WebDAV 行（2026-11-24 起暂离登录页）；
+ * 1) 登录页无条件出现 WebDAV 行（2026-11-28 从「维护 → 实验性」迁回）；
  * 2) 白名单标识符不许回来（源码与构建脚本双向断言）；
  * 3) WebDAV 生效时同步模式行不出现「单向同步」选项，并显示原因说明；
  * 4) OneDrive 生效时选项与说明逐字保持现状（零回归）。
@@ -178,9 +178,9 @@ function fakeButton(): FakeButton {
 /**
  * 走一遍真实渲染入口，返回该行按钮的形态。
  *
- * 登录页账号行与维护页 WebDAV 行仍是平级云端入口，按钮形态必须一致——用户
+ * 登录页账号行与 WebDAV 行是平级云端入口，按钮形态必须一致——用户
  * 2026-11-21 目测到一紫一灰，看起来像一个是主操作、一个是被禁用的次要项。
- * 2026-11-24 起 WebDAV 行暂在「维护 → 实验性」，形态判据不变。
+ * 2026-11-28 WebDAV 行已迁回登录页（2026-11-24 曾暂放维护页），形态判据不变。
  */
 function renderRowButton(
   page: { items?: Array<{ name?: string; render?: (s: never) => void }> },
@@ -227,6 +227,16 @@ function maintenancePage(plugin: EasySyncPlugin): {
   return { items: flattenMaintenance(page.items ?? []) };
 }
 
+function loginPageFor(plugin: EasySyncPlugin): {
+  items?: MaintenancePageItem[];
+} {
+  const i18n = new I18n("zh-cn");
+  const page = buildLoginPage(i18n.t.bind(i18n), plugin) as unknown as {
+    items?: MaintenancePageItem[];
+  };
+  return { items: page.items ?? [] };
+}
+
 function fakeSetting(): {
   setting: never;
   dropdown: FakeDropdown;
@@ -268,23 +278,26 @@ function fakeSetting(): {
 }
 
 describe("云端入口始终可见（2026-11-21 撤掉构建期白名单）", () => {
-  it("维护页实验性组无条件出现 WebDAV 行", () => {
-    // 白名单已按用户要求拆除；2026-11-24 用户又要求把 WebDAV 入口暂移
-    // 「维护 → 实验性」，直到它达到主流可用。这里钉“无条件可见 + 位置”。
+  it("登录页无条件出现 WebDAV 行，维护页不再出现", () => {
+    // 白名单已按用户要求拆除；2026-11-24 曾把入口暂移「维护 → 实验性」，
+    // 2026-11-28 用户拍板迁回登录页。这里钉“无条件可见 + 位置”。
     const i18n = new I18n("zh-cn");
     const t = i18n.t.bind(i18n);
-    const page = maintenancePage(webdavPlugin());
-    const items = page.items ?? [];
-    const experimental = items.find(
-      (item) => item.heading === t("settings.experimental.heading"),
-    );
+    const items = loginPageFor(webdavPlugin()).items ?? [];
     const webdavRow = items.find(
       (item) => item.name === t("settings.webdav.connection.name"),
     );
-    expect(experimental).toBeDefined();
     expect(webdavRow).toBeDefined();
-    expect(items.indexOf(webdavRow!)).toBeGreaterThan(items.indexOf(experimental!));
-    expect(items.map((item) => item.name)).not.toContain(t("settings.account.name"));
+    // 位置：账号行之后、同步模式行之前。
+    const names = items.map((item) => item.name);
+    expect(names.indexOf(t("settings.webdav.connection.name")))
+      .toBeGreaterThan(names.indexOf(t("settings.account.name")));
+    expect(names.indexOf(t("settings.webdav.connection.name")))
+      .toBeLessThan(names.indexOf(t("settings.syncMode.name")));
+    // 维护页不再出现该行。
+    const maintenanceNames = (maintenancePage(webdavPlugin()).items ?? [])
+      .map((item) => item.name);
+    expect(maintenanceNames).not.toContain(t("settings.webdav.connection.name"));
   });
 
   it("构建期白名单的模块与常量都不复存在", () => {
@@ -320,7 +333,7 @@ describe("云端入口始终可见（2026-11-21 撤掉构建期白名单）", ()
     };
     const idleAccount = renderRowButton(idlePage, t("settings.account.name"));
     const idleWebdav = renderRowButton(
-      maintenancePage(idle),
+      idlePage,
       t("settings.webdav.connection.name"),
     );
     expect(idleAccount).not.toBeNull();
@@ -344,7 +357,7 @@ describe("云端入口始终可见（2026-11-21 撤掉构建期白名单）", ()
     };
     const account = renderRowButton(page, t("settings.account.name"));
     const webdav = renderRowButton(
-      maintenancePage(plugin),
+      page,
       t("settings.webdav.connection.name"),
     );
 
@@ -358,10 +371,10 @@ describe("云端入口始终可见（2026-11-21 撤掉构建期白名单）", ()
     expect(account!.isDestructive).toBe(false);
   });
 
-  it("配置保留但已停用：这一行是「登录」而不是空操作的「停用」", () => {
+  it("配置保留但已停用：这一行是「切换」（不是空操作的「停用」）", () => {
     // F3-a 之后，停用只把活动云端交还 OneDrive，坐标与连接记录都留着。
-    // 若这一行按「连接状态」判停用，用户会得到一个按下去什么都不做的按钮，
-    // 而且没有回到 WebDAV 的入口（2026-11-23 实施自检发现）。
+    // 2026-11-28.07：已连接但未使用与 OneDrive 退场态同词「切换」；点击仍
+    // 打开配置弹窗（保存即测试），不是一键直切。
     const i18n = new I18n("zh-cn");
     const t = i18n.t.bind(i18n);
     const plugin = webdavPlugin({
@@ -370,15 +383,23 @@ describe("云端入口始终可见（2026-11-21 撤掉构建期白名单）", ()
       loggedIn: true,
       hasPassword: true,
     });
+    const page = loginPageFor(plugin) as unknown as {
+      items: Array<{ name?: string; desc?: string; render?: (s: never) => void }>;
+    };
     const webdav = renderRowButton(
-      maintenancePage(plugin),
+      page,
       t("settings.webdav.connection.name"),
     );
+    const row = page.items.find(
+      (item) => item.name === t("settings.webdav.connection.name"),
+    );
 
-    expect(webdav!.text).toBe(t("settings.webdav.connection.button.login"));
+    expect(webdav!.text).toBe(t("settings.webdav.connection.button.switch"));
     expect(webdav!.isDestructive).toBe(false);
-    // OneDrive 正在用：这行的「登录」不是主按钮。
+    // OneDrive 正在用：这行的「切换」不是主按钮。
     expect(webdav!.isCta).toBe(false);
+    // 与 OneDrive 退场态对称：说明句标「当前未使用」。
+    expect(row?.desc).toContain("当前未使用");
     webdav!.onClickHandler?.();
     expect(plugin.openWebDavConfig).toHaveBeenCalledTimes(1);
     expect(plugin.deactivateCloudAndRestoreOneDrive).not.toHaveBeenCalled();
@@ -396,7 +417,7 @@ describe("云端入口始终可见（2026-11-21 撤掉构建期白名单）", ()
     };
     const account = renderRowButton(page, t("settings.account.name"));
     const webdav = renderRowButton(
-      maintenancePage(plugin),
+      page,
       t("settings.webdav.connection.name"),
     );
 
@@ -407,11 +428,38 @@ describe("云端入口始终可见（2026-11-21 撤掉构建期白名单）", ()
     expect(webdav!.isDestructive).toBe(false);
   });
 
+  it("OneDrive 已登录但 WebDAV 在用：OneDrive 行退为「切换」、不再挂退出登录", () => {
+    // 2026-11-28.04 用户实测：两朵云都已登录时，两行红按钮读起来像双登录。
+    // 非活动云端保留会话（切回不用重新登录），行说明标「当前未使用」，
+    // 动作改为普通「切换」（等价于停用 WebDAV）。
+    const i18n = new I18n("zh-cn");
+    const t = i18n.t.bind(i18n);
+    const plugin = webdavPlugin({
+      loggedIn: true,
+      connection: { tested: true },
+      hasPassword: true,
+    });
+    const page = buildLoginPage(t, plugin) as unknown as {
+      items: Array<{ name?: string; desc?: string; render?: (s: never) => void }>;
+    };
+    const accountRow = page.items.find((item) => item.name === t("settings.account.name"));
+    const account = renderRowButton(page, t("settings.account.name"));
+
+    expect(accountRow?.desc).toBe(
+      t("settings.account.desc.loggedInInactive", { name: "Alice" }),
+    );
+    expect(account!.text).toBe(t("settings.account.switchTo"));
+    expect(account!.isDestructive).toBe(false);
+    account!.onClickHandler?.();
+    expect(plugin.deactivateCloudAndRestoreOneDrive).toHaveBeenCalledTimes(1);
+    expect(plugin.logoutUser).not.toHaveBeenCalled();
+  });
+
   it("未连接时的行说明写「未登录」：按钮叫登录，说明句必须是同一个词", () => {
     // 用户 2026-11-23：「WebDAV的按钮改成了登录，但详情文本还是旧的'未配置'」。
     const i18n = new I18n("zh-cn");
     const t = i18n.t.bind(i18n);
-    const page = maintenancePage(webdavPlugin()) as unknown as {
+    const page = loginPageFor(webdavPlugin()) as unknown as {
       items: Array<{ name?: string; desc?: string }>;
     };
     const webdavRow = page.items.find(
@@ -439,18 +487,27 @@ describe("云端入口始终可见（2026-11-21 撤掉构建期白名单）", ()
   });
 });
 
-describe("WebDAV 单向模式闸门", () => {
-  it("WebDAV 生效：下拉里没有单向选项，说明句解释原因", () => {
+describe("WebDAV 单向模式（2026-11-28 B：保留删除确认）", () => {
+  it("WebDAV 生效：下拉提供单向选项，说明句写「删除先确认」", () => {
     const i18n = new I18n("zh-cn");
     const { setting, dropdown, hintText } = fakeSetting();
     renderSyncModeRow(setting, i18n.t.bind(i18n), webdavPlugin());
 
     const values = dropdown.options.map((option) => option.value);
-    expect(values).toEqual(["two-way"]);
-    expect(values).not.toContain("one-way");
-    // 说明句换成「为什么只有双向」，而不是留下单向的说明。
-    expect(hintText()).toBe(i18n.t("settings.syncMode.hint.onewayUnavailable"));
-    expect(hintText()).not.toBe(i18n.t("settings.syncMode.hint.oneway"));
+    expect(values).toEqual(["two-way", "one-way"]);
+
+    // 切到单向后：路径身份云端的说明句是「云端删除会先请你确认」，
+    // 不是 OneDrive 的「删除会同步到本机」。
+    const oneWayPlugin = webdavPlugin();
+    (oneWayPlugin as unknown as { syncDirection: string }).syncDirection = "one-way";
+    const oneWay = fakeSetting();
+    renderSyncModeRow(oneWay.setting, i18n.t.bind(i18n), oneWayPlugin);
+    expect(oneWay.hintText()).toBe(
+      i18n.t("settings.syncMode.hint.onewayConfirmDeletes"),
+    );
+    expect(oneWay.hintText()).not.toBe(i18n.t("settings.syncMode.hint.oneway"));
+    // 旧「只提供双向」的解释句已退场。
+    expect(hintText()).toBe(i18n.t("settings.syncMode.hint.twoway"));
   });
 
   it("OneDrive 生效：选项与说明逐字保持现状", () => {
@@ -464,9 +521,9 @@ describe("WebDAV 单向模式闸门", () => {
     expect(hintText()).toBe(i18n.t("settings.syncMode.hint.oneway"));
   });
 
-  it("WebDAV 但尚未连接（坐标为 null）：不做禁用，保持通用行为", () => {
+  it("WebDAV 但尚未连接（坐标为 null）：选项与说明按通用行为", () => {
     // 判据是「路径身份服务是否真的生效」。provider 指向 webdav 但没有可用
-    // 坐标时 `readCloudSettings` 会退回 onedrive，此处按同样口径不拦。
+    // 坐标时 `readCloudSettings` 会退回 onedrive，此处按同样口径走通用文案。
     const i18n = new I18n("zh-cn");
     const plugin = webdavPlugin();
     (plugin as unknown as { cloudSettings: unknown }).cloudSettings = {

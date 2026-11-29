@@ -97,6 +97,10 @@ export interface WebDavColdStartHarnessOptions {
   readonly transport?: WebDavTransport;
   /** 含根集合路径的 HTTPS endpoint；默认 `https://webdav.test/vault`。 */
   readonly endpoint?: string;
+  /** Basic 认证用户名；默认夹具常量。live 用例可指向真实服务器账号。 */
+  readonly username?: string;
+  /** Basic 认证密码；默认夹具常量。 */
+  readonly password?: string;
   /** 覆盖根集合；默认取 endpoint 的 pathname。 */
   readonly rootPath?: string;
   readonly profiles?: readonly FakeWebDavProfile[];
@@ -525,7 +529,7 @@ async function createSharedWorld(
   const scopeFields = await buildWebDavScopeFields({
     endpoint,
     rootPath: options.rootPath,
-    username: WEBDAV_COLD_START_USERNAME,
+    username: options.username ?? WEBDAV_COLD_START_USERNAME,
   });
   const scope = webDavScopeFieldsToSyncScope(scopeFields);
   const localParts = createLocalState(options);
@@ -575,8 +579,8 @@ async function openSession(
   const client = new WebDavClient({
     endpoint: shared.endpoint,
     credentials: {
-      username: WEBDAV_COLD_START_USERNAME,
-      password: WEBDAV_COLD_START_PASSWORD,
+      username: options.username ?? WEBDAV_COLD_START_USERNAME,
+      password: options.password ?? WEBDAV_COLD_START_PASSWORD,
     },
     transport: shared.transport,
   });
@@ -645,8 +649,8 @@ export async function createWebDavColdStartHarness(
   if (!fake) {
     fake = new FakeWebDavServer({
       rootPath: options.rootPath ?? WEBDAV_COLD_START_ROOT_PATH,
-      username: WEBDAV_COLD_START_USERNAME,
-      password: WEBDAV_COLD_START_PASSWORD,
+      username: options.username ?? WEBDAV_COLD_START_USERNAME,
+      password: options.password ?? WEBDAV_COLD_START_PASSWORD,
     });
     const started = await fake.start();
     port = started.port;
@@ -672,7 +676,7 @@ export async function createWebDavColdStartHarness(
     `${rootPath === "/" ? "" : rootPath}/${relative}`;
 
   const authorizationHeader = `Basic ${Buffer.from(
-    `${WEBDAV_COLD_START_USERNAME}:${WEBDAV_COLD_START_PASSWORD}`,
+    `${options.username ?? WEBDAV_COLD_START_USERNAME}:${options.password ?? WEBDAV_COLD_START_PASSWORD}`,
     "utf8",
   ).toString("base64")}`;
   const directRequest = async (

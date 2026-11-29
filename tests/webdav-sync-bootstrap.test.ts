@@ -285,6 +285,46 @@ describe("WebDAV W2b1 启动引导", () => {
     expect(fixture.fake.readText(LEDGER_PATH)).toBeNull();
   });
 
+  it("根只剩探针残留：不要求已有内容确认，直接初始化", async () => {
+    fixture.fake.seedFile("/vault/.easy-sync-probe-fixed-base.md", "probe");
+    fixture.fake.seedFile("/vault/.easysync-root-probe-fixed", "probe");
+    fixture.fake.requests.length = 0;
+
+    const result = await bootstrapWebDavSync(bootstrapOptions());
+
+    expect(result.scopeMarker.action).toBe("initialize");
+    expect(result.scopeMarker.existingEntryCount).toBe(0);
+    expect(result.scopeMarker.mayWrite).toBe(true);
+    expect(result.ledger.state).toBe("unverified");
+    expect(ledgerPaths(result.ledger.ledger)).toEqual([]);
+    // 残留本身不改写、不删除：这一轮只是不再把它当用户内容。
+    expect(fixture.fake.readText("/vault/.easy-sync-probe-fixed-base.md")).toBe("probe");
+    expect(fixture.fake.readText("/vault/.easysync-root-probe-fixed")).toBe("probe");
+  });
+
+  it("根只剩网关备份：按已有内容要求确认，不写标记／账本", async () => {
+    fixture.fake.seedFile(
+      "/vault/.openlist-backup-123e4567-e89b-12d3-a456-426614174000",
+      "backup",
+    );
+    fixture.fake.requests.length = 0;
+
+    let caught: unknown;
+    try {
+      await bootstrapWebDavSync(bootstrapOptions());
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(WebDavSyncBootstrapRefusedError);
+    const refused = caught as WebDavSyncBootstrapRefusedError;
+    expect(refused.marker?.action).toBe("existing-content-confirm");
+    expect(refused.marker?.mayWrite).toBe(false);
+    expect(refused.marker?.existingEntryCount).toBe(1);
+    expect(writesTo(MARKER_PATH)).toHaveLength(0);
+    expect(writesTo(LEDGER_PATH)).toHaveLength(0);
+  });
+
   it("不同 scope 需接管：未确认拒绝，确认后 If-Match 替换", async () => {
     const oldScopeId = "b".repeat(32);
     const oldMarkerText = seedMarker(oldScopeId);

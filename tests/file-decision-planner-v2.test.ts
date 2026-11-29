@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
+  applySelfSyncBundleResolutionV2,
   generateFileDecisionPlanV2,
   hasOneDriveInvalidNamePath,
   orderSyncPlanItemsV2,
+  planSelfSyncBundleResolutionV2,
   protectEasySyncSelfSyncPlan,
   type FileDecisionFactsV2,
 } from "../src/sync/file-decision-planner-v2";
@@ -512,6 +514,95 @@ describe("V2 planner download-side large-file gate", () => {
       .toBe(SyncActionType.Download);
   });
 
+  it("plans a local upload over a no-session provider cap as a visible skip", () => {
+    const MB = 1024 * 1024;
+    const facts: FileDecisionFactsV2 = {
+      localEntries: [local("video.mp4", "22".repeat(32), 33 * MB)],
+      remoteEntries: [],
+      baseEntries: [],
+      skippedLarge: [],
+      configDir: ".obsidian",
+      providerUploadLimitBytes: 32 * MB,
+    };
+    expect(generateFileDecisionPlanV2(facts).items).toEqual([
+      {
+        type: SyncActionType.SkipLargeFile,
+        path: "video.mp4",
+        reason: "reason.providerUploadLimit",
+      },
+    ]);
+    // Exactly at the cap stays uploadable (strictly-greater threshold).
+    expect(generateFileDecisionPlanV2({
+      ...facts,
+      localEntries: [local("video.mp4", "22".repeat(32), 32 * MB)],
+    }).items[0].type).toBe(SyncActionType.Upload);
+    // No cap (provider has resumable upload) keeps the ordinary upload.
+    expect(generateFileDecisionPlanV2({
+      ...facts,
+      localEntries: [local("video.mp4", "22".repeat(32), 64 * MB)],
+      providerUploadLimitBytes: undefined,
+    }).items[0].type).toBe(SyncActionType.Upload);
+  });
+
+  it("also skips an existing file's changed content over the provider cap", () => {
+    const MB = 1024 * 1024;
+    const plan = generateFileDecisionPlanV2({
+      localEntries: [local("video.mp4", "22".repeat(32), 33 * MB)],
+      remoteEntries: [remote("video.mp4", { size: 33 * MB, eTag: "etag-base" })],
+      baseEntries: [base("video.mp4", { hash: "33".repeat(32) })],
+      skippedLarge: [],
+      configDir: ".obsidian",
+      providerUploadLimitBytes: 32 * MB,
+    });
+    expect(plan.items[0]).toMatchObject({
+      type: SyncActionType.SkipLargeFile,
+      path: "video.mp4",
+      reason: "reason.providerUploadLimit",
+    });
+  });
+
+  it("keeps the running self-sync bundle exempt from the provider cap", () => {
+    const MB = 1024 * 1024;
+    const bundlePath = ".obsidian/plugins/EasySync/main.js";
+    const plan = generateFileDecisionPlanV2({
+      localEntries: [local(bundlePath, "22".repeat(32), 40 * MB)],
+      remoteEntries: [],
+      baseEntries: [],
+      skippedLarge: [],
+      configDir: ".obsidian",
+      ownPluginDir: ".obsidian/plugins/EasySync",
+      providerUploadLimitBytes: 32 * MB,
+    });
+    expect(plan.items[0].type).toBe(SyncActionType.Upload);
+  });
+
+  it("never applies the device ceiling to the installed self-sync bundle", () => {
+    // Self-sync is always on; a low local threshold must not turn the
+    // cloud-update download of the running bundle into a visible skip.
+    const bundlePath = ".obsidian/plugins/EasySync/main.js";
+    const facts: FileDecisionFactsV2 = {
+      localEntries: [],
+      remoteEntries: [remote(bundlePath, { size: 300 * MB })],
+      baseEntries: [],
+      skippedLarge: [],
+      configDir: ".obsidian",
+      ownPluginDir: ".obsidian/plugins/EasySync",
+      maxFileSizeBytes: 200 * MB,
+    };
+
+    expect(generateFileDecisionPlanV2(facts).items).toEqual([
+      expect.objectContaining({ type: SyncActionType.Download, path: bundlePath }),
+    ]);
+
+    // The exemption is scoped: the same threshold still gates ordinary content.
+    expect(generateFileDecisionPlanV2({
+      ...facts,
+      remoteEntries: [remote("video.mp4", { size: 300 * MB })],
+    }).items).toEqual([
+      { type: SyncActionType.SkipLargeFile, path: "video.mp4", reason: "reason.fileExceedsSizeLimit" },
+    ]);
+  });
+
   it("gates the remote-update download branch but leaves deletion and conflict decisions untouched", () => {
     const oversizedRemote = { size: 300 * MB, eTag: "etag-new", cTag: "ctag-new" };
 
@@ -605,5 +696,172 @@ describe("V2 plan ordering equivalence pin (D5)", () => {
         }
       }
     }
+  });
+});
+
+describe("EasySync self-sync bundle conflict ordering", () => {
+  const pluginDir = ".obsidian/plugins/EasySync";
+  const paths = {
+    main: `${pluginDir}/main.js`,
+    manifest: `${pluginDir}/manifest.json`,
+    styles: `${pluginDir}/styles.css`,
+  };
+  const bundlePaths = [paths.main, paths.manifest, paths.styles];
+
+  function stampText(orderMs: number, version = "1.7.3"): string {
+    return `var build="${`easy-sync-build:v1:${orderMs}:${version}`}";`;
+  }
+
+  function conflict(path: string): SyncPlanItem {
+    return {
+      type: SyncActionType.Conflict,
+      path,
+      local: local(path),
+      remote: remote(path, { size: 99 }),
+      reason: "reason.bothSidesModified",
+    };
+  }
+
+  function resolve(input: {
+    items?: SyncPlanItem[];
+    localVersion?: string | null;
+    remoteVersion?: string | null;
+    localText?: string;
+    remoteText?: string;
+  }) {
+    return planSelfSyncBundleResolutionV2({
+      items: input.items ?? [conflict(paths.main)],
+      bundlePaths,
+      localManifestVersion: input.localVersion ?? "1.7.3",
+      remoteManifestVersion: input.remoteVersion ?? "1.7.3",
+      localMainText: input.localText,
+      remoteMainText: input.remoteText,
+    });
+  }
+
+  it("lets the higher manifest version win before looking at stamps", () => {
+    expect(resolve({
+      localVersion: "1.7.4",
+      remoteVersion: "1.7.3",
+    })?.direction).toBe("local");
+    expect(resolve({
+      localVersion: "1.7.3",
+      remoteVersion: "1.7.4",
+    })?.direction).toBe("remote");
+  });
+
+  it("orders two builds of the same version by the newer build stamp", () => {
+    expect(resolve({
+      localText: stampText(2000),
+      remoteText: stampText(1000),
+    })?.direction).toBe("local");
+    expect(resolve({
+      localText: stampText(1000),
+      remoteText: stampText(2000),
+    })?.direction).toBe("remote");
+  });
+
+  it("treats a stamped build as newer than an unstamped pre-feature build", () => {
+    expect(resolve({
+      localText: "var old = 1;",
+      remoteText: stampText(1000),
+    })?.direction).toBe("remote");
+    expect(resolve({
+      localText: stampText(1000),
+      remoteText: "var old = 1;",
+    })?.direction).toBe("local");
+  });
+
+  it("keeps the conflict when neither build can be ordered", () => {
+    expect(resolve({
+      localText: "var a = 1;",
+      remoteText: "var b = 1;",
+    })).toBeNull();
+    expect(resolve({})).toBeNull();
+    expect(resolve({
+      localText: stampText(1000),
+      remoteText: stampText(1000),
+    })).toBeNull();
+  });
+
+  it("refuses a whole-bundle direction that contradicts a one-sided member", () => {
+    const localWin = resolve({
+      items: [
+        conflict(paths.main),
+        { type: SyncActionType.Download, path: paths.styles, remote: remote(paths.styles) },
+      ],
+      localVersion: "1.7.4",
+      remoteVersion: "1.7.3",
+    });
+    expect(localWin).toBeNull();
+
+    const remoteWin = resolve({
+      items: [
+        conflict(paths.main),
+        { type: SyncActionType.Upload, path: paths.styles, local: local(paths.styles) },
+      ],
+      localVersion: "1.7.3",
+      remoteVersion: "1.7.4",
+    });
+    expect(remoteWin).toBeNull();
+
+    const otherAction = resolve({
+      items: [
+        conflict(paths.main),
+        { type: SyncActionType.DeleteRemote, path: paths.styles, remote: remote(paths.styles) },
+      ],
+      localVersion: "1.7.4",
+      remoteVersion: "1.7.3",
+    });
+    expect(otherAction).toBeNull();
+  });
+
+  it("rewrites only the ordered conflict rows with the reviewed remote token", () => {
+    const items = [conflict(paths.main), conflict(paths.styles)];
+    const localResolution = resolve({
+      items,
+      localVersion: "1.7.4",
+      remoteVersion: "1.7.3",
+    })!;
+    const uploaded = applySelfSyncBundleResolutionV2(items, localResolution);
+    expect(uploaded).toEqual([
+      expect.objectContaining({
+        type: SyncActionType.Upload,
+        path: paths.main,
+        // The conflict's new remote eTag, not the older base token: otherwise
+        // If-Match would fail and the same conflict would be re-queued.
+        baseEtag: "etag-base",
+      }),
+      expect.objectContaining({
+        type: SyncActionType.Upload,
+        path: paths.styles,
+      }),
+    ]);
+    expect(uploaded[0].reason).toBeUndefined();
+
+    const remoteResolution = resolve({
+      items,
+      localVersion: "1.7.3",
+      remoteVersion: "1.7.4",
+    })!;
+    const downloaded = applySelfSyncBundleResolutionV2(items, remoteResolution);
+    expect(downloaded).toEqual([
+      expect.objectContaining({
+        type: SyncActionType.Download,
+        path: paths.main,
+      }),
+      expect.objectContaining({
+        type: SyncActionType.Download,
+        path: paths.styles,
+      }),
+    ]);
+  });
+
+  it("does nothing when the bundle has no conflict row", () => {
+    expect(resolve({
+      items: [
+        { type: SyncActionType.Upload, path: paths.main, local: local(paths.main) },
+      ],
+    })).toBeNull();
   });
 });

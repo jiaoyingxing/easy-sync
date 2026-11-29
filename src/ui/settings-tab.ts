@@ -28,16 +28,13 @@ import {
   type WebDavCloudConnectionV1,
 } from "../cloud/cloud-settings";
 import {
-  hostPlatformFacts,
-  type HostPlatformFacts,
-} from "../obsidian-compat";
-import {
   handleAuthEntryAction,
   resolveAuthEntryPresentation,
 } from "./auth-entry-flow";
 import { buildIntroTextWithInlineGear } from "./config-sync-modal";
 import { ConfirmModal, type I18nFn } from "./confirm-modal";
 import { applyDestructiveButton } from "./destructive-button";
+import { STATUS_ICON_LEGEND_ROWS } from "./status-icon-legend";
 import { SyncModeDisableModal } from "./sync-mode-disable-modal";
 import { SyncModeGateModal } from "./sync-mode-gate-modal";
 import { syncModeGateInputLiteral } from "../sync/sync-mode-transition";
@@ -56,9 +53,10 @@ import {
   applyLanAccelerationThresholdRow,
   applyLocalOnlyIgnoredRow,
   applyMaxFileSizeRow,
-  applyMobileStatusBarRow,
   applyNotificationPopupsRow,
   applyScopeToggleRow,
+  applyStatusIconRow,
+  renderStatusIconLegendRow,
   applySyncIntervalRow,
   type ScopeToggleRowConfig,
   type SettingsPageRowHost,
@@ -409,12 +407,7 @@ export class EasySyncSettingTab extends PluginSettingTab {
   /** 1.13+ 根级导航行图标的补挂观察器（宿主重建根行后自动补）。 */
   private rootRowIconObserver: MutationObserver | null = null;
 
-  constructor(
-    plugin: EasySyncPlugin,
-    /** Platform facts for mobile-only rows; tests inject a fake, production
-     *  keeps the live `Platform`-backed default. */
-    private readonly platformFacts: HostPlatformFacts = hostPlatformFacts,
-  ) {
+  constructor(plugin: EasySyncPlugin) {
     super(plugin.app, plugin);
     this.plugin = plugin;
     // Tab-level class must be applied at construction time: the host renders
@@ -450,7 +443,6 @@ export class EasySyncSettingTab extends PluginSettingTab {
       this.plugin,
       () => this.refreshSyncState(),
       () => this.noteExclusionChange(),
-      this.platformFacts,
       language,
     );
   }
@@ -573,11 +565,10 @@ class EasySyncLegacyHostSettingTab extends EasySyncSettingTab {
 /** 按宿主能力选择设置页实例：1.13+ 声明式单轨，<1.13 只给升级指引。 */
 export function createEasySyncSettingTab(
   plugin: EasySyncPlugin,
-  platformFacts: HostPlatformFacts = hostPlatformFacts,
 ): EasySyncSettingTab {
   return requireApiVersion("1.13.0")
-    ? new EasySyncSettingTab(plugin, platformFacts)
-    : new EasySyncLegacyHostSettingTab(plugin, platformFacts);
+    ? new EasySyncSettingTab(plugin)
+    : new EasySyncLegacyHostSettingTab(plugin);
 }
 
 /**
@@ -616,24 +607,19 @@ export function renderSyncModeRow(
   t: I18nFn,
   plugin: EasySyncPlugin,
 ): void {
-  // W2b：路径身份服务（WebDAV）不提供单向模式。
-  //
-  // 设计 §13.4／§17.1：单向的语义是「本机镜像云端」，其中云端删除强制跟随。
-  // 路径身份下另一台设备改名＝旧路径删除＋新路径新建，强制跟随会把「改名」
-  // 直接翻译成本机删除——用户没做任何操作，文件却消失了。这不是配置项能兜住
-  // 的取舍，所以整条选项在 WebDAV 下不出现，并留一句话说明原因。
-  const oneWayAvailable = !isPathIdentitySyncActive(plugin);
+  // 2026-11-28 B：路径身份服务（WebDAV）也提供单向同步，但云端删除保留确认行
+  // （计划层把「改名＝删除+新建」里的删除挡在确认前）。说明句按云端分档；
+  // 「为什么以前只有双向」的长句随支持落地退场。
+  const pathIdentity = isPathIdentitySyncActive(plugin);
   const hintEl = setting.descEl.createDiv({
     cls: "easy-sync-sync-mode-hint",
   });
   const renderHint = (): void => {
-    if (!oneWayAvailable) {
-      hintEl.setText(t("settings.syncMode.hint.onewayUnavailable"));
-      return;
-    }
     hintEl.setText(
       t(plugin.syncDirection === "one-way"
-        ? "settings.syncMode.hint.oneway"
+        ? pathIdentity
+          ? "settings.syncMode.hint.onewayConfirmDeletes"
+          : "settings.syncMode.hint.oneway"
         : "settings.syncMode.hint.twoway"),
     );
   };
@@ -641,9 +627,7 @@ export function renderSyncModeRow(
     .setName(t("settings.syncMode.name"))
     .addDropdown((dropdown) => {
       dropdown.addOption("two-way", t("settings.syncMode.option.twoway"));
-      if (oneWayAvailable) {
-        dropdown.addOption("one-way", t("settings.syncMode.option.oneway"));
-      }
+      dropdown.addOption("one-way", t("settings.syncMode.option.oneway"));
       dropdown
         .setValue(plugin.syncDirection)
         .onChange(async (value) => {
@@ -662,9 +646,8 @@ export function renderSyncModeRow(
 /**
  * 当前云端是否以**路径**作为文件身份（WebDAV V1；S3 的 key 代理身份同理）。
  *
- * 判据只看已生效的云端设置，不看构建期白名单：白名单只控制配置入口是否露出，
- * 而「能不能开单向同步」是数据安全问题——用户即便在旧配置里已经是 WebDAV，
- * 也必须被挡住。
+ * 只用于选择单向的说明句与门槛文案（云端删除是否需确认），不再决定选项是否
+ * 出现（2026-11-28 B：路径身份同样支持单向）。
  */
 function isPathIdentitySyncActive(plugin: EasySyncPlugin): boolean {
   return plugin.cloudSettings?.provider === "webdav"
@@ -684,12 +667,19 @@ async function applySyncModeSelection(
   if (next === plugin.syncDirection) return true;
   const operationEpoch = plugin.captureOperationEpoch();
   if (next === "one-way") {
+    const pathIdentity = isPathIdentitySyncActive(plugin);
     const counts = await plugin.getSyncModeGateCounts();
+    // 2026-11-28 B：路径身份云端的单向会保留云端删除确认行，既有待确认删除
+    // 不再需要在切换前清账，因此不作为门槛阻挡。
+    const gateCounts = pathIdentity
+      ? { ...counts, blockedDeletes: 0 }
+      : counts;
     const confirmed = await new SyncModeGateModal(
       plugin.app,
       t,
-      counts,
+      gateCounts,
       syncModeGateInputLiteral(plugin.i18n.language),
+      pathIdentity,
     ).awaitDecision();
     if (!confirmed) return false;
   } else {
@@ -756,19 +746,10 @@ export function buildLoginPage(
       t("general.unknown"),
     )
     : "";
-  // 根级行尾：已登录直接写账号名（用户 2026-11-10 点名，不再写「已登录」）；
-  // 未登录写「未登录」；验证中／初始化中留空。
-  const displayValue = settling
-    ? undefined
-    : loggedIn
-      ? accountLabel
-      : t("settings.loginPage.value.loggedOut");
-  // 未登录（已稳定）亮宿主警示角标：声明式 `status` 字段的挂点渲染 alert-triangle，
-  // 与「未登录」现值同判据（2026-11-10 用户点名）。
-  const warning = !settling && !loggedIn;
-  // WebDAV 入口暂在「维护 → 实验性」（2026-11-24 用户拍板：达到主流可用前
-  // 不占登录页主入口）。登录页仍需要「WebDAV 是否已部署」来判断 OneDrive
-  // 登录按钮的主次与同步模式行是否出现。
+  // WebDAV 入口 2026-11-28 用户拍板迁回登录页（推翻 2026-11-24 的「暂放维护
+  // → 实验性」）：两朵云的状态在同一页可见，OneDrive 已登录不再像唯一入口。
+  // 登录页同时需要「WebDAV 是否已部署」来判断 OneDrive 登录按钮的主次与
+  // 同步模式行是否出现。
   // 部分测试替身只提供被点到的成员：云端字段用可选访问，缺省＝未配置。
   const webdavConnection = plugin.cloudSettings?.webdav ?? null;
   const webdavStatus = resolveWebDavConnectionStatus(
@@ -778,6 +759,28 @@ export function buildLoginPage(
   // 这一行是否「已部署」（＝能用来同步）。判据与状态载体同一口径：连接测试
   // 通过才算就绪；未测试／失败都不算——失败的行点进去是重新登录，不是停用。
   const webdavDeployed = webdavStatus === "connected";
+  const webdavActive = (plugin.cloudSettings?.provider ?? "onedrive") === "webdav"
+    && webdavConnection !== null;
+  // 根级行尾按**活动云端**的就绪事实（2026-11-28 用户拍板）：
+  // - WebDAV 活动：已连接只写云名「WebDAV」——手机根级值列宽放不下
+  //   「WebDAV 已连接」（2026-11-28 用户复看截断后拍板），连接状态由警示
+  //   角标表达；没连接仍写「未登录」。
+  // - OneDrive 活动：已登录直接写账号名（2026-11-10 点名，不写「已登录」）；
+  //   未登录写「未登录」；验证中／初始化中留空。
+  const displayValue = webdavActive
+    ? webdavDeployed
+      ? t("settings.loginPage.value.webdavConnected")
+      : t("settings.loginPage.value.loggedOut")
+    : settling
+      ? undefined
+      : loggedIn
+        ? accountLabel
+        : t("settings.loginPage.value.loggedOut");
+  // 警示角标只跟活动云端是否就绪（2026-11-28；此前只看 OneDrive 会话，
+  // WebDAV 已连接仍亮「未登录」）。OneDrive 验证中／初始化中不亮。
+  const warning = webdavActive
+    ? !webdavDeployed
+    : !settling && !loggedIn;
   // 同步模式行：OneDrive 走现役判据；WebDAV 已连接时才出现（未连接没有可
   // 同步的对象）。两条件取或，OneDrive 行为不变。
   const syncModeVisible = (): boolean =>
@@ -793,13 +796,31 @@ export function buildLoginPage(
         desc: auth?.isSessionPending
           ? t("settings.account.desc.connecting")
           : loggedIn
-            ? t("settings.account.desc.loggedIn", {
-              name: accountLabel,
-            })
+            ? webdavActive
+              // 2026-11-28.04：WebDAV 正在使用时，OneDrive 会话保留但退为次要
+              // （点「切换」即可切回，不用重新登录）。不再第二行「已登录」＋
+              // 红按钮并列，读起来像双登录。
+              ? t("settings.account.desc.loggedInInactive", {
+                name: accountLabel,
+              })
+              : t("settings.account.desc.loggedIn", {
+                name: accountLabel,
+              })
             : t(authEntry.descriptionKey),
         render: (setting) => {
           setting.addButton((btn) => {
             if (auth?.authState.isLoggedIn) {
+              if (webdavActive) {
+                // 非活动云端：只挂「切换」（普通按钮）——等价于停用 WebDAV，
+                // 不删 OneDrive 令牌；退出登录要先切回来再做。
+                btn.setButtonText(t("settings.account.switchTo"))
+                  .onClick(() => {
+                    void (async () => {
+                      await plugin.deactivateCloudAndRestoreOneDrive();
+                    })();
+                  });
+                return;
+              }
               // 已登录＝已部署：这里挂的是「退出登录」，与「停用」同档的破坏性
               // 动作（用户 2026-11-23：停用／退出登录都挂宿主特殊按钮样式）。
               applyDestructiveButton(btn)
@@ -826,6 +847,13 @@ export function buildLoginPage(
         },
       },
       {
+        // WebDAV 行紧跟账号行：两朵云平级展示（2026-11-28 迁回，见
+        // DECISIONS 2026-11-28）。行实现与维护页时期逐字相同。
+        name: t("settings.webdav.connection.name"),
+        desc: describeWebDavConnection(t, webdavStatus, webdavConnection, webdavActive),
+        render: (setting) => renderWebDavConnectionRow(setting, t, plugin),
+      },
+      {
         name: t("settings.syncMode.name"),
         // 片⑥ 模式行：账号行之下，同一份行实现；WebDAV 已连接时同样可见。
         visible: syncModeVisible,
@@ -842,16 +870,21 @@ export function buildLoginPage(
  *
  *  「试验性」标注在行名上（2026-11-22 用户拍板，取代 2026-11-21 挂说明句的
  *  落点）：说明句只回答「现在连上没有」，标注说的是这项能力本身，与当前
- *  连接状态无关。 */
+ *  连接状态无关。非活动云端在已连接时补「（当前未使用）」，与 OneDrive
+ *  退场态的说明句对称（2026-11-28.07）。 */
 function describeWebDavConnection(
   t: I18nFn,
   status: ReturnType<typeof resolveWebDavConnectionStatus> | null,
   connection: WebDavCloudConnectionV1 | null,
+  active: boolean,
 ): string {
   if (status === "connected") {
-    return t("settings.webdav.connection.desc.connected", {
-      host: webdavHostLabel(connection),
-    });
+    return t(
+      active
+        ? "settings.webdav.connection.desc.connected"
+        : "settings.webdav.connection.desc.connectedInactive",
+      { host: webdavHostLabel(connection) },
+    );
   }
   if (status === "failed") {
     return t("settings.webdav.connection.desc.failed", {
@@ -888,11 +921,12 @@ function webDavConnectionFacts(plugin: EasySyncPlugin): WebDavConnectionFacts {
 }
 
 /**
- * 「维护 → 实验性」里的 WebDAV 入口行。
+ * 登录页的 WebDAV 入口行（2026-11-28 从「维护 → 实验性」迁回）。
  *
- * 2026-11-24 用户拍板：WebDAV 达到主流可用前不占登录页主入口，暂放维护页
- * 实验性分组；按钮语义与旧登录页行逐字保持——使用中挂「停用」，否则
- * 「登录」，两个云端都没部署时「登录」是主按钮。达到 B 阶段验收后再迁回。
+ * 按钮语义：使用中挂「停用」；已连接但未使用挂「切换」（与 OneDrive 行的
+ * 退场态同一个词，2026-11-28.07；切换是意图提示，点击仍打开配置弹窗并保持
+ * 「保存即测试」，不在此处做一键直切）；未连接挂「登录」。两个云端都没部署
+ * 时「登录」是主按钮。配置弹窗负责保存与连接测试（见 `openWebDavConfig`）。
  */
 function renderWebDavConnectionRow(
   setting: Setting,
@@ -913,7 +947,16 @@ function renderWebDavConnectionRow(
         });
       return;
     }
-    // 不在用（从未配置，或配置保留但已停用）：与账号行同一个词「登录」。
+    if (facts.deployed) {
+      // 已连接但未使用：与 OneDrive 行退场态同一个词「切换」——它表达的是
+      // 「你现在在用另一朵云」，不是一键直切；点击仍进配置弹窗（保存即测试）。
+      btn.setButtonText(t("settings.webdav.connection.button.switch"))
+        .onClick(() => {
+          void plugin.openWebDavConfig();
+        });
+      return;
+    }
+    // 未连接／连接失败：与账号行同一个词「登录」。
     btn.setButtonText(t("settings.webdav.connection.button.login"))
       .onClick(() => {
         void plugin.openWebDavConfig();
@@ -1060,7 +1103,6 @@ export function buildRootSettingDefinitions(
   plugin: EasySyncPlugin,
   onStateChanged?: () => void,
   onExclusionChange?: () => void,
-  platformFacts: HostPlatformFacts = hostPlatformFacts,
   language: SettingsFooterLanguage = "zh-cn",
 ): SettingDefinitionItem[] {
   const [scopePage, autoSyncPage, displayPage, aboutPage, maintenancePage] =
@@ -1069,7 +1111,6 @@ export function buildRootSettingDefinitions(
       plugin,
       onStateChanged,
       onExclusionChange,
-      platformFacts,
     );
   return [
     {
@@ -1109,7 +1150,6 @@ export function buildSettingDefinitions(
   plugin: EasySyncPlugin,
   onStateChanged?: () => void,
   onExclusionChange?: () => void,
-  platformFacts: HostPlatformFacts = hostPlatformFacts,
 ): SettingDefinitionPage[] {
   const host: SettingsPageRowHost = {
     plugin,
@@ -1122,7 +1162,7 @@ export function buildSettingDefinitions(
   const rows: SettingDefinitionPage[] = [
     buildScopePage(t, plugin, host),
     buildAutoSyncPage(t, plugin, host),
-    buildDisplayPage(t, plugin, host, platformFacts),
+    buildDisplayPage(t, plugin, host),
     buildAboutPage(t, plugin, onStateChanged),
     buildMaintenancePage(t, plugin, host),
   ];
@@ -1372,7 +1412,6 @@ function buildDisplayPage(
   t: I18nFn,
   plugin: EasySyncPlugin,
   host: SettingsPageRowHost,
-  platformFacts: HostPlatformFacts,
 ): SettingDefinitionPage {
   return {
     type: "page",
@@ -1383,13 +1422,26 @@ function buildDisplayPage(
         render: (setting) => applyNotificationPopupsRow(setting, host),
       },
       {
-        name: t("settings.mobileStatusBar.name"),
-        // 移动端专属开关：定义树常备（定义测试对账），渲染时按 UI 形态隐藏
-        // ——桌面常规 UI 不渲染；桌面 app.emulateMobile() 时与真机一致显示
-        // （2026-11-27：判据从 isMobileApp 回到 isMobile，桌面模拟形态
-        // 的宿主已用 `.is-mobile .status-bar` 藏起状态栏，需要这个出口）。
-        visible: () => platformFacts.isMobile,
-        render: (setting) => applyMobileStatusBarRow(setting, host),
+        name: t("settings.statusIcon.name"),
+        // 跨端常备行（2026-11-29 用户要求把桌面端也纳入同一个开关）：
+        // 桌面常规 UI 控制本插件状态项显隐，移动端 UI 形态控制宿主隐藏
+        // 状态栏的强显。定义树常备、渲染时无平台可见谓词——两端同一行同一句。
+        render: (setting) => applyStatusIconRow(setting, host),
+      },
+      // 图标含义说明（2026-11-29 用户拍板）：带标题分组，复用「我的其他插件」
+      // 那组的紧凑行节奏，但图标裸用、颜色按真实状态、每行一行字。它是说明
+      // 不是控件——不随上面的开关联动，开关关掉也照常显示（关闭后用户仍可能
+      // 想查某个图标的意思，或已经看到了那枚图标）。
+      {
+        type: "group",
+        cls: "mod-list easy-sync-status-legend",
+        heading: t("settings.statusIconLegend.heading"),
+        items: STATUS_ICON_LEGEND_ROWS.map((row) => ({
+          name: t(`settings.statusIconLegend.row.${row.key}`),
+          searchable: false,
+          render: (setting: Setting) =>
+            renderStatusIconLegendRow(setting, row, t),
+        })),
       },
     ],
   };
@@ -1434,7 +1486,6 @@ export function buildMaintenancePage(
   plugin: EasySyncPlugin,
   host: SettingsPageRowHost,
 ): SettingDefinitionPage {
-  const webdav = webDavConnectionFacts(plugin);
   return {
     type: "page",
     name: t("settings.group.maintenance"),
@@ -1539,13 +1590,9 @@ export function buildMaintenancePage(
       ] },
       // 实验性组放在「高级」下方，不新增顶层页；这里只放设置项，运行状态
       // 归诊断报告（2026-11-23 用户点名移除设置页诊断行）。
-      // WebDAV 入口暂放这里（2026-11-24 用户拍板：达到主流可用前不占登录页）。
+      // WebDAV 登录条目 2026-11-28 已迁回登录页（DECISIONS 2026-11-28）；
+      // 本组只剩局域网加速。
       { heading: t("settings.experimental.heading"), type: "group", items: [
-        {
-          name: t("settings.webdav.connection.name"),
-          desc: describeWebDavConnection(t, webdav.status, webdav.connection),
-          render: (setting) => renderWebDavConnectionRow(setting, t, plugin),
-        },
         {
           name: t("settings.lanAcceleration.name"),
           desc: t("settings.lanAcceleration.desc"),

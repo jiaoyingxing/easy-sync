@@ -3,7 +3,8 @@
  *
  * 钉四件事：
  * 1) 四个字段＋底栏「取消／保存」，没有说明段、没有「测试连接」按钮；
- * 2) 保存中只挂宿主 `mod-loading`，按钮文字不变（用户批注：不要专门文案）；
+ * 2) 保存中按钮挂宿主 `mod-loading`、文字不变；弹窗内状态行写「正在验证连接…」，
+ *    失败原因也留在状态行（2026-11-28 用户要求弹窗内可见）；
  * 3) 本地校验不过不发请求；保存失败弹窗不关闭；
  * 4) 空密码＋已保存密码＝保留旧密码（提交原样把空串交给上层）。
  *
@@ -82,6 +83,14 @@ function fields(): TextComponent[] {
   return TextComponent.instances;
 }
 
+/** 读弹窗内常驻状态行的当前文字（无 jsdom，直接读 mock 元素）。 */
+function statusText(modal: WebDavConfigModal): string {
+  const status = (modal as unknown as {
+    statusEl?: { textContent?: string };
+  }).statusEl;
+  return status?.textContent ?? "";
+}
+
 function fillFields(values: {
   url?: string;
   username?: string;
@@ -100,7 +109,7 @@ async function flush(): Promise<void> {
 }
 
 describe("WebDavConfigModal", () => {
-  it("renders four text fields and a cancel/save footer with no test copy", () => {
+  it("renders four text fields and a cancel/save footer without testing copy before submit", () => {
     trackButtons();
     buttonInstances.length = 0;
     const { modal } = buildModal();
@@ -113,7 +122,8 @@ describe("WebDavConfigModal", () => {
     expect(buttonInstances[1].buttonEl.classList.contains("mod-cta")).toBe(true);
 
     const allText = `${modal.contentEl.textContent ?? ""} ${modal.titleEl.textContent ?? ""}`;
-    expect(allText).not.toContain("正在测试");
+    // 状态行只在提交时出现；初始界面不写「正在验证连接」。
+    expect(allText).not.toContain("正在验证连接");
     expect(allText).not.toContain("cloudTest");
   });
 
@@ -131,7 +141,7 @@ describe("WebDavConfigModal", () => {
     trackButtons();
     buttonInstances.length = 0;
     let release: (() => void) | null = null;
-    buildModal({
+    const { modal } = buildModal({
       submit: async () => {
         await new Promise<void>((resolve) => { release = resolve; });
         return { ok: false, message: "failed" };
@@ -149,17 +159,21 @@ describe("WebDavConfigModal", () => {
     expect(saveButton.classList.contains("mod-loading")).toBe(true);
     expect(saveButton.textContent).toBe("settings.cloudConfig.save");
     expect(saveButton.disabled).toBe(true);
+    // 弹窗内常驻状态行：验证中一直显示，不靠会消失的 Notice。
+    expect(statusText(modal)).toBe("settings.webdav.config.testing");
 
     release?.();
     await flush();
     expect(saveButton.classList.contains("mod-loading")).toBe(false);
     expect(saveButton.disabled).toBe(false);
+    // 失败后原因留在状态行里。
+    expect(statusText(modal)).toBe("failed");
   });
 
   it("keeps the modal open when the submit fails", async () => {
     trackButtons();
     buttonInstances.length = 0;
-    const { closeSpy } = buildModal({
+    const { closeSpy, modal } = buildModal({
       submit: async () => ({ ok: false, message: "boom" }),
     });
     fillFields({
@@ -170,6 +184,7 @@ describe("WebDavConfigModal", () => {
     buttonInstances[1].buttonEl.__click?.();
     await flush();
     expect(closeSpy).not.toHaveBeenCalled();
+    expect(statusText(modal)).toBe("boom");
   });
 
   it("closes on success", async () => {
@@ -207,7 +222,7 @@ describe("WebDavConfigModal", () => {
       username: "alice",
       rootPrefix: "EasySync",
       password: "",
-    });
+    }, expect.any(Function)); // ② = 过程汇报口（2026-11-29），保存期间刷新状态行
   });
 });
 
@@ -504,4 +519,37 @@ describe("WebDavConfigModal keyboard and shape", () => {
     );
   });
 
+});
+
+/**
+ * 宿主加载态合同（2026-11-28 真机反馈补钉）。
+ *
+ * `ButtonComponent.onClick` 自己包一层：挂 `mod-loading` → await 回调返回值
+ * → 摘掉。回调返回 `undefined` 时它在下一个微任务就摘类，整个连接测试期间
+ * 只剩禁用、没有转圈——保存回调必须把 Promise 交回去。
+ */
+describe("WebDavConfigModal host loading contract", () => {
+  it("returns the save promise from the click handler", async () => {
+    trackButtons();
+    buttonInstances.length = 0;
+    let release: (() => void) | null = null;
+    buildModal({
+      submit: async () => {
+        await new Promise<void>((resolve) => { release = resolve; });
+        return { ok: false, message: "failed" };
+      },
+    });
+    fillFields({
+      url: "https://nas.example.com/webdav",
+      username: "alice",
+      password: "app-password",
+    });
+    const click = (buttonInstances[1].buttonEl as unknown as {
+      __click?: () => unknown;
+    }).__click;
+    const returned = click?.();
+    expect(returned).toBeInstanceOf(Promise);
+    release?.();
+    await flush();
+  });
 });

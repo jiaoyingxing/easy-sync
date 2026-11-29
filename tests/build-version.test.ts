@@ -1,7 +1,12 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { readBakedBuildVersion } from "../src/build-version";
+import {
+  compareEasySyncBuildStamps,
+  parseEasySyncBuildStamp,
+  readBakedBuildStamp,
+  readBakedBuildVersion,
+} from "../src/build-version";
 import { formatBuildVersionEvidence } from "../src/sync/diagnostic-report-evidence";
 
 describe("build version evidence", () => {
@@ -32,16 +37,22 @@ describe("build version evidence", () => {
     // bakes package.json's version in. Both halves are asserted so a future
     // edit cannot silently drop one.
     const root = path.resolve(__dirname, "..");
-    const scripts = JSON.parse(
+    const pkg = JSON.parse(
       readFileSync(path.join(root, "package.json"), "utf8"),
-    ).scripts as Record<string, string>;
+    ) as { easySyncBuildStamp?: unknown; scripts: Record<string, string> };
+    const scripts = pkg.scripts;
     expect(scripts.build).toContain("node scripts/build-bundle.mjs");
+    expect(Number.isSafeInteger(pkg.easySyncBuildStamp)).toBe(true);
+    expect(Number(pkg.easySyncBuildStamp)).toBeGreaterThanOrEqual(0);
     const wrapper = readFileSync(
       path.join(root, "scripts/build-bundle.mjs"),
       "utf8",
     );
     expect(wrapper).toContain("__EASY_SYNC_BUILD_VERSION__");
     expect(wrapper).toContain('JSON.stringify(version)');
+    expect(wrapper).toContain("__EASY_SYNC_BUILD_STAMP__");
+    expect(wrapper).toContain("easySyncBuildStamp");
+    expect(wrapper).toContain("EASY_SYNC_BUILD_STAMP_MS");
   });
 
   it("keeps bundle, minify and compatibility steps in dependency order", () => {
@@ -73,5 +84,42 @@ describe("build version evidence", () => {
     ]) {
       expect(existsSync(path.join(root, script))).toBe(true);
     }
+  });
+});
+
+describe("build stamp ordering", () => {
+  const stamp = (orderMs: number, version = "1.7.3") =>
+    `easy-sync-build:v1:${orderMs}:${version}`;
+
+  it("extracts the stamp from bundle text without executing it", () => {
+    const parsed = parseEasySyncBuildStamp(
+      `var x="keep";var y="${stamp(1764380000000)}";`,
+    );
+    expect(parsed).toEqual({
+      orderMs: 1764380000000,
+      version: "1.7.3",
+      raw: stamp(1764380000000),
+    });
+  });
+
+  it("returns null for old builds and malformed stamps", () => {
+    expect(parseEasySyncBuildStamp("var x = 1;")).toBeNull();
+    expect(parseEasySyncBuildStamp("easy-sync-build:v1:0:")).toBeNull();
+    expect(parseEasySyncBuildStamp("easy-sync-build:v1:abc:1.7.3")).toBeNull();
+    expect(readBakedBuildStamp()).toBeNull();
+  });
+
+  it("orders by build time first and keeps a deterministic version tie-break", () => {
+    const older = parseEasySyncBuildStamp(stamp(1000));
+    const newer = parseEasySyncBuildStamp(stamp(2000));
+    expect(older && newer).toBeTruthy();
+    expect(compareEasySyncBuildStamps(newer!, older!)).toBeGreaterThan(0);
+    expect(compareEasySyncBuildStamps(older!, newer!)).toBeLessThan(0);
+    expect(compareEasySyncBuildStamps(older!, older!)).toBe(0);
+    const sameTimeDifferentVersion = parseEasySyncBuildStamp(stamp(1000, "1.7.4"));
+    expect(compareEasySyncBuildStamps(
+      sameTimeDifferentVersion!,
+      older!,
+    )).toBeGreaterThan(0);
   });
 });

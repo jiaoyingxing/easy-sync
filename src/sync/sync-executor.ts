@@ -23,6 +23,11 @@ import {
 } from "obsidian";
 import { sha256Hex } from "../crypto";
 import {
+  parseEasySyncBuildStamp,
+  readBakedBuildStamp,
+  type EasySyncBuildStampV1,
+} from "../build-version";
+import {
   compatSetTimeout,
   describeError,
   getConfigDir,
@@ -54,6 +59,7 @@ import {
   type DeltaPageSnapshot,
 } from "../onedrive/types";
 import type {
+  DeltaResponse,
   DriveItem,
   SharedSyncProtocolObservationComponent,
   UploadResult,
@@ -82,13 +88,16 @@ import type {
 } from "../onedrive/client";
 import { isResponseByteBudgetError } from "../onedrive/client";
 import type { SyncProvider } from "./sync-provider";
+import { countChangedRemoteSnapshotItems } from "./remote-snapshot-stability";
 import { isEasySyncInternalPath } from "./local-scanner";
 import type { LocalFileInspection, LocalFileStatInspection, LocalScanMetrics, LocalScanner } from "./local-scanner";
 import {
   hasOneDriveInvalidNamePath,
   isObsidianManagedConfigPath,
+  planSelfSyncBundleResolutionV2,
   protectEasySyncSelfSyncPlan,
   remoteContentMatchesBase,
+  type SelfSyncBundleResolutionV2,
 } from "./file-decision-planner-v2";
 import {
   localDeleteDecisionCompositionAuthorized,
@@ -102,6 +111,7 @@ import {
   normalizeHistorySkipPaths,
 } from "./skip-baseline";
 import { MAX_MUTATION_CHECKPOINT_BATCH, StateManager } from "./state-manager";
+import { shouldUseDesktopResumableDownload } from "./download-resume-policy";
 import type {
   MutationCheckpointCommitMetrics,
   PendingIssue,
@@ -221,9 +231,11 @@ import { EasySyncNoticeCenter, NOTICE_PRIORITY } from "../ui/notice-center";
 // import: it carries no runtime dependency beyond locale key names.
 import { manualResolutionExitAllowedFor } from "../ui/mutation-recovery-presentation";
 import type { TransferRateTickSnapshot } from "./transfer-rate";
+import { WholeBodyRateWindow } from "./transfer-rate";
 import { LocalRecoveryJournal } from "./local-recovery-journal";
 import {
   LocalArchiveSourceChangedError,
+  localArchiveFilePathV1,
   writeLocalArchiveCopyV1,
 } from "./local-archive";
 import { MergeReadyStore } from "./merge-ready-store";
@@ -288,6 +300,8 @@ import {
 } from "./download-concurrency-policy";
 import {
   ADAPTIVE_UPLOAD_MAX_BYTES,
+  buildUploadConcurrencyOptions,
+  isConcurrencyNeutralUploadFailure,
   largeUploadConcurrency,
   UploadConcurrencyPolicy,
   type UploadConcurrencyChange,
@@ -401,7 +415,7 @@ import {
   type CommunityPluginManifestObservationV1,
 } from "./community-plugin-bundle";
 import { mergeCommunityPluginManifestObservations } from "./community-plugin-display-facts";
-import { presentKnownError } from "../i18n/error-presentation";
+import { presentKnownError, webDavFailureReasonKey } from "../i18n/error-presentation";
 import {
   executeCommunityPluginCloudCleanupV1,
   planCommunityPluginCloudCleanupV1,
@@ -1098,6 +1112,15 @@ const ANDROID_TEMP_WRITE_MAX_ATTEMPTS = 3;
  */
 const PATH_IDENTITY_FOLDER_MOVE_MAX_FILES = 16;
 const PATH_IDENTITY_FOLDER_MOVE_MAX_BYTES = 16 * 1024 * 1024;
+/**
+ * 路径身份 provider（WebDAV/S3）同一依赖波内的并发建夹上限。
+ *
+ * 2026-11-29 现场（手机 → Tailscale → OpenList/夸克）：单次 MKCOL 约 2–3
+ * 秒，六个独立目录串行 11 秒，六个并发 1.7 秒且 6/6 成功。建夹是幂等
+ * 写（已存在由客户端回 405 吞掉），父级链顺序由依赖波保证；4 给每次
+ * MKCOL 两侧的 PROPFIND／回读留出并发余量，不与上传池抢连接。
+ */
+const PATH_IDENTITY_FOLDER_CREATE_CONCURRENCY = 4;
 /** Mobile-only bounded settle re-reads after a local folder create. */
 const MOBILE_FOLDER_CREATE_READBACK_SETTLE_ATTEMPTS = 3;
 // M17 network backoff: while the last real transfer failure of a
@@ -1153,6 +1176,19 @@ function uploadCheckpointBatch(platform: HostPlatformFacts): number {
  *  has to stay responsive, so the wait re-checks the round instead of sleeping
  *  the full Retry-After in one go. */
 const UPLOAD_PAUSE_POLL_MS = 250;
+/** Upper bound for reading one self-sync bundle file to order a conflict by
+ *  manifest version / build stamp. The real bundle is ~2.3 MB; a corrupted
+ *  remote entry above this never becomes an ordering authority. */
+const SELF_SYNC_ORDERING_MAX_BYTES = 16 * 1024 * 1024;
+/** Bounded read-only observation retries for one failed upload intent. The
+ *  first probe after a failed PUT is the only step that can settle the
+ *  intent in the same round; a degraded link (2026-11-28 field: the tunnel
+ *  answered 530 on recovery probes) deserves two short re-reads before the
+ *  record is deferred, but an unreachable server must not hold the round. */
+const FAILED_UPLOAD_OBSERVATION_RETRY_DELAYS_MS = [500, 1_500] as const;
+/** A rate-limited probe honours Retry-After only while it stays short; a long
+ *  cooldown belongs to the cross-round recovery scheduler, not to one item. */
+const FAILED_UPLOAD_OBSERVATION_RETRY_AFTER_CAP_MS = 5_000;
 /** Network fan-out inside a cleanup wave. Every member is one tiny DELETE, so
  *  a full desktop wave runs as one concurrent fold instead of 64 serial round
  *  trips; mobile keeps its smaller 8. */
@@ -1356,13 +1392,13 @@ type BatchMetadataChunkObserver = (
  *  failure contract (fail-open / fail-closed / per-item error) and their own
  *  write-back target — only the probe and the identity gate are shared. */
 export function resolveBatchMetadataClient(
-  onedrive: unknown,
+  provider: unknown,
 ): ((
   driveItemIds: readonly string[],
   metadataReason?: OneDriveMetadataReason,
   options?: { onChunkResolved?: BatchMetadataChunkObserver },
 ) => Promise<Map<string, DriveItem | null>>) | null {
-  const candidate = onedrive as OneDriveClient & {
+  const candidate = provider as OneDriveClient & {
     getDriveItemMetadataByIds?: (
       driveItemIds: readonly string[],
       metadataReason?: OneDriveMetadataReason,
@@ -1920,6 +1956,12 @@ export class SyncExecutor {
    *  round cannot reveal a different tree because every own mutation is
    *  already checkpointed. Reset at the start of every execute(). */
   private mutationRecoveryHierarchyRebuiltThisRound = false;
+  /** Upload intents this round that failed for a transient reason and could
+   *  not be adjudicated read-only yet. Only these may be carried past the
+   *  round's shared checkpoint (availability: an upload never authorizes a
+   *  delete); a local I/O or permanent provider failure keeps the historical
+   *  fail-closed stop. Reset at the start of every execute(). */
+  private deferrableUnconfirmedUploadOperationIds = new Set<string>();
   private completeRemoteItems: DriveItem[] | null = null;
   private isolatedMutationRecoveryPathCache: {
     records: readonly Readonly<MutationLedgerEntryV1>[];
@@ -1940,7 +1982,7 @@ export class SyncExecutor {
   private readonly blockedUploadVersionHistory =
     new BlockedUploadVersionHistoryProbe({
       listVersions: (driveItemId) =>
-        this.onedrive.listDriveItemVersionsById(
+        this.provider.listDriveItemVersionsById(
           driveItemId,
           "blockedRecoveryVersionHistory",
         ),
@@ -2018,7 +2060,7 @@ export class SyncExecutor {
   private syncItemTermination = new SyncItemTerminationTracker();
 
   constructor(
-    private onedrive: SyncProvider,
+    private provider: SyncProvider,
     private scanner: LocalScanner,
     private state: StateManager,
     private vaultName: string,
@@ -2065,6 +2107,11 @@ export class SyncExecutor {
    *  Handles enter at the first nonzero byte event and always leave via the
    *  trackTransfer finally, so a settled transfer never lingers here. */
   private inFlightTransfers = new Set<InFlightTransfer>();
+
+  /** 整包提供方（`transferByteSignal = "whole-body"`）的活体读数窗口，
+   *  按运行账本对象归属：跨轮存活的传输只记到它开始时那一轮。只有达标
+   *  传输（声明大小 ≥ 256 KiB）入账，忙碌取这些传输在飞墙钟并集。 */
+  private wholeBodyRateWindows = new WeakMap<ExecutionMetrics, WholeBodyRateWindow>();
 
   /** Cumulative per-direction byte/time totals of the run in flight,
    *  composed with the byte-level overlay of transfers still in flight so
@@ -2174,6 +2221,11 @@ export class SyncExecutor {
     transfer: (report: (downloaded: number, total: number) => void) => Promise<T>,
   ): Promise<T> {
     const runMetrics = this.activeRunMetrics;
+    const wholeBodyWindow = this.providerReportsWholeBodyTransfers()
+      ? this.wholeBodyRateWindowFor(runMetrics)
+      : null;
+    let wholeBodyCounted = false;
+    let wholeBodySucceeded = false;
     const handle: InFlightTransfer = {
       direction,
       bytesSoFar: 0,
@@ -2181,7 +2233,7 @@ export class SyncExecutor {
     };
     this.inFlightTransfers.add(handle);
     try {
-      return await transfer((downloaded, total) => {
+      const result = await transfer((downloaded, total) => {
         // The busy span opens on the call's FIRST progress callback, including
         // a pre-dispatch (0, size) signal — whole-body transports (simple PUT
         // ≤4 MiB, the requestUrl whole-buffer fallback) move every byte before
@@ -2192,10 +2244,19 @@ export class SyncExecutor {
         if (handle.startedAt === 0) {
           handle.startedAt = Date.now();
           this.beginTransferBusy(direction, runMetrics);
+          if (wholeBodyWindow !== null) {
+            wholeBodyCounted = wholeBodyWindow.beginTransfer(
+              direction,
+              total,
+              handle.startedAt,
+            );
+          }
         }
         if (downloaded !== handle.bytesSoFar) handle.bytesSoFar = downloaded;
         onProgress?.(downloaded, total);
       });
+      wholeBodySucceeded = true;
+      return result;
     } catch (error) {
       // A3 (2026-10-26): stamp the bytes this call already moved onto the
       // failure, so the diagnostic report can say "died after 1.2MB of 3.4MB"
@@ -2212,6 +2273,16 @@ export class SyncExecutor {
       // opened one. A signalled call that still settles byte-less books its
       // burn as byte-less busy time — the sampler's zero fact, not a rate.
       if (handle.startedAt > 0) this.endTransferBusy(direction, runMetrics);
+      // 整包窗口必须收口（在飞快照不能永久挂着），但只有成功包把字节
+      // 计入样本：失败包记 0 字节，免得把半包算成吞吐。
+      if (wholeBodyWindow !== null && wholeBodyCounted) {
+        wholeBodyWindow.endTransfer(
+          direction,
+          true,
+          wholeBodySucceeded ? handle.bytesSoFar : 0,
+          Date.now(),
+        );
+      }
     }
   }
 
@@ -2348,7 +2419,7 @@ export class SyncExecutor {
    * 切换本轮及后续轮次使用的远端 provider（W2b 接线）。
    *
    * 只在没有轮次在跑时允许；调用方负责保证已拿到同步锁。切换是**整实例**的：
-   * 执行器里 176 处 `this.onedrive` 全部经这一个字段读取，所以换 provider 不需要
+   * 执行器里 176 处 `this.provider` 全部经这一个字段读取，所以换 provider 不需要
    * 逐处改签名。OneDrive 与 WebDAV 的 scope、能力位、身份语义都不同，因此调用方
    * （`main.ts` 的云端分流）必须同时提供匹配的 `providerScope`。
    *
@@ -2356,7 +2427,7 @@ export class SyncExecutor {
    */
   setProvider(provider: SyncProvider, providerScope?: SyncScope): boolean {
     if (this.running || this.sideActionRunning) return false;
-    this.onedrive = provider;
+    this.provider = provider;
     this.providerScope = providerScope;
     return true;
   }
@@ -2389,6 +2460,11 @@ export class SyncExecutor {
    */
   private planBuildAutomaticDeleteLocalFiles(): boolean {
     if (!this.providerConfirmsIdentity()) return false;
+    // 2026-11-28 B：路径身份云端的单向同步不自动跟随云端删除——建计划期就
+    // 保留目录删除的确认标记，避免它们在 finalize 前被标成自动动作。
+    if (this.syncDirection === "one-way" && this.providerUsesPathIdentity()) {
+      return false;
+    }
     return this.automaticHandlingPolicy.autoDeleteLocalFiles;
   }
 
@@ -2703,7 +2779,7 @@ export class SyncExecutor {
     preferredOperationId?: string,
   ): Promise<ManualMutationResolutionSnapshotV1 | null> {
     if (this.manualResolutionEntryReason() !== "ready") return null;
-    const remoteScope = await this.onedrive.initVaultScope(this.vaultName);
+    const remoteScope = await this.provider.initVaultScope(this.vaultName);
     const scope: SyncScope = {
       accountId: this.state.boundAccountId,
       ...remoteScope,
@@ -2786,7 +2862,7 @@ export class SyncExecutor {
   private async performBundleReviewSnapshotBuild(
     pluginId: string,
   ): Promise<{ snapshot: ManualMutationResolutionSnapshotV1 } | null> {
-    const remoteScope = await this.onedrive.initVaultScope(this.vaultName);
+    const remoteScope = await this.provider.initVaultScope(this.vaultName);
     const scope: SyncScope = {
       accountId: this.state.boundAccountId,
       ...remoteScope,
@@ -3667,7 +3743,7 @@ export class SyncExecutor {
             );
           }
           try {
-            await this.onedrive.deleteItem(
+            await this.provider.deleteItem(
               this.vaultName,
               current.path,
               // Mirror the empty-shell delete fallback: the per-member
@@ -3685,7 +3761,7 @@ export class SyncExecutor {
             }
             throw error;
           }
-          if (await this.onedrive.getDriveItemMetadataById(root.remoteId)) {
+          if (await this.provider.getDriveItemMetadataById(root.remoteId)) {
             throw new Error(`Reviewed remote subtree delete read-back failed: ${current.path}`);
           }
           // 整棵树只记根一条：回收站里它们本来就是同一个 item。
@@ -3927,7 +4003,7 @@ export class SyncExecutor {
               );
             }
             try {
-              await this.onedrive.deleteItem(
+              await this.provider.deleteItem(
                 this.vaultName,
                 latest.path,
                 // The exact-empty inspection re-verified identity and eTag
@@ -3948,7 +4024,7 @@ export class SyncExecutor {
               }
               throw error;
             }
-            if (await this.onedrive.getDriveItemMetadataById(latest.remoteId)) {
+            if (await this.provider.getDriveItemMetadataById(latest.remoteId)) {
               throw new Error(`Remote empty-folder delete read-back failed: ${latest.path}`);
             }
             await this.noteCloudDeletionLedger({
@@ -4097,7 +4173,7 @@ export class SyncExecutor {
         )
         : null;
       if (!cached) {
-        const bytes = await this.onedrive.downloadFile(
+        const bytes = await this.provider.downloadFile(
           this.vaultName,
           path,
           initial.downloadUrl,
@@ -4207,7 +4283,7 @@ export class SyncExecutor {
       : null;
     const bytes = cached
       ? cached.bytes
-      : await this.onedrive.downloadFile(
+      : await this.provider.downloadFile(
           this.vaultName,
           path,
           entry.downloadUrl,
@@ -4318,7 +4394,7 @@ export class SyncExecutor {
         remoteBytes = cached.bytes;
         remoteMtime = cached.mtime;
       } else {
-        remoteBytes = await this.onedrive.downloadFile(
+        remoteBytes = await this.provider.downloadFile(
           this.vaultName,
           path,
           remote.entry.downloadUrl,
@@ -4336,7 +4412,7 @@ export class SyncExecutor {
         );
       }
     } else {
-      remoteBytes = await this.onedrive.downloadFile(
+      remoteBytes = await this.provider.downloadFile(
         this.vaultName,
         path,
         remote.entry.downloadUrl,
@@ -4908,7 +4984,7 @@ export class SyncExecutor {
   private async areRemoteIdentitiesAbsent(remoteIds: readonly string[]): Promise<boolean> {
     if (remoteIds.length === 0) return false;
     const observations = await Promise.all(remoteIds.map((remoteId) =>
-      this.onedrive.getDriveItemMetadataById(remoteId)));
+      this.provider.getDriveItemMetadataById(remoteId)));
     return observations.every((item) => item === null);
   }
 
@@ -5533,13 +5609,13 @@ export class SyncExecutor {
   ): Promise<boolean> {
     const [byId, atRemotePath, atLocalPath, targetParentById, targetParentByPath] =
       await Promise.all([
-        this.onedrive.getDriveItemMetadataById(reviewed.remoteId),
-        this.onedrive.getDriveItemMetadata(this.vaultName, reviewed.remotePath),
-        this.onedrive.getDriveItemMetadata(this.vaultName, reviewed.localPath),
-        this.onedrive.getDriveItemMetadataById(reviewed.localTargetParentId),
+        this.provider.getDriveItemMetadataById(reviewed.remoteId),
+        this.provider.getDriveItemMetadata(this.vaultName, reviewed.remotePath),
+        this.provider.getDriveItemMetadata(this.vaultName, reviewed.localPath),
+        this.provider.getDriveItemMetadataById(reviewed.localTargetParentId),
         reviewed.localTargetParentPath === ""
           ? Promise.resolve(null)
-          : this.onedrive.getDriveItemMetadata(
+          : this.provider.getDriveItemMetadata(
             this.vaultName,
             reviewed.localTargetParentPath,
           ),
@@ -5570,8 +5646,8 @@ export class SyncExecutor {
       return false;
     }
     const [rootById, rootByPath] = await Promise.all([
-      this.onedrive.getDriveItemMetadataById(root.remoteId),
-      this.onedrive.getDriveItemMetadata(this.vaultName, root.path),
+      this.provider.getDriveItemMetadataById(root.remoteId),
+      this.provider.getDriveItemMetadata(this.vaultName, root.path),
     ]);
     if (
       !rootById
@@ -5591,7 +5667,7 @@ export class SyncExecutor {
     }
     for (const folder of reviewed.members.filter((member) =>
       member.kind === "folder")) {
-      const children = await this.onedrive.listFolderChildrenById(
+      const children = await this.provider.listFolderChildrenById(
         folder.remoteId,
       );
       const expectedChildren = expectedChildrenByParent.get(folder.remoteId) ?? [];
@@ -5657,8 +5733,8 @@ export class SyncExecutor {
 
     for (const folder of snapshot.folders) {
       const [byId, byPath] = await Promise.all([
-        this.onedrive.getDriveItemMetadataById(folder.driveId),
-        this.onedrive.getDriveItemMetadata(this.vaultName, folder.path),
+        this.provider.getDriveItemMetadataById(folder.driveId),
+        this.provider.getDriveItemMetadata(this.vaultName, folder.path),
       ]);
       if (
         !byId?.folder
@@ -5728,6 +5804,8 @@ export class SyncExecutor {
         localFolderScanComplete: scan.folderScanComplete,
         skippedLarge: scan.skippedLarge,
         maxFileSizeBytes: this.scanner.getMaxFileSize?.(),
+        providerUploadLimitBytes: this.providerUploadLimitBytes,
+        ownPluginDir: this.scanner.ownPluginDir,
         localMoveHints: this.state.localFolderMoveHints,
         localFolderDeleteHints: this.state.localFolderDeleteHints,
         includeFilePath: scope.includeFilePath,
@@ -5749,9 +5827,9 @@ export class SyncExecutor {
     reviewed: Readonly<StaleIdentityResolutionSnapshotV1>,
   ): Promise<boolean> {
     const [primary, ...pathItems] = await Promise.all([
-      this.onedrive.getDriveItemMetadataById(reviewed.primaryRemote.remoteId),
+      this.provider.getDriveItemMetadataById(reviewed.primaryRemote.remoteId),
       ...reviewed.pathFacts.map((fact) =>
-        this.onedrive.getDriveItemMetadata(this.vaultName, fact.path)),
+        this.provider.getDriveItemMetadata(this.vaultName, fact.path)),
     ]);
     if (!driveItemMatchesStaleIdentityFact(primary, reviewed.primaryRemote)) {
       return false;
@@ -5852,13 +5930,13 @@ export class SyncExecutor {
   private async inspectExactEmptyRemoteFolder(
     reviewed: Readonly<Pick<
       EmptyFolderResolutionSnapshotV1,
-      "path" | "remoteId" | "remoteETag" | "remoteCTag" | "parentRemoteId"
-    >>,
+      "path" | "remoteId" | "remoteCTag" | "parentRemoteId"
+    > & { remoteETag?: string }>,
   ): Promise<ExactEmptyRemoteFolderInspection> {
     const readExactIdentity = async (): Promise<DriveItem | null> => {
       const [byId, byPath] = await Promise.all([
-        this.onedrive.getDriveItemMetadataById(reviewed.remoteId),
-        this.onedrive.getDriveItemMetadata(this.vaultName, reviewed.path),
+        this.provider.getDriveItemMetadataById(reviewed.remoteId),
+        this.provider.getDriveItemMetadata(this.vaultName, reviewed.path),
       ]);
       if (
         !byId?.folder
@@ -5867,8 +5945,10 @@ export class SyncExecutor {
         || byPath.id !== reviewed.remoteId
         || byId.parentReference?.id !== reviewed.parentRemoteId
         || byPath.parentReference?.id !== reviewed.parentRemoteId
-        || byId.eTag !== reviewed.remoteETag
-        || byPath.eTag !== reviewed.remoteETag
+        || (reviewed.remoteETag !== undefined
+          && byId.eTag !== reviewed.remoteETag)
+        || (reviewed.remoteETag !== undefined
+          && byPath.eTag !== reviewed.remoteETag)
         || byId.cTag !== byPath.cTag
         || (reviewed.remoteCTag !== undefined
           && byId.cTag !== reviewed.remoteCTag)
@@ -5878,7 +5958,7 @@ export class SyncExecutor {
 
     const first = await readExactIdentity();
     if (!first) return { status: "changed" };
-    const children = await this.onedrive.listFolderChildrenById(
+    const children = await this.provider.listFolderChildrenById(
       reviewed.remoteId,
     );
     if (children.length !== 0) return { status: "not-empty" };
@@ -5974,7 +6054,7 @@ export class SyncExecutor {
   }
 
   private async inspectRemoteFolder(path: string): Promise<RemoteFolderInspection> {
-    const item = await this.onedrive.getDriveItemMetadata(this.vaultName, path);
+    const item = await this.provider.getDriveItemMetadata(this.vaultName, path);
     if (!item) return { status: "missing" };
     if (!item.folder) return { status: "file" };
     if (!item.id || !item.name || !item.parentReference?.id) {
@@ -6599,7 +6679,7 @@ export class SyncExecutor {
     path: string,
     metadataReason: "downloadVersionVerify" | "other" = "other",
   ): Promise<RemoteFileEntry | undefined> {
-    const current = await this.onedrive.getFileMetadata(
+    const current = await this.provider.getFileMetadata(
       this.vaultName,
       path,
       metadataReason,
@@ -6666,7 +6746,7 @@ export class SyncExecutor {
       }
       let alive: DriveItem | null;
       try {
-        alive = await this.onedrive.getDriveItemMetadataById(reviewedRemoteId);
+        alive = await this.provider.getDriveItemMetadataById(reviewedRemoteId);
       } catch (error) {
         this.diag?.warn(
           "execute",
@@ -6832,7 +6912,7 @@ export class SyncExecutor {
         && item.remote.size <= ADAPTIVE_DOWNLOAD_MAX_BYTES
       ) {
         try {
-          const remoteContent = await this.onedrive.downloadFile(
+          const remoteContent = await this.provider.downloadFile(
             this.vaultName,
             item.path,
             item.remote.downloadUrl,
@@ -7180,7 +7260,7 @@ export class SyncExecutor {
         downloaded = await this.trackTransfer(
           "download",
           onProgress,
-          (report) => this.onedrive.downloadFileToPath(
+          (report) => this.provider.downloadFileToPath(
             this.vaultName,
             path,
             tempDownloadPath,
@@ -7196,7 +7276,7 @@ export class SyncExecutor {
         content = await this.trackTransfer(
           "download",
           onProgress,
-          (report) => this.onedrive.downloadFile(
+          (report) => this.provider.downloadFile(
             this.vaultName,
             path,
             remote.downloadUrl,
@@ -7646,7 +7726,7 @@ export class SyncExecutor {
         activeManifestReads++;
         peakManifestReads = Math.max(peakManifestReads, activeManifestReads);
         try {
-          const content = await this.onedrive.downloadFile(
+          const content = await this.provider.downloadFile(
             this.vaultName,
             candidate.manifest.path,
             candidate.manifest.downloadUrl,
@@ -7880,7 +7960,7 @@ export class SyncExecutor {
         const transferStartedAt = Date.now();
         let content: ArrayBuffer;
         try {
-          content = await this.onedrive.downloadFile(
+          content = await this.provider.downloadFile(
             this.vaultName,
             remote.path,
             remote.downloadUrl,
@@ -8222,7 +8302,7 @@ export class SyncExecutor {
       pluginId,
     );
     if (!remoteManifestEntry) return;
-    const remotePrepared = await this.onedrive.downloadFile(
+    const remotePrepared = await this.provider.downloadFile(
       this.vaultName,
       manifestPath,
       remoteManifestEntry.downloadUrl,
@@ -8365,7 +8445,7 @@ export class SyncExecutor {
       transport: {
         vaultName: this.vaultName,
         getFileMetadataByPath: async (path) => {
-          const metadata = await this.onedrive.getFileMetadata(
+          const metadata = await this.provider.getFileMetadata(
             this.vaultName,
             path,
           );
@@ -8374,7 +8454,7 @@ export class SyncExecutor {
             : null;
         },
         deleteItem: (vaultName, path, eTag, driveId) =>
-          this.onedrive.deleteItem(vaultName, path, eTag, driveId),
+          this.provider.deleteItem(vaultName, path, eTag, driveId),
       },
     });
     if (result.status === "completed") {
@@ -8752,7 +8832,7 @@ export class SyncExecutor {
     let cloudBootstrapV2Json: string | null = null;
     let cloudBaselineJson: string | null = null;
     if (shouldReadCloudBootstrapV2) {
-      const cloudBootstrapClient = this.onedrive as OneDriveClient & {
+      const cloudBootstrapClient = this.provider as OneDriveClient & {
         readCloudBootstrapV2?: OneDriveClient["readCloudBootstrapV2"];
       };
       if (typeof cloudBootstrapClient.readCloudBootstrapV2 === "function") {
@@ -8979,10 +9059,10 @@ export class SyncExecutor {
         && protocol.reason === "control-directory-not-found"
         && restoredCommittedScopeFromDeltaCache
         && committedScope
-        && typeof this.onedrive.restoreVaultScopeByIdentity === "function"
+        && typeof this.provider.restoreVaultScopeByIdentity === "function"
       ) {
         try {
-          const restored = await this.onedrive.restoreVaultScopeByIdentity(
+          const restored = await this.provider.restoreVaultScopeByIdentity(
             this.vaultName,
             {
               driveId: committedScope.driveId,
@@ -10091,7 +10171,7 @@ export class SyncExecutor {
     localFiles: readonly LocalFileEntry[];
     remoteEntries: readonly RemoteFileEntry[];
   }): Promise<Map<string, { remoteId: string; path: string }> | undefined> {
-    const provider = this.onedrive as {
+    const provider = this.provider as {
       readVerifiedIdentityLedger?: () => Promise<Record<string, string> | null>;
     };
     if (typeof provider.readVerifiedIdentityLedger !== "function") return undefined;
@@ -10220,6 +10300,8 @@ export class SyncExecutor {
         localFolderScanComplete,
         skippedLarge,
         maxFileSizeBytes: this.scanner.getMaxFileSize?.(),
+        providerUploadLimitBytes: this.providerUploadLimitBytes,
+        ownPluginDir: this.scanner.ownPluginDir,
         localMoveHints: this.state.localFolderMoveHints,
         localFolderDeleteHints: this.state.localFolderDeleteHints,
         localFileMoveHints: this.state.localFileMoveHints,
@@ -10246,6 +10328,8 @@ export class SyncExecutor {
         localFolderScanComplete,
         skippedLarge,
         maxFileSizeBytes: this.scanner.getMaxFileSize?.(),
+        providerUploadLimitBytes: this.providerUploadLimitBytes,
+        ownPluginDir: this.scanner.ownPluginDir,
         localMoveHints: this.state.localFolderMoveHints,
         localFolderDeleteHints: this.state.localFolderDeleteHints,
         localFileMoveHints: this.state.localFileMoveHints,
@@ -10425,6 +10509,8 @@ export class SyncExecutor {
           localFolderScanComplete: args.localFolderScanComplete,
           skippedLarge: args.skippedLarge,
           maxFileSizeBytes: this.scanner.getMaxFileSize?.(),
+          providerUploadLimitBytes: this.providerUploadLimitBytes,
+          ownPluginDir: this.scanner.ownPluginDir,
           localMoveHints: this.state.localFolderMoveHints,
           localFolderDeleteHints: this.state.localFolderDeleteHints,
           remoteEntries: args.remoteEntries,
@@ -11319,6 +11405,8 @@ export class SyncExecutor {
             false,
           );
         },
+        resolveSelfSyncBundleConflict: (items) =>
+          this.resolveEasySyncBundleConflict(items),
       });
     downloads += finalizedBatch.contentVerification.downloads;
     const failures =
@@ -11805,6 +11893,8 @@ export class SyncExecutor {
       baselineReconstructionIncomplete,
       resolveCanonicalRemoteContentHash,
       refreshVerificationDownloadUrls,
+      resolveSelfSyncBundleConflict: (items) =>
+        this.resolveEasySyncBundleConflict(items),
     });
     finalizedCanonicalPlan = canonicalContentVerification.finalizedCanonicalPlan;
     canonicalPlanCandidate = canonicalContentVerification.canonicalPlanCandidate;
@@ -11948,7 +12038,7 @@ export class SyncExecutor {
       plan, migrationCandidateEnvelope, v2PlanState,
       verifiedFirstSyncRemoteHashesById, automaticHandlingPolicy,
       baselineReconstructionIncomplete, resolveCanonicalRemoteContentHash,
-      refreshVerificationDownloadUrls,
+      refreshVerificationDownloadUrls, resolveSelfSyncBundleConflict,
     } = args;
     let { canonicalPlanCandidate } = args;
     let finalizedCanonicalPlan: FinalizedCanonicalPlanV2 | null = null;
@@ -11990,6 +12080,7 @@ export class SyncExecutor {
           verifiedFirstSyncRemoteHashesById,
         resolveRemoteContentHash: resolveCanonicalRemoteContentHash,
         refreshVerificationDownloadUrls,
+        resolveSelfSyncBundleConflict,
         // Knife-2 (2026-09-08): bounded read-only overlap for plan-time
         // content-verification downloads. Window caps reuse the descendant
         // reconstruction batch caps (desktop 4 files/32 MiB, mobile
@@ -12706,6 +12797,8 @@ export class SyncExecutor {
         localFolderScanComplete: true,
         skippedLarge: scan.skippedLarge,
         maxFileSizeBytes: this.scanner.getMaxFileSize?.(),
+        providerUploadLimitBytes: this.providerUploadLimitBytes,
+        ownPluginDir: this.scanner.ownPluginDir,
         localMoveHints: this.state.localFolderMoveHints,
         localFolderDeleteHints: this.state.localFolderDeleteHints,
         localFileMoveHints: this.state.localFileMoveHints,
@@ -12770,6 +12863,8 @@ export class SyncExecutor {
           }),
         ),
         resolveRemoteContentHash: resolveCanonicalRemoteContentHash,
+        resolveSelfSyncBundleConflict: (items) =>
+          this.resolveEasySyncBundleConflict(items),
       });
       const latestEnvelope = this.state.getCommittedV2Envelope();
       if (
@@ -13072,6 +13167,8 @@ export class SyncExecutor {
           localFolderScanComplete: true,
           skippedLarge: continuationScan.skippedLarge,
           maxFileSizeBytes: this.scanner.getMaxFileSize?.(),
+          providerUploadLimitBytes: this.providerUploadLimitBytes,
+          ownPluginDir: this.scanner.ownPluginDir,
           localMoveHints: this.state.localFolderMoveHints,
           localFolderDeleteHints: this.state.localFolderDeleteHints,
           localFileMoveHints: this.state.localFileMoveHints,
@@ -13180,6 +13277,8 @@ export class SyncExecutor {
           }),
         ),
         resolveRemoteContentHash: resolveCanonicalRemoteContentHash,
+        resolveSelfSyncBundleConflict: (items) =>
+          this.resolveEasySyncBundleConflict(items),
       });
     const latestEnvelope = this.state.getCommittedV2Envelope();
     if (
@@ -13392,7 +13491,7 @@ export class SyncExecutor {
       && Boolean(committedScope);
     const restoredCommittedScopeFromDeltaCache = canRestoreCommittedScope
       && Boolean(committedDeltaLink)
-      && this.onedrive.restoreVaultScope(
+      && this.provider.restoreVaultScope(
         this.vaultName,
         {
           driveId: committedScope.driveId,
@@ -13405,10 +13504,10 @@ export class SyncExecutor {
     if (
       canRestoreCommittedScope
       && !restoredCommittedScope
-      && typeof this.onedrive.restoreVaultScopeByIdentity === "function"
+      && typeof this.provider.restoreVaultScopeByIdentity === "function"
     ) {
       try {
-        const restored = await this.onedrive.restoreVaultScopeByIdentity(
+        const restored = await this.provider.restoreVaultScopeByIdentity(
           this.vaultName,
           {
             driveId: committedScope.driveId,
@@ -13457,8 +13556,8 @@ export class SyncExecutor {
           filesRootId: committedScope!.filesRootId,
         }
       : options.readOnlyPreview || recoveryOnly
-        ? await this.onedrive.initVaultScope(this.vaultName, { createMissing: false })
-        : await this.onedrive.initVaultScope(this.vaultName);
+        ? await this.provider.initVaultScope(this.vaultName, { createMissing: false })
+        : await this.provider.initVaultScope(this.vaultName);
     let syncScope: SyncScope = {
       accountId: this.state.boundAccountId,
       ...remoteVaultScope,
@@ -13693,7 +13792,7 @@ export class SyncExecutor {
     let activationReviewKind: V2ActivationReviewKind;
     let firstSyncVerificationProtocolBinding: unknown;
     const protocolTransportV2 = availableSharedSyncProtocolTransportV2(
-      this.onedrive,
+      this.provider,
       this.vaultName,
     );
     if (!protocolTransportV2) {
@@ -14153,7 +14252,7 @@ export class SyncExecutor {
       || (options.communityPluginJoinAuthorizations?.length ?? 0) > 0;
     if (
       this.state.remoteDeltaLink
-      && !this.onedrive.isDeltaLinkForVault(
+      && !this.provider.isDeltaLinkForVault(
         this.vaultName,
         this.state.remoteDeltaLink,
       )
@@ -14796,7 +14895,7 @@ export class SyncExecutor {
       return { terminated: result };
     }
     const protocolTransport = availableSharedSyncProtocolTransportV2(
-      this.onedrive,
+      this.provider,
       this.vaultName,
     );
     if (!protocolTransport) {
@@ -15360,12 +15459,16 @@ export class SyncExecutor {
     // 「跟随云端删除本机」就是在无证据地删用户文件。OneDrive 没有这个读数，
     // 行为与旧版逐字节相同。
     const identityConfirmed = this.providerConfirmsIdentity();
+    // 2026-11-28 B：路径身份云端（WebDAV）的单向同步保留云端删除确认行，
+    // 不把 ConfirmLocalDelete 翻成自动删除；指标与待确认删除移除同口径。
+    const oneWayForceDeleteFollow = identityConfirmed
+      && !this.providerUsesPathIdentity();
     const automaticHandlingPolicy: AutomaticHandlingPolicy =
       this.syncDirection === "one-way"
         ? {
           ...this.automaticHandlingPolicy,
           // 单向模式的强制跟随同样受身份闸限制：没有确认就只剩确认行。
-          autoDeleteLocalFiles: identityConfirmed,
+          autoDeleteLocalFiles: oneWayForceDeleteFollow,
         }
         : identityConfirmed
           ? { ...this.automaticHandlingPolicy }
@@ -15470,10 +15573,10 @@ export class SyncExecutor {
     let migrationExecutionHold: MigrationHoldV2 | null = null;
     let protectedMutationRecoveryRecords: MutationLedgerEntryV1[] = [];
     this.startGeneration = this.state.remoteGeneration;
-    this.onedrive.resetDownloadStrategy();
-    this.onedrive.setAbortSignal(this.cancelController.signal);
+    this.provider.resetDownloadStrategy();
+    this.provider.setAbortSignal(this.cancelController.signal);
     const collectNetworkMetrics = this.diag?.isEnabled?.("onedrive") === true;
-    if (collectNetworkMetrics) this.onedrive.beginRunMetrics();
+    if (collectNetworkMetrics) this.provider.beginRunMetrics();
 
     const result: SyncResult = {
       success: false,
@@ -15501,6 +15604,7 @@ export class SyncExecutor {
     };
     this.convergencesThisRound = 0;
     this.mutationRecoveryHierarchyRebuiltThisRound = false;
+    this.deferrableUnconfirmedUploadOperationIds = new Set();
     queueWaitObservation.startWindow();
     const runStartedAt = Date.now();
     const phasesMs: SyncRunPhaseDurations = {
@@ -16030,7 +16134,7 @@ export class SyncExecutor {
           "plan",
           `canonical content verification [${progress.current}/${progress.total}] checking ${item.path} (${verificationSize} bytes)`,
         );
-        const remoteContent = await this.onedrive.downloadFile(
+        const remoteContent = await this.provider.downloadFile(
           this.vaultName,
           item.path,
           remote.downloadUrl,
@@ -16095,7 +16199,7 @@ export class SyncExecutor {
       const refreshVerificationDownloadUrls = async (
         items: ReadonlyArray<SyncPlanItem>,
       ): Promise<void> => {
-        const batchMetadataClient = resolveBatchMetadataClient(this.onedrive);
+        const batchMetadataClient = resolveBatchMetadataClient(this.provider);
         if (!batchMetadataClient) {
           // Fail-open: no batch capability — per-file waterfall stays.
           return;
@@ -16507,7 +16611,7 @@ export class SyncExecutor {
     } finally {
       finishActivePhase();
       const networkMetrics = collectNetworkMetrics
-        ? this.onedrive.finishRunMetrics()
+        ? this.provider.finishRunMetrics()
         : null;
       if (networkMetrics) {
         this.diag?.log("onedrive", "sync network summary", networkMetrics, { urgent: true });
@@ -16562,7 +16666,7 @@ export class SyncExecutor {
       }, { urgent: true });
       this.recordSyncIdleObservation(result);
       this.recordSyncItemTermination(result);
-      this.onedrive.setAbortSignal(null);
+      this.provider.setAbortSignal(null);
       this.cancelController = null;
       this.activeSyncScope = null;
       this.running = false;
@@ -17124,9 +17228,13 @@ export class SyncExecutor {
       isFolderCreate,
       isFolderMove,
       isFolderDelete,
-      uploadPolicy: new UploadConcurrencyPolicy(this.platform.isMobileApp, {
-        initialConcurrency: this.uploadConcurrencyMemory ?? undefined,
-      }),
+      uploadPolicy: new UploadConcurrencyPolicy(
+        this.platform.isMobileApp,
+        buildUploadConcurrencyOptions(
+          this.providerKeepsStableIdentity(),
+          this.uploadConcurrencyMemory ?? undefined,
+        ),
+      ),
       downloadPolicy: new DownloadConcurrencyPolicy(
         this.platform.isMobileApp
           ? MOBILE_DOWNLOAD_MAX_CONCURRENCY
@@ -17222,9 +17330,23 @@ export class SyncExecutor {
   ): Promise<void> {
     // Step 1 — create folders parent-first so every later file mutation has a
     // committed destination parent identity on both sides.
-    for (const item of run.folderCreates) {
-      if (!this.canContinue(operationEpoch, result)) break;
-      await this.executeSinglePlanItem(plan, result, callbacks, operationEpoch, automaticHandlingPolicy, run, item);
+    if (
+      run.folderCreates.length > 0
+      && !this.providerKeepsStableIdentity()
+    ) {
+      await this.runPathIdentityFolderCreateWaves(
+        plan,
+        result,
+        callbacks,
+        operationEpoch,
+        automaticHandlingPolicy,
+        run,
+      );
+    } else {
+      for (const item of run.folderCreates) {
+        if (!this.canContinue(operationEpoch, result)) break;
+        await this.executeSinglePlanItem(plan, result, callbacks, operationEpoch, automaticHandlingPolicy, run, item);
+      }
     }
 
     // Step 1b — identity moves run after creates, before file mutations. A
@@ -17238,6 +17360,54 @@ export class SyncExecutor {
     for (const item of run.passthroughItems) {
       if (!this.canContinue(operationEpoch, result)) break;
       await this.executeSinglePlanItem(plan, result, callbacks, operationEpoch, automaticHandlingPolicy, run, item);
+    }
+  }
+
+  /**
+   * Step 1 for path-identity providers only (WebDAV/S3, `stableIdentity ===
+   * false`): independent folder creates share a small bounded pool, chain by
+   * chain.
+   *
+   * Field evidence (2026-11-29, phone → Tailscale → OpenList/Quark): one
+   * remote folder create costs ~2–3 s, six MKCOLs serialized took ~11 s while
+   * the same six concurrent finished in ~1.7 s. A stable-id provider
+   * (OneDrive) keeps the historical serial loop untouched: there the create
+   * response carries server-assigned identity and its commit order is part of
+   * the receipt contract.
+   *
+   * Safety shape is unchanged — every item still runs through the same
+   * persisted mutation intent, the same `executeCreateRemoteFolderItem`
+   * create + exact-identity read-back and its own checkpoint commit. The
+   * waves only decide *which items may overlap*: a wave contains the creates
+   * whose parent chain is entirely outside this phase (or already settled in
+   * an earlier wave), and a wave starts only after every earlier wave
+   * finished, receipt commit included. A child therefore always sees its
+   * parent's committed identity, exactly like the serial loop.
+   */
+  private async runPathIdentityFolderCreateWaves(
+    plan: SyncPlan,
+    result: SyncResult,
+    callbacks: SyncCallbacks,
+    operationEpoch: number,
+    automaticHandlingPolicy: Readonly<AutomaticHandlingPolicy>,
+    run: ExecutionPhaseState,
+  ): Promise<void> {
+    for (const wave of folderCreateDependencyWaves(run.folderCreates)) {
+      await forEachWithConcurrency(
+        wave,
+        PATH_IDENTITY_FOLDER_CREATE_CONCURRENCY,
+        async (item) => {
+          await this.executeSinglePlanItem(
+            plan,
+            result,
+            callbacks,
+            operationEpoch,
+            automaticHandlingPolicy,
+            run,
+            item,
+          );
+        },
+      );
     }
   }
 
@@ -17770,6 +17940,23 @@ export class SyncExecutor {
         mutationRecovery = recovery.outcome;
         retryableRecoveryObservationError =
           recovery.retryableObservationError;
+        // Only an upload that failed for a transient reason may be deferred
+        // past this round's shared checkpoint (see the finalize gate): a
+        // local I/O failure or a permanent provider answer keeps the historical
+        // fail-closed stop, because its unresolved intent is not evidence that
+        // the link (not the device) is the problem.
+        if (
+          recovery.outcome === "unresolved"
+          && !this.providerKeepsStableIdentity()
+          && !isFolderMutationIntent(activeIntent)
+          && activeIntent.action === "upload"
+          && activeIntent.stateEffect === undefined
+          && isTransientFailedUploadError(e)
+        ) {
+          this.deferrableUnconfirmedUploadOperationIds.add(
+            activeIntent.operationId,
+          );
+        }
       }
       if (mutationRecovery === "applied") {
         const appliedSettlement = await this.settleAppliedMutationRecovery({
@@ -18204,7 +18391,11 @@ export class SyncExecutor {
         return;
       }
       if (observation.outcome === "failure") {
-        noteUploadStep(run.uploadPolicy.noteFailure());
+        // File-level 409/412/500 are the gateway's own conflict/create-race
+        // answers; they do not prove the link cannot sustain this depth.
+        if (!observation.ignoreConcurrencyFailure) {
+          noteUploadStep(run.uploadPolicy.noteFailure());
+        }
         return;
       }
       if (observation.outcome === "success") {
@@ -18276,6 +18467,7 @@ export class SyncExecutor {
           outcome: "none",
           throttled: false,
           retryAfterSeconds: null,
+          ignoreConcurrencyFailure: false,
         };
         const preflightError = communityPluginUploadErrors.get(item.path);
         const task = this.executeSinglePlanItem(
@@ -18550,7 +18742,7 @@ export class SyncExecutor {
     // It is bounded by the selected bundles, never by the round size, and stays
     // fail-open exactly like the old universal call: on any failure the URLs
     // stay unset and the member's own download waterfall takes over.
-    const bundleBatchMetadataClient = resolveBatchMetadataClient(this.onedrive);
+    const bundleBatchMetadataClient = resolveBatchMetadataClient(this.provider);
     const refreshBundleDownloadUrls = async (
       items: readonly SyncPlanItem[],
     ): Promise<void> => {
@@ -18945,25 +19137,63 @@ export class SyncExecutor {
       const retainedIds = new Set(
         retainedMutationRecovery.map((record) => record.intent.operationId),
       );
-      const unresolved = this.state.mutationLedger
-        .filter((record) => !retainedIds.has(record.intent.operationId))
-        .map((record) => ({
-          operationId: record.intent.operationId,
-          action: record.intent.action,
-          path: record.intent.path,
-          receipted: record.receipt !== null,
-        }));
+      const newRecords = this.state.mutationLedger.filter(
+        (record) => !retainedIds.has(record.intent.operationId),
+      );
+      const unresolved = newRecords.map((record) => ({
+        operationId: record.intent.operationId,
+        action: record.intent.action,
+        path: record.intent.path,
+        receipted: record.receipt !== null,
+      }));
+      // Availability, not data safety: an intent-only upload record authorizes
+      // no local or remote delete, so leaving it pending must never stop the
+      // shared checkpoint of the actions that did settle. The field incident
+      // (2026-11-28, WebDAV/OpenList) left ten such records after a
+      // flaky-tunnel upload run and every later round stopped here, freezing
+      // the whole vault. Defer them to the next round's read-only recovery
+      // (which drops an absent or partial object and confirms a proven one) and
+      // publish what this round actually committed. Stable-identity providers
+      // (OneDrive) keep their historical fail-closed stop, and any receipted /
+      // non-upload / permanently-failed record keeps it for every provider.
+      if (
+        newRecords.length === 0
+        || this.providerKeepsStableIdentity()
+        || !newRecords.every((record) =>
+          isDeferrableUnconfirmedUploadRecord(
+            record,
+            this.deferrableUnconfirmedUploadOperationIds,
+          ))
+      ) {
+        this.diag?.warn(
+          "execute",
+          "round stopped with unresolved mutation checkpoints",
+          {
+            remaining: unresolved.length,
+            records: unresolved,
+            nextAction:
+              "run one ordinary sync so the remote delta can absorb the applied change and the receipted checkpoint is replayed; if the same record remains unresolved, generate a diagnostic report before resetting state",
+          },
+        );
+        throw new Error("Mutation recovery is unresolved; shared state checkpoint stopped");
+      }
       this.diag?.warn(
         "execute",
-        "round stopped with unresolved mutation checkpoints",
+        "unconfirmed upload intents deferred; the round's settled actions keep their checkpoint",
         {
           remaining: unresolved.length,
           records: unresolved,
           nextAction:
-            "run one ordinary sync so the remote delta can absorb the applied change and the receipted checkpoint is replayed; if the same record remains unresolved, generate a diagnostic report before resetting state",
+            "the next round verifies each deferred upload read-only: an absent or partial remote object drops the intent and an identical remote version is confirmed",
         },
       );
-      throw new Error("Mutation recovery is unresolved; shared state checkpoint stopped");
+      result.mutationRecovery ??= {
+        state: "network-unavailable",
+        total: this.state.mutationLedger.length,
+        settled: 0,
+        remaining: newRecords.length,
+        retryAfterSeconds: null,
+      };
     }
 
     // State-only convergence can observe a newer remote version without
@@ -19522,7 +19752,7 @@ export class SyncExecutor {
     } = args;
     // One capability probe serves both the per-batch URL prep (lane 1) and the
     // post-transfer version check (lane 2); the probe itself is unchanged.
-    const metadataBatchClient = resolveBatchMetadataClient(this.onedrive);
+    const metadataBatchClient = resolveBatchMetadataClient(this.provider);
     const canBatchMetadata = metadataBatchClient !== null;
     // URL lookahead (2026-10-27): started beside the window so the first chunk
     // of pre-signed URLs is available to the first batch and the remaining
@@ -19815,7 +20045,7 @@ export class SyncExecutor {
           let content: ArrayBuffer;
           const transferStartedAt = Date.now();
           try {
-            const lanHint = this.onedrive.shouldAttemptLan?.(item.remote!.size) === true
+            const lanHint = this.provider.shouldAttemptLan?.(item.remote!.size) === true
               ? {
                 path: item.path,
                 eTag: item.remote!.eTag,
@@ -19825,7 +20055,7 @@ export class SyncExecutor {
               : null;
             const downloadWithLan = lanHint === null
               ? undefined
-              : this.onedrive.downloadFileWithLan?.bind(this.onedrive);
+              : this.provider.downloadFileWithLan?.bind(this.provider);
           content = await this.trackTransfer(
               "download",
               callbacks.onFileProgress,
@@ -19840,7 +20070,7 @@ export class SyncExecutor {
                   report,
                   lanHint,
                 )
-                : this.onedrive.downloadFile(
+                : this.provider.downloadFile(
                   this.vaultName,
                   item.path,
                   item.remote!.downloadUrl
@@ -19924,7 +20154,7 @@ export class SyncExecutor {
         elapsedMs: observationElapsedMs,
         transferMs: batchTransferMs,
         failed: transferFailed,
-        degradedPath: this.onedrive.hasDegradedDownloadPathThisRound(),
+        degradedPath: this.provider.hasDegradedDownloadPathThisRound(),
       });
       this.diag?.log("execute", "adaptive download batch", {
         schemaVersion: 1,
@@ -20045,7 +20275,7 @@ export class SyncExecutor {
         failed: true,
         // Required member of OneDriveClient: a rename here fails type-check
         // instead of silently disabling the degraded-path lock.
-        degradedPath: this.onedrive.hasDegradedDownloadPathThisRound(),
+        degradedPath: this.provider.hasDegradedDownloadPathThisRound(),
       });
       this.diag?.log("execute", "download verify failure locked serial", {
         schemaVersion: 1,
@@ -20346,7 +20576,7 @@ export class SyncExecutor {
     path: string,
     parentRemoteId: string,
   ): Promise<RemoteFolderEntry> {
-    const created = await this.onedrive.createFolderByParentId(
+    const created = await this.provider.createFolderByParentId(
       parentRemoteId,
       folderName(path),
     );
@@ -20379,7 +20609,7 @@ export class SyncExecutor {
       attempt++
     ) {
       try {
-        readBack = await this.onedrive.getDriveItemMetadataById(createdId);
+        readBack = await this.provider.getDriveItemMetadataById(createdId);
       } catch (error) {
         readBack = null;
         this.diag?.warn(
@@ -20418,11 +20648,23 @@ export class SyncExecutor {
   }
 
   /**
+   * Hard single-upload limit for the active provider, or undefined when the
+   * provider can split large writes (resumable upload). OneDrive's
+   * `maxSinglePutBytes` is the upload-session cutover, not a cap, so it must
+   * not become a planning skip.
+   */
+  private get providerUploadLimitBytes(): number | undefined {
+    const capabilities = this.provider.capabilities;
+    if (!capabilities || capabilities.resumableUpload) return undefined;
+    return capabilities.maxSinglePutBytes;
+  }
+
+  /**
    * Stable-id contract; missing capabilities (partial mocks) keep the
    * historical OneDrive default.
    */
   private providerKeepsStableIdentity(): boolean {
-    const capabilities = this.onedrive.capabilities as
+    const capabilities = this.provider.capabilities as
       | { readonly stableIdentity?: boolean }
       | undefined;
     return capabilities?.stableIdentity !== false;
@@ -20430,7 +20672,7 @@ export class SyncExecutor {
 
   /** Missing capabilities (partial mocks) keep the historical OneDrive default. */
   private providerSupportsConditionalDelete(): boolean {
-    const capabilities = this.onedrive.capabilities as
+    const capabilities = this.provider.capabilities as
       | { readonly conditionalDelete?: boolean }
       | undefined;
     return capabilities?.conditionalDelete !== false;
@@ -20443,10 +20685,17 @@ export class SyncExecutor {
    * here feeds planning, retries or user-visible copy.
    */
   private collectWebDavRoundDiagnostics(): Record<string, unknown> | null {
-    const provider = this.onedrive as {
+    const provider = this.provider as {
       webDavRoundStats?: () => {
         requests: { total: number; byMethod: Record<string, number> };
         listings: { calls: number; maxPages: number };
+        retries: number;
+        status: {
+          network: number;
+          rateLimited: number;
+          server: number;
+          locked: number;
+        };
       };
       capabilities?: Readonly<{
         stableIdentity?: boolean;
@@ -20498,7 +20747,7 @@ export class SyncExecutor {
     // Path identity alone is not enough: the decomposition leans on a real
     // server-side file MOVE. S3 has no such primitive, so it must keep its
     // current behaviour instead of planning RenameRemote items.
-    const provider = this.onedrive as {
+    const provider = this.provider as {
       moveItemById?: unknown;
       renameItem?: unknown;
     };
@@ -20530,10 +20779,63 @@ export class SyncExecutor {
    * 推断与自动删除全部关闭。
    */
   private providerConfirmsIdentity(): boolean {
-    const provider = this.onedrive as {
+    const provider = this.provider as {
       readonly identityLedgerConfirmed?: boolean;
     };
     return provider.identityLedgerConfirmed !== false;
+  }
+
+  /**
+   * 提供方是否以路径作为文件身份（WebDAV／S3）。
+   *
+   * 路径身份下「另一台设备改名」与「删除 + 新建」不可区分；单向同步因此不能
+   * 无确认地跟随云端删除（2026-11-28 B）。OneDrive 与旧 mock 没有这个属性，
+   * 返回 false，行为逐字节不变。
+   */
+  private providerUsesPathIdentity(): boolean {
+    const provider = this.provider as {
+      readonly usesPathIdentity?: boolean;
+    };
+    return provider.usesPathIdentity === true;
+  }
+
+  /**
+   * 提供方的字节进度形状是否为整包（`transferByteSignal = "whole-body"`，
+   * WebDAV）：字节只在落地时上报，活体测速必须改读累计口径。OneDrive 与
+   * 旧 mock 没有这个属性，返回 false，逐 tick 差分行为不变。
+   */
+  providerReportsWholeBodyTransfers(): boolean {
+    const provider = this.provider as {
+      readonly transferByteSignal?: string;
+    };
+    return provider.transferByteSignal === "whole-body";
+  }
+
+  /** 本轮整包传输的累计读数事实（字节在落地时入账，忙碌取在飞并集）。 */
+  getWholeBodyTransferFacts(
+    now: number = Date.now(),
+  ): Record<"upload" | "download", { bytes: number; ms: number }> {
+    const window = this.activeRunMetrics
+      ? this.wholeBodyRateWindows.get(this.activeRunMetrics)
+      : undefined;
+    return window?.snapshot(now)
+      ?? {
+        upload: { bytes: 0, ms: 0 },
+        download: { bytes: 0, ms: 0 },
+      };
+  }
+
+  /** 当前运行账本的整包窗口；没有活跃轮次时返回 null。 */
+  private wholeBodyRateWindowFor(
+    metrics: ExecutionMetrics | null,
+  ): WholeBodyRateWindow | null {
+    if (metrics === null) return null;
+    let window = this.wholeBodyRateWindows.get(metrics);
+    if (window === undefined) {
+      window = new WholeBodyRateWindow();
+      this.wholeBodyRateWindows.set(metrics, window);
+    }
+    return window;
   }
 
   private createMutationIntent(item: SyncPlanItem, scope: SyncScope): MutationIntent {
@@ -21424,7 +21726,7 @@ export class SyncExecutor {
           `Community plugin bundle remote proof is incomplete: ${member.intent.path}`,
         );
       }
-      const bytes = await this.onedrive.downloadFile(
+      const bytes = await this.provider.downloadFile(
         this.vaultName,
         member.intent.path,
         remote.downloadUrl,
@@ -22242,7 +22544,11 @@ export class SyncExecutor {
     intent: MutationIntent,
   ): Promise<SideMutationRecoveryResult> {
     try {
-      const outcome = await this.classifyUnreceiptedMutation(intent);
+      const outcome = !isFolderMutationIntent(intent)
+        && intent.action === "upload"
+        && intent.stateEffect === undefined
+        ? await this.classifyFailedUploadMutation(intent)
+        : await this.classifyUnreceiptedMutation(intent);
       if (outcome === "not-applied") {
         await this.abandonKnownUnappliedMutation(
           intent,
@@ -22285,6 +22591,102 @@ export class SyncExecutor {
             ? recoveryError
             : null,
       };
+    }
+  }
+
+  /**
+   * Read-only adjudication of an upload intent whose write failed.
+   *
+   * An upload intent authorizes no local or remote delete — its only effect
+   * is "these local bytes should exist at this remote path". That makes the
+   * bounded resolution below availability-safe: when the write cannot have
+   * landed, dropping the intent leaves the local file untouched and the next
+   * ordinary plan re-decides from fresh facts.
+   *
+   * Field evidence (2026-11-28): a failed PUT left intent-only records that
+   * `classifyUnreceiptedMutation` could not settle — a partial object written
+   * by the cut PUT is not in the round's committed remote observation, so its
+   * P1 "superseded content" gate refused to retire the intent and the round
+   * stopped on the shared checkpoint.
+   *
+   * Rules, in order (path-identity providers only — see the gate below):
+   * - the remote path is absent → the write never landed → drop the intent;
+   * - a remote object of a different size while the local source still holds
+   *   the intended version → the intended bytes are provably not there
+   *   (partial write) → do NOT confirm; drop the intent and let the next plan
+   *   overwrite/re-plan. A local that moved on after the intent is NOT this
+   *   proof: the size comparison no longer describes the target, so that case
+   *   keeps the existing fail-closed classifier instead of choosing a side;
+   * - otherwise hand the intent to the existing content-proof classifier: a
+   *   readable remote whose bytes hash to the local version becomes a receipt,
+   *   anything unproven keeps the intent for the next round.
+   */
+  private async classifyFailedUploadMutation(
+    intent: MutationIntent,
+  ): Promise<"not-applied" | MutationCheckpointV1 | null> {
+    if (isFolderMutationIntent(intent)) {
+      return await this.classifyUnreceiptedMutation(intent);
+    }
+    // Provider gate (2026-11-28): the narrower partial-write adjudication is
+    // for path-identity providers (WebDAV/S3, `stableIdentity === false`). Such
+    // a provider cannot supply a content hash, so a failed conditional PUT
+    // followed by a differently-sized remote object is the only completeness
+    // signal available. Stable-identity providers (OneDrive) already
+    // distinguish a complete third-party version through their content hash,
+    // and their response-lost ambiguity keeps the historical fail-closed
+    // classifier untouched.
+    if (this.providerKeepsStableIdentity()) {
+      return await this.classifyUnreceiptedMutation(intent);
+    }
+    const expectedLocal = intent.expectedLocal;
+    // Local facts come first and, when unavailable, hand the record straight
+    // to the existing classifier: it answers unresolved without issuing a
+    // remote read (an unreadable source is not proof about the remote object).
+    const local = await this.inspectLocalPathForMutation(intent.path, intent);
+    if (local === null || local.status === "uncertain") {
+      return await this.classifyUnreceiptedMutation(intent);
+    }
+    const remote = await this.observeRemoteAfterFailedUpload(intent.path);
+    if (remote === undefined) {
+      this.diag?.warn(
+        "execute",
+        `failed upload left no remote object; intent dropped — ${intent.path}`,
+      );
+      return "not-applied";
+    }
+    if (
+      expectedLocal.exists
+      && remote.size !== expectedLocal.size
+      && this.inspectionMatchesExpectation(local, expectedLocal)
+    ) {
+      this.diag?.warn(
+        "execute",
+        `failed upload left a remote object of ${remote.size} bytes instead of ${expectedLocal.size}; intent dropped without confirmation — ${intent.path}`,
+      );
+      return "not-applied";
+    }
+    return await this.classifyUnreceiptedMutation(intent);
+  }
+
+  /**
+   * One remote fact read for a failed upload, retried within a small bounded
+   * budget. The observation itself is the only step that can turn a failed
+   * upload into a settled intent, and the field link answered the first
+   * probes from a degraded tunnel; a short retry lets the classification
+   * finish instead of deferring the record to another round.
+   */
+  private async observeRemoteAfterFailedUpload(
+    path: string,
+  ): Promise<RemoteFileEntry | undefined> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.inspectRemotePath(path);
+      } catch (error) {
+        const delayMs = failedUploadObservationRetryDelayMs(error, attempt);
+        if (delayMs === null || this.cancelled) throw error;
+        await new Promise<void>((resolve) =>
+          compatSetTimeout(() => resolve(), delayMs));
+      }
     }
   }
 
@@ -22932,10 +23334,20 @@ export class SyncExecutor {
 
     let outcome: "not-applied" | MutationCheckpointV1 | null;
     try {
-      outcome = await this.classifyUnreceiptedMutation(
-        record.intent,
-        observationOnly,
-      );
+      // An ordinary upload intent gets the failed-upload adjudication: an
+      // absent / differently-sized remote object proves the intended bytes are
+      // not there, so the record retires read-only instead of blocking the
+      // vault on a partial write the round's observation never contained.
+      // Settlement-only uploads (managed plugin data) keep their dedicated
+      // classifier, and folder intents never carry the upload action.
+      outcome = !isFolderMutationIntent(record.intent)
+        && record.intent.action === "upload"
+        && record.intent.stateEffect === undefined
+        ? await this.classifyFailedUploadMutation(record.intent)
+        : await this.classifyUnreceiptedMutation(
+            record.intent,
+            observationOnly,
+          );
     } catch (error) {
       if (
         this.cancelled
@@ -23520,7 +23932,7 @@ export class SyncExecutor {
     if (this.state.remoteSnapshot.some(
       (entry) => entry.path === record.intent.path || entry.driveId === upsert.driveId,
     )) return null;
-    const client = this.onedrive as OneDriveClient & {
+    const client = this.provider as OneDriveClient & {
       getDriveItemMetadataById?: OneDriveClient["getDriveItemMetadataById"];
     };
     if (typeof client.getDriveItemMetadataById !== "function") return null;
@@ -24067,7 +24479,7 @@ export class SyncExecutor {
       current,
       { hash: local.entry.hash, size: local.entry.size },
     )) return false;
-    if (await this.onedrive.getDriveItemMetadataById(oldRemoteId) !== null) {
+    if (await this.provider.getDriveItemMetadataById(oldRemoteId) !== null) {
       return false;
     }
     if (this.state.mutationLedger.some((entry) =>
@@ -24178,7 +24590,7 @@ export class SyncExecutor {
         if (!deletion || (await this.inspectLocalFolder(intent.path)).status !== "missing") {
           return false;
         }
-        return await this.onedrive.getDriveItemMetadataById(intent.folderId) === null;
+        return await this.provider.getDriveItemMetadataById(intent.folderId) === null;
       }
 
       const [local, remote] = await Promise.all([
@@ -24228,7 +24640,7 @@ export class SyncExecutor {
       const remoteId = this.committedDeleteLocalRemoteId(intent);
       return local.status === "missing"
         && remoteId !== null
-        && await this.onedrive.getDriveItemMetadataById(remoteId) === null;
+        && await this.provider.getDriveItemMetadataById(remoteId) === null;
     }
     if (intent.action === "deleteRemote") {
       if (!intent.expectedRemote.exists) return false;
@@ -24236,7 +24648,7 @@ export class SyncExecutor {
       if (this.remoteMatchesExpectation(currentAtPath, intent.expectedRemote)) {
         return false;
       }
-      return await this.onedrive.getDriveItemMetadataById(
+      return await this.provider.getDriveItemMetadataById(
         intent.expectedRemote.driveId,
       ) === null;
     }
@@ -24416,7 +24828,7 @@ export class SyncExecutor {
     if (!anchor) return "not-applicable";
     const local = await this.inspectLocalPath(intent.path);
     if (!local || local.status !== "missing") return "not-applicable";
-    const moved = await this.onedrive.getDriveItemMetadataById(
+    const moved = await this.provider.getDriveItemMetadataById(
       upsert.driveId,
       "downloadVersionVerify",
     );
@@ -24535,7 +24947,7 @@ export class SyncExecutor {
     try {
       const streamAdapter = this.getStreamDownloadAdapter(remote.size);
       if (streamAdapter) {
-        downloaded = await this.onedrive.downloadFileToPath(
+        downloaded = await this.provider.downloadFileToPath(
           this.vaultName,
           path,
           readyPath,
@@ -24546,7 +24958,7 @@ export class SyncExecutor {
           expected.hash,
         );
       } else {
-        content = await this.onedrive.downloadFile(
+        content = await this.provider.downloadFile(
           this.vaultName,
           path,
           remote.downloadUrl,
@@ -24707,7 +25119,7 @@ export class SyncExecutor {
     if (intent.action === "deleteRemote") {
       if (!intent.expectedRemote.exists) return null;
       if (remoteStillExpected) return "not-applied";
-      const exactRemote = await this.onedrive.getDriveItemMetadataById(
+      const exactRemote = await this.provider.getDriveItemMetadataById(
         intent.expectedRemote.driveId,
       );
       if (exactRemote !== null) return null;
@@ -24738,7 +25150,7 @@ export class SyncExecutor {
           }
           return null;
         }
-        if (await this.onedrive.getDriveItemMetadataById(remoteId) !== null) return null;
+        if (await this.provider.getDriveItemMetadataById(remoteId) !== null) return null;
         if (localStillExpected) return "not-applied";
       }
     }
@@ -24792,7 +25204,7 @@ export class SyncExecutor {
       if (
         intent.expectedRemote.exists
         && current.driveId !== intent.expectedRemote.driveId
-        && await this.onedrive.getDriveItemMetadataById(
+        && await this.provider.getDriveItemMetadataById(
           intent.expectedRemote.driveId,
         ) !== null
       ) return null;
@@ -24919,7 +25331,7 @@ export class SyncExecutor {
       target.driveId !== intent.expectedRemote.driveId
       && (
         !intent.expectedRemote.driveId
-        || await this.onedrive.getDriveItemMetadataById(
+        || await this.provider.getDriveItemMetadataById(
           intent.expectedRemote.driveId,
         ) !== null
       )
@@ -25115,7 +25527,7 @@ export class SyncExecutor {
         && local.status === "missing"
         && !targetRemote
         && !!intent.expectedRemote.driveId
-        && await this.onedrive.getDriveItemMetadataById(
+        && await this.provider.getDriveItemMetadataById(
           intent.expectedRemote.driveId,
         ) === null
       ) return "not-applied";
@@ -25358,7 +25770,7 @@ export class SyncExecutor {
       if (!intent.expectedRemote.exists || !localStillExpected) return null;
       if (remoteStillExpected) return "not-applied";
       if (remote) return null;
-      return await this.onedrive.getDriveItemMetadataById(
+      return await this.provider.getDriveItemMetadataById(
         intent.expectedRemote.driveId,
       ) === null
         ? emptyMutationCheckpoint()
@@ -25394,7 +25806,7 @@ export class SyncExecutor {
       const [sourceLocal, sourceRemote, targetById] = await Promise.all([
         this.inspectLocalFolder(intent.sourcePath),
         this.inspectRemoteFolder(intent.sourcePath),
-        this.onedrive.getDriveItemMetadataById(intent.folderId),
+        this.provider.getDriveItemMetadataById(intent.folderId),
       ]);
       if (
         sourceLocal.status === "uncertain"
@@ -25435,7 +25847,7 @@ export class SyncExecutor {
     }
     if (intent.action === "deleteLocalFolder" || intent.action === "deleteRemoteFolder") {
       if (!intent.folderId) return null;
-      const remoteById = await this.onedrive.getDriveItemMetadataById(intent.folderId);
+      const remoteById = await this.provider.getDriveItemMetadataById(intent.folderId);
       if (intent.action === "deleteLocalFolder") {
         if (
           local.status === "present"
@@ -25520,7 +25932,7 @@ export class SyncExecutor {
   private async downloadRemoteContent(
     remote: RemoteFileEntry,
   ): Promise<ArrayBuffer | null> {
-    const bytes = await this.onedrive.downloadFile(
+    const bytes = await this.provider.downloadFile(
       this.vaultName,
       remote.path,
       remote.downloadUrl,
@@ -25665,6 +26077,13 @@ export class SyncExecutor {
       // file's own metadata size — it used to share kind="declared" with the
       // standing "this item can never transfer" fact and so failed the round.
       return this.t("syncView.failure.remoteChangedDuringDownload");
+    }
+    const graphCode = error instanceof Error && "graphCode" in error
+      ? (error as { readonly graphCode?: unknown }).graphCode
+      : null;
+    if (typeof graphCode === "string") {
+      const webDavKey = webDavFailureReasonKey(graphCode);
+      if (webDavKey !== null) return this.t(webDavKey);
     }
     if (error instanceof RemoteError) {
       // A Graph 400 on a file whose name contains characters OneDrive can never
@@ -25826,7 +26245,7 @@ export class SyncExecutor {
     const remoteBytes = await this.trackTransfer(
       "download",
       callbacks.onFileProgress,
-      (report) => this.onedrive.downloadFile(
+      (report) => this.provider.downloadFile(
         this.vaultName,
         item.path,
         mergeRemote.downloadUrl,
@@ -25951,7 +26370,7 @@ export class SyncExecutor {
       await this.trackTransfer(
         "upload",
         callbacks.onFileProgress,
-        (report) => this.onedrive.uploadFile(
+        (report) => this.provider.uploadFile(
           this.vaultName,
           item.path,
           merge.mergedBytes,
@@ -26369,7 +26788,7 @@ export class SyncExecutor {
     const maxAttempts = 3;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       try {
-        return await this.onedrive.downloadBaseline(this.vaultName);
+        return await this.provider.downloadBaseline(this.vaultName);
       } catch (error) {
         const isLast = attempt === maxAttempts - 1;
         if (error instanceof RemoteError && error.type === RemoteErrorType.NotFound) {
@@ -26552,7 +26971,7 @@ export class SyncExecutor {
       return { executed: true };
     }
     const [remoteById, remoteByPath, local] = await Promise.all([
-      this.onedrive.getDriveItemMetadataById(item.folder.remoteId),
+      this.provider.getDriveItemMetadataById(item.folder.remoteId),
       this.inspectRemoteFolder(item.path),
       this.inspectLocalFolder(item.path),
     ]);
@@ -26659,12 +27078,12 @@ export class SyncExecutor {
   ): Promise<void> {
     const sink = this.deleteRequestTimingSink;
     if (!sink) {
-      await this.onedrive.deleteItem(this.vaultName, path, matchTag, driveItemId);
+      await this.provider.deleteItem(this.vaultName, path, matchTag, driveItemId);
       return;
     }
     const startedAt = performance.now();
     try {
-      await this.onedrive.deleteItem(this.vaultName, path, matchTag, driveItemId);
+      await this.provider.deleteItem(this.vaultName, path, matchTag, driveItemId);
     } finally {
       sink.push(performance.now() - startedAt);
     }
@@ -26701,7 +27120,7 @@ export class SyncExecutor {
         }
         // File was modified remotely since plan — route to conflict
         this.diag?.warn("execute", `delete blocked — ${item.path} eTag changed since plan`);
-        const fresh = await this.onedrive.getFileMetadata(
+        const fresh = await this.provider.getFileMetadata(
           this.vaultName,
           item.path,
         );
@@ -26803,7 +27222,7 @@ export class SyncExecutor {
         this.localDeleteAbsenceProof?.has(item.path) === true;
       const remote = preverifiedAbsent
         ? null
-        : await this.onedrive.getFileMetadata(this.vaultName, item.path);
+        : await this.provider.getFileMetadata(this.vaultName, item.path);
       if (!this.canContinue(operationEpoch, result)) return { executed: false };
       if (remote) throw new Error(this.t("notice.decisionExpired"));
 
@@ -26972,7 +27391,7 @@ export class SyncExecutor {
         anchorDigest,
       )
     ) return;
-    const client = this.onedrive as OneDriveClient & {
+    const client = this.provider as OneDriveClient & {
       readCloudBootstrapV2?: OneDriveClient["readCloudBootstrapV2"];
       createCloudBootstrapV2?: OneDriveClient["createCloudBootstrapV2"];
       updateCloudBootstrapV2?: OneDriveClient["updateCloudBootstrapV2"];
@@ -27177,15 +27596,15 @@ export class SyncExecutor {
     this.progressStore?.setPhase("preparing");
     callbacks.onProgress?.(0, 1, this.t("progress.preparingRemote"));
     if (
-      typeof this.onedrive.restoreVaultScopeByIdentity !== "function"
+      typeof this.provider.restoreVaultScopeByIdentity !== "function"
     ) {
       result.errors = 1;
       result.message = this.t("result.v2StateLoadBlocked");
       return result;
     }
     try {
-      this.onedrive.invalidateVaultScope(this.vaultName);
-      const restored = await this.onedrive.restoreVaultScopeByIdentity(
+      this.provider.invalidateVaultScope(this.vaultName);
+      const restored = await this.provider.restoreVaultScopeByIdentity(
         this.vaultName,
         {
           driveId: source.scope.driveId,
@@ -27245,7 +27664,7 @@ export class SyncExecutor {
     enterPhase("remoteChanges");
     this.progressStore?.setPhase("checking");
     callbacks.onProgress?.(0, 1, this.t("progress.checkingRemote"));
-    const firstDelta = await this.onedrive.getDeltaByFolderId(
+    const firstDelta = await this.readRecoveryFirstSnapshot(
       source.scope.filesRootId,
     );
     const liveItems = [...new Map(
@@ -27298,7 +27717,7 @@ export class SyncExecutor {
     // (P1); candidates without a matching eTag or without an eTag at all fall
     // back to the existing per-file waterfall, and any batch failure leaves
     // the map empty (fail-closed, same contract as P1).
-    const n1BatchMetadataClient = resolveBatchMetadataClient(this.onedrive);
+    const n1BatchMetadataClient = resolveBatchMetadataClient(this.provider);
     const canBatchVerificationRefresh = n1BatchMetadataClient !== null;
     const verificationDownloadUrlById = new Map<string, string>();
     if (canBatchVerificationRefresh) {
@@ -27360,7 +27779,7 @@ export class SyncExecutor {
         result.message = this.t("result.v2StateLoadBlocked");
         return result;
       }
-      const content = await this.onedrive.downloadFile(
+      const content = await this.provider.downloadFile(
         this.vaultName,
         path,
         verificationDownloadUrlById.get(node.id),
@@ -27378,31 +27797,55 @@ export class SyncExecutor {
     }
 
     const firstDeltaLink = firstDelta["@odata.deltaLink"];
-    if (!firstDeltaLink) {
+    let stabilityDeltaLink: string | null = firstDeltaLink ?? null;
+    if (firstDeltaLink) {
+      const stabilityDelta = await this.provider.getDeltaByFolderId(
+        source.scope.filesRootId,
+        firstDeltaLink,
+      );
+      if (stabilityDelta.value.length > 0) {
+        result.deferred = Math.max(1, stabilityDelta.value.length);
+        result.message = this.t("result.generationMismatch");
+        this.diag?.warn(
+          "state",
+          "V2 corrupt-state live tree changed during evidence collection",
+          {
+            changedItems: stabilityDelta.value.length,
+            mutations: 0,
+          },
+        );
+        return result;
+      }
+      stabilityDeltaLink = stabilityDelta["@odata.deltaLink"] ?? firstDeltaLink;
+    } else if (this.recoveryUsesCompleteScans) {
+      // Cursorless provider: the stability proof is a second complete scan;
+      // identical live facts mean no change happened during evidence
+      // collection. A change defers exactly like a non-empty stability delta.
+      const changed = countChangedRemoteSnapshotItems(
+        remoteItems,
+        await this.readRecoveryStabilitySnapshot(source.scope.filesRootId),
+      );
+      if (changed > 0) {
+        result.deferred = Math.max(1, changed);
+        result.message = this.t("result.generationMismatch");
+        this.diag?.warn(
+          "state",
+          "V2 corrupt-state live tree changed during evidence collection",
+          {
+            changedItems: changed,
+            mutations: 0,
+          },
+        );
+        return result;
+      }
+    } else {
       result.deferred = 1;
       result.message = this.t("result.v2StateLoadBlocked");
       return result;
     }
-    const stabilityDelta = await this.onedrive.getDeltaByFolderId(
-      source.scope.filesRootId,
-      firstDeltaLink,
-    );
-    if (stabilityDelta.value.length > 0) {
-      result.deferred = Math.max(1, stabilityDelta.value.length);
-      result.message = this.t("result.generationMismatch");
-      this.diag?.warn(
-        "state",
-        "V2 corrupt-state live tree changed during evidence collection",
-        {
-          changedItems: stabilityDelta.value.length,
-          mutations: 0,
-        },
-      );
-      return result;
-    }
     try {
-      this.onedrive.invalidateVaultScope(this.vaultName);
-      const restored = await this.onedrive.restoreVaultScopeByIdentity(
+      this.provider.invalidateVaultScope(this.vaultName);
+      const restored = await this.provider.restoreVaultScopeByIdentity(
         this.vaultName,
         {
           driveId: source.scope.driveId,
@@ -27451,7 +27894,7 @@ export class SyncExecutor {
       localFolders: scan.folders ?? [],
       remoteItems,
       remoteScanComplete: true,
-      deltaLink: stabilityDelta["@odata.deltaLink"] ?? firstDeltaLink,
+      deltaLink: stabilityDeltaLink,
       verifiedRemoteHashesById,
       verifiedAncestorHashes,
     });
@@ -27486,6 +27929,8 @@ export class SyncExecutor {
       localFolderScanComplete: true,
       skippedLarge: scan.skippedLarge,
       maxFileSizeBytes: this.scanner.getMaxFileSize?.(),
+      providerUploadLimitBytes: this.providerUploadLimitBytes,
+      ownPluginDir: this.scanner.ownPluginDir,
       localMoveHints: [],
       includeFilePath: (path) =>
         this.shouldIncludeRemotePath(path)
@@ -27561,7 +28006,7 @@ export class SyncExecutor {
           progress.total,
           this.t("progress.verifyingFiles", progress),
         );
-        const content = await this.onedrive.downloadFile(
+        const content = await this.provider.downloadFile(
           this.vaultName,
           item.path,
           live["@microsoft.graph.downloadUrl"],
@@ -27576,6 +28021,8 @@ export class SyncExecutor {
         );
         return hash;
       },
+      resolveSelfSyncBundleConflict: (items) =>
+        this.resolveEasySyncBundleConflict(items),
     });
     if (finalized.baseUpserts.length > 0) {
       result.deferred = Math.max(1, finalized.baseUpserts.length);
@@ -27775,7 +28222,7 @@ export class SyncExecutor {
       throw new Error("Folder mutation requires the active V2 envelope");
     }
     const parentStillOwnsPath = item.folder.parentPath === ""
-      ? await this.onedrive.getDriveItemMetadataById(parentRemoteId)
+      ? await this.provider.getDriveItemMetadataById(parentRemoteId)
           .then((parent) => Boolean(parent?.folder && parent.id === parentRemoteId))
       : await this.inspectRemoteFolder(item.folder.parentPath)
           .then((parent) => {
@@ -27881,7 +28328,7 @@ export class SyncExecutor {
       };
     }
     const [targetParent, targetParentByPath] = await Promise.all([
-      this.onedrive.getDriveItemMetadataById(item.folder.parentRemoteId),
+      this.provider.getDriveItemMetadataById(item.folder.parentRemoteId),
       item.folder.parentPath === ""
         ? Promise.resolve(null)
         : this.inspectRemoteFolder(item.folder.parentPath),
@@ -27908,7 +28355,7 @@ export class SyncExecutor {
 
     let moved: DriveItem;
     try {
-      moved = await this.onedrive.moveItemById(
+      moved = await this.provider.moveItemById(
         item.folder.remoteId,
         item.folder.remoteETag,
         folderName(item.path),
@@ -27927,7 +28374,7 @@ export class SyncExecutor {
     const [sourceAfter, targetAfter, idAfter] = await Promise.all([
       this.inspectRemoteFolder(item.renameFrom),
       this.inspectRemoteFolder(item.path),
-      this.onedrive.getDriveItemMetadataById(item.folder.remoteId),
+      this.provider.getDriveItemMetadataById(item.folder.remoteId),
     ]);
     // On a case-insensitive service the pre-rename spelling keeps resolving to
     // the same folder after a case-only rename; the read-back proves the alias
@@ -27967,10 +28414,16 @@ export class SyncExecutor {
       result,
       operationEpoch,
     } = args;
+    // Path-identity providers (WebDAV) have no folder object id or
+    // collection ETag on some servers (Nutstore). Their delete proof is the
+    // live id-by-path + parent + empty-children inspection below, not an
+    // ETag; requiring one made the plan re-emit this folder every round with
+    // zero writes and no user-visible row (2026-11-29 audit W11).
+    const pathIdentity = this.providerUsesPathIdentity();
     if (
       !item.folder?.remoteId
       || !item.folder.sourceParentRemoteId
-      || !item.folder.remoteETag
+      || (!item.folder.remoteETag && !pathIdentity)
     ) return { executed: false };
     const local = await this.inspectLocalFolder(item.path);
     if (local.status !== "missing") {
@@ -28025,8 +28478,8 @@ export class SyncExecutor {
       };
     }
     const [byId, byPath] = await Promise.all([
-      this.onedrive.getDriveItemMetadataById(item.folder.remoteId),
-      this.onedrive.getDriveItemMetadata(this.vaultName, item.path),
+      this.provider.getDriveItemMetadataById(item.folder.remoteId),
+      this.provider.getDriveItemMetadata(this.vaultName, item.path),
     ]);
     if (!byId) {
       if (byPath !== null) {
@@ -28079,7 +28532,7 @@ export class SyncExecutor {
     }
     if (!this.canContinue(operationEpoch, result)) return { executed: false };
     try {
-      await this.onedrive.deleteItem(
+      await this.provider.deleteItem(
         this.vaultName,
         item.path,
         deleteMatchTag,
@@ -28094,7 +28547,7 @@ export class SyncExecutor {
         completionReason: this.t("reason.folder.remote-version-changed"),
       };
     }
-    const afterDelete = await this.onedrive.getDriveItemMetadataById(
+    const afterDelete = await this.provider.getDriveItemMetadataById(
       item.folder.remoteId,
     );
     if (afterDelete) {
@@ -28396,7 +28849,7 @@ export class SyncExecutor {
       uploadResult = await this.trackTransfer(
         "upload",
         callbacks.onFileProgress,
-        (report) => this.onedrive.uploadFile(
+        (report) => this.provider.uploadFile(
           this.vaultName,
           item.path,
           content,
@@ -28416,10 +28869,12 @@ export class SyncExecutor {
       metrics.fileTransfers.upload.stagesMs.contentTransfer += uploadElapsedMs;
       if (observation) {
         // A failed PUT is a data point about the link only when it was a
-        // rate limit; any other failure stays on the file's own exit and is
-        // counted by the pool as one failed file (never a throughput sample).
+        // rate limit. File-level 409/412/500 stay on the file's own exit and
+        // must not lower the pool; other failures count as one failed file
+        // (never a throughput sample).
         observation.outcome = "failure";
         observation.transferMs = uploadElapsedMs;
+        observation.ignoreConcurrencyFailure = isConcurrencyNeutralUploadFailure(e);
         const throttle = throttleRetryAfter(e);
         if (throttle !== null) {
           observation.throttled = true;
@@ -28495,7 +28950,7 @@ export class SyncExecutor {
       }
       // Another device changed this file since we scanned remote.
       // Fetch current remote state and route to conflict.
-      const fresh = await this.onedrive.getFileMetadata(
+      const fresh = await this.provider.getFileMetadata(
         this.vaultName,
         item.path,
       );
@@ -28560,7 +29015,7 @@ export class SyncExecutor {
         uploadResult = await this.trackTransfer(
           "upload",
           callbacks.onFileProgress,
-          (report) => this.onedrive.uploadFile(
+          (report) => this.provider.uploadFile(
             this.vaultName,
             item.path,
             content,
@@ -28569,7 +29024,7 @@ export class SyncExecutor {
         );
       } catch (retryError) {
         if (retryError instanceof RemoteError && isRemoteMutationConflict(retryError)) {
-          const raced = await this.onedrive.getFileMetadata(this.vaultName, item.path);
+          const raced = await this.provider.getFileMetadata(this.vaultName, item.path);
           if (!this.canContinue(operationEpoch, result)) {
             metrics.activeUploads--;
             return { terminated: { executed: false } };
@@ -28640,17 +29095,30 @@ export class SyncExecutor {
     if (beforeDownload) return beforeDownload;
     const remote = item.remote;
     const streamAdapter = this.getStreamDownloadAdapter(remote.size);
-    const tempDownloadPath = streamAdapter ? this.getDownloadTempPath(item.path) : null;
+    // W6 C3：桌面大文件走分块 Range 续传，`.part` 跨轮复用；手机仍是单流
+    // 整包（2026-10-28 回退结论），提供方没有该方法时退回原整包路径。
+    const resumable = shouldUseDesktopResumableDownload({
+      isMobileApp: this.platform.isMobileApp,
+      size: remote.size,
+      hasResumableDownload:
+        typeof this.provider.downloadFileResumableToPath === "function",
+    });
+    const tempDownloadPath = streamAdapter || resumable
+      ? this.getDownloadTempPath(item.path)
+      : null;
+    // 临时文件与提交门必须用同一个 adapter：移动端是流式 adapter，桌面续传
+    // 用 vault adapter（`getStreamDownloadAdapter` 的移动端门槛不动）。
+    const downloadAdapter = streamAdapter ?? this.scanner.vault.adapter;
     let streamedDownload: { size: number; hash: string } | null = null;
     let content: ArrayBuffer | null = preparedDownload?.content ?? null;
     if (preparedDownload?.downloaded) {
       streamedDownload = preparedDownload.downloaded;
       // 社区插件整包预下载把内容保存在内存里，从未写过流式临时文件；而
       // 提交门 commitDownloadedTempFile 会按临时文件字节校验。移动端
-      // ≥8MiB 的被选插件下载若直接进入该门，临时文件不存在将稳定判定
-      // “Downloaded temp file verification failed”。这里用一次有界写入
-      // 把预下载内容落到临时路径，再交给既有的提交门做完整字节核对。
-      if (streamAdapter && tempDownloadPath && content) {
+      // ≥8MiB 的被选插件下载或桌面续传分支若直接进入该门，临时文件不存在
+      // 将稳定判定“Downloaded temp file verification failed”。这里用一次
+      // 有界写入把预下载内容落到临时路径，再交给既有的提交门做完整字节核对。
+      if ((streamAdapter || resumable) && tempDownloadPath && content) {
         await this.ensureParentDirs(tempDownloadPath);
         await this.removePathIfExists(tempDownloadPath);
         await this.writeBinaryTempFileWithAndroidZeroByteRetry(
@@ -28664,7 +29132,7 @@ export class SyncExecutor {
       this.diag?.log("execute", `download streaming to temp file — ${item.path}`);
       // S4: same gate as the buffered lane; the LAN method receives no hint
       // unless the switch and the size threshold allow the attempt.
-      const lanHint = this.onedrive.shouldAttemptLan?.(remote.size) === true
+      const lanHint = this.provider.shouldAttemptLan?.(remote.size) === true
         ? {
           path: item.path,
           eTag: remote.eTag,
@@ -28674,7 +29142,7 @@ export class SyncExecutor {
         : null;
       const downloadToPathWithLan = lanHint === null
         ? undefined
-        : this.onedrive.downloadFileToPathWithLan?.bind(this.onedrive);
+        : this.provider.downloadFileToPathWithLan?.bind(this.provider);
       const transferStartedAt = Date.now();
       try {
         streamedDownload = await this.trackTransfer(
@@ -28694,7 +29162,7 @@ export class SyncExecutor {
               remote.sha256Hash,
               report,
               lanHint,
-            ).catch(() => this.onedrive.downloadFileToPath(
+            ).catch(() => this.provider.downloadFileToPath(
               this.vaultName,
               item.path,
               tempDownloadPath,
@@ -28705,7 +29173,7 @@ export class SyncExecutor {
               remote.sha256Hash,
               report,
             ))
-            : this.onedrive.downloadFileToPath(
+            : this.provider.downloadFileToPath(
               this.vaultName,
               item.path,
               tempDownloadPath,
@@ -28721,10 +29189,37 @@ export class SyncExecutor {
         metrics.fileTransfers.download.stagesMs.contentTransfer +=
           Date.now() - transferStartedAt;
       }
+    } else if (resumable && tempDownloadPath) {
+      // W6 C3：桌面大文件分块 Range 续传。不删已有 `.part`——它就是要跨轮
+      // 复用的前缀；不接 LAN（LAN 是单次整包传输，与块级续传不叠加）。
+      await this.ensureParentDirs(tempDownloadPath);
+      this.diag?.log("execute", `download resumable to temp file — ${item.path}`);
+      const transferStartedAt = Date.now();
+      try {
+        streamedDownload = await this.trackTransfer(
+          "download",
+          callbacks.onFileProgress,
+          (report) => this.provider.downloadFileResumableToPath!(
+            this.vaultName,
+            item.path,
+            tempDownloadPath,
+            downloadAdapter,
+            remote.downloadUrl,
+            remote.driveId,
+            remote.size,
+            remote.sha256Hash,
+            report,
+            () => this.canContinue(operationEpoch, result),
+          ),
+        );
+      } finally {
+        metrics.fileTransfers.download.stagesMs.contentTransfer +=
+          Date.now() - transferStartedAt;
+      }
     } else {
       const transferStartedAt = Date.now();
       try {
-        const lanHint = this.onedrive.shouldAttemptLan?.(remote.size) === true
+        const lanHint = this.provider.shouldAttemptLan?.(remote.size) === true
           ? {
             path: remote.path,
             eTag: remote.eTag,
@@ -28734,7 +29229,7 @@ export class SyncExecutor {
           : null;
         const downloadWithLan = lanHint === null
           ? undefined
-          : this.onedrive.downloadFileWithLan?.bind(this.onedrive);
+          : this.provider.downloadFileWithLan?.bind(this.provider);
         content = await this.trackTransfer(
           "download",
           callbacks.onFileProgress,
@@ -28748,7 +29243,7 @@ export class SyncExecutor {
               report,
               lanHint,
             )
-            : this.onedrive.downloadFile(
+            : this.provider.downloadFile(
               this.vaultName,
               remote.path,
               remote.downloadUrl,
@@ -28906,11 +29401,11 @@ export class SyncExecutor {
     }
     let fileStat: { size: number; mtime?: number } | null = null;
     if (!this.canContinue(operationEpoch, result)) return { executed: false };
-    if (streamAdapter && tempDownloadPath && streamedDownload) {
+    if ((streamAdapter || resumable) && tempDownloadPath && streamedDownload) {
       try {
         if (usesLocalCas) {
           fileStat = await this.commitDownloadedTempFile(
-            streamAdapter,
+            downloadAdapter,
             item.path,
             tempDownloadPath,
             item.local,
@@ -28920,8 +29415,8 @@ export class SyncExecutor {
         } else {
           // Compatibility path for isolated/legacy scanner doubles. The
           // production LocalScanner always exposes inspectFile().
-          await streamAdapter.rename(tempDownloadPath, item.path);
-          const stat = await streamAdapter.stat(item.path);
+          await downloadAdapter.rename(tempDownloadPath, item.path);
+          const stat = await downloadAdapter.stat(item.path);
           fileStat = stat ? { size: stat.size, mtime: stat.mtime } : null;
         }
       } catch (writeErr) {
@@ -29069,13 +29564,13 @@ export class SyncExecutor {
     let updated: DriveItem;
     try {
       updated = item.targetParentRemoteId
-        ? await this.onedrive.moveItemById(
+        ? await this.provider.moveItemById(
             item.remote.driveId,
             item.remote.eTag,
             folderName(item.path),
             item.targetParentRemoteId,
           )
-        : await this.onedrive.renameItem(
+        : await this.provider.renameItem(
             this.vaultName,
             item.renameFrom,
             item.path,
@@ -29087,7 +29582,7 @@ export class SyncExecutor {
       if (factsChangedPolicy === "throw") {
         throw new MutationNotAppliedError(error);
       }
-      const fresh = await this.onedrive.getFileMetadata(this.vaultName, item.renameFrom);
+      const fresh = await this.provider.getFileMetadata(this.vaultName, item.renameFrom);
       if (!this.canContinue(operationEpoch, result)) return { executed: false };
       if (!fresh) {
         result.deferred++;
@@ -29255,7 +29750,7 @@ export class SyncExecutor {
     expectedV3Slot?: { id: string; eTag: string },
   ): Promise<SharedSyncProtocolObservationResult> {
     try {
-      const objects = await this.onedrive.readSharedSyncProtocolObjects(
+      const objects = await this.provider.readSharedSyncProtocolObjects(
         this.vaultName,
         expectedV3Slot,
       );
@@ -29586,7 +30081,7 @@ export class SyncExecutor {
       expectedBinding,
     );
     const protocolTransportV3 = availableSharedSyncProtocolTransportV3(
-      this.onedrive,
+      this.provider,
       this.vaultName,
     );
     if (!protocolTransportV3) {
@@ -29775,7 +30270,7 @@ export class SyncExecutor {
       return { status: "blocked", reason: "repair-not-needed" };
     }
     const transport = availableSharedSyncProtocolRepairTransportV2(
-      this.onedrive,
+      this.provider,
     );
     if (!transport) {
       return { status: "blocked", reason: "repair-transport-unavailable" };
@@ -29819,11 +30314,11 @@ export class SyncExecutor {
       return { status: "blocked", reason: "v3-binding-required" };
     }
     const protocolTransportV2 = availableSharedSyncProtocolTransportV2(
-      this.onedrive,
+      this.provider,
       this.vaultName,
     );
     const protocolTransportV3 = availableSharedSyncProtocolTransportV3(
-      this.onedrive,
+      this.provider,
       this.vaultName,
     );
     if (!protocolTransportV2 || !protocolTransportV3) {
@@ -29930,7 +30425,7 @@ export class SyncExecutor {
     expectedBinding?: SharedSyncProtocolBindingV3,
   ): Promise<ScopeFreeSharedProtocolResult> {
     const protocolTransportV3 = availableSharedSyncProtocolTransportV3(
-      this.onedrive,
+      this.provider,
       this.vaultName,
     );
     if (!protocolTransportV3) {
@@ -30089,8 +30584,8 @@ export class SyncExecutor {
     // A path lookup can refresh an observation without marking the scope as
     // initialized. Rebind the exact identities once before delta access so no
     // later client helper can fall through to create-missing initialization.
-    this.onedrive.invalidateVaultScope(this.vaultName);
-    const restoredObserved = await this.onedrive.restoreVaultScopeByIdentity(
+    this.provider.invalidateVaultScope(this.vaultName);
+    const restoredObserved = await this.provider.restoreVaultScopeByIdentity(
       this.vaultName,
       {
         driveId: observedScope.driveId,
@@ -30266,7 +30761,7 @@ export class SyncExecutor {
     publishRecoveryVerification({ failureStage: "remote-snapshot" });
     this.progressStore?.setPhase("checking");
     callbacks.onProgress?.(0, 1, this.t("progress.checkingRemote"));
-    const firstDelta = await this.onedrive.getDeltaByFolderId(
+    const firstDelta = await this.readRecoveryFirstSnapshot(
       observedScope.filesRootId,
     );
     const liveItems = [...new Map(
@@ -30364,7 +30859,7 @@ export class SyncExecutor {
     // refresh up front (Graph $batch, 20 ids per request); candidates without a
     // matching/available eTag and any batch failure fall back to the existing
     // per-file waterfall (fail-closed, same contract as P1/N1).
-    const n2BatchMetadataClient = resolveBatchMetadataClient(this.onedrive);
+    const n2BatchMetadataClient = resolveBatchMetadataClient(this.provider);
     const canBatchScopeRecoveryRefresh = n2BatchMetadataClient !== null;
     const scopeRecoveryDownloadUrlById = new Map<string, string>();
     if (canBatchScopeRecoveryRefresh) {
@@ -30420,7 +30915,65 @@ export class SyncExecutor {
     // Any change after the first delta makes this attempt stale; the user can
     // retry from a fresh complete snapshot without committing partial facts.
     const firstDeltaLink = firstDelta["@odata.deltaLink"];
-    if (!firstDeltaLink) {
+    let stabilityDeltaLink: string | null = firstDeltaLink ?? null;
+    publishRecoveryVerification({ failureStage: "stability-check" });
+    if (firstDeltaLink) {
+      const stabilityDelta = await this.provider.getDeltaByFolderId(
+        observedScope.filesRootId,
+        firstDeltaLink,
+      );
+      if (stabilityDelta.value.length > 0) {
+        result.deferred = Math.max(1, stabilityDelta.value.length);
+        result.message = this.t("result.v2ScopeRecoveryChanged", {
+          count: stabilityDelta.value.length,
+        });
+        publishRecoveryVerification({
+          remaining: Math.max(
+            recoveryVerification.remaining,
+            stabilityDelta.value.length,
+          ),
+          failureStage: "stability-check",
+        });
+        this.diag?.warn(
+          "state",
+          "V2 remote scope recovery live tree changed during proof collection; candidate discarded",
+          {
+            changedItems: stabilityDelta.value.length,
+            mutations: 0,
+          },
+        );
+        publishRecoveryVerification({ failureStage: "stability-check" });
+        return result;
+      }
+      stabilityDeltaLink = stabilityDelta["@odata.deltaLink"] ?? firstDeltaLink;
+    } else if (this.recoveryUsesCompleteScans) {
+      // Cursorless provider: identical live facts across two complete scans
+      // are the stability proof; any change discards the candidate.
+      const changed = countChangedRemoteSnapshotItems(
+        remoteItems,
+        await this.readRecoveryStabilitySnapshot(observedScope.filesRootId),
+      );
+      if (changed > 0) {
+        result.deferred = Math.max(1, changed);
+        result.message = this.t("result.v2ScopeRecoveryChanged", {
+          count: changed,
+        });
+        publishRecoveryVerification({
+          remaining: Math.max(recoveryVerification.remaining, changed),
+          failureStage: "stability-check",
+        });
+        this.diag?.warn(
+          "state",
+          "V2 remote scope recovery live tree changed during proof collection; candidate discarded",
+          {
+            changedItems: changed,
+            mutations: 0,
+          },
+        );
+        publishRecoveryVerification({ failureStage: "stability-check" });
+        return result;
+      }
+    } else {
       result.deferred = 1;
       result.message = this.t("result.v2ScopeRecoveryPending");
       this.diag?.warn(
@@ -30428,34 +30981,6 @@ export class SyncExecutor {
         "V2 remote scope recovery complete scan returned no stable delta cursor",
         { mutations: 0 },
       );
-      return result;
-    }
-    publishRecoveryVerification({ failureStage: "stability-check" });
-    const stabilityDelta = await this.onedrive.getDeltaByFolderId(
-      observedScope.filesRootId,
-      firstDeltaLink,
-    );
-    if (stabilityDelta.value.length > 0) {
-      result.deferred = Math.max(1, stabilityDelta.value.length);
-      result.message = this.t("result.v2ScopeRecoveryChanged", {
-        count: stabilityDelta.value.length,
-      });
-      publishRecoveryVerification({
-        remaining: Math.max(
-          recoveryVerification.remaining,
-          stabilityDelta.value.length,
-        ),
-        failureStage: "stability-check",
-      });
-      this.diag?.warn(
-        "state",
-        "V2 remote scope recovery live tree changed during proof collection; candidate discarded",
-        {
-          changedItems: stabilityDelta.value.length,
-          mutations: 0,
-        },
-      );
-      publishRecoveryVerification({ failureStage: "stability-check" });
       return result;
     }
     const finalPathBinding = await this.recheckV2RecoveryPathBinding(
@@ -30484,8 +31009,7 @@ export class SyncExecutor {
       localFolders: scan.folders ?? [],
       remoteItems,
       remoteScanComplete: true,
-      deltaLink: stabilityDelta["@odata.deltaLink"]
-        ?? firstDeltaLink,
+      deltaLink: stabilityDeltaLink,
       verifiedRemoteHashesById,
     });
     if (prepared.status !== "ready" || !prepared.envelope) {
@@ -30521,6 +31045,8 @@ export class SyncExecutor {
       localFolderScanComplete: true,
       skippedLarge: scan.skippedLarge,
       maxFileSizeBytes: this.scanner.getMaxFileSize?.(),
+      providerUploadLimitBytes: this.providerUploadLimitBytes,
+      ownPluginDir: this.scanner.ownPluginDir,
       localMoveHints: [],
       includeFilePath: (path) =>
         this.shouldIncludeRemotePath(path)
@@ -30594,7 +31120,7 @@ export class SyncExecutor {
           progress.total,
           this.t("progress.verifyingFiles", progress),
         );
-        const content = await this.onedrive.downloadFile(
+        const content = await this.provider.downloadFile(
           this.vaultName,
           item.path,
           remote.downloadUrl,
@@ -30609,6 +31135,8 @@ export class SyncExecutor {
         );
         return hash;
       },
+      resolveSelfSyncBundleConflict: (items) =>
+        this.resolveEasySyncBundleConflict(items),
     });
     if (finalized.baseUpserts.length > 0) {
       throw new Error(
@@ -30812,7 +31340,7 @@ export class SyncExecutor {
       let content: ArrayBuffer;
       let hash: string;
       try {
-        content = await this.onedrive.downloadFile(
+        content = await this.provider.downloadFile(
           this.vaultName,
           path,
           scopeRecoveryDownloadUrlById.get(node.id),
@@ -30945,13 +31473,13 @@ export class SyncExecutor {
     accountId: string,
     committedScope?: SyncScope | null,
   ): Promise<SyncScope> {
-    this.onedrive.invalidateVaultScope(this.vaultName);
-    const created = await this.onedrive.initVaultScope(
+    this.provider.invalidateVaultScope(this.vaultName);
+    const created = await this.provider.initVaultScope(
       this.vaultName,
       { createMissing: true },
     );
-    this.onedrive.invalidateVaultScope(this.vaultName);
-    const restored = await this.onedrive.restoreVaultScopeByIdentity(
+    this.provider.invalidateVaultScope(this.vaultName);
+    const restored = await this.provider.restoreVaultScopeByIdentity(
       this.vaultName,
       created,
     );
@@ -30977,9 +31505,9 @@ export class SyncExecutor {
     accountId: string,
     committedScope?: SyncScope | null,
   ): Promise<SyncScope | null> {
-    this.onedrive.invalidateVaultScope(this.vaultName);
+    this.provider.invalidateVaultScope(this.vaultName);
     try {
-      const observed = await this.onedrive.initVaultScope(
+      const observed = await this.provider.initVaultScope(
         this.vaultName,
         { createMissing: false },
       );
@@ -31038,10 +31566,10 @@ export class SyncExecutor {
   ): Promise<V2CommittedScopeUnreachableError> {
     const causeReason = remoteScopeLossReason(cause);
     if (!causeReason) throw cause;
-    this.onedrive.invalidateVaultScope(this.vaultName);
+    this.provider.invalidateVaultScope(this.vaultName);
     let observedScope: SyncScope | null = null;
     try {
-      const observed = await this.onedrive.initVaultScope(
+      const observed = await this.provider.initVaultScope(
         this.vaultName,
         { createMissing: false },
       );
@@ -31213,6 +31741,42 @@ export class SyncExecutor {
     }
   }
 
+  /**
+   * True for a provider whose complete remote snapshot has no server cursor
+   * (WebDAV). V2 recovery cannot ask for "changes since this token" there;
+   * its stability proof is two complete scans with identical live facts.
+   */
+  private get recoveryUsesCompleteScans(): boolean {
+    return this.provider.capabilities?.deltaCursor === false;
+  }
+
+  /**
+   * First V2-recovery snapshot. OneDrive reads the scope by identity so a
+   * concurrent path replacement cannot redirect the evidence scan; a
+   * cursorless provider has no such cursor and must scan the whole vault
+   * (a direct-children list would silently miss every nested file).
+   */
+  private async readRecoveryFirstSnapshot(
+    filesRootId: string,
+  ): Promise<DeltaResponse> {
+    if (this.recoveryUsesCompleteScans) {
+      return { value: await this.provider.fullScan(this.vaultName) };
+    }
+    return await this.provider.getDeltaByFolderId(filesRootId);
+  }
+
+  /** Second complete scan, normalized exactly like the first one's items. */
+  private async readRecoveryStabilitySnapshot(
+    filesRootId: string,
+  ): Promise<DriveItem[]> {
+    const items = await this.provider.fullScan(this.vaultName);
+    const liveItems = [...new Map(
+      items.map((item) => [item.id, item]),
+    ).values()].filter((item) =>
+      !item.deleted && Boolean(item.file || item.folder));
+    return this.selectFilesRootDescendants(liveItems, filesRootId);
+  }
+
   private async tryDeltaOrFullScan(
     operationEpoch: number,
     result: SyncResult,
@@ -31308,7 +31872,7 @@ export class SyncExecutor {
       return this.recordRemoteEnumPage(liveSession, page);
     };
     try {
-      const delta = await this.onedrive.getDelta(
+      const delta = await this.provider.getDelta(
         this.vaultName,
         enumSession?.nextUrl,
         onPage,
@@ -31348,7 +31912,7 @@ export class SyncExecutor {
         );
         await this.discardRemoteEnumCheckpoint();
         try {
-          const delta = await this.onedrive.getDelta(this.vaultName);
+          const delta = await this.provider.getDelta(this.vaultName);
           const projection = await this.projectCompleteRemoteSnapshot(delta.value, filesRootId);
           const entries = projection.entries;
           if (!this.canContinue(operationEpoch, result)) return { entries, scope: currentScope };
@@ -31371,7 +31935,7 @@ export class SyncExecutor {
       // Delta failed — try full scan
       this.diag?.warn("onedrive", `delta failed (${e instanceof Error ? e.message : 'unknown'}), falling back to full scan`);
       try {
-        const items = await this.onedrive.fullScan(this.vaultName);
+        const items = await this.provider.fullScan(this.vaultName);
         const projection = await this.projectCompleteRemoteSnapshot(items, filesRootId);
         const entries = projection.entries;
         if (!this.canContinue(operationEpoch, result)) return { entries, scope: currentScope };
@@ -31493,7 +32057,7 @@ export class SyncExecutor {
       return { terminated: { entries, scope: currentScope } };
     }
     try {
-      const delta = await this.onedrive.getDelta(
+      const delta = await this.provider.getDelta(
         this.vaultName,
         deltaLink,
       );
@@ -31536,15 +32100,15 @@ export class SyncExecutor {
       }
       this.diag?.warn("onedrive", `incremental delta failed (${e instanceof Error ? e.message : "unknown"}), rebuilding remote cache`);
       if (!this.canContinue(operationEpoch, result)) return { terminated: { entries: [], scope: currentScope } };
-      this.onedrive.invalidateVaultScope(this.vaultName);
+      this.provider.invalidateVaultScope(this.vaultName);
       let refreshedRemoteScope: {
         driveId: string;
         vaultFolderId: string;
         filesRootId: string;
       } | null = null;
-      if (typeof this.onedrive.restoreVaultScopeByIdentity === "function") {
+      if (typeof this.provider.restoreVaultScopeByIdentity === "function") {
         try {
-          refreshedRemoteScope = await this.onedrive.restoreVaultScopeByIdentity(
+          refreshedRemoteScope = await this.provider.restoreVaultScopeByIdentity(
             this.vaultName,
             {
               driveId: currentScope.driveId,
@@ -31567,7 +32131,7 @@ export class SyncExecutor {
           );
         }
       }
-      refreshedRemoteScope ??= await this.onedrive.initVaultScope(this.vaultName);
+      refreshedRemoteScope ??= await this.provider.initVaultScope(this.vaultName);
       const refreshedSyncScope: SyncScope = mergeCommittedProviderScopeFields(
         {
           accountId: currentScope.accountId,
@@ -31650,7 +32214,7 @@ export class SyncExecutor {
       return;
     }
     try {
-      const delta = await this.onedrive.getDelta(
+      const delta = await this.provider.getDelta(
         this.vaultName,
         committedDeltaLink!,
       );
@@ -31771,7 +32335,7 @@ export class SyncExecutor {
     preserveReviewedSourceCommitSeq?: number,
   ): Promise<RemoteFileEntry[]> {
     const { filesRootId } = syncScope;
-    const delta = await this.onedrive.getDelta(this.vaultName);
+    const delta = await this.provider.getDelta(this.vaultName);
     const projection = await this.projectCompleteRemoteSnapshot(delta.value, filesRootId);
     const entries = projection.entries;
     if (!this.canContinue(operationEpoch, result)) return entries;
@@ -32747,6 +33311,239 @@ export class SyncExecutor {
     throw new Error(`Remote cache upsert is missing parent identity: ${path}`);
   }
 
+  /**
+   * Order an EasySync self-sync bundle conflict before the plan is reviewed.
+   *
+   * Official manifest version wins first; when both sides report the same
+   * version, the build stamp baked into main.js orders two rebuilds. Any
+   * missing/foreign/mixed evidence returns null, which keeps the ordinary
+   * conflict rows for the user (never guess from mtime). Runs only when the
+   * bundle actually has conflicts, so ordinary rounds pay no I/O.
+   */
+  private async resolveEasySyncBundleConflict(
+    items: ReadonlyArray<SyncPlanItem>,
+  ): Promise<SelfSyncBundleResolutionV2 | null> {
+    const pluginDir = (
+      this.scanner.ownPluginDir
+      || getEasySyncPaths(this.scanner.vault).pluginDir
+    ).replace(/\/+$/, "");
+    const bundlePaths = [
+      `${pluginDir}/main.js`,
+      `${pluginDir}/manifest.json`,
+      `${pluginDir}/styles.css`,
+    ];
+    const pathKey = normalizeVaultPathKey;
+    const bundleKeys = new Set(bundlePaths.map(pathKey));
+    const bundleItems = items.filter((item) =>
+      bundleKeys.has(pathKey(item.path)));
+    const conflicts = bundleItems.filter((item) =>
+      item.type === SyncActionType.Conflict);
+    if (conflicts.length === 0) return null;
+
+    const manifestPath = `${pluginDir}/manifest.json`;
+    const mainPath = `${pluginDir}/main.js`;
+    const manifestItem = bundleItems.find(
+      (item) => pathKey(item.path) === pathKey(manifestPath),
+    );
+    const mainItem = bundleItems.find(
+      (item) => pathKey(item.path) === pathKey(mainPath),
+    );
+
+    const localManifestText = await this.readSelfSyncOrderingLocalText(
+      manifestPath,
+      manifestItem?.local,
+    );
+    if (localManifestText === null) return null;
+    const localManifestVersion =
+      this.parseSelfSyncManifestVersion(localManifestText);
+    if (localManifestVersion === null) return null;
+
+    let remoteManifestVersion: string | null = null;
+    if (manifestItem) {
+      if (!manifestItem.remote) return null;
+      const remoteManifestText =
+        await this.readSelfSyncOrderingRemoteText(manifestItem);
+      if (remoteManifestText === null) return null;
+      remoteManifestVersion =
+        this.parseSelfSyncManifestVersion(remoteManifestText);
+      if (remoteManifestVersion === null) return null;
+    }
+
+    const versionComparison = remoteManifestVersion === null
+      ? null
+      : compareCommunityPluginVersions(
+        localManifestVersion,
+        remoteManifestVersion,
+      );
+    let localMainText: string | undefined;
+    let remoteMainText: string | undefined;
+    let localStamp: EasySyncBuildStampV1 | null = null;
+    let remoteStamp: EasySyncBuildStampV1 | null = null;
+    // Equal or unparseable versions need the build stamp; a missing manifest
+    // item means both sides kept the same version and still needs it.
+    if ((versionComparison === null || versionComparison === 0) && mainItem) {
+      if (!mainItem.local || !mainItem.remote) return null;
+      const localText = await this.readSelfSyncOrderingLocalText(
+        mainPath,
+        mainItem.local,
+      );
+      if (localText === null) return null;
+      const remoteText =
+        await this.readSelfSyncOrderingRemoteText(mainItem);
+      if (remoteText === null) return null;
+      localMainText = localText;
+      remoteMainText = remoteText;
+      localStamp = parseEasySyncBuildStamp(localText);
+      remoteStamp = parseEasySyncBuildStamp(remoteText);
+    }
+
+    const resolution = planSelfSyncBundleResolutionV2({
+      items,
+      bundlePaths,
+      localManifestVersion,
+      remoteManifestVersion,
+      localMainText,
+      remoteMainText,
+    });
+    if (resolution === null) return null;
+
+    // A remote win overwrites the local bundle; keep that build first, just
+    // like the existing per-file "keep cloud" path. Archive failure keeps the
+    // conflict instead of overwriting without a recoverable copy.
+    if (
+      resolution.direction === "remote"
+      && !await this.archiveSelfSyncConflictLocals(conflicts)
+    ) {
+      return null;
+    }
+
+    this.diag?.log(
+      "plan",
+      "EasySync self-sync conflict ordered automatically",
+      {
+        direction: resolution.direction,
+        localManifestVersion,
+        remoteManifestVersion,
+        localStamp: localStamp?.raw ?? null,
+        remoteStamp: remoteStamp?.raw ?? null,
+        runningStamp: readBakedBuildStamp()?.raw ?? null,
+        paths: resolution.paths,
+      },
+    );
+    return resolution;
+  }
+
+  private parseSelfSyncManifestVersion(text: string): string | null {
+    try {
+      const parsed = JSON.parse(text) as { version?: unknown };
+      return typeof parsed.version === "string" && parsed.version.trim()
+        ? parsed.version.trim()
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Read one local bundle file and prove it is still the reviewed bytes. */
+  private async readSelfSyncOrderingLocalText(
+    path: string,
+    expected: LocalFileEntry | undefined,
+  ): Promise<string | null> {
+    try {
+      const stat = await this.scanner.vault.adapter.stat(path);
+      if (!stat || stat.size > SELF_SYNC_ORDERING_MAX_BYTES) return null;
+      const bytes = await this.scanner.vault.adapter.readBinary(path);
+      if (bytes.byteLength > SELF_SYNC_ORDERING_MAX_BYTES) return null;
+      if (expected && (
+        bytes.byteLength !== expected.size
+        || await sha256Hex(bytes) !== expected.hash
+      )) return null;
+      return new TextDecoder().decode(bytes);
+    } catch {
+      return null;
+    }
+  }
+
+  /** Download one remote bundle file and prove it matches the plan item. */
+  private async readSelfSyncOrderingRemoteText(
+    item: Readonly<SyncPlanItem>,
+  ): Promise<string | null> {
+    const remote = item.remote;
+    if (!remote || remote.size > SELF_SYNC_ORDERING_MAX_BYTES) return null;
+    try {
+      const bytes = await this.provider.downloadFile(
+        this.vaultName,
+        item.path,
+        remote.downloadUrl,
+        remote.driveId,
+        remote.size,
+      );
+      if (bytes.byteLength !== remote.size) return null;
+      if (
+        remote.sha256Hash
+        && await sha256Hex(bytes) !== remote.sha256Hash.toLowerCase()
+      ) return null;
+      return new TextDecoder().decode(bytes);
+    } catch (error) {
+      this.diag?.warn(
+        "plan",
+        `EasySync self-sync ordering could not read ${item.path}`,
+        describeError(error),
+      );
+      return null;
+    }
+  }
+
+  /** Copy the local side of every conflict into the plugin's local archive. */
+  private async archiveSelfSyncConflictLocals(
+    conflicts: ReadonlyArray<SyncPlanItem>,
+  ): Promise<boolean> {
+    const ownDir = (
+      this.scanner.ownPluginDir
+      || getEasySyncPaths(this.scanner.vault).pluginDir
+    ).replace(/\/+$/, "");
+    const tmpDir = `${ownDir}/tmp`;
+    const archivedAt = Date.now();
+    for (const item of conflicts) {
+      if (!item.local) return false;
+      try {
+        // A pending review can regenerate the same plan before execution;
+        // the same local version must not accumulate copy after copy. The
+        // helper would otherwise bump the collision suffix on every pass.
+        const archivePath = localArchiveFilePathV1({
+          pluginDir: ownDir,
+          path: item.path,
+          archivedAt,
+        });
+        if (await this.scanner.vault.adapter.exists(archivePath)) continue;
+        const archived = await writeLocalArchiveCopyV1({
+          adapter: this.scanner.vault.adapter,
+          path: item.path,
+          pluginDir: ownDir,
+          tmpDir,
+          expected: { size: item.local.size, hash: item.local.hash },
+          archivedAt,
+          writeTempFile: (tempPath, content) =>
+            this.writeBinaryTempFileWithAndroidZeroByteRetry(
+              item.path,
+              tempPath,
+              content,
+            ),
+          isCurrent: () => true,
+        });
+        if (archived === null) return false;
+      } catch (error) {
+        this.diag?.warn(
+          "plan",
+          `EasySync self-sync local build not archived; conflict stays for ${item.path}`,
+          describeError(error),
+        );
+        return false;
+      }
+    }
+    return true;
+  }
+
   /** M19: compare local vs remote EasySync manifest.json version.
    *  Returns the number of EasySync items to skip (0 = remote >= local, all = downgrade). */
   private async guardEasySyncDowngrade(
@@ -32784,7 +33581,7 @@ export class SyncExecutor {
     // Fetch remote version from the plan item's remote metadata
     // (manifest.json is small; download inline before the pool starts)
     try {
-      const remoteContent = await this.onedrive.downloadFile(
+      const remoteContent = await this.provider.downloadFile(
         this.vaultName,
         manifestItem.path,
         manifestItem.remote.downloadUrl,
@@ -32904,7 +33701,7 @@ export class SyncExecutor {
     // batch capability or a failed batch leaves URLs unset and every probe
     // falls back to the per-file waterfall exactly as before.
     const refreshedProbeUrls = new Map<string, string>();
-    const probeBatchClient = resolveBatchMetadataClient(this.onedrive);
+    const probeBatchClient = resolveBatchMetadataClient(this.provider);
     if (probeBatchClient !== null && byPlugin.size > 0) {
       await this.refreshCommunityPluginDowngradeProbeUrls({
         byPlugin,
@@ -33060,7 +33857,7 @@ export class SyncExecutor {
       let remoteVersion: string | null = null;
       try {
         const probeUrl = refreshedProbeUrls.get(remoteEntry.driveId);
-        const remoteBytes = await this.onedrive.downloadFile(
+        const remoteBytes = await this.provider.downloadFile(
           this.vaultName,
           manifestPath,
           probeUrl ?? remoteEntry.downloadUrl,
@@ -33308,7 +34105,7 @@ export class SyncExecutor {
       let remoteManifest: CommunityPluginBundleManifest | null = null;
       let remoteVersion: string | null = null;
       try {
-        const remoteBytes = await this.onedrive.downloadFile(
+        const remoteBytes = await this.provider.downloadFile(
           this.vaultName,
           manifestPath,
           remoteManifestEntry.downloadUrl,
@@ -33589,11 +34386,20 @@ export class SyncExecutor {
           await this.getRecoveryJournal().recover();
           if (!this.canContinue(operationEpoch)) return;
           preparationPhase = "remotePrepare";
-          const remoteScope = await this.onedrive.initVaultScope(this.vaultName);
-          this.activeSyncScope = {
-            accountId: this.state.boundAccountId,
-            ...remoteScope,
-          };
+          const remoteScope = await this.provider.initVaultScope(this.vaultName);
+          // 路径身份云端（WebDAV）的已提交 envelope 带 provider 字段
+          // （providerKind/endpointId/rootPath/credentialBindingId），而
+          // `initVaultScope` 只回四元。不合并就会拿四元与完整 scope 比较，
+          // 冲突/删除选择在 WebDAV 上永远被「云端仓库身份已经变化」挡回
+          // （2026-11-28 手机现场：styles.css 冲突的「保留云端」）。四元真正
+          // 不一致时 merge 原样返回，下面的守卫仍然 fail-closed。
+          this.activeSyncScope = mergeCommittedProviderScopeFields(
+            {
+              accountId: this.state.boundAccountId,
+              ...remoteScope,
+            },
+            this.state.remoteScope,
+          );
           preparationPhase = "scopeValidation";
           if (this.state.remoteScope && !sameSyncScope(this.state.remoteScope, this.activeSyncScope)) {
             throw new Error("Reviewed action scope no longer matches the current Graph scope");
@@ -33983,7 +34789,7 @@ export class SyncExecutor {
     operationEpoch: number,
   ): Promise<ArrayBuffer | null> {
     const path = queuedConflict.path;
-    const content = await this.onedrive.downloadFile(
+    const content = await this.provider.downloadFile(
       this.vaultName,
       path,
       queuedConflict.remote!.downloadUrl,
@@ -34183,7 +34989,7 @@ export class SyncExecutor {
     path: string,
     parentRemoteId: string,
   ): Promise<RemoteFolderEntry> {
-    const created = await this.onedrive.createFolderPath(this.vaultName, path);
+    const created = await this.provider.createFolderPath(this.vaultName, path);
     if (created) {
       const readBack = await this.readRemoteFolderCreatedIdentity(
         path,
@@ -34297,7 +35103,7 @@ export class SyncExecutor {
             intent,
             operationEpoch,
             async () => {
-              const uploadResult = await this.onedrive.uploadFile(
+              const uploadResult = await this.provider.uploadFile(
                 this.vaultName,
                 targetPath,
                 content,
@@ -34412,7 +35218,7 @@ export class SyncExecutor {
           if (!this.canContinue(operationEpoch)) return;
           const intent = this.createSideMutationIntent(queuedConflict, "deleteRemote");
           const committed = await this.runDurableSideMutation(intent, operationEpoch, async () => {
-            await this.onedrive.deleteItem(
+            await this.provider.deleteItem(
               this.vaultName,
               path,
               queuedConflict.remote!.eTag,
@@ -34472,7 +35278,7 @@ export class SyncExecutor {
           : undefined;
         const intent = this.createSideMutationIntent(queuedConflict, "upload", expectedLocal);
         const committed = await this.runDurableSideMutation(intent, operationEpoch, async () => {
-          const uploadResult = await this.onedrive.uploadFile(
+          const uploadResult = await this.provider.uploadFile(
             this.vaultName,
             path,
             content,
@@ -34663,7 +35469,7 @@ export class SyncExecutor {
   private async commitReviewedRemoteDownloadTransfer(args: CommitReviewedRemoteDownloadTransferArgs): Promise<CommitReviewedRemoteDownloadTransferOutcome> {
     const { path, queuedConflict, operationEpoch, transferState } = args;
     let content: ArrayBuffer | null = null;
-    content = await this.onedrive.downloadFile(
+    content = await this.provider.downloadFile(
       this.vaultName,
       path,
       queuedConflict.remote!.downloadUrl,
@@ -35406,7 +36212,7 @@ export class SyncExecutor {
     paths: readonly string[],
   ): Promise<Set<string>> {
     try {
-      const byPath = await this.onedrive.getFileMetadataByPaths(
+      const byPath = await this.provider.getFileMetadataByPaths(
         this.vaultName,
         paths,
         "other",
@@ -35606,7 +36412,7 @@ export class SyncExecutor {
         operationEpoch,
         async () => {
           const [remoteById, remoteByPath, local] = await Promise.all([
-            this.onedrive.getDriveItemMetadataById(anchor.remoteId),
+            this.provider.getDriveItemMetadataById(anchor.remoteId),
             // A batch-proven path absence skips the redundant per-item
             // by-path re-check; the by-ID guard and local guard still run.
             options?.preverifiedAbsent === true
@@ -35770,7 +36576,7 @@ export class SyncExecutor {
     if (!folder?.cTag) return "stable";
     let live: DriveItem | null;
     try {
-      live = await this.onedrive.getDriveItemMetadataById(folder.driveId);
+      live = await this.provider.getDriveItemMetadataById(folder.driveId);
     } catch (error) {
       if (this.stopSideActionForAuthFailure(path, error)) return "stop";
       this.diag?.warn(
@@ -35814,7 +36620,7 @@ export class SyncExecutor {
     const restoreStartedAt = Date.now();
     let restoreError: unknown = null;
     try {
-      await this.onedrive.restoreDeletedDriveItemById(plan.remoteId);
+      await this.provider.restoreDeletedDriveItemById(plan.remoteId);
     } catch (error) {
       if (this.stopSideActionForAuthFailure(path, error)) return { kind: "abandon" };
       restoreError = error;
@@ -35823,7 +36629,7 @@ export class SyncExecutor {
     const verifyStartedAt = Date.now();
     let restored: DriveItem | null;
     try {
-      restored = await this.onedrive.getDriveItemMetadataById(plan.remoteId);
+      restored = await this.provider.getDriveItemMetadataById(plan.remoteId);
     } catch (error) {
       if (this.stopSideActionForAuthFailure(path, error)) return { kind: "abandon" };
       return {
@@ -35939,7 +36745,7 @@ export class SyncExecutor {
     restored: DriveItem,
   ): Promise<boolean> {
     try {
-      await this.onedrive.deleteItem(
+      await this.provider.deleteItem(
         this.vaultName,
         path,
         restored.eTag ?? undefined,
@@ -36037,7 +36843,7 @@ export class SyncExecutor {
               );
             }
           }
-          const uploadResult = await this.onedrive.uploadFile(
+          const uploadResult = await this.provider.uploadFile(
             this.vaultName,
             path,
             content,
@@ -36274,6 +37080,81 @@ function isRetryableMutationRecoveryObservationError(
     );
 }
 
+/**
+ * Delay before re-reading the remote path of a failed upload, or null when
+ * this answer is final for the round.
+ *
+ * Retried: transport failure/timeout, a plain 5xx, and a WebDAV operation
+ * lock (423 — an OpenList/Quark lock is a transient server condition even
+ * for a read; delete/move recovery keeps its stricter contract). Rate limits
+ * are retried only while Retry-After stays under the in-round cap; a long
+ * cooldown belongs to the cross-round recovery scheduler. Permission and
+ * path answers are final.
+ */
+function failedUploadObservationRetryDelayMs(
+  error: unknown,
+  attempt: number,
+): number | null {
+  const scheduleDelayMs = FAILED_UPLOAD_OBSERVATION_RETRY_DELAYS_MS[attempt];
+  if (scheduleDelayMs === undefined || !(error instanceof RemoteError)) {
+    return null;
+  }
+  if (error.statusCode === 423) return scheduleDelayMs;
+  if (
+    error.type === RemoteErrorType.NetworkError
+    || error.type === RemoteErrorType.ServerError
+  ) return scheduleDelayMs;
+  if (error.type !== RemoteErrorType.RateLimited) return null;
+  const retryAfter = error.retryAfterSeconds;
+  if (
+    retryAfter === null
+    || !Number.isFinite(retryAfter)
+    || retryAfter < 0
+  ) return scheduleDelayMs;
+  const retryAfterMs = retryAfter * 1_000;
+  return retryAfterMs <= FAILED_UPLOAD_OBSERVATION_RETRY_AFTER_CAP_MS
+    ? Math.max(scheduleDelayMs, retryAfterMs)
+    : null;
+}
+
+/**
+ * The one ledger shape whose deferral cannot weaken a delete/move invariant:
+ * an ordinary upload intent with no receipt and no reviewed settlement that
+ * failed this round for a transient reason. It authorizes no local or remote
+ * erase, the local source is still on disk, and the next ordinary plan
+ * re-decides the path from fresh facts. Everything else (receipted records,
+ * settlement-only records, every delete/rename/move, folder intents, and
+ * uploads that failed for a permanent or local reason) keeps the fail-closed
+ * checkpoint stop.
+ */
+function isDeferrableUnconfirmedUploadRecord(
+  record: Readonly<MutationLedgerEntryV1>,
+  deferrableOperationIds: ReadonlySet<string>,
+): boolean {
+  return !isFolderMutationIntent(record.intent)
+    && record.intent.action === "upload"
+    && record.receipt === null
+    && record.manualResolution === undefined
+    && record.intent.stateEffect === undefined
+    && deferrableOperationIds.has(record.intent.operationId);
+}
+
+/**
+ * A failure that says the write may succeed on a later round: the link
+ * dropped, the server answered transiently, or the operation lock did not
+ * clear in the retry budget. Local I/O errors and permanent provider answers
+ * (auth, permission, path, precondition) are not transient.
+ */
+function isTransientFailedUploadError(error: unknown): boolean {
+  if (isNetworkClassFailure(error)) return true;
+  return error instanceof RemoteError
+    && (
+      error.statusCode === 423
+      || error.type === RemoteErrorType.ServerError
+      || error.type === RemoteErrorType.RateLimited
+    );
+}
+
 function mutationRecoveryIntentsOverlap(
   left: MutationIntent,
   right: MutationIntent,
@@ -36488,6 +37369,106 @@ function parentPathOf(path: string): string {
 
 function folderName(path: string): string {
   return path.slice(path.lastIndexOf("/") + 1);
+}
+
+/**
+ * Group folder creates into dependency waves (path-identity step 1).
+ *
+ * Depth = how many of the item's ancestor folders are themselves created in
+ * this same phase. Wave 0 holds every create whose parent already exists
+ * remotely; wave n+1 holds creates whose parent was created in wave n or
+ * earlier. Independent chains (siblings, unrelated subtrees) share a wave and
+ * may run concurrently; a chain never does, because the next wave starts only
+ * after the previous one settled. Within a wave the plan order is preserved,
+ * so the dispatched order stays deterministic.
+ *
+ * A cycle cannot come from the planner (a folder is never its own ancestor);
+ * the guard only keeps a malformed plan from recursing forever, and such
+ * items then fail in `resolveCurrentFolderParent` exactly as they did in the
+ * serial loop.
+ */
+function folderCreateDependencyWaves(
+  items: readonly SyncPlanItem[],
+): SyncPlanItem[][] {
+  const byPathKey = new Map<string, SyncPlanItem>();
+  for (const item of items) {
+    byPathKey.set(normalizeRemotePathKey(item.path), item);
+  }
+  const depthByKey = new Map<string, number>();
+  const depthOf = (item: SyncPlanItem, guard: Set<string>): number => {
+    const key = normalizeRemotePathKey(item.path);
+    const known = depthByKey.get(key);
+    if (known !== undefined) return known;
+    const parentPath = item.folder?.parentPath ?? "";
+    const parentKey = parentPath.length > 0
+      ? normalizeRemotePathKey(parentPath)
+      : "";
+    const parent = parentKey.length > 0 ? byPathKey.get(parentKey) : undefined;
+    let depth = 0;
+    if (parent !== undefined && parent !== item && !guard.has(parentKey)) {
+      guard.add(key);
+      depth = depthOf(parent, guard) + 1;
+      guard.delete(key);
+    }
+    depthByKey.set(key, depth);
+    return depth;
+  };
+  const wavesByDepth = new Map<number, SyncPlanItem[]>();
+  for (const item of items) {
+    const depth = depthOf(item, new Set([normalizeRemotePathKey(item.path)]));
+    const wave = wavesByDepth.get(depth);
+    if (wave !== undefined) wave.push(item);
+    else wavesByDepth.set(depth, [item]);
+  }
+  return [...wavesByDepth.entries()]
+    .sort(([left], [right]) => left - right)
+    .map(([, wave]) => wave);
+}
+
+/**
+ * Run `worker` over `items` with at most `limit` calls in flight.
+ *
+ * Items are pulled in input order, so the dispatched order is deterministic.
+ * `executeSinglePlanItem` settles its own item (counters, receipts, progress)
+ * and never throws, so this pool exists only to bound overlap; a throw from a
+ * future worker would stop new pulls and be rethrown after in-flight work
+ * settles, which matches the serial phase's fail-fast shape.
+ */
+async function forEachWithConcurrency<T>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  const state: { failure: { index: number; error: unknown } | null } = {
+    failure: null,
+  };
+  const recordFailure = (index: number, error: unknown): void => {
+    if (state.failure === null || index < state.failure.index) {
+      state.failure = { index, error };
+    }
+  };
+  let next = 0;
+  const runner = async (): Promise<void> => {
+    for (;;) {
+      if (state.failure !== null) return;
+      const index = next;
+      next += 1;
+      if (index >= items.length) return;
+      try {
+        await worker(items[index]);
+      } catch (error) {
+        recordFailure(index, error);
+        return;
+      }
+    }
+  };
+  await Promise.all(
+    Array.from(
+      { length: Math.min(Math.max(1, limit), items.length) },
+      () => runner(),
+    ),
+  );
+  if (state.failure !== null) throw state.failure.error;
 }
 
 function toRemoteFolderEntry(path: string, item: DriveItem): RemoteFolderEntry {

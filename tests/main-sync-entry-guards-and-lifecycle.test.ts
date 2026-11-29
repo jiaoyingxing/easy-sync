@@ -1020,9 +1020,12 @@ describe("main sync entry guards", () => {
     vi.spyOn(plugin, "addRibbonIcon").mockReturnValue({
       addClass: vi.fn(),
     } as unknown as HTMLElement);
+    const toggleStatusBarItem = vi.fn();
     vi.spyOn(plugin, "addStatusBarItem").mockReturnValue({
       addClass: vi.fn(),
       onClickEvent: vi.fn(),
+      // 桌面「状态图标」开关走宿主 show()/hide()/toggle()；桩只需存在。
+      toggle: toggleStatusBarItem,
     } as unknown as HTMLElement);
     vi.spyOn(plugin, "addCommand").mockImplementation((command) => {
       commands.push(command as { id?: string });
@@ -1079,6 +1082,9 @@ describe("main sync entry guards", () => {
     releaseSettings();
     await vi.advanceTimersByTimeAsync(0);
     expect(startAutoSync).toHaveBeenCalledOnce();
+    // 「状态图标」桌面上是开关：持久化的「开」必须在设置读完后落实一次，
+    // 不能等用户再进一次设置页（2026-11-29 把桌面端接入同一个开关）。
+    expect(toggleStatusBarItem).toHaveBeenCalledWith(true);
 
     // Startup-time mark, update reminder, auth+state background start, vault
     // lifecycle listeners.

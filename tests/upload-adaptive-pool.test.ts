@@ -18,10 +18,12 @@ import {
   DESKTOP_UPLOAD_MAX_CONCURRENCY,
   UploadConcurrencyPolicy,
 } from "../src/sync/upload-concurrency-policy";
+import { ONEDRIVE_CAPABILITIES } from "../src/onedrive/capabilities";
 import {
   OneDriveError,
   OneDriveErrorType,
 } from "../src/onedrive/types";
+import { RemoteError, RemoteErrorType } from "../src/remote/errors";
 import {
   TEST_SYNC_SCOPE,
   makeActiveV2State,
@@ -86,6 +88,8 @@ async function makePoolScenario(input: {
   fileCount: number;
   state?: StateManager;
   uploadFile?: ReturnType<typeof vi.fn>;
+  /** Override the provider identity model for the path-identity upload cap. */
+  stableIdentity?: boolean;
   /** Per-file byte sizes (source order). Zero-padded paths keep the plan's
    *  lexical order equal to this order, so a size ladder lines up with the
    *  pool's dispatch order. */
@@ -122,7 +126,17 @@ async function makePoolScenario(input: {
   const state = input.state ?? makeActiveV2State([], []);
   const { diag, lines, concurrencySteps } = makeDiagRecorder();
   const executor = new SyncExecutor(
-    makeMockOneDrive({ uploadFile }),
+    makeMockOneDrive({
+      uploadFile,
+      ...(input.stableIdentity === undefined
+        ? {}
+        : {
+          capabilities: {
+            ...ONEDRIVE_CAPABILITIES,
+            stableIdentity: input.stableIdentity,
+          },
+        }),
+    }),
     {
       vault: {
         adapter: makeMockAdapter({
@@ -247,6 +261,53 @@ describe("adaptive upload pool", () => {
       .filter((line) => line.msg === "upload batch settled")
       .map((line) => line.data.concurrency);
     expect(batches.at(-1)).toBe(8);
+  });
+
+  it("does not step down for file-level 500 failures", async () => {
+    const uploadFile = vi.fn(async () => {
+      await sleep(5);
+      throw new RemoteError(RemoteErrorType.ServerError, "object not found", 500);
+    });
+    const scenario = await makePoolScenario({
+      fileCount: 8,
+      stableIdentity: false,
+      uploadFile,
+    });
+
+    await scenario.executor.run("manual", {}).catch(() => null);
+
+    const regressions = scenario.concurrencySteps()
+      .filter((step) => step.reason === "regression");
+    expect(regressions).toEqual([]);
+    const batches = scenario.lines
+      .filter((line) => line.msg === "upload batch settled")
+      .map((line) => line.data.concurrency);
+    expect(batches.length).toBeGreaterThan(0);
+    expect(batches.every((value) => value === 3)).toBe(true);
+  });
+
+  it("starts path-identity uploads at three and caps there", async () => {
+    const uploadFile = vi.fn(async (_vault: string, path: string) => {
+      await sleep(10);
+      return okUpload(path);
+    });
+    const scenario = await makePoolScenario({
+      fileCount: 12,
+      stableIdentity: false,
+      uploadFile,
+    });
+
+    const result = await scenario.executor.run("manual", {});
+
+    expect(result.success).toBe(true);
+    const pools = scenario.lines.filter((line) => line.msg.startsWith("pools —"));
+    expect(pools[0]?.msg).toContain("adaptive 3→3");
+    const batches = scenario.lines
+      .filter((line) => line.msg === "upload batch settled")
+      .map((line) => line.data.concurrency);
+    expect(batches.length).toBeGreaterThan(0);
+    expect(batches.every((value) => value === 3)).toBe(true);
+    expect(result.metrics?.peakUploads).toBe(3);
   });
 
   it("starts the next round at the depth the previous round settled on", async () => {

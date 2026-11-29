@@ -302,12 +302,8 @@ type OneDriveAttemptStatusCategory =
   | "network"
   | "unknown";
 
-export type OneDriveMetadataReason =
-  | "downloadUrlRefresh"
-  | "downloadVersionVerify"
-  | "contentVerificationRefresh"
-  | "blockedRecoveryVersionHistory"
-  | "other";
+import type { OneDriveMetadataReason } from "../sync/provider-types";
+export type { OneDriveMetadataReason };
 
 interface OneDriveMetadataReasonRunMetrics {
   attempts: number;

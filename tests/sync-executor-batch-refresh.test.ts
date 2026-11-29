@@ -86,7 +86,7 @@ describe("batch refresh sites share the two rules", () => {
   const source = readFileSync("src/sync/sync-executor.ts", "utf8");
 
   it("resolves the client through the shared probe at every refresh site", () => {
-    const calls = source.match(/resolveBatchMetadataClient\(this\.onedrive\)/g) ?? [];
+    const calls = source.match(/resolveBatchMetadataClient\(this\.provider\)/g) ?? [];
     // 6 probe sites: the Step-3b prep and its version-verify pass share one
     // probe (blk3/blk4 in the 2026-09-18 diff), the other five stand alone.
     expect(calls.length).toBe(6);
@@ -101,6 +101,6 @@ describe("batch refresh sites share the two rules", () => {
 
   it("leaves no duplicated inline probe casts behind", () => {
     expect(source).not.toContain('"downloadUrlRefresh" | "downloadVersionVerify" | "other"');
-    expect(source).not.toContain("BatchMetadataClient = this.onedrive as OneDriveClient & {");
+    expect(source).not.toContain("BatchMetadataClient = this.provider as OneDriveClient & {");
   });
 });

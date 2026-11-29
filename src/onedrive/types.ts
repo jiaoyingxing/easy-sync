@@ -1,6 +1,9 @@
 /**
- * OneDrive / Microsoft Graph API Types
- * Subset focused on App Folder file operations for MVP.
+ * OneDrive / Microsoft Graph API Types（OneDrive 专属部分）。
+ *
+ * provider 合同的数据形状已迁 `sync/provider-types`（2026-11-29 S3-C2），
+ * 本文件保留 OneDrive 专属类型、错误族与 Graph 路径常量，并 re-export
+ * 合同形状兼容历史调用面。
  */
 
 import { describeError } from "../obsidian-compat";
@@ -10,124 +13,24 @@ import {
   type RemoteProviderErrorDetail,
 } from "../remote/errors";
 
-/** Identity set: user, application, or device that performed an action. */
-interface IdentitySet {
-  user?: { id?: string; displayName?: string };
-  application?: { id?: string; displayName?: string };
-  device?: { id?: string; displayName?: string };
-}
-
-/** OneDrive driveItem (file or folder metadata) */
-export interface DriveItem {
-  id: string;
-  name: string;
-  size?: number;
-  file?: {
-    mimeType?: string;
-    hashes?: {
-      quickXorHash?: string;
-      sha1Hash?: string;
-      sha256Hash?: string;
-    };
-  };
-  folder?: { childCount?: number };
-  parentReference?: {
-    driveId?: string;
-    id?: string;
-    path?: string;
-  };
-  lastModifiedDateTime?: string;
-  createdDateTime?: string;
-  /** Identity that last modified the item (user, app, or device). Server-authoritative. */
-  lastModifiedBy?: IdentitySet;
-  /** Identity that created the item. */
-  createdBy?: IdentitySet;
-  eTag?: string;
-  cTag?: string;
-  /** App Folder special folder marker */
-  specialFolder?: { name?: string };
-  /** Download URL for file content */
-  "@microsoft.graph.downloadUrl"?: string;
-  /** Delta token for change tracking */
-  "@odata.deltaLink"?: string;
-  "@odata.nextLink"?: string;
-  /** Deleted marker in delta responses */
-  deleted?: { state?: string };
-}
-
-/** Delta query response */
-export interface DeltaResponse {
-  value: DriveItem[];
-  "@odata.deltaLink"?: string;
-  "@odata.nextLink"?: string;
-}
-
 /**
- * One retained version of a driveItem (Graph driveItemVersion).
- *
- * Read-only forensic surface: OneDrive does not preserve complete metadata for
- * previous versions, version creation is service/configuration dependent (it
- * may happen per edit, per save, manually, or never), and retention is bounded
- * by service/admin settings — so an empty list is a legitimate answer and
- * `lastModifiedBy` only reaches account/application level, never the device.
+ * 合同数据形状已迁中性家（`sync/provider-types`，2026-11-29 串线清理 S3-C2）。
+ * 本路径保留 re-export 兼容历史调用面；新代码直接从 `sync/provider-types` 取。
  */
-export interface DriveItemVersion {
-  id: string;
-  size?: number;
-  lastModifiedDateTime?: string;
-  lastModifiedBy?: IdentitySet;
-  /** Pre-authorized URL that downloads *this version's* content directly
-   *  (present on every retained version in the 2026-10-19 field probe; it is
-   *  a one-shot credential, not a stable identity — never persist it). */
-  "@microsoft.graph.downloadUrl"?: string;
-}
+export type {
+  DeltaPageCallback,
+  DeltaPageSnapshot,
+  DeltaResponse,
+  DriveItem,
+  DriveItemVersion,
+  RemoteVaultScope,
+  RemotelySaveRepositoryLocation,
+  UploadResult,
+} from "../sync/provider-types";
+export type { OneDriveMetadataReason } from "../sync/provider-types";
 
-/**
- * One settled page of a delta enumeration (join 弱网「稍后重试」案C,
- * 2026-09-19). Delivered to the caller right after the page lands so the
- * enumeration checkpoint can be persisted before the next page is requested.
- */
-export interface DeltaPageSnapshot {
-  url: string;
-  values: DriveItem[];
-  deltaLink?: string;
-  nextLink?: string;
-}
-
-export type DeltaPageCallback = (
-  page: DeltaPageSnapshot,
-) => void | Promise<void>;
-
-/** Stable Graph identities that define the remote side of one vault. */
-export interface RemoteVaultScope {
-  driveId: string;
-  vaultFolderId: string;
-  filesRootId: string;
-}
-
-/** Read-only scan result for a Remotely Save repository that pairs with one
- *  vault by exact directory name (layout probe-verified 2026-09/10: the RS
- *  app folder holds one directory per vault, named after the vault). */
-export interface RemotelySaveRepositoryLocation {
-  driveId: string;
-  appsContainerId: string;
-  remotelySaveDirId: string;
-  vaultDirId: string;
-}
-
-/** Upload response for small file PUT */
-export interface UploadResult {
-  id: string;
-  name: string;
-  size: number;
-  eTag?: string;
-  cTag?: string;
-  lastModifiedDateTime?: string;
-  parentReference?: DriveItem["parentReference"];
-}
-
-/** Historical OneDrive error vocabulary, re-exported from the neutral base so
- *  the 12 string values stay byte-identical. */
+// Historical OneDrive error vocabulary, re-exported from the neutral base so
+// the 12 string values stay byte-identical.
 export { RemoteErrorType as OneDriveErrorType };
 
 /** Historical name for the provider error detail; the shape is neutral. */
@@ -256,13 +159,13 @@ const ONE_DRIVE_INVALID_NAME_CHARACTERS = new Set([
 
 /** What exactly makes a OneDrive item name unacceptable. */
 type OneDriveInvalidNameIssue =
-  /** A visible reserved character, e.g. `?`, `:`, `"`. The offending char is returned for display. */
+  // A visible reserved character, e.g. `?`, `:`, `"`. The offending char is returned for display.
   | { kind: "char"; char: string }
-  /** The name ends with a dot (`.`), which OneDrive treats as an extension-signature. */
+  // The name ends with a dot (`.`), which OneDrive treats as an extension-signature.
   | { kind: "trailing-dot" }
-  /** The name ends with a space. */
+  // The name ends with a space.
   | { kind: "trailing-space" }
-  /** An ASCII control character that cannot even be shown to the user. */
+  // An ASCII control character that cannot even be shown to the user.
   | { kind: "control-char" };
 
 /** Find the first reason a *name* (not path) can never be stored on OneDrive, or null when storable. */

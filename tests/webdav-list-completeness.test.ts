@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  WEBDAV_LIST_ENTRY_LIMIT,
+  WEBDAV_LIST_RESPONSE_HARD_CAP,
   WebDavClient,
   WebDavUnsafeDeleteError,
 } from "../src/providers/webdav/webdav-client";
@@ -36,40 +36,40 @@ describe("WebDAV list completeness", () => {
     expect(listing).toHaveLength(10);
     expect(listing.map((entry) => entry.relativePath)).toContain("note-0000.md");
     expect(listing.complete).toBe(true);
-    expect(listing.entryLimit).toBe(WEBDAV_LIST_ENTRY_LIMIT);
+    expect(listing.entryLimit).toBe(WEBDAV_LIST_RESPONSE_HARD_CAP);
     expect(listing.responseEntryCount).toBe(11);
   });
 
-  it("keeps the last complete response below the 750-response limit", async () => {
+  it("keeps a 749-response single page complete", async () => {
     seedFiles("under", 748);
     const listing = await makeClient().list("");
     expect(listing.responseEntryCount).toBe(749);
     expect(listing.complete).toBe(true);
   });
 
-  it("treats 749 children plus the collection itself as possibly truncated", async () => {
+  it("treats 749 children plus the collection itself as complete", async () => {
     seedFiles("edge", 749);
     const listing = await makeClient().list("");
     expect(listing).toHaveLength(749);
     expect(listing.responseEntryCount).toBe(750);
-    expect(listing.complete).toBe(false);
+    expect(listing.complete).toBe(true);
   });
 
-  it("reports 750 and 751 children as possibly truncated", async () => {
+  it("treats 750 and 751 children as complete without Link", async () => {
     seedFiles("over", 750);
     const at750 = await makeClient().list("");
     expect(at750).toHaveLength(750);
     expect(at750.responseEntryCount).toBe(751);
-    expect(at750.complete).toBe(false);
+    expect(at750.complete).toBe(true);
 
     seedFiles("over", 751);
     const at751 = await makeClient().list("");
     expect(at751).toHaveLength(751);
     expect(at751.responseEntryCount).toBe(752);
-    expect(at751.complete).toBe(false);
+    expect(at751.complete).toBe(true);
   });
 
-  it("refuses to infer that a possibly truncated collection is empty", async () => {
+  it("refuses to delete a non-empty collection without deleting children", async () => {
     seedFiles("full", 749);
     const client = makeClient();
 

@@ -28,7 +28,7 @@ import {
   WebDavUnsafeCreateError,
   WebDavUnsafeDeleteError,
   WebDavUnsafeUpdateError,
-  WEBDAV_LIST_ENTRY_LIMIT,
+  WEBDAV_LIST_RESPONSE_HARD_CAP,
   WEBDAV_TEMP_FILE_MAX_AGE_MS,
   WEBDAV_TEMP_FILE_PREFIX,
   WEBDAV_TEMP_DIRECTORY,
@@ -203,7 +203,7 @@ describe("WebDAV W1 导出面", () => {
   it("安全客户端与错误分类导出可用", () => {
     expect(WebDavClient).toBeTypeOf("function");
     expect(WebDavClientScopeIo).toBeTypeOf("function");
-    expect(WEBDAV_LIST_ENTRY_LIMIT).toBe(750);
+    expect(WEBDAV_LIST_RESPONSE_HARD_CAP).toBe(20_000);
     expect(WEBDAV_TEMP_DIRECTORY).toBe(".easy-sync/tmp");
     expect(WEBDAV_TEMP_FILE_PREFIX).toBe("create-");
     expect(WEBDAV_TEMP_FILE_MAX_AGE_MS).toBe(24 * 60 * 60 * 1000);

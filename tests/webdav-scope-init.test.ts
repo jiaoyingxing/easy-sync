@@ -5,6 +5,7 @@ import {
   buildWebDavScopeId,
   buildWebDavScopeMarker,
   ensureWebDavScopeMarker,
+  isEasySyncRootProbeArtifactPath,
   isWebDavControlPlanePath,
   readWebDavScopeMarker,
   serializeWebDavScopeMarker,
@@ -271,6 +272,45 @@ describe("WebDAV control-plane paths", () => {
     expect(isWebDavControlPlanePath("/", "/.easy-sync/scope.json")).toBe(true);
     expect(isWebDavControlPlanePath("/", "/.easy-sync-scope.json")).toBe(true);
     expect(isWebDavControlPlanePath("/", "/notes/a.md")).toBe(false);
+  });
+
+  it("excludes root-level probe leftovers; gateway backups are user content", () => {
+    // 能力探针（`.easy-sync-probe-*`）与根可写性探针（`.easysync-root-probe-*`）
+    // 的清理是尽力而为；服务器异步删除会让 DELETE 成功后对象继续出现在
+    // PROPFIND 里。这些是 EasySync 自己的残片，不是用户内容。
+    expect(isWebDavControlPlanePath("/Notes", "/Notes/.easy-sync-probe-abc123-base.md")).toBe(true);
+    expect(isWebDavControlPlanePath("/Notes", "/Notes/.easysync-root-probe-abc123")).toBe(true);
+    expect(isWebDavControlPlanePath("/", "/.easy-sync-probe-abc123")).toBe(true);
+    // 网关覆盖备份不是 EasySync 控制面；运行时不按品牌文件名排除。
+    expect(
+      isWebDavControlPlanePath(
+        "/Notes",
+        "/Notes/.openlist-backup-123e4567-e89b-12d3-a456-426614174000",
+      ),
+    ).toBe(false);
+    expect(
+      isWebDavControlPlanePath("/", "/.openlist-backup-123e4567-e89b-12d3-a456-426614174000"),
+    ).toBe(false);
+
+    // 相似但不带完整探针前缀的用户路径必须继续算内容。
+    expect(isWebDavControlPlanePath("/Notes", "/Notes/.easy-sync-probe")).toBe(false);
+    expect(isWebDavControlPlanePath("/Notes", "/Notes/.easy-sync-probe.md")).toBe(false);
+    expect(isWebDavControlPlanePath("/Notes", "/Notes/.easysync-root-probe.md")).toBe(false);
+    expect(isWebDavControlPlanePath("/Notes", "/Notes/.openlist-backup-not-a-uuid")).toBe(false);
+    // 只忽略根集合的直接子项；嵌套目录里的同名文件是用户内容。
+    expect(isWebDavControlPlanePath("/Notes", "/Notes/sub/.easy-sync-probe-abc123")).toBe(false);
+  });
+
+  it("recognizes only exact probe prefixes as root-level artifacts", () => {
+    expect(isEasySyncRootProbeArtifactPath("/Notes", "/Notes/.easy-sync-probe-abc123")).toBe(true);
+    expect(isEasySyncRootProbeArtifactPath("/Notes", "/Notes/.easysync-root-probe-abc123")).toBe(
+      true,
+    );
+    expect(isEasySyncRootProbeArtifactPath("/Notes", "/Notes/.easy-sync-probe.md")).toBe(false);
+    expect(isEasySyncRootProbeArtifactPath("/Notes", "/Notes/sub/.easy-sync-probe-abc123")).toBe(
+      false,
+    );
+    expect(isEasySyncRootProbeArtifactPath("/Notes", "/Other/.easy-sync-probe-abc123")).toBe(false);
   });
 });
 
@@ -603,6 +643,76 @@ describe("WebDAV non-empty root without a marker", () => {
 
     expect(result.action).toBe("initialize");
     expect(result.existingEntryCount).toBe(0);
+  });
+
+  it("does not count root-level probe leftovers as existing content", async () => {
+    const { marker } = await localIdentity();
+    const fake = new FakeWebDav({
+      collections: ["/Notes"],
+      files: {
+        "/Notes/.easy-sync-probe-fixed-base.md": "probe",
+        "/Notes/.easysync-root-probe-fixed": "probe",
+      },
+    });
+
+    const result = await ensureWebDavScopeMarker({
+      io: fake,
+      rootPath: "/Notes",
+      marker,
+      localStatePresent: false,
+    });
+
+    expect(result.action).toBe("initialize");
+    expect(result.existingEntryCount).toBe(0);
+    expect(result.markerWritten).toBe(true);
+    expect(fake.putCalls[0]?.path).toBe("/Notes/.easy-sync/scope.json");
+  });
+
+  it("counts a gateway backup as existing content", async () => {
+    const { marker } = await localIdentity();
+    const fake = new FakeWebDav({
+      collections: ["/Notes"],
+      files: {
+        "/Notes/.openlist-backup-123e4567-e89b-12d3-a456-426614174000": "backup",
+      },
+    });
+
+    const pending = await ensureWebDavScopeMarker({
+      io: fake,
+      rootPath: "/Notes",
+      marker,
+      localStatePresent: false,
+    });
+
+    expect(pending.action).toBe("existing-content-confirm");
+    expect(pending.mayWrite).toBe(false);
+    expect(pending.existingEntryCount).toBe(1);
+    expect(fake.mkcolCalls).toHaveLength(0);
+    expect(fake.putCalls).toHaveLength(0);
+  });
+
+  it("still requires confirmation for a user file with a similar name", async () => {
+    const { marker } = await localIdentity();
+    const fake = new FakeWebDav({
+      collections: ["/Notes"],
+      files: {
+        "/Notes/.easy-sync-probe.md": "user",
+        "/Notes/.openlist-backup-not-a-uuid": "user",
+      },
+    });
+
+    const pending = await ensureWebDavScopeMarker({
+      io: fake,
+      rootPath: "/Notes",
+      marker,
+      localStatePresent: false,
+    });
+
+    expect(pending.action).toBe("existing-content-confirm");
+    expect(pending.mayWrite).toBe(false);
+    expect(pending.existingEntryCount).toBe(2);
+    expect(fake.mkcolCalls).toHaveLength(0);
+    expect(fake.putCalls).toHaveLength(0);
   });
 
   it("fails closed when the root listing is not a 207 multistatus", async () => {

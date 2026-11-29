@@ -3,6 +3,7 @@ import {
   createWebDavColdStartHarness,
   WEBDAV_COLD_START_USER_PATH,
 } from "./helpers/webdav-cold-start-harness";
+import type { FakeWebDavProfile } from "./helpers/fake-webdav";
 import { NUTSTORE_PROFILES } from "./helpers/webdav-sync-executor-harness";
 
 async function firstSync(
@@ -18,7 +19,7 @@ async function firstSync(
 
 describe("W3c 引擎删除：文件夹", () => {
   async function firstSyncWithDocs(
-    profiles: readonly ("strict" | "ignore-if-none-match" | "ignore-delete-if-match" | "move-conflict-on-overwrite" | "depth-infinity-as-one" | "no-head-length" | "mkcol-existing-201")[],
+    profiles: readonly FakeWebDavProfile[],
   ): Promise<Awaited<ReturnType<typeof createWebDavColdStartHarness>>> {
     const harness = await createWebDavColdStartHarness({
       profiles,
@@ -36,6 +37,51 @@ describe("W3c 引擎删除：文件夹", () => {
     expect(initial).toMatchObject({ success: true, errors: 0, uploaded: 2 });
     return harness;
   }
+
+  it("无集合 ETag：本地删除文件夹 → 删文件、保留空壳、结算后不再重复", async () => {
+    let harness = await firstSyncWithDocs([
+      ...NUTSTORE_PROFILES,
+      "no-collection-etag",
+    ]);
+    try {
+      harness.deleteLocal("docs/a.md");
+      harness.localFolderPaths.delete("docs");
+
+      const deleted = await harness.runRound("manual");
+      console.log(
+        "W3C_FOLDER_NO_COLLECTION_ETAG_RESULT",
+        JSON.stringify(deleted),
+      );
+      console.log(
+        "W3C_FOLDER_NO_COLLECTION_ETAG_DIAG",
+        JSON.stringify(harness.diagErrors),
+      );
+      expect(deleted).toMatchObject({
+        success: true,
+        errors: 0,
+        deleted: 1,
+        foldersDeleted: 1,
+        deferred: 0,
+      });
+      expect(harness.remoteText(`${harness.fake.rootPath}/docs/a.md`)).toBeNull();
+      expect(harness.remoteSnapshot(`${harness.fake.rootPath}/docs`))
+        .toMatchObject({ kind: "collection" });
+      expect(harness.state.retainedEmptyCollections
+        .some((entry) => entry.path === "docs")).toBe(true);
+
+      const next = await harness.runRound("manual");
+      expect(next).toMatchObject({
+        success: true,
+        errors: 0,
+        deleted: 0,
+        foldersCreated: 0,
+        foldersDeleted: 0,
+        deferred: 0,
+      });
+    } finally {
+      await harness.dispose();
+    }
+  }, 120_000);
 
   it("strict：本地删除文件夹 → 先删文件、再删空集合、次轮零计划", async () => {
     let harness = await firstSyncWithDocs(["strict"]);

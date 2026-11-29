@@ -326,6 +326,61 @@ describe("canonical V2 plan candidate", () => {
     }
   });
 
+  it("lets the self-sync ordering hook rewrite a conflict before decision tokens are bound", async () => {
+    const state = envelope({
+      files: [{ id: "new-id", name: "note.md", hash: hashB }],
+      folderAnchors: [],
+      fileAnchors: [fileAnchor("old-id", "note.md")],
+    });
+    const candidate = build({
+      state,
+      localFiles: [localFile("note.md", "c".repeat(64))],
+    });
+    const baseInput = {
+      candidate,
+      envelope: state,
+      vaultName: "vault",
+      accountId: "account",
+      automaticHandlingPolicy: {
+        autoDeleteLocalFiles: false,
+        mergeNonOverlappingText: false,
+      },
+      baselineReconstructionIncomplete: false,
+      resolveRemoteContentHash: async () => {
+        throw new Error("known SHA-256 must not download");
+      },
+      configDir: ".obsidian",
+    };
+
+    const ordered = await finalizeCanonicalPlanCandidateV2({
+      ...baseInput,
+      resolveSelfSyncBundleConflict: async (items) => ({
+        direction: "local",
+        paths: items
+          .filter((item) => item.type === SyncActionType.Conflict)
+          .map((item) => item.path),
+      }),
+    });
+    expect(ordered.items[0]).toMatchObject({
+      type: SyncActionType.Upload,
+      path: "note.md",
+    });
+
+    const untouched = await finalizeCanonicalPlanCandidateV2({
+      ...baseInput,
+      resolveSelfSyncBundleConflict: async () => null,
+    });
+    expect(untouched.items[0].type).toBe(SyncActionType.Conflict);
+
+    const failed = await finalizeCanonicalPlanCandidateV2({
+      ...baseInput,
+      resolveSelfSyncBundleConflict: async () => {
+        throw new Error("remote read failed");
+      },
+    });
+    expect(failed.items[0].type).toBe(SyncActionType.Conflict);
+  });
+
   it("verifies a hashless replacement before choosing upload and defers on failed proof", async () => {
     const state = envelope({
       files: [{ id: "new-id", name: "note.md", hash: null }],
@@ -3389,74 +3444,100 @@ describe("canonical plan large-file gate wiring", () => {
     expect(source).toContain("maxFileSizeBytes: input.maxFileSizeBytes,");
   });
 
-  it("threads the scanner threshold at every canonical facts build site", () => {
+  it("threads the scanner threshold and installed plugin folder at every canonical facts build site", () => {
     const source = readFileSync("src/sync/sync-executor.ts", "utf8");
-    const field = "maxFileSizeBytes: this.scanner.getMaxFileSize?.(),";
-    // 保留原并集断言（任一处接线），逐点断言见下。
-    expect(source).toContain(field);
+    const fields = [
+      "maxFileSizeBytes: this.scanner.getMaxFileSize?.(),",
+      // The size gate exempts EasySync's own bundle, so the installed folder
+      // must reach every planner build site alongside the threshold.
+      "ownPluginDir: this.scanner.ownPluginDir,",
+    ];
 
-    // 收窄取证：原断言是文件级并集，七处接线里删掉任意一处仍绿。
-    // 逐点钉＝要求字段落在该 builder 调用的对象字面量内，缺一处即红。
-    const pinSite = (builder: string, terminator: string, from = 0): number => {
-      const start = source.indexOf(builder, from);
-      expect(start, `missing canonical facts build site: ${builder}`).toBeGreaterThan(-1);
-      const end = source.indexOf(terminator, start + builder.length);
-      expect(end, `missing call terminator after: ${builder}`).toBeGreaterThan(start);
+    for (const field of fields) {
+      // 保留原并集断言（任一处接线），逐点断言见下。
+      expect(source).toContain(field);
+
+      // 收窄取证：原断言是文件级并集，七处接线里删掉任意一处仍绿。
+      // 逐点钉＝要求字段落在该 builder 调用的对象字面量内，缺一处即红。
+      const pinSite = (builder: string, terminator: string, from = 0): number => {
+        const start = source.indexOf(builder, from);
+        expect(start, `missing canonical facts build site: ${builder}`).toBeGreaterThan(-1);
+        const end = source.indexOf(terminator, start + builder.length);
+        expect(end, `missing call terminator after: ${builder}`).toBeGreaterThan(start);
+        expect(
+          source.slice(start, end),
+          `scanner fact not threaded at: ${builder}`,
+        ).toContain(field);
+        return end;
+      };
+
+      // 1. 失效身份解析快照（buildCurrentStaleIdentityResolutionReview）。
+      pinSite(
+        "    const snapshot = buildStaleIdentityResolutionSnapshotV1(",
+        "\n    );",
+      );
+      // 2. V2 计划重建闭包（runStep5PrepareCanonicalPlanCandidate）。
+      pinSite(
+        "      buildCanonicalPlanCandidateV2({",
+        "\n      });",
+      );
+      // 3. 迁移候选状态（同一方法内的第二个构建点）。
+      pinSite(
+        "      canonicalPlanCandidate = buildCanonicalPlanCandidateFromStateV2({",
+        "\n      });",
+      );
+      // 4／5. 两条 V2 恢复路径各自从已提交信封重建计划。
+      const corruptStateSite = pinSite(
+        "    let canonical = buildCanonicalPlanCandidateV2({",
+        "\n    });",
+      );
+      pinSite(
+        "    let canonical = buildCanonicalPlanCandidateV2({",
+        "\n    });",
+        corruptStateSite,
+      );
+      // 6. 文件夹移动续跑候选（continuationCandidate）；本处原先漏接线，
+      // 逐点钉后补上，续跑轮与普通轮共用同一大文件下载门。
+      pinSite(
+        "      ? buildCanonicalPlanCandidateV2({",
+        "\n        })",
+      );
+
+      // 7. 同内容顶替退役的预计划核验（settleProvablyReplacedFileIdentities）：
+      // 选择器的快照构建同样要继承设备大文件门。
+      pinSite(
+        "        await selectNextProvablyReplacedIdentityRetirementV2({",
+        "\n        });",
+      );
+
+      // 8. 新建父目录的同轮拓扑续跑候选（continueStagedTopologyRoots）：
+      // 与单夹续跑共用同一设备大文件门。
+      pinSite(
+        "      let candidate = buildCanonicalPlanCandidateV2({",
+        "\n      });",
+      );
+
+      // 数量钉住：防止新增接线点只改标题不补断言，或某处字段被别名绕开。
+      expect(source.split(field)).toHaveLength(9);
+    }
+  });
+
+  it("threads the self-sync ordering hook into every finalize call site", () => {
+    const source = readFileSync("src/sync/sync-executor.ts", "utf8");
+    const marker = "finalizeCanonicalPlanCandidateV2({";
+    const sites = source.split(marker).length - 1;
+    expect(sites).toBe(6);
+    let from = 0;
+    for (let index = 0; index < sites; index += 1) {
+      const start = source.indexOf(marker, from);
+      const next = source.indexOf(marker, start + marker.length);
+      const end = next === -1 ? source.length : next;
       expect(
         source.slice(start, end),
-        `scanner threshold not threaded at: ${builder}`,
-      ).toContain(field);
-      return end;
-    };
-
-    // 1. 失效身份解析快照（buildCurrentStaleIdentityResolutionReview）。
-    pinSite(
-      "    const snapshot = buildStaleIdentityResolutionSnapshotV1(",
-      "\n    );",
-    );
-    // 2. V2 计划重建闭包（runStep5PrepareCanonicalPlanCandidate）。
-    pinSite(
-      "      buildCanonicalPlanCandidateV2({",
-      "\n      });",
-    );
-    // 3. 迁移候选状态（同一方法内的第二个构建点）。
-    pinSite(
-      "      canonicalPlanCandidate = buildCanonicalPlanCandidateFromStateV2({",
-      "\n      });",
-    );
-    // 4／5. 两条 V2 恢复路径各自从已提交信封重建计划。
-    const corruptStateSite = pinSite(
-      "    let canonical = buildCanonicalPlanCandidateV2({",
-      "\n    });",
-    );
-    pinSite(
-      "    let canonical = buildCanonicalPlanCandidateV2({",
-      "\n    });",
-      corruptStateSite,
-    );
-    // 6. 文件夹移动续跑候选（continuationCandidate）；本处原先漏接线，
-    // 逐点钉后补上，续跑轮与普通轮共用同一大文件下载门。
-    pinSite(
-      "      ? buildCanonicalPlanCandidateV2({",
-      "\n        })",
-    );
-
-    // 7. 同内容顶替退役的预计划核验（settleProvablyReplacedFileIdentities）：
-    // 选择器的快照构建同样要继承设备大文件门。
-    pinSite(
-      "        await selectNextProvablyReplacedIdentityRetirementV2({",
-      "\n        });",
-    );
-
-    // 8. 新建父目录的同轮拓扑续跑候选（continueStagedTopologyRoots）：
-    // 与单夹续跑共用同一设备大文件门。
-    pinSite(
-      "      let candidate = buildCanonicalPlanCandidateV2({",
-      "\n      });",
-    );
-
-    // 数量钉住：防止新增接线点只改标题不补断言，或某处字段被别名绕开。
-    expect(source.split(field)).toHaveLength(9);
+        `self-sync ordering hook missing at finalize site ${index + 1}`,
+      ).toContain("resolveSelfSyncBundleConflict");
+      from = start + marker.length;
+    }
   });
 });
 

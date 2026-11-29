@@ -44,6 +44,9 @@ export function buildSyncModeGateView(input: {
   counts: Readonly<{ edited: number; blockedDeletes: number }>;
   expectedInput: string;
   typed?: string;
+  /** Path-identity cloud (WebDAV): one-way keeps cloud deletions as
+   *  confirmation rows, so the "deletions follow automatically" point is wrong. */
+  pathIdentity?: boolean;
 }): SyncModeGateViewV1 {
   const t = input.t;
   const blocked = input.counts.blockedDeletes > 0;
@@ -54,7 +57,9 @@ export function buildSyncModeGateView(input: {
     // 误以为单向会停掉全部上传，放第一条；键名保持语义稳定，只改渲染顺序。
     points: [
       t("settings.syncMode.gate.point3"),
-      t("settings.syncMode.gate.point1"),
+      t(input.pathIdentity === true
+        ? "settings.syncMode.gate.point1.pathIdentity"
+        : "settings.syncMode.gate.point1"),
       t("settings.syncMode.gate.point2"),
     ],
     tail: t("settings.syncMode.gate.tail"),
@@ -82,6 +87,7 @@ export class SyncModeGateModal extends EasySyncModal<boolean> {
     private t: I18nFn,
     private counts: Readonly<{ edited: number; blockedDeletes: number }>,
     private expectedInput: string,
+    private pathIdentity = false,
   ) {
     super(app);
   }
@@ -97,6 +103,7 @@ export class SyncModeGateModal extends EasySyncModal<boolean> {
       t: this.t,
       counts: this.counts,
       expectedInput: this.expectedInput,
+      pathIdentity: this.pathIdentity,
     });
     this.setTitle(view.title);
     // 首句、编号要点、收尾句与数量行同为正常字号（2026-10-12 用户反馈：
@@ -119,6 +126,7 @@ export class SyncModeGateModal extends EasySyncModal<boolean> {
         counts: this.counts,
         expectedInput: this.expectedInput,
         typed,
+        pathIdentity: this.pathIdentity,
       });
       confirmBtn?.setDisabled(view.confirmDisabled);
     };

@@ -52,6 +52,7 @@ import {
 import { OneDriveClient } from "./onedrive/client";
 import type { EasySyncRepositoryDetection } from "./onedrive/client";
 import { OneDriveDriveUnavailableError } from "./onedrive/types";
+import type { DriveItem } from "./onedrive/types";
 import {
   createFolderSyncScopeSnapshotV1,
   isEasySyncInternalPath,
@@ -62,6 +63,7 @@ import {
   ConservativeResetBlockedError,
   StateManager,
   SyncPathMutationRecoveryError,
+  type PluginDataStore,
   type V2StateLoadBlockReason,
 } from "./sync/state-manager";
 import { queueWaitObservation } from "./sync/queue-wait-observation";
@@ -136,7 +138,7 @@ import {
   resolveRibbonStatus,
   resolveRibbonStatusLabel,
   type RibbonOwnStatus,
-  type RibbonStatus,
+  type StatusBarStatusGroup,
 } from "./ui/ribbon-status";
 import { ConfirmModal, SyncPlanAlertModal } from "./ui/confirm-modal";
 import { RsMigrationOfferModal } from "./ui/rs-migration-offer-modal";
@@ -149,11 +151,13 @@ import {
   readCloudSettings,
   validateWebDavCoordinates,
   writeCloudSettings,
+  type CloudConnectionFailureKind,
   type CloudSettingsV1,
   type WebDavCloudConnectionV1,
 } from "./cloud/cloud-settings";
 import {
   cloudBookDirectory,
+  webDavBookIdFromCoordinates,
   liftCloudBookView,
   pushCloudBookView,
   resolveActiveCloudBookId,
@@ -189,6 +193,11 @@ import {
   normalizeLanAccelerationThresholdMb,
 } from "./sync/lan-acceleration";
 import { LanDiagnostics } from "./sync/lan-diagnostics";
+import type {
+  LanContentSource,
+  LanSourceProvider,
+} from "./sync/lan-content-source";
+import type { WebDavProvider } from "./providers/webdav/webdav-provider";
 import {
   formatLanDiagnosticsSection,
   formatLanLogSection,
@@ -235,6 +244,7 @@ import {
   normalizeAutoSyncIntervalMinutes,
   normalizeAutoSyncOnStartup,
 } from "./sync/auto-sync-dirty-hint";
+import { LocalChangeWatermark } from "./sync/local-change-watermark";
 import {
   MutationRecoveryScheduler,
   type MutationRecoveryAttemptOutcome,
@@ -427,6 +437,26 @@ type WebDavConfigModules = Awaited<ReturnType<typeof loadWebDavConfigModules>>;
 type CloudSubmitFailure =
   import("./cloud/cloud-connection-controller").CloudSubmitFailure;
 type CloudDraft = import("./cloud/cloud-connection-controller").CloudDraft;
+type WebDavConfigProgressReporter =
+  import("./ui/webdav-config-modal").WebDavConfigProgressReporter;
+
+/** 连接失败文案所需的 i18n 接口（避免 main 依赖具体 `I18n` 类）。 */
+type WebDavFailureI18n = {
+  t: (key: string, params?: Record<string, string | number>) => string;
+};
+
+/**
+ * 连接弹窗与运行时提示的失败句：短原因 + 一句下一步。
+ * 设置页那一行仍只取 `settings.cloudTest.failed.*` 的短原因，不拼动作。
+ */
+function webDavFailureMessage(
+  i18n: WebDavFailureI18n,
+  kind: CloudConnectionFailureKind,
+): string {
+  const reason = i18n.t(`settings.cloudTest.failed.${kind}`);
+  const action = i18n.t(`settings.cloudTest.action.${kind}`);
+  return `${i18n.t("settings.webdav.connection.desc.failed", { reason })}。${action}`;
+}
 
 /**
  * WebDAV 连接测试失败的一句用户可见原因。
@@ -436,13 +466,10 @@ type CloudDraft = import("./cloud/cloud-connection-controller").CloudDraft;
  * 里的键名，不追进嵌套调用的返回值）。
  */
 function webDavTestFailureMessage(
-  i18n: { t: (key: string, params?: Record<string, string | number>) => string },
+  i18n: WebDavFailureI18n,
   connection: WebDavCloudConnectionV1 | null,
 ): string {
-  const kind = connection?.lastTest?.failureKind ?? "unknown";
-  return i18n.t("settings.webdav.connection.desc.failed", {
-    reason: i18n.t(`settings.cloudTest.failed.${kind}`),
-  });
+  return webDavFailureMessage(i18n, connection?.lastTest?.failureKind ?? "unknown");
 }
 
 /** Android-only body class: the host 1.15 mobile shell flattens host button
@@ -473,9 +500,32 @@ const KEY_LAN_PAIRING_SECRET = "easy-sync-lan-pairing-v1";
 /** S4 experimental LAN acceleration settings (persisted in data.json). */
 const KEY_LAN_ACCELERATION = "lan-acceleration";
 const KEY_LAN_ACCELERATION_THRESHOLD_MB = "lan-acceleration-threshold-mb";
+
+/**
+ * OneDriveClient 与 WebDavProvider 共有的 LAN 安装面（S2 接线，2026-11-29）。
+ * 结构面：main 只按活动云端调这几个方法，不关心背后是哪个实现；两边的下载
+ * 回退与云端权威语义逐字一致（发送端 V2 base 证明是同一信任模型）。
+ */
+interface LanCarrierSurface {
+  setLanAcceleration(config: {
+    enabled: boolean;
+    thresholdBytes: number;
+  } | null): void;
+  setLanDiagnostics(diagnostics: LanDiagnostics | null): void;
+  setLanContentSource(source: LanContentSource | null): void;
+  setLanSourceProvider(provider: LanSourceProvider | null): void;
+  prewarmLanSource(expectDownloads: boolean): void;
+  getDriveItemMetadata(
+    vaultName: string,
+    itemPath: string,
+  ): Promise<DriveItem | null>;
+}
 const KEY_COMMUNITY_PLUGIN_SYNC_POLICY = "community-plugin-sync-policy";
 const KEY_SYNC_EXCLUDED_FOLDERS = "sync-excluded-folders";
 const KEY_AUTO_SYNC_PAUSED = "auto-sync-paused";
+/** 最近一次同步范围内的本机改动（ms）。设备本地 UI 事实，不参与云端同步；
+ *  只服务「待同步」提醒在重启后的连续性（2026-11-29）。 */
+const KEY_LOCAL_CHANGE_AT = "local-change-at";
 /**
  * 切换活动云端后「首轮必须手动」的标记（设备本地，F3-c）。
  *
@@ -527,8 +577,10 @@ const KEY_AUTOMATIC_HANDLING_POLICY = "sync-auto-conflict-policy";
 /** Committed sync direction (双向同步／单向同步). Absent means two-way. */
 const KEY_SYNC_DIRECTION = "sync-direction";
 const KEY_NOTIFICATION_POPUPS = "notification-popups";
-/** 移动端常驻状态图标开关（方案单 20261012-225046）：仅移动端生效，桌面状态栏不受影响。 */
-const KEY_MOBILE_STATUS_BAR = "mobile-status-bar";
+/** 状态图标开关（显示页）：桌面控制本插件状态项的显隐，移动端控制宿主隐藏
+ *  状态栏的强显。落盘键沿用历史名 `mobile-status-bar`——改名会让所有设备上
+ *  的既有选择失效；语义升级见 `applyStatusIcon()`。 */
+const KEY_STATUS_ICON = "mobile-status-bar";
 const KEY_ACKNOWLEDGED_RULES = "acknowledged-rules";
 /** 本设备「今日不再提醒」的本地日期（YYYY-MM-DD）；跨日或重置后重新提示。 */
 const KEY_VAULT_CLOUD_CLIENT_WARNING_SNOOZE_DATE =
@@ -760,21 +812,6 @@ type ResetMutationRecoveryDisposition =
   | { kind: "settled" }
   | { kind: "isolated"; entries: ConservativeResetEntries }
   | { kind: "blocked" };
-
-/**
- * Semantic groups the single status bar item exposes via `.is-*` classes
- * (is-loggedOut / is-attention / is-syncing / is-ready / is-offline), mirroring
- * the sidebar status line class scheme (sync-view.ts). A subset of RibbonStatus:
- * the status bar never enters the transient "success" state (常驻位不闪烁).
- * "cancelling" has its own group here since 2026-09-29: the three carriers are
- * gated to agree on the same token (tests/status-bar.test.ts), and collapsing
- * it into "syncing" made the bar keep spinning through the drain window while
- * the sidebar and ribbon had already switched to the cancelling form.
- */
-type StatusBarStatusGroup = Extract<
-  RibbonStatus,
-  "loggedOut" | "attention" | "syncing" | "cancelling" | "ready" | "offline"
->;
 
 interface MutationRecoveryRunContext {
   priorTotal: number;
@@ -1016,8 +1053,9 @@ export default class EasySyncPlugin extends Plugin {
    * 用于避免每轮重复 setProvider，也用于判断切换是否需要先重新引导。
    */
   private activeSyncProviderKind: "onedrive" | "webdav" | null = null;
-  /** 移动端常驻状态图标开关（仅移动端渲染与生效；桌面状态栏体系不受影响）。 */
-  mobileStatusBar = true;
+  /** 状态图标开关（「显示」页，默认开）。桌面＝本插件状态项的显隐；移动端 UI
+   *  形态＝宿主隐藏状态栏的强显（2026-11-29 起跨端同一个开关）。 */
+  statusIcon = true;
   /** S4 局域网加速（实验性，默认开）：只影响下载字节来源。 */
   lanAccelerationEnabled = DEFAULT_LAN_ACCELERATION_ENABLED;
   lanAccelerationThresholdMb = DEFAULT_LAN_ACCELERATION_THRESHOLD_MB;
@@ -1034,6 +1072,15 @@ export default class EasySyncPlugin extends Plugin {
   private entryCancelController: AbortController | null = null;
   /** 本会话已经提示过（模态或 Notice）；检测失败不置位，下一轮可重试。 */
   private vaultCloudClientWarningShown = false;
+  /**
+   * 当前打开着的 WebDAV 配置弹窗的阶段监听（2026-11-29）。
+   *
+   * 弹窗关掉就必须置空：探针可能在用户取消后仍在跑（`requestUrl` 不可中断），
+   * 让阶段回调落在一个已销毁的节点上既无用也会留引用。
+   */
+  private webDavProbeStageListener:
+    | ((stage: import("./providers/webdav/webdav-probe").WebDavProbeStage) => void)
+    | null = null;
   /** 本设备「今日不再提醒」的本地日期；空串＝未设置。 */
   private vaultCloudClientWarningSnoozeDate = "";
   /** 卸载即置位：晚到的 onLayoutReady 回调（vault 监听挂载）据此退场。 */
@@ -1052,6 +1099,12 @@ export default class EasySyncPlugin extends Plugin {
   private readonly autoSyncDirtyHint = new AutoSyncDirtyHint(
     () => this.runAutomaticSync("dirty"),
   );
+  /**
+   * 「待同步」的事实层（2026-11-29）：自动通道关闭时也要能记住本机改过。
+   * 与 `autoSyncDirtyHint` 不同，它不受自动同步设置门控；落盘值让重启后
+   * 仍能说出"改过但没同步"。
+   */
+  private readonly localChangeWatermark = new LocalChangeWatermark();
   /** Local paths this plugin is erasing itself. Their vault delete events are
    *  already represented in the committed state, so they must not arm a
    *  follow-up automatic round (2026-10-28 iOS mixed-batch report: the
@@ -1458,7 +1511,7 @@ export default class EasySyncPlugin extends Plugin {
       );
     }
 
-    this.state = new StateManager({
+    const stateStore: PluginDataStore = {
       loadData: () => this.loadPluginData(),
       updatePluginData: (mutator) => this.updatePluginData(mutator),
       app: this.app,
@@ -1512,7 +1565,17 @@ export default class EasySyncPlugin extends Plugin {
               new IndexedDbRemoteScopeRecoveryEvidenceStore(vaultInstanceId),
           }
         : {}),
+    };
+    // F1 云端分账的账本目录是**动态**接缝：StateManager 每次读写 sidecar 都
+    // 问一次「此刻活动的是哪一本账」。这里必须用 getter 转发而不是传快照——
+    // 切换云端后 `reloadStateForActiveBook` 会重跑 `state.load()`，那一次读盘
+    // 必须落到新账本的目录；构造期快照会让 WebDAV 继续读写 OneDrive 的 V2
+    // envelope，首轮同步随即以「scope 与已提交 envelope 不一致」整轮拒绝。
+    Object.defineProperty(stateStore, "activeCloudBookDirectory", {
+      get: () => this.activeCloudBookDirectory,
+      enumerable: true,
     });
+    this.state = new StateManager(stateStore);
     // Reset circuit breakers on fresh OAuth login — old failures may
     // be due to stale auth scope and are no longer predictive.
     authCtx.onFreshLogin = () => {
@@ -1591,7 +1654,7 @@ export default class EasySyncPlugin extends Plugin {
 
     // ════ ④ Register UI (Obsidian is usable from here on) ════
 
-    this.settingsTab = createEasySyncSettingTab(this, this.platformFacts);
+    this.settingsTab = createEasySyncSettingTab(this);
     this.addSettingTab(this.settingsTab);
     this.registerView(
       SYNC_VIEW_TYPE,
@@ -1846,12 +1909,31 @@ export default class EasySyncPlugin extends Plugin {
 
   /**
    * 找回弹框门面：只组装现役依赖（库适配器／插件目录／临时目录／同步状态／
-   * OneDrive 客户端）并打开；一切读写都由弹框内部按用户动作发起。
+   * 活动云端）并打开；一切读写都由弹框内部按用户动作发起。
+   *
+   * WebDAV 没有版本历史与回收站，不能再把 OneDrive 客户端交给弹框——否则
+   * 用户会在 WebDAV 库里看到 OneDrive 的版本／回收站并试图恢复。这里改用
+   * 只读的 WebDAV 云适配器（版本空、内容/恢复抛 capability-missing），并
+   * 让弹框隐藏云端来源、只留本机留档与同步快照。
    */
   openRecoveryEntry(path?: string): void {
+    void this.openRecoveryEntryAsync(path).catch((error) => {
+      this.diag.warn(
+        "execute",
+        "open recovery entry failed",
+        describeError(error),
+      );
+    });
+  }
+
+  private async openRecoveryEntryAsync(path?: string): Promise<void> {
     const state = this.state;
-    const cloud = this.onedrive;
-    if (!state || !cloud) return;
+    if (!state) return;
+    const webdav = this.isWebDavSyncActive();
+    const cloud = webdav
+      ? (await import("./cloud/webdav-recovery-cloud")).createWebDavRecoveryCloud()
+      : this.onedrive;
+    if (!cloud) return;
     const { pluginDir, tmpDir } = getEasySyncPaths(
       this.app.vault,
       this.manifest.id,
@@ -1864,6 +1946,7 @@ export default class EasySyncPlugin extends Plugin {
       tmpDir,
       state,
       cloud,
+      ...(webdav ? { cloudRecoveryAvailable: false } : {}),
       ...(path === undefined ? {} : { path }),
     }, this.platformFacts).open();
   }
@@ -2365,13 +2448,20 @@ export default class EasySyncPlugin extends Plugin {
       writePassword: (password) => secrets.saveWebDavPassword(password),
       transport: createRequestUrlWebDavTransport(),
       now: () => Date.now(),
+      // 2026-11-29：没换配置就别把整套探测再走一遍。画像按「本账本」存放
+      // （随云端实例分目录），不进 data.json，也不随同步上传到别的设备——
+      // 别的设备有自己的平台与网络，结论不能借。
+      readCapabilityProfile: () => this.readWebDavCapabilityProfile(),
+      writeCapabilityProfile: (profile) => this.writeWebDavCapabilityProfile(profile),
+      pluginVersion: this.manifest.version,
+      onProbeStage: (stage) => this.reportWebDavProbeStage(stage),
     });
     const modal = new WebDavConfigModal({
       app: this.app,
       t: this.i18n.t.bind(this.i18n),
       coordinates: this.cloudSettings.webdav?.coordinates ?? null,
       hasSavedPassword: this.hasSavedWebDavPassword,
-      submit: async (draft: CloudDraft) => {
+      submit: async (draft: CloudDraft, report: WebDavConfigProgressReporter) => {
         // S3：保存前先**只读**看一眼根目录，把「切过去点同步才发现」提前到
         // 「配置时就知道」。跑在 `controller.submit` 之前——后者成功就会把
         // 坐标落盘，那之后再拒绝已经晚了。
@@ -2380,29 +2470,151 @@ export default class EasySyncPlugin extends Plugin {
         // 确认在入口已经问过（`openWebDavConfig`），这里只执行：保存并测试
         // 成功后才真正换账本；失败则活动云端不动（写连接本身不改 provider）。
         if (activating) {
-          if (this.isSyncPathBusy() || this.hasUnsettledMutationRecovery()) {
+          // 2026-11-28 收窄：未结算恢复不再拦切换（恢复账本按云端各存一份）；
+          // 只拦「正在跑一轮/别的操作占着同步路径」。
+          if (this.isSyncPathBusy()) {
             // 守卫在保存前问一次，避免「配置已存、云端没切」的半状态。
-            if (this.isSyncPathBusy()) this.showSyncModeBusyNotice();
-            else this.showSyncModePendingWorkNotice();
-            return { ok: false, silent: true, message: "" };
+            // 2026-11-28：不再 silent——弹窗内常驻状态行要说清「还没保存」。
+            this.showSyncModeBusyNotice();
+            return {
+              ok: false,
+              message: this.i18n.t("settings.webdav.switchBlockedBeforeSave"),
+            };
           }
         }
-        const result = await controller.submit(draft);
+        // 探针阶段 → 弹窗状态行。只在这次提交期间有效，`finally` 摘掉：
+        // 用户取消后请求可能仍在宿主侧跑，不能让它往已销毁的节点里写。
+        this.webDavProbeStageListener = (stage) => {
+          report({ kind: "stage", stage });
+        };
+        let result: Awaited<ReturnType<typeof controller.submit>>;
+        try {
+          result = await controller.submit(draft);
+        } finally {
+          this.webDavProbeStageListener = null;
+        }
         if (result.ok) {
           this.hasSavedWebDavPassword = true;
+          // 「复用了上次结论」这件事已经由复用阶段文案
+          // （`reuse:verify` → 「这台服务器之前测过，正在复核关键写入能力…」）
+          // 说过一次，这里不再重复一句同义的话。
           if (activating) {
             // 测试通过、配置已落盘，这时才换账本（并按守卫重读新账）。
             const switched = await this.switchActiveCloud("webdav");
-            if (!switched) return { ok: false, silent: true, message: "" };
+            if (!switched) {
+              // 2026-11-28：配置已保存、测试已通过，只是活动云端没切；
+              // 弹窗内说清这一步，避免「验证完成却没生效」的误判。
+              return {
+                ok: false,
+                message: this.i18n.t("settings.webdav.switchBlockedAfterTest"),
+              };
+            }
           }
-          this.settingsTab?.refreshSyncState();
-          this.updateStatusBar();
+          // UI 刷新失败不能把已经成功的保存/切换反报成失败。
+          try {
+            this.settingsTab?.refreshSyncState();
+          } catch (error) {
+            this.diag.warn(
+              "state",
+              "settings refresh after WebDAV activation failed",
+              describeError(error),
+            );
+          }
+          try {
+            this.updateStatusBar();
+          } catch (error) {
+            this.diag.warn(
+              "state",
+              "status bar refresh after WebDAV activation failed",
+              describeError(error),
+            );
+          }
           return { ok: true };
         }
         return { ok: false, message: this.describeCloudSubmitFailure(result.reason) };
       },
     });
     await modal.openAndWait();
+  }
+
+  /**
+   * 能力画像的落盘位置（2026-11-29）。
+   *
+   * 放在本账本的 `runtime/cache/` 下：与 `scanCacheFile` 同类——可丢弃、
+   * 可重算的运行期缓存，**不进 `data.json`**（那是会被同步到远端的东西，
+   * 别的设备读到桌面机的单次 PUT 上限会照着 100 MiB 收包），也不进同步范围。
+   *
+   * **刻意按 WebDAV 坐标推导账本目录，而不是用 `activeCloudBookDirectory`**：
+   * 保存配置时活动云端还是 OneDrive（切换发生在测试通过之后），用当前活动
+   * 账本会把画像写进 OneDrive 目录，切过去再读就落空——首次同步又得完整
+   * 探测一次，正好抵消复用的全部收益。坐标在保存前后是同一份，据此推导
+   * 才能写到「切过去之后会读的那一本」。
+   */
+  private webDavCapabilityProfilePath(): string | null {
+    const coordinates = this.cloudSettings.webdav?.coordinates ?? null;
+    if (!coordinates) return null;
+    const { tmpDir } = getEasySyncPaths(
+      this.app.vault,
+      this.manifest.id,
+      cloudBookDirectory(webDavBookIdFromCoordinates(coordinates)),
+    );
+    return `${tmpDir}/cache/webdav-capability-profile.json`;
+  }
+
+  /** 读画像；不存在／读不出／解析失败一律返回 null（＝完整探针）。 */
+  private async readWebDavCapabilityProfile(): Promise<
+    import("./providers/webdav/webdav-probe").WebDavCapabilityProfile | null
+  > {
+    try {
+      const path = this.webDavCapabilityProfilePath();
+      if (!path) return null;
+      const { parseWebDavCapabilityProfile } = await import(
+        "./providers/webdav/webdav-probe"
+      );
+      const raw = await this.app.vault.adapter.read(path);
+      return parseWebDavCapabilityProfile(JSON.parse(raw));
+    } catch {
+      // 缓存读不出来不是错误：下一次完整探测会重写它。
+      return null;
+    }
+  }
+
+  /** 写画像；失败只影响下一次的速度，绝不让保存配置因此失败。 */
+  private async writeWebDavCapabilityProfile(
+    profile: import("./providers/webdav/webdav-probe").WebDavCapabilityProfile,
+  ): Promise<void> {
+    try {
+      const path = this.webDavCapabilityProfilePath();
+      if (!path) return;
+      const directory = path.slice(0, path.lastIndexOf("/"));
+      await this.app.vault.adapter.mkdir(directory).catch(() => undefined);
+      await this.app.vault.adapter.write(path, JSON.stringify(profile));
+    } catch (error) {
+      this.diag.warn(
+        "state",
+        "webdav capability profile not written; the next save re-probes in full",
+        describeError(error),
+      );
+    }
+  }
+
+  /**
+   * 探针阶段 → 弹窗状态行。
+   *
+   * 阶段是探针内部的粗粒度事实（读根、条件写、移动、建目录、特殊文件名、
+   * 清理），这里只负责把它转成一句人话；用户看到的是「还在动、还差几步」，
+   * 不再是一条不变的「正在验证连接…」卡很久（2026-11-29 用户反馈）。
+   */
+  private reportWebDavProbeStage(
+    stage: import("./providers/webdav/webdav-probe").WebDavProbeStage,
+  ): void {
+    const listener = this.webDavProbeStageListener;
+    if (!listener) return;
+    try {
+      listener(stage);
+    } catch {
+      // 展示面异常不能影响探测。
+    }
   }
 
   /**
@@ -3435,7 +3647,9 @@ export default class EasySyncPlugin extends Plugin {
     // that actually downloaded something, so an upload-only machine never
     // writes dead requests to the cloud.
     if (request.options?.recoveryOnly !== true) {
-      this.onedrive?.prewarmLanSource?.(this.expectsDownloads());
+      // S2（2026-11-29）：按活动云端预热——WebDAV 激活时预热 WebDAV provider，
+      // 不再向未使用的 OneDrive 发信令获取。
+      this.lanCarrier()?.prewarmLanSource?.(this.expectsDownloads());
     }
     await this.showVaultCloudClientWarningOnce(request.mode);
     await this.preparePublic113MigrationSettings(request.options);
@@ -3497,6 +3711,9 @@ export default class EasySyncPlugin extends Plugin {
           ? "mutationRecovery"
           : "fullSync",
       );
+      // 「待同步」覆盖判据锚在本轮扫描开始时：这之后才发生的编辑不算被
+      // 这一轮带走（2026-11-29）。
+      this.localChangeWatermark.markRoundStarted();
       this.beginSyncNotice();
     }
     let continuedAfterStateOnlyRecovery = false;
@@ -4369,6 +4586,11 @@ export default class EasySyncPlugin extends Plugin {
           transport: createRequestUrlWebDavTransport(),
           vaultName: this.app.vault.getName(),
           localStatePresent: () => this.hasCompletedSyncState(),
+          // 2026-11-29：保存配置时已经完整探测过；同一份服务器结论在画像
+          // 有效期内直接复用，首次同步不再重复整套探测请求。
+          readCapabilityProfile: () => this.readWebDavCapabilityProfile(),
+          writeCapabilityProfile: (profile) => this.writeWebDavCapabilityProfile(profile),
+          pluginVersion: this.manifest.version,
           // W2b-2：「重建未确认」标记。引导真的重建了账本时由运行时写入，
           // 一轮真的成功同步后清除；存在期间身份推断与自动删除保持关闭。
           // 读写都经 StateManager：与其它设备本地状态同一份内存副本，不会
@@ -4420,6 +4642,9 @@ export default class EasySyncPlugin extends Plugin {
       root: connection.rootLabel,
       identityState: connection.identityState,
     });
+    // S2（2026-11-29）：LAN 加速装到新激活的 WebDAV provider，并清掉
+    // OneDrive 侧的源（「切走时清源」边界）；重复连接时配置幂等。
+    this.applyLanAccelerationRuntime();
     return true;
   }
 
@@ -4440,6 +4665,8 @@ export default class EasySyncPlugin extends Plugin {
     if (!executor.setProvider(onedrive, undefined)) return;
     this.activeSyncProviderKind = "onedrive";
     this.diag.log("execute", "sync provider restored to onedrive");
+    // S2（2026-11-29）：LAN 加速装回 OneDrive，并清掉 WebDAV 侧的源。
+    this.applyLanSourceOwnership();
   }
 
   /** WebDAV 不可同步时的一句话反馈；不新增界面、不猜结论。 */
@@ -4463,14 +4690,10 @@ export default class EasySyncPlugin extends Plugin {
       const reason = (error as { reason?: string }).reason ?? "";
       if (reason === "not-configured") return this.i18n.t("settings.webdav.connection.desc.unconfigured");
       if (reason === "no-password") return this.i18n.t("settings.cloudConfig.passwordRequired");
-      if (reason === "rate-limited") return this.i18n.t("settings.cloudTest.failed.rateLimited");
-      return this.i18n.t("settings.webdav.connection.desc.failed", {
-        reason: this.i18n.t("settings.cloudTest.failed.unknown"),
-      });
+      if (reason === "rate-limited") return webDavFailureMessage(this.i18n, "rateLimited");
+      return webDavFailureMessage(this.i18n, "unknown");
     }
-    return this.i18n.t("settings.webdav.connection.desc.failed", {
-      reason: this.i18n.t("settings.cloudTest.failed.unknown"),
-    });
+    return webDavFailureMessage(this.i18n, "unknown");
   }
 
   private async checkAccountBindingForSync(): Promise<boolean> {
@@ -4529,6 +4752,9 @@ export default class EasySyncPlugin extends Plugin {
       // only when conflicts are the sole remaining decision; errors, review,
       // recovery and pending deletes keep the pause intact.
       await this.releaseLegacyConflictOnlyPauseIfSafe();
+      // 「待同步」可能来自落盘水位线（重启路径）：与 lastSyncTime 的比较要等
+      // 状态就绪，这里补一次状态栏刷新（2026-11-29）。
+      this.updateStatusBar();
     }).finally(() => {
       this.stateLoadPromise = null;
     });
@@ -4648,8 +4874,11 @@ export default class EasySyncPlugin extends Plugin {
 
   /** Login-time repository notices, migration first: when a paired Remotely
    *  Save repository exists its notice wins the one-shot slot; otherwise the
-   *  EasySync join notice may appear. */
+   *  EasySync join notice may appear.
+   *  WebDAV 激活时不发：两条提示都是 OneDrive 云端的首同步机器，登录一台
+   *  未使用的云端不该替它发问（2026-11-29 串线清理 S1）。 */
   private async offerPostLoginRepositoryNotices(): Promise<void> {
+    if (this.isWebDavSyncActive()) return;
     const rsNoticeShown = await this.offerRsMigrationNoticeAfterFreshLogin();
     if (!rsNoticeShown) await this.offerVaultJoinNoticeAfterFreshLogin();
   }
@@ -4690,8 +4919,11 @@ export default class EasySyncPlugin extends Plugin {
 
   /** 首同步前两次云端询问的资格门与依赖（依赖就绪＋从未同步＋已登录＋无待审计划）：
    *  RS 检测、加入检测与其预取共用同一份判据，避免各处复制后漂移。返回 null＝本轮
-   *  不做询问；非 null 时给出已验证非空的客户端（TS 收窄不跨方法，这里显式交接）。 */
+   *  不做询问；非 null 时给出已验证非空的客户端（TS 收窄不跨方法，这里显式交接）。
+   *  云端询问是 OneDrive 的首同步机器：WebDAV 激活时不向未使用的云端发问，
+   *  检测失败也不能挡死 WebDAV 的首同步（2026-11-29 串线清理 S1）。 */
   private firstSyncCloudInquiryDeps(): { onedrive: OneDriveClient } | null {
+    if (this.isWebDavSyncActive()) return null;
     if (!this.onedrive || !this.syncExecutor || !this.state) return null;
     if (this.hasCompletedSyncState()) return null;
     if (this.state.planReviewActive) return null;
@@ -5138,23 +5370,24 @@ export default class EasySyncPlugin extends Plugin {
       "manual",
       "blocked manual sync result",
     )) return;
-    // A pending session used to make this entry return silently. Give the
-    // click one live verification attempt; the existing busy state covers the
-    // wait, and the background retry chain continues if it cannot bind. No
-    // separate failure surface is added: the root cause (a transient provider
-    // outage) is handled by the retry mechanism, not by compensation UI.
-    if (this.auth?.isSessionPending) {
-      const verified = await this.auth.verifyAccountNow({ allowBootstrap: true });
-      if (!verified) return;
-    }
     if (this.isWebDavSyncActive()) {
       // WebDAV 不走 OneDrive 的账号绑定闸（没有 Graph accountId）；改走运行时
-      // 引导，失败即不进入本轮。
+      // 引导，失败即不进入本轮。isSessionPending 是 OneDrive 的登录机器状态，
+      // 不得挡下 WebDAV 的手动同步（2026-11-29 串线清理 S1）。
       if (!await this.ensureWebDavSyncReady()) return;
     } else {
       // 从 WebDAV 切回 OneDrive：执行器上还挂着 WebDAV provider 时必须换回来，
       // 否则会用错误的云端跑 OneDrive 配置。
       if (this.activeSyncProviderKind === "webdav") this.restoreOneDriveProvider();
+      // A pending session used to make this entry return silently. Give the
+      // click one live verification attempt; the existing busy state covers the
+      // wait, and the background retry chain continues if it cannot bind. No
+      // separate failure surface is added: the root cause (a transient provider
+      // outage) is handled by the retry mechanism, not by compensation UI.
+      if (this.auth?.isSessionPending) {
+        const verified = await this.auth.verifyAccountNow({ allowBootstrap: true });
+        if (!verified) return;
+      }
       if (!await this.checkAccountBindingForSync()) return;
     }
 
@@ -5854,6 +6087,9 @@ export default class EasySyncPlugin extends Plugin {
       this.acknowledgedRules = [];
       // 「今日不再提醒」也随重置清空，让云同步环境提醒按当前事实重新出现。
       this.vaultCloudClientWarningSnoozeDate = "";
+      // 重置丢弃本机基线，「待同步」的水位线一并清空：重置后的重新加入由
+      // 各自的入口承接，不再让旧改动时间在状态栏上继续亮着。
+      this.localChangeWatermark.clear();
       try {
         await this.saveSyncSettings();
         await this.scanner?.clearScanCache();
@@ -6087,6 +6323,9 @@ export default class EasySyncPlugin extends Plugin {
       // their own ledger expectations and are left untouched.
       await this.reloadV2StateAfterFailedRun();
     }
+    // 「待同步」结算（2026-11-29）：健康轮会把 lastSyncTime 推进到本轮开始
+    // 之后；只有那时才开始覆盖本轮开始前的改动。失败 / 取消轮不动水位线。
+    this.settleLocalChangeWatermark();
     const harmlessRejectedRun = result.message === this.i18n.t("result.alreadyRunning");
     const retryableMutationRecovery =
       result.mutationRecovery?.state === "network-unavailable"
@@ -6422,7 +6661,12 @@ export default class EasySyncPlugin extends Plugin {
       endedAt,
       fileTransfers: result.metrics?.fileTransfers,
     });
-    if (transferRateFacts) {
+    // 整包提供方的读数已经由累计通道（达标传输的字节/在飞并集）给出；轮末
+    // 再折一次全流量平均值（含小文件延迟）只会把刚显示的真实吞吐拉低。
+    if (
+      transferRateFacts
+      && !this.syncExecutor?.providerReportsWholeBodyTransfers()
+    ) {
       this.transferRateSampler.addRoundFacts(transferRateFacts);
     }
     try {
@@ -7284,7 +7528,12 @@ export default class EasySyncPlugin extends Plugin {
     }
     // Wait for /me instead of treating an unverified session as a mismatch.
     // The auth-state notification that follows binding re-enters here.
-    if (!this.auth?.authState.accountId) return { state: "inactive" };
+    // WebDAV 的身份来自地址＋用户名指纹，不依赖微软会话：这道 /me 等待闸只属于
+    // OneDrive——F2 修了入口闸、漏了这一道，曾让 WebDAV 的中断自动恢复永远
+    // inactive（2026-11-29 串线清理 S1 补漏）。
+    if (!this.isWebDavSyncActive() && !this.auth?.authState.accountId) {
+      return { state: "inactive" };
+    }
     if (!await this.checkAccountBinding({
       suppressNotice: true,
       allowInitialBind: false,
@@ -7377,11 +7626,14 @@ export default class EasySyncPlugin extends Plugin {
   }
 
   private markLocalDirtyHint(path: string, oldPath?: string): void {
-    if (!this.canScheduleLocalChangeAutoSync()) return;
     const currentIncluded = this.scanner?.shouldSyncPath(path) === true;
     const previousIncluded = oldPath !== undefined
       && this.scanner?.shouldSyncPath(oldPath) === true;
     if (!currentIncluded && !previousIncluded) return;
+    // 「待同步」先记事实，再走自动通道的门（2026-11-29）：修改后触发关闭时
+    // 自动通道不排轮，但状态栏仍要说得出「改过、还没同步」。
+    this.noteLocalChangeObserved();
+    if (!this.canScheduleLocalChangeAutoSync()) return;
     if (this.autoSyncDirtyHint.mark()) {
       this.diag.log("execute", "local dirty hint scheduled normal auto sync", {
         debounceMs: this.autoSyncChangeDelaySeconds * 1_000,
@@ -7413,12 +7665,13 @@ export default class EasySyncPlugin extends Plugin {
   }
 
   private markLocalDirtyFolderHint(path: string, oldPath?: string): void {
-    if (!this.canScheduleLocalChangeAutoSync()) return;
     const currentIncluded =
       this.scanner?.shouldSyncFolderPath(path) === true;
     const previousIncluded = oldPath !== undefined
       && this.scanner?.shouldSyncFolderPath(oldPath) === true;
     if (!currentIncluded && !previousIncluded) return;
+    this.noteLocalChangeObserved();
+    if (!this.canScheduleLocalChangeAutoSync()) return;
     if (this.autoSyncDirtyHint.mark()) {
       this.diag.log("execute", "local dirty hint scheduled normal auto sync", {
         debounceMs: this.autoSyncChangeDelaySeconds * 1_000,
@@ -8418,9 +8671,20 @@ export default class EasySyncPlugin extends Plugin {
   /** The outer auto-sync master switch: on while any automatic channel
    *  (scheduled, change-triggered, startup) is enabled. */
   isAutoSyncMasterEnabled(): boolean {
-    return this.syncInterval > 0
-      || this.autoSyncChangeDelaySeconds > 0
-      || this.autoSyncOnStartup;
+    return this.hasInSessionAutoSyncChannel() || this.autoSyncOnStartup;
+  }
+
+  /**
+   * 本次会话内有没有会自动开轮的通道（定时轮 / 修改后触发）。
+   *
+   * 与 `isAutoSyncMasterEnabled()` 回答的不是同一个问题：总开关是设置页的
+   * 派生态，还包含「启动后立即同步」；那一轮只在打开库时发生，不会接手
+   * 运行中的新改动。注意：**「待同步」不读这个判据**——它看的是"有没有已经
+   * 排上队的自动轮"（`shouldShowPendingLocalChanges`），所以只开定时、等待
+   * 下一轮时也会亮。
+   */
+  hasInSessionAutoSyncChannel(): boolean {
+    return this.syncInterval > 0 || this.autoSyncChangeDelaySeconds > 0;
   }
 
   /**
@@ -8483,11 +8747,75 @@ export default class EasySyncPlugin extends Plugin {
       && !this.autoSyncPaused;
   }
 
+  /**
+   * 「待同步」的展示判据（2026-11-29 拍板：橙＝需要你介入）。
+   *
+   * 一条规则覆盖所有自动同步组合：**没有已经排上队的自动轮、又有未同步改动
+   * 就亮**。"排上队"＝修改后触发的 debounce 已武装（`autoSyncDirtyHint.pending`），
+   * 那一轮马上会把改动带走，亮一下再灭既闪又抢走「需要注意」的橙色。
+   *
+   * 因此：总开关/定时/启动轮都不直接参与（总开关是设置页派生态）；只开定时时，
+   * 等待期内没有排上队，照常亮（最多等一个周期，用户可等可点）；只开启动轮
+   * 或全关时一直亮到同步；单向同步整条不呈现（那个模式下本机改动本来就不
+   * 上传，另有「本机独有」入口承接）；状态未加载时也不猜。
+   */
+  shouldShowPendingLocalChanges(): boolean {
+    if (this.syncDirection === "one-way") return false;
+    if (!this._stateLoaded) return false;
+    if (this.autoSyncDirtyHint.pending) return false;
+    return this.localChangeWatermark.hasPendingChange;
+  }
+
+  /** 观察到一个同步范围内的本机改动（创建 / 修改 / 删除 / 改名）。 */
+  private noteLocalChangeObserved(): void {
+    const wasPending = this.localChangeWatermark.hasPendingChange;
+    const wasVisible = this.shouldShowPendingLocalChanges();
+    this.localChangeWatermark.mark();
+    // 落盘只在「干净 → 有改动」时写一次；后续编辑沿用同一水位线。
+    if (!wasPending) {
+      void this.persistLocalChangeWatermark();
+    }
+    if (this.shouldShowPendingLocalChanges() !== wasVisible) {
+      this.updateStatusBar();
+      this.syncView?.render();
+    }
+  }
+
+  /**
+   * 一轮结束后结算「待同步」：健康轮（`lastSyncTime` 已推进到本轮开始之后）
+   * 覆盖它开始前就存在的改动；轮中才发生的改动继续留着。
+   */
+  private settleLocalChangeWatermark(): void {
+    const lastSync = this.state?.lastSyncTime ?? 0;
+    if (this.localChangeWatermark.settleAfterHealthyRound(lastSync)) {
+      void this.persistLocalChangeWatermark();
+    }
+  }
+
+  /** 落盘只写一个顶层键；没有未同步改动时删除键，保持在默认数据形状上。 */
+  private async persistLocalChangeWatermark(): Promise<void> {
+    const pending = this.localChangeWatermark.hasPendingChange;
+    const value = this.localChangeWatermark.lastChangeAt;
+    try {
+      await this.updatePluginData((data) => {
+        if (pending && value > 0) data[KEY_LOCAL_CHANGE_AT] = value;
+        else delete data[KEY_LOCAL_CHANGE_AT];
+      });
+    } catch (error) {
+      this.diag.warn(
+        "state",
+        "pending local-change watermark was not persisted",
+        describeError(error),
+      );
+    }
+  }
+
   setAutoSyncOnStartup(value: unknown): void {
     this.autoSyncOnStartup = normalizeAutoSyncOnStartup(value);
   }
 
   setAutoSyncChangeDelaySeconds(value: unknown): void {
+    const wasVisible = this.shouldShowPendingLocalChanges();
     this.autoSyncChangeDelaySeconds =
       normalizeAutoSyncChangeDelaySeconds(value);
     if (this.autoSyncChangeDelaySeconds === 0) {
@@ -8496,11 +8824,18 @@ export default class EasySyncPlugin extends Plugin {
       this.schedulePersistedCommunityPluginJoinSync(
         "local-change-trigger-disabled",
       );
-      return;
+    } else {
+      this.autoSyncDirtyHint.setDelayMs(
+        this.autoSyncChangeDelaySeconds * 1_000,
+      );
     }
-    this.autoSyncDirtyHint.setDelayMs(
-      this.autoSyncChangeDelaySeconds * 1_000,
-    );
+    // 取消已排队的轮（或从关闭切回开启）会改变「待同步」的显示：立刻重画，
+    // 不等下一次改动（2026-11-29）。判据只在这里被设置项影响，所以刷新点
+    // 也只需这一处。
+    if (this.shouldShowPendingLocalChanges() !== wasVisible) {
+      this.updateStatusBar();
+      this.syncView?.render();
+    }
   }
 
   // ---- Settings persistence ----
@@ -8529,7 +8864,7 @@ export default class EasySyncPlugin extends Plugin {
       this.syncExecutor?.setCommunityPluginSyncPolicy(
         this.getEffectiveCommunityPluginSyncPolicy(),
       );
-      this.applyMobileStatusBar();
+      this.applyStatusIcon();
       // Presentation refresh is best-effort: a rendering failure must not
       // turn a successful settings read into a closed sync entry.
       try {
@@ -8604,8 +8939,10 @@ export default class EasySyncPlugin extends Plugin {
       this.notificationPopups = normalizeNotificationPopupsLevel(
         data[KEY_NOTIFICATION_POPUPS],
       );
-      if (typeof data[KEY_MOBILE_STATUS_BAR] === "boolean") {
-        this.mobileStatusBar = data[KEY_MOBILE_STATUS_BAR];
+      // 「待同步」的重启连续性：改动时间晚于上次健康同步时继续提示。
+      this.localChangeWatermark.hydrate(data[KEY_LOCAL_CHANGE_AT]);
+      if (typeof data[KEY_STATUS_ICON] === "boolean") {
+        this.statusIcon = data[KEY_STATUS_ICON];
       }
       // Explicit saved booleans win: a device that turned the switch off
       // stays off. A missing key keeps the product default (on since
@@ -8719,15 +9056,73 @@ export default class EasySyncPlugin extends Plugin {
     this.applyLanAccelerationRuntime();
   }
 
-  /** S4: push the persisted switch/threshold into the live client. */
+  /**
+   * S4: push the persisted switch/threshold into the live client.
+   *
+   * S2 接线（2026-11-29）：开关与阈值是全局事实，两个云端都推（未激活的一侧
+   * 没有内容源，不会尝试）；内容源与连接 seam 只装活动云端——切走时清源，
+   * 避免 WebDAV 下载拿到 OneDrive 的内容源（或反过来）。
+   */
   applyLanAccelerationRuntime(): void {
-    this.onedrive?.setLanAcceleration?.({
+    const config = {
       enabled: this.lanAccelerationEnabled,
       thresholdBytes: lanAccelerationThresholdBytes(
         this.lanAccelerationThresholdMb,
       ),
-    });
+    };
+    this.onedrive?.setLanAcceleration?.(config);
+    this.activeWebDavProvider()?.setLanAcceleration?.(config);
+    this.applyLanSourceOwnership();
     this.applyLanAutoConnectRuntime();
+  }
+
+  /** 当前活动云端的 WebDAV provider（未激活或未连接时 null，不触发引导）。 */
+  private activeWebDavProvider(): WebDavProvider | null {
+    if (!this.isWebDavSyncActive()) return null;
+    return this.webdavRuntime?.peek()?.provider ?? null;
+  }
+
+  /**
+   * LAN 加速当前挂在哪朵云：按活动云端返回共享安装面；未就绪返回 null。
+   * OneDriveClient 与 WebDavProvider 的 LAN 面同形（S2 接线 2026-11-29）。
+   */
+  private lanCarrier(): LanCarrierSurface | null {
+    if (this.isWebDavSyncActive()) return this.activeWebDavProvider();
+    return this.onedrive;
+  }
+
+  /** 自动连接管理器的源 seam（管理器未装载时 null＝不装，装载回调再装）。 */
+  private lanSourceSeam(): LanSourceProvider | null {
+    const manager = this.lanAutoConnect;
+    if (manager === null) return null;
+    return {
+      acquire: (hint) => manager.acquire(hint),
+      prewarm: () => manager.prewarm(),
+      stop: () => manager.stop(),
+    };
+  }
+
+  /**
+   * 内容源与连接 seam 只装活动云端；另一侧清空（「切走时清源」边界，S2）。
+   * WebDAV 的句柄取「runtime 已连接的 provider」而不是「激活中的 provider」
+   * ——切回 OneDrive 的瞬间激活门已经翻过去，清源必须仍然够得到刚被切走的
+   * WebDAV provider。诊断 sink 两边都装：记录的是本机事实，读数归属由当时
+   * 的活动云端决定。
+   */
+  private applyLanSourceOwnership(): void {
+    const webDavActive = this.isWebDavSyncActive();
+    const onedrive = this.onedrive;
+    const webdav = this.webdavRuntime?.peek()?.provider ?? null;
+    if (onedrive) {
+      onedrive.setLanDiagnostics?.(this.lanDiagnostics);
+      onedrive.setLanSourceProvider?.(
+        webDavActive ? null : this.lanSourceSeam(),
+      );
+    }
+    if (webdav) {
+      webdav.setLanDiagnostics(this.lanDiagnostics);
+      webdav.setLanSourceProvider(webDavActive ? this.lanSourceSeam() : null);
+    }
   }
 
   /**
@@ -8755,7 +9150,9 @@ export default class EasySyncPlugin extends Plugin {
    */
   applyLanAutoConnectRuntime(): void {
     // `== null` covers harnesses that leave the field undefined before onload
-    // builds the client; production always has an instance here.
+    // builds the client; production always has an instance here — regardless
+    // of which cloud is active (the transport choice happens per attempt, not
+    // at manager startup).
     if (this.unloaded || this.onedrive == null) return;
     if (!this.lanAccelerationEnabled) {
       this.lanAutoConnect?.stop();
@@ -8763,19 +9160,34 @@ export default class EasySyncPlugin extends Plugin {
       // Optional call: test harnesses may inject a partial client surface;
       // production always has the method.
       this.onedrive.setLanSourceProvider?.(null);
+      this.activeWebDavProvider()?.setLanSourceProvider?.(null);
       return;
     }
     if (this.lanAutoConnect !== null || this.lanAutoConnectLoad !== null) return;
     const load = Promise.all([
       import("./sync/lan-auto-connect"),
       import("./onedrive/lan-signal-transport"),
+      import("./providers/webdav/webdav-lan-signal-transport"),
     ])
-      .then(([{ LanAutoConnectManager }, { createOneDriveLanSignalTransport }]) => {
+      .then(([
+        { LanAutoConnectManager },
+        { createOneDriveLanSignalTransport },
+        { createWebDavLanSignalTransport },
+      ]) => {
         if (this.unloaded || !this.lanAccelerationEnabled) return;
-        const client = this.onedrive;
-        if (client === null) return;
+        if (this.onedrive === null) return;
         const manager = new LanAutoConnectManager({
           createTransport: () => {
+            // S2（2026-11-29）：信令传输按活动云端选面——OneDrive 走 Graph
+            // 控制面，WebDAV 走已连接 runtime 的客户端；未连接时抛错，由
+            // 管理器按传输失败回退（不伪造 CAS）。
+            if (this.isWebDavSyncActive()) {
+              const connection = this.webdavRuntime?.peek() ?? null;
+              if (!connection) {
+                throw new Error("WebDAV runtime is not connected");
+              }
+              return createWebDavLanSignalTransport(connection.client);
+            }
             const active = this.onedrive;
             if (active === null) throw new Error("LAN client is not ready");
             // The same OneDrive-backed control-file adapter used for signaling.
@@ -8786,12 +9198,13 @@ export default class EasySyncPlugin extends Plugin {
           },
           serveGate: this.lanServeGateDeps(),
           injectSource: (source) => {
-            if (this.onedrive === null) return false;
-            this.onedrive.setLanContentSource(source);
+            const carrier = this.lanCarrier();
+            if (carrier === null) return false;
+            carrier.setLanContentSource(source);
             return true;
           },
           clearSource: () => {
-            this.onedrive?.setLanContentSource(null);
+            this.lanCarrier()?.setLanContentSource(null);
           },
           platform: this.platformFacts,
           log: (event, message) => {
@@ -8814,11 +9227,9 @@ export default class EasySyncPlugin extends Plugin {
         });
         this.lanAutoConnect = manager;
         manager.start();
-        client.setLanSourceProvider({
-          acquire: (hint) => manager.acquire(hint),
-          prewarm: () => manager.prewarm(),
-          stop: () => manager.stop(),
-        });
+        // 源 seam 与诊断 sink 装到活动云端（管理器此刻才存在；此后云端切换的
+        // 重装由 applyLanSourceOwnership 的调用点承接）。
+        this.applyLanSourceOwnership();
       })
       .catch((error: unknown) => {
         this.diag.warn(
@@ -8846,9 +9257,12 @@ export default class EasySyncPlugin extends Plugin {
         return this.scanner.inspectFile(path);
       },
       readRemoteETag: async (path) => {
-        const active = this.onedrive;
-        if (active === null) return null;
-        const remote = await active.getDriveItemMetadata(
+        // S2（2026-11-29）：按活动云端读。OneDrive 与 WebDAV 的合同方法同名
+        // （SyncProvider.getDriveItemMetadata），返回的都是该路径的远端 eTag；
+        // 路径身份下 eTag 缺失／变化 → 拒绝服务，控制面路径由 shouldSyncPath 先挡。
+        const carrier = this.lanCarrier();
+        if (carrier === null) return null;
+        const remote = await carrier.getDriveItemMetadata(
           this.app.vault.getName(),
           path,
         );
@@ -9086,12 +9500,17 @@ export default class EasySyncPlugin extends Plugin {
       data[KEY_DIAG_LOG] = this.diagLogEnabled;
       this.writeSyncPathSettingsData(data, this.captureSyncPathSettings());
       data[KEY_AUTO_SYNC_PAUSED] = this.autoSyncPaused;
+      if (this.localChangeWatermark.hasPendingChange) {
+        data[KEY_LOCAL_CHANGE_AT] = this.localChangeWatermark.lastChangeAt;
+      } else {
+        delete data[KEY_LOCAL_CHANGE_AT];
+      }
       data[KEY_ACTIVATION_FIRST_MANUAL] = this.activationFirstManualPending;
       data[KEY_MAX_FILE_SIZE_MB] = this.syncMaxFileSizeMb;
       data[KEY_AUTOMATIC_HANDLING_POLICY] = { ...this.automaticHandlingPolicy };
       data[KEY_SYNC_DIRECTION] = this.syncDirection;
       data[KEY_NOTIFICATION_POPUPS] = this.notificationPopups;
-      data[KEY_MOBILE_STATUS_BAR] = this.mobileStatusBar;
+      data[KEY_STATUS_ICON] = this.statusIcon;
       data[KEY_LAN_ACCELERATION] = this.lanAccelerationEnabled;
       data[KEY_LAN_ACCELERATION_THRESHOLD_MB] =
         this.lanAccelerationThresholdMb;
@@ -10611,6 +11030,16 @@ export default class EasySyncPlugin extends Plugin {
     }
     this.transferRateRunWasActive = running;
     if (!running || !executor) return;
+    // 整包提供方（WebDAV）只在传输落地时报字节：逐 tick 差分会把整包算进
+    // 结算后的那一秒（2026-11-29 真机「同步时没有速度」的根因反面）。改读
+    // 累计口径＝本轮达标传输至今的字节 / 在飞并集墙钟。
+    if (executor.providerReportsWholeBodyTransfers()) {
+      this.transferRateSampler.sampleWholeBodyCumulative(
+        executor.getWholeBodyTransferFacts(),
+        Date.now(),
+      );
+      return;
+    }
     const snapshot = executor.getActiveTransferMetrics();
     if (snapshot) this.transferRateSampler.sampleRunTick(snapshot, Date.now());
   }
@@ -12009,6 +12438,12 @@ export default class EasySyncPlugin extends Plugin {
    * 下一次 `updatePluginData` 会把旧账写进新账本（数据零丢失优先级下这是
    * 最不能接受的一类污染）。
    *
+   * 守卫（2026-11-28 收窄）：只拦「正在跑一轮或别的操作占着同步路径」
+   * （`isSyncPathBusy`）。**未结算恢复不再拦云端切换**——恢复账本按云端各存
+   * 一份，切走后原地保留、切回来继续；旧行为让「云端卡在未完成操作」时连
+   * 停用都点不了（用户 2026-11-28 实测）。改同步方向（`updateSyncDirection`）
+   * 仍保留未结算恢复这道闸：方向会改变那些 intent 的结算语义。
+   *
    * 返回 true＝已切换或本来就在目标云端。
    */
   private async switchActiveCloud(
@@ -12017,10 +12452,6 @@ export default class EasySyncPlugin extends Plugin {
     if (this.cloudSettings.provider === provider) return true;
     if (this.isSyncPathBusy()) {
       this.showSyncModeBusyNotice();
-      return false;
-    }
-    if (this.hasUnsettledMutationRecovery()) {
-      this.showSyncModePendingWorkNotice();
       return false;
     }
     const previous = this.cloudSettings;
@@ -12037,8 +12468,25 @@ export default class EasySyncPlugin extends Plugin {
     }
     // 运行时与执行器换到新云端；账本目录由 provider 派生，随后必须重读。
     this.invalidateWebDavRuntime();
-    await this.reloadStateForActiveBook();
-    this.settingsTab?.refreshSyncState();
+    // 2026-11-28：切换本身已落盘，重读/刷新失败不能让调用方误判「没切」。
+    try {
+      await this.reloadStateForActiveBook();
+    } catch (error) {
+      this.diag.warn(
+        "state",
+        "state reload after cloud switch failed",
+        describeError(error),
+      );
+    }
+    try {
+      this.settingsTab?.refreshSyncState();
+    } catch (error) {
+      this.diag.warn(
+        "state",
+        "settings refresh after cloud switch failed",
+        describeError(error),
+      );
+    }
     return true;
   }
 
@@ -12217,7 +12665,13 @@ export default class EasySyncPlugin extends Plugin {
     const autoDeleteLocalFilesEffective =
       this.syncDirection === "one-way"
       || this.automaticHandlingPolicy.autoDeleteLocalFiles;
-    lines.push(`**自动处理配置**: 将云端删除同步到本机 ${this.syncDirection === "one-way" ? "强制跟随（单向同步）" : autoDeleteLocalFilesEffective ? "开启" : "关闭"} / 合并不重叠的文本修改 ${this.automaticHandlingPolicy.mergeNonOverlappingText ? "开启" : "关闭"}`);
+    // 2026-11-28 B：路径身份云端的单向同步保留云端删除确认行，不再强制跟随。
+    const oneWayDeleteFollowLabel = this.syncDirection === "one-way"
+      ? this.isWebDavSyncActive()
+        ? "需确认（单向同步，路径识别）"
+        : "强制跟随（单向同步）"
+      : autoDeleteLocalFilesEffective ? "开启" : "关闭";
+    lines.push(`**自动处理配置**: 将云端删除同步到本机 ${oneWayDeleteFollowLabel} / 合并不重叠的文本修改 ${this.automaticHandlingPolicy.mergeNonOverlappingText ? "开启" : "关闭"}`);
     const describePluginScope = (
       scope: typeof communityPluginSummary.files,
     ): string => `${scope.mode === "selected"
@@ -12953,25 +13407,36 @@ export default class EasySyncPlugin extends Plugin {
   }
 
   /**
-   * 移动端常驻状态图标开关的应用入口（方案单 20261012-225046）：移动端宿主
-   * DOM 里存在一个官方隐藏的 `.status-bar` 元素，桌面状态项就在其中
-   * （20261012-215203 实测强显可行）。本方法只决定「现役状态项在移动端是否
-   * 可见」，不新建任何 UI。
+   * 状态图标开关的应用入口（「显示」页，默认开）。一个开关、两条载体路径：
    *
-   * 判据是 UI 形态（`isMobile`）而不是设备语义（`isMobileApp`，2026-11-27
-   * 回改 ddcb6fdf 的扫改）：宿主用 `.is-mobile .status-bar { display: none }`
-   * 隐藏状态栏，该规则同样作用于桌面 `app.emulateMobile()` 形态；此时桌面
-   * 状态栏已被宿主藏起，不补显就没有任何常驻状态出口（用户 2026-11-27 现场：
-   * 桌面模拟平板形态右下角空）。真机与桌面模拟因此同判据、同观感。桌面常规
-   * UI（`isMobile=false`）仍不碰状态栏与设置项，显示隔离不变。
+   * - **移动端 UI 形态**（`isMobile`，含桌面 `app.emulateMobile()`）＝强显宿主
+   *   隐藏的状态栏（方案单 20261012-225046；20261012-215203 实测可见）。宿主
+   *   用 `.is-mobile .status-bar { display: none }` 藏起整条栏，不补显就一个
+   *   常驻状态出口都没有（用户 2026-11-27 现场：桌面模拟平板形态右下角空）。
+   *   判据是 UI 形态而不是设备语义（`isMobileApp`），真机与桌面模拟同观感。
+   * - **桌面常规 UI**＝宿主状态栏本来就一直显示，这里只控制本插件那一项的
+   *   显隐（`show()`／`hide()`），不碰宿主栏、不碰其他插件的项（2026-11-29
+   *   用户要求：把桌面右下角图标也纳入同一个开关）。
+   *
+   * 两条路径互斥：移动端形态的显隐归强显路径，桌面分支不抢（强显期间项由宿主
+   * 栏的 `display:flex` 决定，在这里 hide 会让真机开关失效）。
    */
-  applyMobileStatusBar(): void {
-    if (!this.platformFacts.isMobile) return;
-    if (this.mobileStatusBar) {
-      this.enableMobileStatusBar();
-    } else {
-      this.disableMobileStatusBar();
+  applyStatusIcon(): void {
+    if (this.platformFacts.isMobile) {
+      if (this.statusIcon) {
+        this.enableMobileStatusBar();
+      } else {
+        this.disableMobileStatusBar();
+      }
+      return;
     }
+    this.applyDesktopStatusIconVisibility();
+  }
+
+  /** 桌面常规 UI：开关只决定本插件状态项显不显示。整条状态栏由宿主管理，
+   *  其他插件项与宿主原生项都不受影响。 */
+  private applyDesktopStatusIconVisibility(): void {
+    this.statusBarEl?.toggle(this.statusIcon);
   }
 
   /**
@@ -12994,7 +13459,7 @@ export default class EasySyncPlugin extends Plugin {
         // re-call on an already-ready layout would see the element missing
         // again and arm another layout-ready callback forever.
         if (
-          this.mobileStatusBar
+          this.statusIcon
           && document.querySelector(".is-mobile .app-container .status-bar")
         ) {
           this.enableMobileStatusBar();
@@ -13118,6 +13583,9 @@ export default class EasySyncPlugin extends Plugin {
    * group class is added (same first-clear/add-current pattern as the sidebar
    * status line, sync-view.ts). The connecting branch carries no group and
    * therefore no `.is-*` class (default grey).
+   *
+   * 「待同步」(2026-11-29) 也遵守这条：右下角是纯图标位，字只属侧栏；用户
+   * 当日更正——状态栏不放可见短词，改由橙色时钟 + tooltip/aria 说明。
    */
   private renderStatusBarItem(
     el: HTMLElement,
@@ -13139,6 +13607,7 @@ export default class EasySyncPlugin extends Plugin {
       "is-offline",
       "is-success",
       "is-ready",
+      "is-pendingChanges",
     );
     if (group) {
       el.addClass(`is-${group}`);
@@ -13389,6 +13858,21 @@ export default class EasySyncPlugin extends Plugin {
       return;
     }
 
+    // 「待同步」(2026-11-29)：本机改动没有任何自动通道会接手时，状态栏不再
+    // 声称「上次同步 / 已就绪」的绿色，改亮橙色时钟（纯图标——右下角不承接
+    // 文字，完整句进 tooltip / aria；「待同步」三个字只属侧栏）。橙色沿用
+    // 现役「需要你处理」语义：此刻只有手动同步能把它传上去。点击仍走
+    // handleRibbonClick 的就绪分支（开始手动同步），不新增交互。
+    if (this.shouldShowPendingLocalChanges()) {
+      this.renderStatusBarItem(
+        this.statusBarEl,
+        RIBBON_STATUS_ICONS.pendingChanges,
+        "pendingChanges",
+        t("status.pendingChanges"),
+      );
+      return;
+    }
+
     if (lastSync) {
       this.renderStatusBarItem(
         this.statusBarEl,
@@ -13472,7 +13956,9 @@ export default class EasySyncPlugin extends Plugin {
   }
 
   private async handleRibbonClick(): Promise<void> {
-    if ((this.auth?.isInitializing ?? true) || !this._stateLoaded) return;
+    // F5 口径：初始化等待按活动云端读——WebDAV 不等 OneDrive 的会话恢复；
+    // OneDrive 下取值与原直读一致（2026-11-29 串线清理 S1 补漏）。
+    if (this.activeCloudReadiness().initializing || !this._stateLoaded) return;
     switch (this.getRibbonStatus()) {
       case "loggedOut":
         this.openPluginSettings();

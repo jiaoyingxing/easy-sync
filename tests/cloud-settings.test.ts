@@ -266,7 +266,11 @@ describe("C1 连接测试（loopback fake WebDAV）", () => {
       transport,
     });
 
-    expect(result).toEqual({ ok: true });
+    // 2026-11-29：成功结果额外带出能力画像（供持久化复用），按字段断言
+    // 而不是整对象相等；画像的命中与回落另有专门用例覆盖。
+    expect(result.ok).toBe(true);
+    expect(result.profileMode).toBe("full");
+    expect(result.profile?.version).toBe(1);
     expect(fake.readText("/dav/note.md")).toBe("hello");
   });
 

@@ -59,6 +59,15 @@ export interface WebDavSyncExecutorHarnessOptions {
   readonly remoteFiles?: Readonly<Record<string, string>>;
   /** vault 相对路径 → UTF-8 文本；写入内存本地 vault。 */
   readonly localFiles?: Readonly<Record<string, string>>;
+  /**
+   * 只存在于本地、尚未上云的目录（vault 相对路径）。
+   *
+   * 内存本地 vault 默认只有文件、没有目录概念（`adapter.stat` 对目录回
+   * null），于是 `inspectLocalFolder` 把每个本地目录都判成 missing、建夹项
+   * 全部 deferred。建夹用例在这里声明目录，让本地世界与真实 vault 一样能
+   * 回答「这个目录存在」；不传时行为与历史完全一致。
+   */
+  readonly localFolders?: readonly string[];
   /** 已提交 envelope 的远端文件条目（可选）。 */
   readonly remoteEntries?: readonly RemoteFileEntry[];
   /** 已提交 envelope 的远端文件夹条目（可选）。 */
@@ -180,6 +189,18 @@ export async function createWebDavSyncExecutorHarness(
   for (const [path, content] of Object.entries(options.localFiles ?? {})) {
     await local.adapter.writeBinary(path, textBytes(content));
   }
+  const declaredLocalFolders = new Set(options.localFolders ?? []);
+  if (declaredLocalFolders.size > 0) {
+    // 目录存在性：走 `inspectLocalFolder` 的 adapter.stat 分支（type=folder），
+    // 与真实宿主旧版适配器同形；不在声明里的路径保持原有「文件才有 stat」。
+    const rawStat = local.adapter.stat.bind(local.adapter);
+    local.adapter.stat = vi.fn(async (path: string) => {
+      if (declaredLocalFolders.has(path)) {
+        return { type: "folder", size: 0, mtime: 1 };
+      }
+      return await rawStat(path);
+    });
+  }
 
   const scanAll = vi.fn(async () => {
     const entries: LocalFileEntry[] = [];
@@ -194,9 +215,17 @@ export async function createWebDavSyncExecutorHarness(
         binary: true,
       });
     }
+    const folders = new Map(
+      localFoldersOf(local.files.keys()).map((folder) => [folder.path, folder]),
+    );
+    for (const path of declaredLocalFolders) {
+      folders.set(path, { path });
+    }
     return {
       entries,
-      folders: localFoldersOf(local.files.keys()),
+      folders: [...folders.values()].sort(
+        (left, right) => left.path.localeCompare(right.path),
+      ),
       folderScanComplete: true,
       skippedLarge: [],
       failedPaths: [],

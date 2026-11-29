@@ -81,6 +81,32 @@ describe("sync mode gate view", () => {
     expect(blocked.tail).toBe(normal.tail);
   });
 
+  it("uses the confirmation copy for path-identity clouds (2026-11-28 B)", () => {
+    const view = buildSyncModeGateView({
+      t: zhT,
+      counts: { edited: 0, blockedDeletes: 0 },
+      expectedInput: "开启单向同步",
+      pathIdentity: true,
+    });
+    // 路径身份云端：云端删除不是自动跟随，而是先确认。
+    expect(view.points[1]).toBe(
+      "以云端为准：云端修改会覆盖本机，云端删除会先请你确认。",
+    );
+    expect(view.points[0]).toBe(
+      "仅作用于笔记与附件；插件与其他配置不受影响，仍照常同步。",
+    );
+    // 是否把待确认删除归零由调用方决定（设置页在路径身份下传 0）；
+    // 视图模型本身仍按传入数量判定拦下。
+    const withPending = buildSyncModeGateView({
+      t: zhT,
+      counts: { edited: 0, blockedDeletes: 2 },
+      expectedInput: "开启单向同步",
+      typed: "开启单向同步",
+      pathIdentity: true,
+    });
+    expect(withPending.blocked).toBe(true);
+  });
+
   it("renders one sentence, the numbered points, the tail line, and the count lines", () => {
     const source = readFileSync("src/ui/sync-mode-gate-modal.ts", "utf8");
     const render = source.slice(

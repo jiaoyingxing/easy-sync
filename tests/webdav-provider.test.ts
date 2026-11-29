@@ -7,6 +7,10 @@ import {
   WebDavTargetExistsError,
 } from "../src/providers/webdav/webdav-client";
 import { webdavCapabilities } from "../src/providers/webdav/webdav-probe";
+import type {
+  WebDavHttpRequest,
+  WebDavTransport,
+} from "../src/providers/webdav/webdav-probe";
 import {
   WEBDAV_CLOUD_BOOTSTRAP_V2_PATH,
   WebDavCapabilityMissingError,
@@ -189,24 +193,229 @@ describe("WebDAV provider 全量扫描", () => {
     expect(empty.folder).toEqual({});
   });
 
-  it("列表达到服务器上限时抛 WebDavListingIncompleteError，不把截断当完整", async () => {
+  it("排除根级探针残留；OpenList 备份按用户内容进入扫描", async () => {
     const { provider } = await createProvider();
-    for (let index = 0; index < 749; index += 1) {
+    fixture.fake.seedFile("/vault/root.md", "root");
+    fixture.fake.seedFile("/vault/.easy-sync-probe-fixed-base.md", "probe");
+    fixture.fake.seedFile("/vault/.easysync-root-probe-fixed", "probe");
+    fixture.fake.seedFile(
+      "/vault/.openlist-backup-123e4567-e89b-12d3-a456-426614174000",
+      "backup",
+    );
+    fixture.fake.seedCollection("/vault/.easy-sync-probe-fixed-depth");
+    fixture.fake.seedFile("/vault/.easy-sync-probe-fixed-depth/child.md", "probe");
+    fixture.fake.seedFile("/vault/.easy-sync-probe.md", "user");
+    fixture.fake.seedFile("/vault/.openlist-backup-not-a-uuid", "user");
+
+    const expected = [
+      ".easy-sync-probe.md",
+      ".openlist-backup-123e4567-e89b-12d3-a456-426614174000",
+      ".openlist-backup-not-a-uuid",
+      "root.md",
+    ];
+    expect(idsOf(await provider.fullScan("vault"))).toEqual(expected);
+
+    const children = await provider.listFolderChildrenById("/");
+    expect(idsOf(children)).toEqual(expected);
+  });
+
+  it("单页 1,001 条无 Link 按标准判完整；不再请求网关指纹", async () => {
+    // 2026-11-29 实测：OpenList 单页 1,001 条（含自身）/ 701KB / 0.53s / 无
+    // Link。RFC 4918 §9.1 要求 Depth-1 返回全部成员；无 Link 即完整，
+    // 不再用 750 保守判据或 /api/public/settings 品牌指纹。
+    fixture.fake.seedCollection("/vault/big");
+    for (let index = 0; index < 1001; index += 1) {
       fixture.fake.seedFile(
-        `/vault/edge-${String(index).padStart(4, "0")}.md`,
+        `/vault/big/f-${String(index).padStart(4, "0")}.md`,
         "x",
       );
     }
 
-    const error = (await provider.fullScan("vault").then(
+    const { provider } = await createProvider();
+    const before = fixture.fake.requests.length;
+    const items = await provider.fullScan("vault");
+    expect(items.filter((item) => item.id.startsWith("big/"))).toHaveLength(1001);
+
+    const settingsRequests = fixture.fake.requests
+      .slice(before)
+      .filter((request) => request.decodedPath === "/api/public/settings");
+    expect(settingsRequests).toHaveLength(0);
+  }, 120_000);
+});
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * 观测一条方法+路径谓词的并发与尝试次数。
+ *
+ * `delayMs` 让并发窗口可观测（没有延迟时同一层的请求可能先后完成）；`intercept`
+ * 在派发前回答一个状态（423 等），用于验证重试而不改 fake 的持久状态。
+ */
+function instrumentWebDav(options: {
+  readonly method: string;
+  readonly pathMatcher?: (path: string) => boolean;
+  readonly delayMs?: number;
+  readonly intercept?: (
+    request: WebDavHttpRequest,
+  ) => { readonly status: number } | null;
+}): {
+  readonly transport: WebDavTransport;
+  maxInFlight: () => number;
+  attempts: () => number;
+  reset: () => void;
+} {
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let attempts = 0;
+  const transport: WebDavTransport = async (request) => {
+    const path = new URL(request.url).pathname;
+    if (
+      request.method !== options.method
+      || (options.pathMatcher !== undefined && !options.pathMatcher(path))
+    ) {
+      return await fixture.transport(request);
+    }
+    attempts += 1;
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    try {
+      if (options.delayMs !== undefined && options.delayMs > 0) {
+        await delay(options.delayMs);
+      }
+      const intercepted = options.intercept?.(request);
+      if (intercepted) {
+        return {
+          status: intercepted.status,
+          headers: {},
+          body: new ArrayBuffer(0),
+        };
+      }
+      return await fixture.transport(request);
+    } finally {
+      inFlight -= 1;
+    }
+  };
+  return {
+    transport,
+    maxInFlight: () => maxInFlight,
+    attempts: () => attempts,
+    reset() {
+      maxInFlight = 0;
+      attempts = 0;
+    },
+  };
+}
+
+/** 历史串行 BFS（与被替换实现逐字同形）；并行 fullScan 必须逐项同序。 */
+async function serialFullScan(provider: WebDavProvider): Promise<DriveItem[]> {
+  const items: DriveItem[] = [];
+  const queue: string[] = ["/"];
+  for (let index = 0; index < queue.length; index += 1) {
+    const children = await provider.listFolderChildrenById(queue[index]);
+    for (const child of children) {
+      items.push(child);
+      if (child.folder) queue.push(child.id);
+    }
+  }
+  return items;
+}
+
+describe("WebDAV provider 并行全量扫描", () => {
+  function seedWideTree(): void {
+    for (let index = 0; index < 8; index += 1) {
+      fixture.fake.seedFile(`/vault/par-${index}/note.md`, `n${index}`);
+    }
+    fixture.fake.seedFile("/vault/par-0/nested/deep.md", "deep");
+    fixture.fake.seedFile("/vault/par-1/nested2/deep2.md", "deep2");
+  }
+
+  it("并发 PROPFIND 有上限，且输出与串行 BFS 逐项同序", async () => {
+    // 2026-11-29 现场：零动作一轮的 45 条串行 PROPFIND 占了 85–140 秒的
+    // 绝大部分。并行只能改等待方式，不能改输出：items 顺序必须与历史
+    // 串行队列逐项相同。
+    seedWideTree();
+    const serial = await serialFullScan((await createProvider()).provider);
+
+    const observed = instrumentWebDav({
+      method: "PROPFIND",
+      delayMs: 30,
+    });
+    const client = new WebDavClient({
+      endpoint,
+      credentials,
+      transport: observed.transport,
+    });
+    await client.initialize();
+    const provider = new WebDavProvider({ client, now: () => FIXED_NOW });
+    observed.reset();
+
+    const parallel = await provider.fullScan("vault");
+
+    expect(parallel.map((item) => item.id)).toEqual(
+      serial.map((item) => item.id),
+    );
+    // 同一层 8 个目录：并发确实发生（>1），且被 4–6 的上限截住（<=6）。
+    expect(observed.maxInFlight()).toBeGreaterThan(1);
+    expect(observed.maxInFlight()).toBeLessThanOrEqual(6);
+  });
+
+  it("单条列表 423 先退避重试，预算内恢复则扫描完整", async () => {
+    // OpenList 的 `webdav: locked` 在 0s 内返回：一次 423 不该让整轮扫描失败。
+    fixture.fake.seedFile("/vault/a/b.md", "hello");
+    let remainingFailures = 1;
+    const observed = instrumentWebDav({
+      method: "PROPFIND",
+      pathMatcher: (path) => path === "/vault/a",
+      intercept: (request) => {
+        if (request.headers.Depth !== "1" || remainingFailures === 0) {
+          return null;
+        }
+        remainingFailures -= 1;
+        return { status: 423 };
+      },
+    });
+    const client = new WebDavClient({
+      endpoint,
+      credentials,
+      transport: observed.transport,
+    });
+    await client.initialize();
+    const provider = new WebDavProvider({ client, now: () => FIXED_NOW });
+    observed.reset();
+
+    const items = await provider.fullScan("vault");
+
+    expect(idsOf(items)).toEqual(["a", "a/b.md"]);
+    expect(observed.attempts()).toBe(2);
+  });
+
+  it("423 持续时列表照旧失败（不把缺页当完整），不死锁", async () => {
+    fixture.fake.seedFile("/vault/a/b.md", "hello");
+    const observed = instrumentWebDav({
+      method: "PROPFIND",
+      pathMatcher: (path) => path === "/vault/a",
+      intercept: () => ({ status: 423 }),
+    });
+    const client = new WebDavClient({
+      endpoint,
+      credentials,
+      transport: observed.transport,
+    });
+    await client.initialize();
+    const provider = new WebDavProvider({ client, now: () => FIXED_NOW });
+    observed.reset();
+
+    const error = await provider.fullScan("vault").then(
       () => null,
       (cause: unknown) => cause,
-    )) as WebDavListingIncompleteError;
+    );
 
-    expect(error).toBeInstanceOf(WebDavListingIncompleteError);
-    expect(error.path).toBe("/vault");
-    expect(error.limit).toBe(750);
-    expect(error.responseEntryCount).toBe(750);
+    expect(error).toBeInstanceOf(RemoteError);
+    expect((error as RemoteError).statusCode).toBe(423);
+    // 首次 + 两次退避重试后放弃：预算有限，不无限重试。
+    expect(observed.attempts()).toBe(3);
   });
 });
 
@@ -520,6 +729,52 @@ describe("WebDAV provider 上传", () => {
     expect(error.limit).toBe(4);
     expect(fixture.fake.requests.length).toBe(before);
   });
+
+  it("瞬时 500 重试不清父级链缓存：父目录只 MKCOL 一次", async () => {
+    // 2026-11-29 现场（OpenList + 夸克）：上传重试每次失败都清空父级链缓存，
+    // 重试重新 MKCOL `.obsidian`/`.obsidian/plugins`，43 个目录打出 325 次
+    // MKCOL（`.obsidian` 40 次），每次约 1.8 秒。瞬时 5xx 不证明父级消失，
+    // 只有 409 才清缓存。
+    fixture.fake.seedCollection("/vault/notes");
+    let failed = false;
+    const flakyTransport: WebDavTransport = async (request) => {
+      if (
+        !failed
+        && request.method === "PUT"
+        && new URL(request.url).pathname === "/vault/notes/retry.md"
+      ) {
+        failed = true;
+        return {
+          status: 500,
+          headers: {},
+          body: new ArrayBuffer(0),
+        };
+      }
+      return await fixture.transport(request);
+    };
+    const client = new WebDavClient({
+      endpoint,
+      credentials,
+      transport: flakyTransport,
+    });
+    await client.initialize();
+    const provider = new WebDavProvider({ client, now: () => FIXED_NOW });
+
+    const created = await provider.uploadFile(
+      "vault",
+      "notes/retry.md",
+      textBuffer("hello"),
+    );
+    expect(created.id).toBe("notes/retry.md");
+    expect(fixture.fake.readText("/vault/notes/retry.md")).toBe("hello");
+
+    const parentMkcols = fixture.fake.requests.filter(
+      (request) =>
+        request.method === "MKCOL"
+        && request.decodedPath === "/vault/notes",
+    );
+    expect(parentMkcols).toHaveLength(1);
+  });
 });
 
 describe("WebDAV provider 下载", () => {
@@ -541,6 +796,42 @@ describe("WebDAV provider 下载", () => {
     expect(progress).toEqual([
       [0, 5],
       [5, 5],
+    ]);
+  });
+
+  it("downloadFile 在 GET 派发前就报 (0, 调用方已知大小)", async () => {
+    // 整包 GET 落地时才拿得到字节；派发前报到让执行器的忙碌窗口画在真实
+    // 请求上（否则忙时≈0，侧栏整轮没有速度读数，2026-11-29）。
+    fixture.fake.setProfiles(["strict"]);
+    const events: string[] = [];
+    const transport: WebDavTransport = async (request) => {
+      events.push(request.method);
+      return await fixture.transport(request);
+    };
+    const client = new WebDavClient({ endpoint, credentials, transport });
+    await client.initialize();
+    const provider = new WebDavProvider({ client, now: () => FIXED_NOW });
+    fixture.fake.seedFile("/vault/a/big.bin", "hello");
+    events.length = 0;
+
+    expect(provider.transferByteSignal).toBe("whole-body");
+
+    const content = await provider.downloadFile(
+      "vault",
+      "a/big.bin",
+      undefined,
+      undefined,
+      5,
+      (downloaded, total) => events.push(`progress:${downloaded}/${total}`),
+    );
+
+    expect(bufferText(content)).toBe("hello");
+    // 进度先于任何请求：第一个事件就是派发前的 (0, 5)。
+    expect(events[0]).toBe("progress:0/5");
+    expect(events).toContain("GET");
+    expect(events.filter((event) => event.startsWith("progress:"))).toEqual([
+      "progress:0/5",
+      "progress:5/5",
     ]);
   });
 
@@ -870,10 +1161,10 @@ describe("WebDAV provider Delta、scope 与运行度量", () => {
 describe("WebDAV provider 错误类型导出面", () => {
   it("错误类可用于 instanceof 与中性错误判定", () => {
     expect(new WebDavProviderNotInitializedError()).toBeInstanceOf(Error);
-    expect(new WebDavListingIncompleteError("/vault", 750, 750)).toMatchObject({
+    expect(new WebDavListingIncompleteError("/vault", 20_000, 20_000)).toMatchObject({
       path: "/vault",
-      limit: 750,
-      responseEntryCount: 750,
+      limit: 20_000,
+      responseEntryCount: 20_000,
     });
     expect(new WebDavUploadTooLargeError(9, 8)).toMatchObject({
       bytes: 9,

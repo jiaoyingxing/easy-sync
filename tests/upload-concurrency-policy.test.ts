@@ -5,9 +5,13 @@
 // 429/509 暂停并按 Retry-After 等待后并发减半、之后还能爬回来。
 
 import { describe, expect, it } from "vitest";
+import { RemoteError, RemoteErrorType } from "../src/remote/errors";
 import {
   DESKTOP_UPLOAD_MAX_CONCURRENCY,
   MOBILE_UPLOAD_MAX_CONCURRENCY,
+  PATH_IDENTITY_UPLOAD_MAX_CONCURRENCY,
+  buildUploadConcurrencyOptions,
+  isConcurrencyNeutralUploadFailure,
   largeUploadConcurrency,
   UploadConcurrencyPolicy,
   type UploadConcurrencyChange,
@@ -208,6 +212,50 @@ describe("UploadConcurrencyPolicy (AIMD)", () => {
 
     expect(policy.noteFile({ bytes: 0, transferMs: 0 })).toBeNull();
     expect(feedWindow(policy).map((change) => change.to)).toEqual([3]);
+  });
+});
+
+describe("path-identity upload depth (2026-11-29)", () => {
+  it("starts path-identity at three and caps there", () => {
+    expect(buildUploadConcurrencyOptions(false, undefined)).toEqual({
+      initialConcurrency: PATH_IDENTITY_UPLOAD_MAX_CONCURRENCY,
+      maxConcurrency: PATH_IDENTITY_UPLOAD_MAX_CONCURRENCY,
+    });
+    expect(buildUploadConcurrencyOptions(false, 2)).toEqual({
+      initialConcurrency: 2,
+      maxConcurrency: PATH_IDENTITY_UPLOAD_MAX_CONCURRENCY,
+    });
+
+    const policy = new UploadConcurrencyPolicy(
+      true,
+      buildUploadConcurrencyOptions(false, undefined),
+    );
+    expect(policy.limit).toBe(3);
+    expect(policy.maxLimit).toBe(3);
+    expect(feedWindows(policy, 3)).toEqual([]);
+  });
+
+  it("leaves stable-ID providers on the platform defaults", () => {
+    expect(buildUploadConcurrencyOptions(true, undefined)).toEqual({});
+    expect(buildUploadConcurrencyOptions(true, 5)).toEqual({ initialConcurrency: 5 });
+    expect(new UploadConcurrencyPolicy(false).maxLimit)
+      .toBe(DESKTOP_UPLOAD_MAX_CONCURRENCY);
+  });
+
+  it("does not treat file-level 409/412/500 as congestion", () => {
+    expect(isConcurrencyNeutralUploadFailure(
+      new RemoteError(RemoteErrorType.Conflict, "conflict", 409),
+    )).toBe(true);
+    expect(isConcurrencyNeutralUploadFailure(
+      new RemoteError(RemoteErrorType.PreconditionFailed, "stale", 412),
+    )).toBe(true);
+    expect(isConcurrencyNeutralUploadFailure(
+      new RemoteError(RemoteErrorType.ServerError, "object not found", 500),
+    )).toBe(true);
+    expect(isConcurrencyNeutralUploadFailure(
+      new RemoteError(RemoteErrorType.NetworkError, "offline"),
+    )).toBe(false);
+    expect(isConcurrencyNeutralUploadFailure(new Error("offline"))).toBe(false);
   });
 });
 

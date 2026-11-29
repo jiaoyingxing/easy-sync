@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
-  WEBDAV_LIST_ENTRY_LIMIT,
   WEBDAV_LIST_MAX_PAGES,
+  WEBDAV_LIST_RESPONSE_HARD_CAP,
   WebDavClient,
   WebDavPaginationError,
   type WebDavPaginationFailure,
@@ -50,7 +50,7 @@ describe("WebDAV 分页（Link rel=next）", () => {
     expect(listing.complete).toBe(true);
     expect(listing.pageCount).toBe(2);
     expect(listing.responseEntryCount).toBe(1003);
-    expect(listing.entryLimit).toBe(WEBDAV_LIST_ENTRY_LIMIT);
+    expect(listing.entryLimit).toBe(WEBDAV_LIST_RESPONSE_HARD_CAP);
 
     const propfinds = fixture.fake.requests.filter((request) => request.method === "PROPFIND");
     expect(propfinds).toHaveLength(2);
@@ -71,7 +71,7 @@ describe("WebDAV 分页（Link rel=next）", () => {
     expect(listing.some((entry) => entry.relativePath === "")).toBe(false);
   });
 
-  it("一旦见过分页，恰好 750 个响应条目的单页目录不再被误判为截断", async () => {
+  it("无 Link 的单页 750 个响应条目同样完整", async () => {
     fixture.fake.setProfiles(PAGINATED);
     seedFiles("big", 751, "/vault/big");
     seedFiles("edge", 749, "/vault/edge");

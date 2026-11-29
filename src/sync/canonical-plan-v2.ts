@@ -8,8 +8,10 @@
  */
 
 import {
+  applySelfSyncBundleResolutionV2,
   generateFileDecisionPlanV2,
   isObsidianManagedConfigPath,
+  type SelfSyncBundleResolutionV2,
 } from "./file-decision-planner-v2";
 import { describeError, normalizeVaultPathKey } from "../obsidian-compat";
 import {
@@ -87,6 +89,7 @@ import {
   type SyncScope,
   type VersionToken,
   type WeakContentFingerprint,
+  isPathIdentityProviderKind,
 } from "./types";
 
 const MAX_UNANCHORED_DESCENDANT_EVIDENCE = 10;
@@ -99,6 +102,11 @@ interface CanonicalPlanFactsV2 {
   skippedLarge: readonly string[];
   /** Device large-file exclusion threshold in bytes; absent disables the download gate. */
   maxFileSizeBytes?: number;
+  /** Hard single-upload limit for a provider without resumable upload
+   *  (WebDAV); providers with upload sessions pass undefined. */
+  providerUploadLimitBytes?: number;
+  /** Installed EasySync plugin folder (`manifest.dir`); exempt from the size gate. */
+  ownPluginDir?: string;
   localMoveHints?: readonly LocalFolderMoveHintV1[];
   localFolderDeleteHints?: readonly LocalFolderDeleteHintV1[];
   localFileMoveHints?: readonly LocalFolderMoveHintV1[];
@@ -272,8 +280,26 @@ export interface FinalizeCanonicalPlanInputV2 {
    * exact output. The executor passes `providerConfirmsIdentity()`.
    */
   identityConfirmed?: boolean;
+  /**
+   * Path-identity providers (WebDAV) keep one-way cloud deletions as
+   * confirmation rows instead of force-following them (2026-11-28). A remote
+   * rename looks like delete + create here, so an automatic follow could
+   * delete the local file when the new path never arrives. Absent keeps every
+   * existing caller (OneDrive one-way) byte-identical.
+   */
+  pathIdentityRemoteDeletesNeedConfirmation?: boolean;
   pendingContentComparisons?: readonly PendingContentComparisonV2[];
   verifiedRemoteContentHashesById?: ReadonlyMap<string, string>;
+  /**
+   * Optional planner-time ordering for EasySync self-sync bundle conflicts.
+   * The executor supplies local/remote manifest versions and (for equal
+   * versions) the build stamps from main.js. Runs before content verification
+   * and decision-token binding; throwing or returning null keeps the ordinary
+   * conflict rows.
+   */
+  resolveSelfSyncBundleConflict?: (
+    items: ReadonlyArray<SyncPlanItem>,
+  ) => Promise<SelfSyncBundleResolutionV2 | null>;
   resolveRemoteContentHash: (
     item: Readonly<SyncPlanItem>,
     progress: { current: number; total: number },
@@ -360,6 +386,8 @@ export function buildCanonicalPlanCandidateFromStateV2(
     skippedLarge: input.skippedLarge.filter(includeFilePath),
     configDir: input.configDir,
     maxFileSizeBytes: input.maxFileSizeBytes,
+    providerUploadLimitBytes: input.providerUploadLimitBytes,
+    ownPluginDir: input.ownPluginDir,
   });
 
   return composeCanonicalActionsV2({
@@ -2413,6 +2441,11 @@ export async function finalizeCanonicalPlanCandidateV2(
     ? Number.POSITIVE_INFINITY
     : 10;
   const oneWay = (input.syncDirection ?? DEFAULT_SYNC_DIRECTION) === "one-way";
+  // 2026-11-28 B：路径身份云端的单向同步保留云端删除确认行。显式入参优先，
+  // 否则由候选 scope 的后端种类判定（WebDAV／S3）。
+  const pathIdentityRemoteDeletesNeedConfirmation =
+    input.pathIdentityRemoteDeletesNeedConfirmation
+    ?? isPathIdentityProviderKind(input.candidate.scope.providerKind);
 
   const identityCandidateCount =
     identityMoveVerifications.length + identityReplacements.length;
@@ -2458,6 +2491,34 @@ export async function finalizeCanonicalPlanCandidateV2(
     identityCachedEvidence = counters.identityCachedEvidence;
     identityDownloads = counters.identityDownloads;
     remainingDownloadBudget = counters.remainingDownloadBudget;
+  }
+
+  // Self-sync ordering runs after identity settlement has produced its own
+  // conflict rows but before content verification and decision-token binding:
+  // an ordered pair must not spend the verification budget downloading 2.3 MB
+  // of main.js only to be rewritten afterwards. Apply preserves order/length,
+  // so the combined array can be split back into its two owners.
+  if (input.resolveSelfSyncBundleConflict) {
+    try {
+      const combined = [...identityItems, ...items];
+      const resolution = await input.resolveSelfSyncBundleConflict(combined);
+      if (resolution) {
+        const resolved = applySelfSyncBundleResolutionV2(
+          combined,
+          resolution,
+        );
+        const identityCount = identityItems.length;
+        identityItems.splice(
+          0,
+          identityCount,
+          ...resolved.slice(0, identityCount),
+        );
+        items = resolved.slice(identityCount);
+      }
+    } catch {
+      // Ordering is an aid, never an authority that can block the round:
+      // any fetch/parse failure leaves the ordinary conflict rows intact.
+    }
   }
 
   const {
@@ -2564,10 +2625,9 @@ export async function finalizeCanonicalPlanCandidateV2(
   // （bindCanonicalDecisionTokensV2）与审阅影响计数
   // （shouldPauseCanonicalPlanForReviewV2）之前，被拦掉的动作既不产生令牌也不
   // 抬高审阅门槛。顺序＝先把本机改动/无基线同名改写成"留副本＋云端接管"的下载
-  // （片②），再丢弃其余出站动作（片①）。单向模式下删除跟随强制恒开——文件级
-  // 口径即 `autoDeleteLocalFiles = true` 的等效行为（applyAutomaticHandlingPolicy
-  // 是它唯一的功能性应用点）；目录级标记在建计划期就已由该开关决定，只能在这里
-  // 清掉（SkipLargeFile 等其余标记一律不动）。
+  // （片②），再丢弃其余出站动作（片①）。单向模式下删除跟随默认强制恒开——
+  // 文件级口径即 `autoDeleteLocalFiles = true` 的等效行为；路径身份云端
+  // （WebDAV）例外：保留确认行，见下方 2026-11-28 B。
   if (oneWay) {
     items = applyOneWayLocalOnlyCopyPlan(items, input.configDir);
     items = applyOneWayLocalDeletedPullBackPlan(items, input.configDir);
@@ -2579,7 +2639,12 @@ export async function finalizeCanonicalPlanCandidateV2(
     // 判据是独立的 `identityConfirmed`：单向的强制跟随本来就不依赖用户设置，
     // 拿那个设置当条件会把「设置关着」误判成「身份未确认」。
     if (input.identityConfirmed !== false) {
-      items = forceRemoteFolderDeleteFollow(items, input.configDir);
+      // 2026-11-28 B：路径身份云端（WebDAV）的单向同步不强制跟随删除——
+      // 云端删除保留确认行（复用双向的待确认删除）。改名因此只会变成
+      // 「旧路径待确认删除 + 新路径下载」，不会被无确认地翻译成本机删除。
+      if (!pathIdentityRemoteDeletesNeedConfirmation) {
+        items = forceRemoteFolderDeleteFollow(items, input.configDir);
+      }
     }
   }
   // Two-way mode: the same-content-copy identity hold is a wait, not a user
@@ -2597,20 +2662,25 @@ export async function finalizeCanonicalPlanCandidateV2(
     items = suppressParentUnavailableWhenParentCreated(items);
   }
   const identityConfirmed = input.identityConfirmed !== false;
+  // 2026-11-28 B：路径身份的单向同步始终保留云端删除确认行；此时也不再需要
+  // 「排除块例外」的 preserve 回调——策略本身就不会把确认翻成自动删除。
+  const forceOneWayDeleteFollow = oneWay
+    && identityConfirmed
+    && !pathIdentityRemoteDeletesNeedConfirmation;
   items = applyAutomaticHandlingPolicy(
     items,
     // W2b-2：身份账本未确认时，无论模式与设置如何都不把「云端删除」翻成
     // 「删本机文件」——路径消失不足以证明本机这份文件是被删的，而不是被
     // 另一台设备改名。确认行保留，用户看到一次成功同步后自动恢复。
-    identityConfirmed
-      ? oneWay
-        ? { ...input.automaticHandlingPolicy, autoDeleteLocalFiles: true }
-        : input.automaticHandlingPolicy
-      : { ...input.automaticHandlingPolicy, autoDeleteLocalFiles: false },
+    forceOneWayDeleteFollow
+      ? { ...input.automaticHandlingPolicy, autoDeleteLocalFiles: true }
+      : oneWay || !identityConfirmed
+        ? { ...input.automaticHandlingPolicy, autoDeleteLocalFiles: false }
+        : input.automaticHandlingPolicy,
     input.configDir,
     // 排除块的"本机跟随云端删除"仍按双向裁决（配置白名单目录 owner 也在内）：
     // 强制跟随只落在模式自己的范围上，与上面的目录标记同一判定。
-    oneWay && identityConfirmed
+    forceOneWayDeleteFollow
       ? (path) => isExcludedFromOneWaySyncPath(path, input.configDir)
       : undefined,
   );

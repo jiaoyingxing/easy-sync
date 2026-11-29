@@ -1,4 +1,5 @@
 import { SIGNIFICANT_THROUGHPUT_DROP_RATIO } from "./transfer-throughput-threshold";
+import { RemoteError } from "../remote/errors";
 
 export const ADAPTIVE_UPLOAD_MAX_BYTES = 8 * 1024 * 1024;
 export const DESKTOP_UPLOAD_MAX_CONCURRENCY = 8;
@@ -60,6 +61,50 @@ type UploadConcurrencyChangeCause =
  *  down inside the new round. */
 interface UploadConcurrencyPolicyOptions {
   initialConcurrency?: number;
+  /** Per-provider ceiling, clamped into the platform range. Path-identity
+   *  WebDAV servers (no stable object IDs) measured 3 concurrent tiny PUTs as
+   *  the safe sweet spot; the default platform ceiling still applies to
+   *  stable-ID providers. */
+  maxConcurrency?: number;
+}
+
+/**
+ * Path-identity providers (WebDAV/S3) get a three-upload ceiling and start
+ * there on the first round. Measured 2026-11-29 against OpenList + Quark:
+ * 1 upload = 3.21 s/file, 2 = 1.40 s, 3 = 0.95 s, 4 = 1.06 s. The generic
+ * AIMD ramp starts at the platform floor and, for high-latency tiny files,
+ * often never reaches 3; this option only sets the starting depth and the
+ * ceiling — throttle halving and genuine failure streaks still step down.
+ */
+export const PATH_IDENTITY_UPLOAD_MAX_CONCURRENCY = 3;
+
+export function buildUploadConcurrencyOptions(
+  stableIdentity: boolean,
+  remembered: number | undefined,
+): UploadConcurrencyPolicyOptions {
+  if (stableIdentity) {
+    return remembered === undefined
+      ? {}
+      : { initialConcurrency: remembered };
+  }
+  return {
+    initialConcurrency: remembered ?? PATH_IDENTITY_UPLOAD_MAX_CONCURRENCY,
+    maxConcurrency: PATH_IDENTITY_UPLOAD_MAX_CONCURRENCY,
+  };
+}
+
+/**
+ * A settled PUT failure that says nothing about how many uploads the link can
+ * sustain. 409/412 are file-level conflicts; 500 is the gateway's own
+ * create-race (OpenList can answer 500 after the object was written). These
+ * must not lower the pool — the executor already retries/observes them, and
+ * treating them as congestion is what kept the first sync at one upload.
+ */
+export function isConcurrencyNeutralUploadFailure(error: unknown): boolean {
+  return error instanceof RemoteError
+    && (error.statusCode === 409
+      || error.statusCode === 412
+      || error.statusCode === 500);
 }
 
 export interface UploadConcurrencyChange {
@@ -146,9 +191,13 @@ export class UploadConcurrencyPolicy {
     private readonly mobile: boolean,
     options: UploadConcurrencyPolicyOptions = {},
   ) {
-    this.maxConcurrency = mobile
+    const platformMax = mobile
       ? MOBILE_UPLOAD_MAX_CONCURRENCY
       : DESKTOP_UPLOAD_MAX_CONCURRENCY;
+    this.maxConcurrency = Math.min(
+      platformMax,
+      Math.max(MIN_CONCURRENCY, Math.round(options.maxConcurrency ?? platformMax)),
+    );
     this.concurrency = warmStartConcurrency(
       options.initialConcurrency,
       mobile ? MOBILE_INITIAL_CONCURRENCY : DESKTOP_INITIAL_CONCURRENCY,

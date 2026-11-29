@@ -124,6 +124,7 @@ function makeView(input: {
     getLocalOnlyRows: () => [],
     getMutationRecoveryDisplayState: () => null,
     getUpdatePromptState: () => null,
+    shouldShowPendingLocalChanges: () => false,
   };
   const view = Object.create(EasySyncSyncView.prototype) as EasySyncSyncView;
   Object.assign(view as object, {

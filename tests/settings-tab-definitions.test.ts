@@ -8,6 +8,7 @@ import {
   getSettingsFooterLinks,
 } from "../src/ui/settings-tab";
 import { I18n } from "../src/i18n";
+import { computeWebDavConfigFingerprint } from "../src/cloud/cloud-settings";
 import { LanDiagnostics } from "../src/sync/lan-diagnostics";
 import type EasySyncPlugin from "../src/main";
 
@@ -49,7 +50,7 @@ function createMockPlugin(): EasySyncPlugin {
     autoSyncChangeDelaySeconds: 5,
     autoSyncOnStartup: true,
     notificationPopups: "all",
-    mobileStatusBar: true,
+    statusIcon: true,
     lanAccelerationEnabled: false,
     lanAccelerationThresholdMb: 8,
     lanDiagnostics: new LanDiagnostics(),
@@ -177,9 +178,18 @@ describe("buildSettingDefinitions", () => {
     ]);
     expect(labels(pageItems(t("settings.group.display")))).toEqual([
       t("settings.notificationPopups.name"),
-      // 移动端专属开关：定义树常备一行，渲染时按 Platform.isMobile 隐藏（同
-      // 维护页「件③ 反转入口」的登记表口径）。
-      t("settings.mobileStatusBar.name"),
+      // 「状态图标」开关（2026-11-29 起跨端同一个开关，桌面也渲染）。
+      t("settings.statusIcon.name"),
+      // 「图标含义」说明组（2026-11-29 用户拍板）：组标题＋七行固定文案。
+      // 逐字与顺序的钉子在同组的 status-icon-legend.test.ts，这里只对账落位。
+      t("settings.statusIconLegend.heading"),
+      t("settings.statusIconLegend.row.ready"),
+      t("settings.statusIconLegend.row.connecting"),
+      t("settings.statusIconLegend.row.syncing"),
+      t("settings.statusIconLegend.row.attention"),
+      t("settings.statusIconLegend.row.pendingChanges"),
+      t("settings.statusIconLegend.row.loggedOut"),
+      t("settings.statusIconLegend.row.offline"),
     ]);
     expect(labels(pageItems(t("settings.group.about")))).toEqual([
       t("settings.about.product.name"),
@@ -199,9 +209,8 @@ describe("buildSettingDefinitions", () => {
       t("settings.reset.name"),
       // 实验性组放在「高级」之后，不新增顶层页；只放设置项，运行诊断
       // 归诊断报告（2026-11-23 移除设置页诊断行）。
-      // WebDAV 入口暂放这里（2026-11-24 用户拍板，达到主流可用前不占登录页）。
+      // WebDAV 登录条目 2026-11-28 已迁回登录页，本组只剩局域网加速。
       t("settings.experimental.heading"),
-      t("settings.webdav.connection.name"),
       t("settings.lanAcceleration.name"),
       t("settings.lanAccelerationThreshold.name"),
     ]);
@@ -212,34 +221,25 @@ describe("buildSettingDefinitions", () => {
       .not.toContain(t("settings.group.display"));
   });
 
-  it("shows the mobile status icon row by UI mode, including desktop emulateMobile", () => {
+  it("keeps the status icon row on every platform (one switch for both)", () => {
+    // 2026-11-29 用户要求把桌面端右下角图标接入同一个开关：这一行不再是
+    // 移动端专属，任何 UI 形态都必须渲染，且不带 visible 谓词（不带谓词＝
+    // 宿主无条件渲染；有谓词就又要按端隐藏，重蹈旧设计）。
     const plugin = createMockPlugin();
     const i18n = new I18n("zh-cn");
     const t = i18n.t.bind(i18n);
-    const facts = (isMobile: boolean) => ({
-      isDesktopApp: !isMobile,
-      isMobileApp: false,
-      isIosApp: false,
-      isAndroidApp: false,
-      isDesktop: !isMobile,
-      isMobile,
-    });
-    const rowVisible = (isMobile: boolean): boolean | undefined => {
-      const defs = buildSettingDefinitions(t, plugin, undefined, undefined, facts(isMobile));
-      const displayPage = defs.find(
-        (def) => (def as { name?: string }).name === t("settings.group.display"),
-      ) as { items?: Array<{ name?: string; visible?: () => boolean }> } | undefined;
-      return displayPage?.items?.find(
-        (item) => item.name === t("settings.mobileStatusBar.name"),
-      )?.visible?.();
-    };
+    const defs = buildSettingDefinitions(t, plugin);
+    const displayPage = defs.find(
+      (def) => (def as { name?: string }).name === t("settings.group.display"),
+    ) as
+      | { items?: Array<{ name?: string; visible?: () => boolean }> }
+      | undefined;
+    const row = displayPage?.items?.find(
+      (item) => item.name === t("settings.statusIcon.name"),
+    );
 
-    // 桌面常规 UI：不渲染该行（桌面状态栏体系不受影响）。
-    expect(rowVisible(false)).toBe(false);
-    // 桌面 app.emulateMobile()（isMobile=true、isMobileApp=false）：与真机一致
-    // 显示——宿主此时已用 `.is-mobile .status-bar` 藏起桌面状态栏，
-    // 这一行是该形态下唯一的常驻图标出口（2026-11-27 回归）。
-    expect(rowVisible(true)).toBe(true);
+    expect(row).toBeDefined();
+    expect(row?.visible).toBeUndefined();
   });
 
   it("renders every definition without throwing", () => {
@@ -500,10 +500,11 @@ describe("buildLoginPage", () => {
     expect((page as { name?: string }).name).toBe(i18n.t("settings.loginPage.name"));
     const items = (page as { items: Array<{ name?: string }> }).items;
     // 2026-11-10：账号行与同步模式行原样搬进「登录」页；同步面板行已升根级动作行。
-    // 2026-11-24：WebDAV 入口暂移「维护 → 实验性」，登录页只保留 OneDrive 账号与同步模式。
-    expect(items.length).toBe(2);
+    // 2026-11-28：WebDAV 登录条目从「维护 → 实验性」迁回，两朵云同页可见。
+    expect(items.length).toBe(3);
     expect(items[0].name).toBe(i18n.t("settings.account.name"));
-    expect(items[1].name).toBe(i18n.t("settings.syncMode.name"));
+    expect(items[1].name).toBe(i18n.t("settings.webdav.connection.name"));
+    expect(items[2].name).toBe(i18n.t("settings.syncMode.name"));
     // 根级入口行尾透登录状态（窄列表每行最多一个现值）；未登录亮宿主警示角标。
     expect((page as { displayValue?: string }).displayValue).toBe(
       i18n.t("settings.loginPage.value.loggedOut"),
@@ -528,6 +529,56 @@ describe("buildLoginPage", () => {
     const settling = buildLoginPage(i18n.t.bind(i18n), plugin);
     expect((settling as { displayValue?: string }).displayValue).toBeUndefined();
     expect((settling as { status?: string }).status).toBeUndefined();
+  });
+
+  it("shows the active cloud at the root value once WebDAV is connected (2026-11-28)", () => {
+    const plugin = createMockPlugin();
+    const i18n = new I18n("zh-cn");
+    const t = i18n.t.bind(i18n);
+    const coordinates = {
+      url: "https://nas.example.com/webdav",
+      username: "alice",
+      rootPrefix: "EasySync",
+    };
+    const connection = {
+      coordinates,
+      credentialRevision: 1,
+      lastTest: {
+        testedAt: 1,
+        ok: true,
+        configFingerprint: computeWebDavConfigFingerprint(coordinates, 1),
+      },
+    };
+    const writable = plugin as unknown as {
+      cloudSettings: unknown;
+      hasSavedWebDavPassword: boolean;
+    };
+    writable.cloudSettings = { provider: "webdav", webdav: connection };
+    writable.hasSavedWebDavPassword = true;
+
+    // WebDAV 活动且已连接：根级值写云端名，不亮警示（不再显示 OneDrive 未登录）。
+    const connected = buildLoginPage(t, plugin);
+    expect((connected as { displayValue?: string }).displayValue)
+      .toBe(t("settings.loginPage.value.webdavConnected"));
+    expect((connected as { status?: string }).status).toBeUndefined();
+
+    // OneDrive 同时已登录也不抢：根级仍按活动云端表达。
+    (plugin.auth as unknown as {
+      authState: { isLoggedIn: boolean; displayName?: string };
+    }).authState.isLoggedIn = true;
+    (plugin.auth as unknown as {
+      authState: { displayName?: string };
+    }).authState.displayName = "张三";
+    expect(
+      (buildLoginPage(t, plugin) as { displayValue?: string }).displayValue,
+    ).toBe(t("settings.loginPage.value.webdavConnected"));
+
+    // 密码不在本机＝没连接：值退回「未登录」并亮警示（用户 2026-11-28 拍板）。
+    writable.hasSavedWebDavPassword = false;
+    const disconnected = buildLoginPage(t, plugin);
+    expect((disconnected as { displayValue?: string }).displayValue)
+      .toBe(t("settings.loginPage.value.loggedOut"));
+    expect((disconnected as { status?: string }).status).toBe("warning");
   });
 
   it("hides the sync-mode row until the user is signed in", () => {

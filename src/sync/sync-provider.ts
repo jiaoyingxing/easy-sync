@@ -13,10 +13,12 @@
  * 批量探针、RS 迁移专用方法）仍由引擎侧以能力探测（typeof 守卫）或
  * main.ts 直接持有的 OneDriveClient 消费，不属本合同。
  *
- * 签名引用的类型一律从既有模块 import（onedrive/types、onedrive/client 的
- * 导出类型、obsidian），不 import sync-executor（防环）。client.ts 中未导出
- * 的私有返回类型在下方「逐字镜像块」同形声明——结构相同即可赋值；镜像块
- * 与 client.ts 的漂移由文件末尾的编译期防漂移断言或引擎编译红拦截。
+ * 签名引用的类型一律从既有模块 import（合同数据形状取 `./provider-types`
+ * 中性家（2026-11-29 S3-C2 迁入；onedrive/types 经 re-export 兼容历史调用
+ * 面）、client.ts 的 OneDrive 专属类型、obsidian），不 import sync-executor
+ * （防环）。client.ts 中未导出的私有返回类型在下方「逐字镜像块」同形声明
+ * ——结构相同即可赋值；镜像块与 client.ts 的漂移由文件末尾的编译期防漂移
+ * 断言或引擎编译红拦截。
  *
  * 刀 5b 词汇表（2026-11-02，中性概念 ↔ OneDrive 字段映射）：本合同面与
  * 模型层的提供方元数据一律按中性概念声明（types.ts 的零运行时别名，
@@ -37,12 +39,12 @@ import type {
   DeltaResponse,
   DriveItem,
   DriveItemVersion,
+  OneDriveMetadataReason,
   RemoteVaultScope,
   UploadResult,
-} from "../onedrive/types";
+} from "./provider-types";
 import type {
   OneDriveClient,
-  OneDriveMetadataReason,
   SharedSyncProtocolBindingProvenObject,
 } from "../onedrive/client";
 import type { ProviderCapabilities } from "./provider-capabilities";
@@ -145,15 +147,23 @@ interface SharedSyncProtocolObjectsObservation {
  * 同步引擎对云端客户端的消费合同（刀 5a 插座）。
  *
  * 方法集 = SyncExecutor 的 `this.onedrive.*` 实调（30 个方法）＋引擎内
- * cloud-bootstrap 传输工厂实调（4 个方法），共 34 个方法；另加 1 个只读能力
- * 属性（14 位静态声明）。签名逐字复制自 OneDriveClient 对应公开方法；客户端
- * 侧带默认值的参数在这里以可选参数表达（接口不能携带默认值，函数类型层面
- * 等价）。
+ * cloud-bootstrap 传输工厂实调（4 个方法），共 34 个方法；另加 2 个只读事实
+ * 属性（14 位静态能力声明 + 传输字节进度形状）。签名逐字复制自
+ * OneDriveClient 对应公开方法；客户端侧带默认值的参数在这里以可选参数表达
+ * （接口不能携带默认值，函数类型层面等价）。
  */
 export interface SyncProvider {
   // ---- 能力声明（静态事实；无 I/O、无 await、无每轮参数） ----
   /** 本提供方的能力声明；B1 起为必填只读属性，引擎在后续行为切片才读取。 */
   readonly capabilities: ProviderCapabilities;
+  /**
+   * 传输字节进度的形状。`"whole-body"`＝单次请求整包收发：字节回调只有
+   * 派发前的 `(0, size)` 与落地后的 `(size, size)`，中途没有块进度
+   * （WebDAV 2026-11-29）。缺省＝增量块进度（OneDrive）。活体测速按它
+   * 选通道：整包只能读「累计字节 / 在飞并集墙钟」，按 tick 差分会把整包
+   * 算进结算后的那一秒（假峰值）。
+   */
+  readonly transferByteSignal?: "incremental" | "whole-body";
 
   // ---- 运行度量与中断 ----
   setAbortSignal(signal: AbortSignal | null): void;
@@ -255,6 +265,24 @@ export interface SyncProvider {
     fileSize?: number,
     expectedSha256?: string,
     onProgress?: (downloaded: number, total: number) => void,
+  ): Promise<DownloadToPathResult>;
+  /**
+   * 桌面大文件的可续传下载（W6 C3，2026-11-29）：`localPath` 就是 `.part`
+   * 载体——成功时整文件落在 `localPath`，失败时保留已完成的块供下一轮续；
+   * 语义与 `WebDavProvider.downloadFileResumableToPath` 一致。仅桌面 W6 用，
+   * 移动端不调用（手机仍是单流整包）；OneDrive／S3 不实现。
+   */
+  downloadFileResumableToPath?(
+    vaultName: string,
+    filePath: string,
+    localPath: string,
+    adapter: DataAdapter,
+    downloadUrl?: string,
+    driveItemId?: string,
+    fileSize?: number,
+    expectedSha256?: string,
+    onProgress?: (downloaded: number, total: number) => void,
+    shouldContinue?: () => boolean,
   ): Promise<DownloadToPathResult>;
   /** S4: true only when the user switch, an installed source and the
    *  per-file threshold all allow an attempt. The executor uses this before

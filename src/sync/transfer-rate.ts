@@ -238,6 +238,10 @@ interface TransferRateSamplerDirectionState {
    *  reaches `TRANSFER_RATE_MIN_SAMPLE_BYTES`. */
   pendingBytes: number;
   pendingMs: number;
+  /** 整包通道（`sampleWholeBodyCumulative`）上一次见过的累计字节：只有
+   *  落地字节变多才折样本，空 tick 不刷新新鲜度。新一轮累计从零重来，
+   *  倒退按新窗口处理。 */
+  wholeBodyBytes: number;
 }
 
 function createSamplerDirectionState(): TransferRateSamplerDirectionState {
@@ -250,6 +254,7 @@ function createSamplerDirectionState(): TransferRateSamplerDirectionState {
     baselineMs: 0,
     pendingBytes: 0,
     pendingMs: 0,
+    wholeBodyBytes: 0,
   };
 }
 
@@ -270,6 +275,7 @@ export class TransferRateSampler {
       state.baselineMs = 0;
       state.pendingBytes = 0;
       state.pendingMs = 0;
+      state.wholeBodyBytes = 0;
     }
   }
 
@@ -293,6 +299,46 @@ export class TransferRateSampler {
         facts[`${direction}Ms`] ?? 0,
         at,
       );
+    }
+  }
+
+  /**
+   * 整包传输（`SyncProvider.transferByteSignal = "whole-body"`，如 WebDAV）
+   * 的活体样本：累计字节只在新包落地时增加，忙碌时长由
+   * {@link WholeBodyRateWindow} 给成「达到样本门槛的传输在飞墙钟并集」。
+   * 读数直接取 累计字节/累计忙碌 —— 它本身就是本轮 payload 传输至今的
+   * 平均吞吐，单包长传、并发与错峰都成立；若沿用逐 tick 差分，整包字节
+   * 只会落在最后一秒，读数会虚高为「整包 / 1 秒」（真机采样器刻意避免的
+   * 2694.5 MB/s 假峰值同类）。没有新字节的 tick 不刷新新鲜度，读数按
+   * 统一规则在 10 秒后消失。
+   */
+  sampleWholeBodyCumulative(
+    snapshot: Readonly<
+      Record<TransferRateDirection, { bytes: number; ms: number }>
+    >,
+    at: number,
+  ): void {
+    for (const direction of ["upload", "download"] as const) {
+      const state = this.directions[direction];
+      const bytes = Math.max(0, snapshot[direction].bytes);
+      const ms = Math.max(0, snapshot[direction].ms);
+      if (bytes < state.wholeBodyBytes) {
+        // 累计倒退＝新一轮窗口（侧动作换账本、或漏掉一次起跑边沿）：
+        // 接受新基准，本 tick 不折样本。
+        state.wholeBodyBytes = bytes;
+        continue;
+      }
+      if (bytes === state.wholeBodyBytes) continue;
+      state.wholeBodyBytes = bytes;
+      if (ms <= 0 || bytes < TRANSFER_RATE_MIN_SAMPLE_BYTES) continue;
+      // 同一道「低于 25.6 KB/s 是逐请求成本」的门：慢到填不满新鲜窗的
+      // 链路保持隐藏，不以延迟冒充速度。
+      if (bytes / ms < TRANSFER_RATE_MIN_SAMPLE_BYTES_PER_MS) continue;
+      // 累计口径已经带平滑（含此前全部忙碌时段），再叠 EWMA 只会滞后。
+      state.smoothedKbps = bytes / 1024 / (ms / 1000);
+      state.lastFoldAt = at;
+      state.lastReadingAt = at;
+      state.zeroSignal = false;
     }
   }
 
@@ -410,5 +456,83 @@ export class TransferRateSampler {
   ): boolean {
     return state.lastReadingAt > 0
       && now - state.lastReadingAt <= TRANSFER_RATE_READING_FRESH_MS;
+  }
+}
+
+interface WholeBodyRateDirectionState {
+  /** 计入样本的传输已落地字节。 */
+  bytes: number;
+  /** 这些传输「至少一个在飞」的已结算墙钟并集。 */
+  busyMs: number;
+  inFlight: number;
+  /** 并集当前这一段从何时开始（0＝没有在飞）。 */
+  openSince: number;
+}
+
+/**
+ * 整包传输的忙碌窗口：只统计声明大小达到样本门槛的传输，忙碌时长取这些
+ * 传输在飞墙钟的**并集**（并发重叠只算一次），字节等传输落地时入账。
+ *
+ * 为什么需要它：整包协议的字节回调只有派发前 `(0, size)` 与落地后
+ * `(size, size)`，中途没有块进度。执行器按 tick 差分累计字节时，整个包
+ * 只会落在结算后的那一秒，读数＝整包/1 秒（真机 2026-10-28 的
+ * 2694.5 MB/s 假峰值同源）；反过来按各传输自己的时长求和又会在并发时
+ * 把分母乘上池深（2026-10-27 已否定的「链路/并发」）。把「有这些传输
+ * 在飞」的墙钟取并集，正好等于链路为它们忙碌的时间：单包、并发、错峰
+ * 都读出真实平均吞吐，且不会把整包算进最后一秒。
+ */
+export class WholeBodyRateWindow {
+  private readonly directions: Record<
+    TransferRateDirection,
+    WholeBodyRateDirectionState
+  > = {
+    upload: { bytes: 0, busyMs: 0, inFlight: 0, openSince: 0 },
+    download: { bytes: 0, busyMs: 0, inFlight: 0, openSince: 0 },
+  };
+
+  /** 传输派发（首个进度回调，含 `(0, size)`）。返回该传输是否计入样本。 */
+  beginTransfer(
+    direction: TransferRateDirection,
+    declaredBytes: number,
+    at: number,
+  ): boolean {
+    if (!(declaredBytes >= TRANSFER_RATE_MIN_SAMPLE_BYTES)) return false;
+    const state = this.directions[direction];
+    if (state.inFlight === 0) state.openSince = at;
+    state.inFlight += 1;
+    return true;
+  }
+
+  /** 传输结算：`counted` 来自 {@link beginTransfer}，`movedBytes` 取传输
+   *  实际落地字节（最终进度回调）。 */
+  endTransfer(
+    direction: TransferRateDirection,
+    counted: boolean,
+    movedBytes: number,
+    at: number,
+  ): void {
+    if (!counted) return;
+    const state = this.directions[direction];
+    state.bytes += Math.max(0, movedBytes);
+    state.inFlight = Math.max(0, state.inFlight - 1);
+    if (state.inFlight === 0 && state.openSince > 0) {
+      state.busyMs += Math.max(0, at - state.openSince);
+      state.openSince = 0;
+    }
+  }
+
+  /** 累计事实；仍在飞的传输把当前这段并集计入忙碌（字节尚未落地）。 */
+  snapshot(
+    now: number,
+  ): Record<TransferRateDirection, { bytes: number; ms: number }> {
+    const read = (state: WholeBodyRateDirectionState) => ({
+      bytes: state.bytes,
+      ms: state.busyMs
+        + (state.openSince > 0 ? Math.max(0, now - state.openSince) : 0),
+    });
+    return {
+      upload: read(this.directions.upload),
+      download: read(this.directions.download),
+    };
   }
 }

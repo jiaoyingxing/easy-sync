@@ -13,8 +13,11 @@ describe("StateManager diagnostics wiring (W4 probe)", () => {
     // logger through the harness, so only the production construction site is
     // asserted here — a missing wiring made every state diagnostic silent.
     const source = readFileSync("src/main.ts", "utf8");
-    const start = source.indexOf("new StateManager({");
+    // 生产构造点把 store 提成了具名常量（F1 账本目录要装动态 getter），
+    // 这里钉的是同一份对象字面量，外加它确实被交给 StateManager。
+    const start = source.indexOf("const stateStore: PluginDataStore = {");
     expect(start).toBeGreaterThan(0);
+    expect(source).toContain("new StateManager(stateStore)");
     const opening = source.indexOf("{", start);
     let depth = 0;
     let end = -1;

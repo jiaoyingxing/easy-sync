@@ -141,15 +141,36 @@ describe("F3-c 激活：切换活动云端", () => {
     expect(harness.plugin.activationFirstManualPending).toBe(false);
   });
 
-  it("守卫：有轮次在跑／有未结算恢复时拒绝，云不动、标记不写", async () => {
-    for (const flags of [{ busy: true }, { unsettled: true }]) {
-      const harness = makeHarness({ provider: "onedrive", ...flags });
-      await expect(
-        internals(harness.plugin).switchActiveCloud("webdav"),
-      ).resolves.toBe(false);
-      expect(harness.plugin.cloudSettings.provider).toBe("onedrive");
-      expect(harness.plugin.activationFirstManualPending).toBe(false);
-    }
+  it("守卫：有轮次在跑时拒绝；未结算恢复不再拦云端切换（2026-11-28）", async () => {
+    const busy = makeHarness({ provider: "onedrive", busy: true });
+    await expect(
+      internals(busy.plugin).switchActiveCloud("webdav"),
+    ).resolves.toBe(false);
+    expect(busy.plugin.cloudSettings.provider).toBe("onedrive");
+    expect(busy.plugin.activationFirstManualPending).toBe(false);
+
+    // 恢复账本按云端各存一份：切走不丢，切回来继续；旧行为让「卡在未完成
+    // 操作」时连停用都点不了（用户 2026-11-28 实测）。
+    const unsettled = makeHarness({ provider: "onedrive", unsettled: true });
+    await expect(
+      internals(unsettled.plugin).switchActiveCloud("webdav"),
+    ).resolves.toBe(true);
+    expect(unsettled.plugin.cloudSettings.provider).toBe("webdav");
+    expect(unsettled.plugin.activationFirstManualPending).toBe(true);
+  });
+
+  it("停用 WebDAV 不受未结算恢复拦截，OneDrive 未登录也能停（2026-11-28）", async () => {
+    const harness = makeHarness({
+      provider: "webdav",
+      unsettled: true,
+      auth: { isLoggedIn: false },
+    });
+    await expect(
+      harness.plugin.deactivateCloudAndRestoreOneDrive(),
+    ).resolves.toBe(true);
+    expect(harness.plugin.cloudSettings.provider).toBe("onedrive");
+    // 停用不要求 OneDrive 已登录：活动云端交还 OneDrive 后就是「未登录」。
+    expect(harness.plugin.auth?.authState.isLoggedIn).toBe(false);
   });
 
   it("首轮须手动：自动轮一律让路", async () => {

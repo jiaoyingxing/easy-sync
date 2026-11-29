@@ -17,7 +17,7 @@
  * - 根集合必须可写：坚果云 `/dav/` 本身不能直接放文件，必须选一个子文件夹。
  */
 import type { ProviderCapabilities } from "../../sync/provider-capabilities";
-import { hostPlatformFacts } from "../../obsidian-compat";
+import { compatSetTimeout, hostPlatformFacts } from "../../obsidian-compat";
 import {
   buildWebDavBasicAuthorization,
   buildWebDavUrl,
@@ -33,25 +33,34 @@ import {
   type WebDavHttpResponse,
   type WebDavMultiStatusEntry,
   type WebDavPlatform,
+  type WebDavCapabilityProfile,
   type WebDavProbeResult,
+  type WebDavProbeStage,
+  type WebDavProbedCapability,
   type WebDavProtocolFacts,
   type WebDavTransport,
 } from "./webdav-probe";
 import {
+  classifyWebDavResponse,
   isWebDavCollectionExistsStatus,
   isWebDavMoveSuccessStatus,
   isWebDavSuccessStatus,
+  isWebDavTransientStatus,
   webDavRemoteError,
+  webDavRequestRetryDelayMs,
 } from "./webdav-errors";
 import { RemoteError, RemoteErrorType } from "../../remote/errors";
 
 /**
- * 服务器单次 PROPFIND 的条目上限。坚果云官方文档写明单次请求文件数
- * （含文件和文件夹）为 750，支持分页；官方口径没有说明是否把被列举集合
- * 自身算进去。本客户端不猜测未经验证的分页协议，按**全部响应条目（含集合
- * 自身）**达到 750 即视为可能截断（`complete=false`）；调用方不得据此推断删除。
+ * 单个目录列表的总响应条目硬上限（含集合自身、跨 `Link` 页累计）。
+ *
+ * 这是客户端的内存/DoS 护栏，不是服务器能力声明：RFC 4918 §9.1 要求
+ * Depth-1 返回集合的全部成员，没有分页/部分响应；服务器显式给出
+ * `Link: rel="next"` 时客户端逐页跟随。达到/超过本上限时 `complete=false`，
+ * 调用方必须 fail-closed，不得据此推断删除。20,000 按当前 1,001 条 701 KB
+ * 的实测线性估算约 14 MB XML，先作为移动端可接受的保守护栏。
  */
-export const WEBDAV_LIST_ENTRY_LIMIT = 750;
+export const WEBDAV_LIST_RESPONSE_HARD_CAP = 20_000;
 
 /**
  * 单个目录列表最多跟随的页数。分页只在服务器明确给出 `Link: rel="next"`
@@ -88,6 +97,15 @@ export interface WebDavClientOptions {
   readonly platform?: WebDavPlatform;
   /** 已知能力时跳过首次探针；未给时由 `probe()`／`initialize()` 填充。 */
   readonly capabilities?: Readonly<ProviderCapabilities>;
+  /**
+   * 上次持久化的能力画像（2026-11-29）。命中时 `initialize()`／`probe()` 只跑
+   * 安全子集复核，不再跑完整探针；缺省＝每次完整探测。
+   */
+  readonly cachedProfile?: WebDavCapabilityProfile | null;
+  /** 插件版本；参与画像校验。 */
+  readonly pluginVersion?: string;
+  /** 探针阶段回调（只用于展示「现在在做哪一步」）。 */
+  readonly onProbeStage?: (stage: WebDavProbeStage) => void;
   readonly now?: () => Date;
 }
 
@@ -110,16 +128,45 @@ export interface WebDavWriteResult {
   readonly strategy: "conditional-put" | "staged-move" | "conditional-update";
 }
 
+/** 单次 Range 读取的请求区间；`end` 为闭区间，省略表示到文件末尾。 */
+interface WebDavByteRange {
+  readonly start: number;
+  /** 闭区间终点；省略表示 `bytes=<start>-`。 */
+  readonly end?: number;
+  /**
+   * `If-Range` 的值；非空时逐字发出。本方法不判断强弱，调用方负责只传
+   * 复核过的强 ETag（弱 ETag 不能做 If-Range 强比较）。
+   */
+  readonly ifRangeETag?: string;
+}
+
+/** 解析后的 `Content-Range: bytes <start>-<end>/<total|*>`。 */
+interface WebDavContentRange {
+  readonly start: number;
+  readonly end: number;
+  /** `*` 时为 null（服务器不知道总长）。 */
+  readonly total: number | null;
+}
+
+/** Range GET 的结果：206 分块或 200 整包（服务器忽略 Range／If-Range）。 */
+interface WebDavRangeReadResult {
+  readonly bytes: Uint8Array;
+  readonly stat: WebDavResourceStat;
+  readonly status: 200 | 206;
+  /** 仅 206 且响应带 Content-Range 时非 null。 */
+  readonly contentRange: WebDavContentRange | null;
+}
+
 /**
  * 列表结果同时是条目数组，便于现有调用继续用 `length`／`map`；完整性必须
  * 显式读取 `complete`，不能把「返回了 N 条」当成「服务器只有 N 条」。
  */
 export interface WebDavListResult extends Array<WebDavResourceStat> {
   /**
-   * `true` 表示列表已经完整。单页响应按 750 保守判定；服务器用
-   * `Link: rel="next"` 分页时，跟随到没有 next 的最后一页即为完整。
-   * 无 next 且正文条目达到上限的单页响应仍视为可能截断（保持 W1.5 的
-   * fail-closed 语义），除非本客户端已经亲眼见过该服务器分页。
+   * `true` 表示列表已经完整。无 `Link` 的单页按 RFC 4918 §9.1 视为完整；
+   * 服务器用 `Link: rel="next"` 分页时，跟随到没有 next 的最后一页即为完整。
+   * 总响应条目达到 `WEBDAV_LIST_RESPONSE_HARD_CAP` 时 false（内存护栏），
+   * 调用方必须 fail-closed，不得据此推断删除。
    */
   readonly complete: boolean;
   /** multistatus 的全部 response 条目数（含每页的集合自身）。 */
@@ -226,6 +273,22 @@ export class WebDavReadbackMismatchError extends Error {
   }
 }
 
+/**
+ * Range 响应自相矛盾：206 的 `Content-Range` 与请求区间不符、或 206 body
+ * 长度不等于期望长度。分块下载遇到它必须丢弃已写前缀，不能把混版本字节
+ * 继续拼下去。
+ */
+export class WebDavRangeMismatchError extends Error {
+  constructor(
+    readonly path: string,
+    readonly expected: string,
+    readonly actual: string,
+  ) {
+    super(`WebDAV range response mismatch for ${path}: expected ${expected}, got ${actual}`);
+    this.name = "WebDavRangeMismatchError";
+  }
+}
+
 /** 根集合本身不能直接承载文件（例如坚果云 `/dav/`），必须选子文件夹。 */
 export class WebDavRootNotWritableError extends Error {
   constructor(readonly rootPath: string, readonly status: number) {
@@ -238,6 +301,8 @@ export class WebDavRootNotWritableError extends Error {
 
 /** 根集合不存在且不能只建最后一级。 */
 export class WebDavRootMissingError extends Error {
+  readonly graphCode = "webdav-root-missing" as const;
+
   constructor(readonly rootPath: string) {
     super(`WebDAV root collection does not exist: ${rootPath}`);
     this.name = "WebDavRootMissingError";
@@ -256,8 +321,6 @@ export class WebDavClient {
   private readonly now: () => Date;
   private cachedCapabilities: Readonly<ProviderCapabilities> | null;
   private protocolFacts: Readonly<WebDavProtocolFacts> | null = null;
-  /** 是否亲眼见过该服务器返回 `Link: rel="next"`。 */
-  private paginationObserved = false;
   private requestTotal = 0;
   private readonly requestByMethod = new Map<string, number>();
   /** Per-round baselines for the diagnostic phase summary. */
@@ -265,6 +328,15 @@ export class WebDavClient {
   private roundRequestByMethodStart = new Map<string, number>();
   private roundListCalls = 0;
   private roundMaxListPages = 0;
+  /** Extra attempts spent on transient answers this round (diagnostics only). */
+  private roundRetries = 0;
+  /** Final failed-request categories this round (diagnostics only). */
+  private roundStatus = {
+    network: 0,
+    rateLimited: 0,
+    server: 0,
+    locked: 0,
+  };
   /**
    * The staged-MOVE temp collections are control-plane state this client
    * created. Ensure them once per session instead of two MKCOLs before every
@@ -274,6 +346,20 @@ export class WebDavClient {
    * reports a missing parent clears the flag and recreates them once.
    */
   private stagedMoveDirectoriesReady = false;
+  /** 画像命中时只跑的安全子集结果之外，完整探针产出的新画像。 */
+  private lastProbeProfile: WebDavCapabilityProfile | null = null;
+  private readonly cachedProfile: WebDavCapabilityProfile | null;
+  private readonly pluginVersion: string;
+  private readonly onProbeStage: ((stage: WebDavProbeStage) => void) | undefined;
+  /**
+   * Bits the last probe left `false` only because requests failed
+   * transiently. The profile still holds the fail-closed `false`, but a
+   * write that depends on one re-probes once instead of reporting
+   * "unsupported" (2026-11-29 decision B).
+   */
+  private cachedUncertainCapabilities: ReadonlySet<WebDavProbedCapability> = new Set();
+  /** At most one write-triggered re-probe per round. */
+  private writeReprobeUsed = false;
 
   constructor(options: WebDavClientOptions) {
     const endpointUrl = assertWebDavProbeSecurity(options.endpoint, options.credentials);
@@ -298,6 +384,9 @@ export class WebDavClient {
       ?? (hostPlatformFacts.isMobileApp ? "mobile" : "desktop");
     this.now = options.now ?? (() => new Date());
     this.cachedCapabilities = options.capabilities ?? null;
+    this.cachedProfile = options.cachedProfile ?? null;
+    this.pluginVersion = options.pluginVersion ?? "";
+    this.onProbeStage = options.onProbeStage;
   }
 
   get capabilities(): Readonly<ProviderCapabilities> | null {
@@ -306,6 +395,11 @@ export class WebDavClient {
 
   get protocol(): Readonly<WebDavProtocolFacts> | null {
     return this.protocolFacts;
+  }
+
+  /** 最近一次探针产出的画像（可直接持久化）；尚未探测时为 null。 */
+  get capabilityProfile(): WebDavCapabilityProfile | null {
+    return this.lastProbeProfile;
   }
 
   /** 本客户端实例累计发出的 HTTP 请求数（含探针与失败尝试）。 */
@@ -324,12 +418,22 @@ export class WebDavClient {
     this.roundRequestByMethodStart = new Map(this.requestByMethod);
     this.roundListCalls = 0;
     this.roundMaxListPages = 0;
+    this.roundRetries = 0;
+    this.roundStatus = { network: 0, rateLimited: 0, server: 0, locked: 0 };
+    this.writeReprobeUsed = false;
   }
 
   /** 本轮请求数与列表次数；只作诊断，不参与计划或重试判断。 */
   roundStats(): {
     requests: { total: number; byMethod: Record<string, number> };
     listings: { calls: number; maxPages: number };
+    retries: number;
+    status: {
+      network: number;
+      rateLimited: number;
+      server: number;
+      locked: number;
+    };
   } {
     const byMethod: Record<string, number> = {};
     for (const [method, count] of this.requestByMethod) {
@@ -345,7 +449,36 @@ export class WebDavClient {
         calls: this.roundListCalls,
         maxPages: this.roundMaxListPages,
       },
+      retries: this.roundRetries,
+      status: { ...this.roundStatus },
     };
+  }
+
+  /**
+   * Count a final failed response for the round's diagnostic summary. Absence
+   * (404) and precondition answers (412) are normal outcomes and are not
+   * counted; the categories answer "what kept failing" (transport, rate
+   * limit, server 5xx, operation lock).
+   */
+  private noteRoundStatus(response: WebDavHttpResponse): void {
+    if (response.status >= 200 && response.status < 300) return;
+    if (response.status === 0) {
+      this.roundStatus.network += 1;
+      return;
+    }
+    const classification = classifyWebDavResponse({
+      status: response.status,
+      headers: response.headers,
+      bodyText: decodeBody(response.body),
+      now: this.now(),
+    });
+    if (classification.type === RemoteErrorType.RateLimited) {
+      this.roundStatus.rateLimited += 1;
+    } else if (classification.status === 423) {
+      this.roundStatus.locked += 1;
+    } else if (classification.type === RemoteErrorType.ServerError) {
+      this.roundStatus.server += 1;
+    }
   }
 
   /**
@@ -368,9 +501,25 @@ export class WebDavClient {
       requestDeadlineMs: this.deadlineMs,
       platform: this.platform,
       now: this.now,
+      cachedProfile: this.cachedProfile,
+      pluginVersion: this.pluginVersion,
+      ...(this.onProbeStage ? { onStage: this.onProbeStage } : {}),
     });
     this.cachedCapabilities = result.capabilities;
+    this.cachedUncertainCapabilities = new Set(result.uncertainCapabilities);
     this.protocolFacts = result.protocolFacts;
+    this.lastProbeProfile = result.profile;
+    if (result.inconclusive) {
+      // The root itself did not answer. A session started on an all-false
+      // profile would only fail later with misleading capability errors.
+      throw new RemoteError(
+        RemoteErrorType.NetworkError,
+        "WebDAV capability probe was inconclusive because the network did not answer; retry later",
+        0,
+        null,
+        "webdav-probe-inconclusive",
+      );
+    }
     return result;
   }
 
@@ -435,14 +584,13 @@ export class WebDavClient {
   /**
    * PROPFIND Depth 1；只返回根以下的直接子项（不递归）。
    *
-   * 坚果云一类服务器在单次响应超过 750 条时用 `Link: …; rel="next"` 分页。
-   * 客户端逐页跟随，但只接受同 origin、同一集合路径的 next 链接；跨集合、
-   * 循环、页数超限、同路径事实冲突都整轮失败（`WebDavPaginationError`），
-   * 不把部分列表交给调用方推断删除。
+   * 服务器显式给出 `Link: …; rel="next"` 时逐页跟随；只接受同 origin、
+   * 同一集合路径的 next 链接；跨集合、循环、页数超限、同路径事实冲突都
+   * 整轮失败（`WebDavPaginationError`），不把部分列表交给调用方推断删除。
    *
-   * `complete` 的口径：服务器从未展示过分页时，单页仍按 750 保守判定；
-   * 跟随过 next（或本客户端此前见过该服务器分页）后，没有 next 就是服务器
-   * 明确表示列表结束。
+   * `complete` 的口径：无 `Link` 的单页按 RFC 4918 §9.1 视为完整（标准要求
+   * Depth-1 返回集合的全部成员，没有分页/部分响应机制）；总响应条目达到
+   * `WEBDAV_LIST_RESPONSE_HARD_CAP` 时 false，由调用方 fail-closed。
    */
   async list(relativePath = ""): Promise<WebDavListResult> {
     const absolute = this.resolve(relativePath);
@@ -452,7 +600,6 @@ export class WebDavClient {
     const seenAtPage = new Map<string, { page: number; stat: WebDavResourceStat }>();
     let pageCount = 0;
     let responseEntryCount = 0;
-    let lastPageEntryCount = 0;
 
     for (;;) {
       if (pageCount >= WEBDAV_LIST_MAX_PAGES) {
@@ -475,7 +622,6 @@ export class WebDavClient {
         this.throwFor(result.response);
       }
       pageCount += 1;
-      lastPageEntryCount = result.entries.length;
       responseEntryCount += result.entries.length;
 
       for (const entry of result.entries) {
@@ -504,6 +650,9 @@ export class WebDavClient {
         out.push(stat);
       }
 
+      // 硬上限是内存护栏：达到后不再跟随下一页，也不把已收集部分当完整。
+      if (responseEntryCount >= WEBDAV_LIST_RESPONSE_HARD_CAP) break;
+
       const nextTargets = nextLinkTargets(webDavHeaderValue(result.response.headers, "link"));
       if (nextTargets.length === 0) break;
       if (new Set(nextTargets).size > 1) {
@@ -514,18 +663,15 @@ export class WebDavClient {
         );
       }
       pageUrl = this.resolveNextPageUrl(pageUrl, nextTargets[0], absolute);
-      this.paginationObserved = true;
     }
 
-    const complete = pageCount > 1 || this.paginationObserved
-      ? true
-      : lastPageEntryCount < WEBDAV_LIST_ENTRY_LIMIT;
+    const complete = responseEntryCount < WEBDAV_LIST_RESPONSE_HARD_CAP;
     this.roundListCalls += 1;
     this.roundMaxListPages = Math.max(this.roundMaxListPages, pageCount);
     return Object.assign(out, {
       complete,
       responseEntryCount,
-      entryLimit: WEBDAV_LIST_ENTRY_LIMIT,
+      entryLimit: WEBDAV_LIST_RESPONSE_HARD_CAP,
       pageCount,
     });
   }
@@ -567,6 +713,127 @@ export class WebDavClient {
   }
 
   /**
+   * 按字节区间读取（桌面 W6 固定分块下载的底座）。
+   *
+   * - 请求发 `Range: bytes=<start>-<end>`（省略 end 即 `bytes=<start>-`）；
+   *   `ifRangeETag` 非空时逐字发出 `If-Range`，强弱由调用方负责。
+   * - 206：body 长度必须等于期望长度；`Content-Range` 存在时起点、覆盖长度
+   *   （以及已知的总长）都必须与请求一致，否则抛 `WebDavRangeMismatchError`。
+   * - 200：服务器忽略 Range 或 If-Range 不匹配，body 是整包；长度与已知
+   *   stat.size 不符时抛 `WebDavReadbackMismatchError`。
+   * - 416：按 `webDavRemoteError` 的 RangeNotSatisfiable 抛出，由调用方决定
+   *   丢弃前缀还是回退整包。
+   *
+   * 现有 `readFile` 的行为与调用保持不变；本方法只新增能力。
+   */
+  async readFileRange(
+    relativePath: string,
+    range: WebDavByteRange,
+    options: { readonly stat?: WebDavResourceStat } = {},
+  ): Promise<WebDavRangeReadResult> {
+    const absolute = this.resolve(relativePath);
+    const stat = options.stat ?? await this.stat(relativePath);
+    if (!stat) {
+      throw webDavRemoteError({ status: 404, now: this.now() });
+    }
+    if (stat.kind !== "file") {
+      throw webDavRemoteError({ status: 405, now: this.now() });
+    }
+    if (!Number.isFinite(range.start) || range.start < 0) {
+      throw new RangeError(`WebDAV range start must be a non-negative number: ${range.start}`);
+    }
+    const start = Math.floor(range.start);
+    let end: number | null = null;
+    if (range.end !== undefined) {
+      if (!Number.isFinite(range.end) || Math.floor(range.end) < start) {
+        throw new RangeError(`WebDAV range end must be >= start: ${range.end}`);
+      }
+      end = Math.floor(range.end);
+    }
+    const headers: Record<string, string> = {
+      Range: end === null ? `bytes=${start}-` : `bytes=${start}-${end}`,
+    };
+    const ifRangeETag = range.ifRangeETag?.trim() ?? "";
+    if (ifRangeETag.length > 0) headers["If-Range"] = ifRangeETag;
+
+    // 期望长度优先用请求区间；省略 end 时用已知的远端大小。两者都没有时
+    // 只能信任服务器（调用方通常在分块路径里已经持有 stat.size）。
+    const expectedLength = end !== null
+      ? end - start + 1
+      : stat.size !== null && stat.size > start
+        ? stat.size - start
+        : null;
+    const response = await this.send("GET", absolute, {
+      headers,
+      deadlineMs: this.transferDeadlineMs(expectedLength ?? 0),
+    });
+    if (response.status === 404) {
+      throw webDavRemoteError({ status: 404, headers: response.headers, now: this.now() });
+    }
+    if (response.status === 416) {
+      throw webDavRemoteError({
+        status: 416,
+        headers: response.headers,
+        bodyText: decodeBody(response.body),
+        now: this.now(),
+      });
+    }
+    if (response.status !== 200 && response.status !== 206) {
+      this.throwFor(response);
+    }
+    const bytes = new Uint8Array(response.body);
+    if (response.status === 200) {
+      if (stat.size !== null && bytes.byteLength !== stat.size) {
+        throw new WebDavReadbackMismatchError(absolute, stat.size, bytes.byteLength);
+      }
+      return { bytes, stat, status: 200, contentRange: null };
+    }
+
+    const rawContentRange = webDavHeaderValue(response.headers, "content-range");
+    let contentRange: WebDavContentRange | null = null;
+    if (rawContentRange !== undefined && rawContentRange.trim().length > 0) {
+      contentRange = parseWebDavContentRange(rawContentRange);
+      if (contentRange === null) {
+        throw new WebDavRangeMismatchError(
+          absolute,
+          "a valid bytes Content-Range",
+          rawContentRange,
+        );
+      }
+      if (contentRange.start !== start) {
+        throw new WebDavRangeMismatchError(
+          absolute,
+          `Content-Range start ${start}`,
+          `start ${contentRange.start}`,
+        );
+      }
+      const covered = contentRange.end - contentRange.start + 1;
+      if (expectedLength !== null && covered !== expectedLength) {
+        throw new WebDavRangeMismatchError(
+          absolute,
+          `${expectedLength} bytes`,
+          `${covered} bytes in Content-Range`,
+        );
+      }
+      if (stat.size !== null && contentRange.total !== null && contentRange.total !== stat.size) {
+        throw new WebDavRangeMismatchError(
+          absolute,
+          `total ${stat.size} bytes`,
+          `total ${contentRange.total} bytes in Content-Range`,
+        );
+      }
+    }
+    if (expectedLength !== null && bytes.byteLength !== expectedLength) {
+      throw new WebDavRangeMismatchError(
+        absolute,
+        `${expectedLength} bytes`,
+        `${bytes.byteLength} bytes`,
+      );
+    }
+    return { bytes, stat, status: 206, contentRange };
+  }
+
+  /**
    * 安全新建文件。
    *
    * - 条件创建可用：直接 `If-None-Match: *`，目标已存在时 412/409；
@@ -580,7 +847,27 @@ export class WebDavClient {
     options: { readonly contentType?: string } = {},
   ): Promise<WebDavWriteResult> {
     const absolute = this.resolve(relativePath);
-    const capabilities = await this.requireCapabilities();
+    let capabilities = await this.requireCapabilities();
+    if (!capabilities.conditionalCreate && !capabilities.serverSideMove) {
+      const uncertain = this.capabilityIsUncertain("conditionalCreate")
+        || this.capabilityIsUncertain("serverSideMove");
+      if (uncertain) {
+        await this.reprobeUncertainCapabilitiesOnce();
+        capabilities = await this.requireCapabilities();
+        if (
+          !capabilities.conditionalCreate
+          && !capabilities.serverSideMove
+          && (this.capabilityIsUncertain("conditionalCreate")
+            || this.capabilityIsUncertain("serverSideMove"))
+        ) {
+          throw this.capabilityInconclusiveError(
+            this.capabilityIsUncertain("conditionalCreate")
+              ? "conditionalCreate"
+              : "serverSideMove",
+          );
+        }
+      }
+    }
     if (capabilities.conditionalCreate) {
       const response = await this.send("PUT", absolute, {
         headers: {
@@ -616,7 +903,14 @@ export class WebDavClient {
     ifMatch: string,
     options: { readonly contentType?: string } = {},
   ): Promise<WebDavWriteResult> {
-    const capabilities = await this.requireCapabilities();
+    let capabilities = await this.requireCapabilities();
+    if (!capabilities.conditionalUpdate && this.capabilityIsUncertain("conditionalUpdate")) {
+      await this.reprobeUncertainCapabilitiesOnce();
+      capabilities = await this.requireCapabilities();
+      if (!capabilities.conditionalUpdate && this.capabilityIsUncertain("conditionalUpdate")) {
+        throw this.capabilityInconclusiveError("conditionalUpdate");
+      }
+    }
     if (!capabilities.conditionalUpdate) {
       throw new WebDavUnsafeUpdateError(
         "WebDAV server does not honor If-Match; refusing an unconditional overwrite",
@@ -660,6 +954,12 @@ export class WebDavClient {
         "WebDAV deletion requires explicit user confirmation; refusing an implicit delete",
       );
     }
+    if (this.capabilityIsUncertain("conditionalDelete")) {
+      // Prefer the atomic path when the only reason for `false` was a
+      // network gap. If it still cannot be proven, the documented
+      // check-then-delete fallback below stays available.
+      await this.reprobeUncertainCapabilitiesOnce();
+    }
     const capabilities = await this.requireCapabilities();
     const absolute = this.resolve(relativePath);
     const headers: Record<string, string> = {};
@@ -699,7 +999,14 @@ export class WebDavClient {
     toRelativePath: string,
     options: { readonly ifMatch?: string | null } = {},
   ): Promise<WebDavResourceStat> {
-    const capabilities = await this.requireCapabilities();
+    let capabilities = await this.requireCapabilities();
+    if (!capabilities.serverSideMove && this.capabilityIsUncertain("serverSideMove")) {
+      await this.reprobeUncertainCapabilitiesOnce();
+      capabilities = await this.requireCapabilities();
+      if (!capabilities.serverSideMove && this.capabilityIsUncertain("serverSideMove")) {
+        throw this.capabilityInconclusiveError("serverSideMove");
+      }
+    }
     if (!capabilities.serverSideMove) {
       throw new Error("WebDAV server does not support verified server-side move");
     }
@@ -793,6 +1100,9 @@ export class WebDavClient {
       throw new WebDavUnsafeDeleteError(
         `WebDAV collection is not empty: ${relativePath}`,
       );
+    }
+    if (this.capabilityIsUncertain("conditionalDelete")) {
+      await this.reprobeUncertainCapabilitiesOnce();
     }
     const capabilities = await this.requireCapabilities();
     const headers: Record<string, string> = {};
@@ -972,6 +1282,35 @@ export class WebDavClient {
     return result.capabilities;
   }
 
+  /**
+   * Re-probe when the last probe could not prove a bit the write depends on.
+   *
+   * `cachedCapabilities` keeps the fail-closed `false`; this only decides
+   * whether that `false` is a server answer or a network gap. At most one
+   * re-probe per round: a link that is still down must not make every file
+   * pay a full probe. A still-uncertain bit then fails as a retryable
+   * network error, never as "the server does not support it".
+   */
+  private async reprobeUncertainCapabilitiesOnce(): Promise<void> {
+    if (this.writeReprobeUsed) return;
+    this.writeReprobeUsed = true;
+    await this.probe();
+  }
+
+  private capabilityIsUncertain(key: WebDavProbedCapability): boolean {
+    return this.cachedUncertainCapabilities.has(key);
+  }
+
+  private capabilityInconclusiveError(key: WebDavProbedCapability): RemoteError {
+    return new RemoteError(
+      RemoteErrorType.NetworkError,
+      `WebDAV capability "${key}" could not be verified because the network did not answer; retry later`,
+      0,
+      null,
+      "webdav-capability-inconclusive",
+    );
+  }
+
   private async propfind(
     absolutePath: string,
     depth: "0" | "1",
@@ -1033,6 +1372,45 @@ export class WebDavClient {
       readonly body?: ArrayBuffer;
       readonly deadlineMs?: number;
     } = {},
+  ): Promise<WebDavHttpResponse> {
+    const attempts = webDavRequestAttempts(method);
+    for (let attempt = 0; ; attempt++) {
+      const response = await this.sendUrlOnce(method, url, options);
+      if (attempt + 1 >= attempts) {
+        this.noteRoundStatus(response);
+        return response;
+      }
+      if (!isWebDavTransientStatus(response.status)) {
+        this.noteRoundStatus(response);
+        return response;
+      }
+      const delayMs = webDavRequestRetryDelayMs(
+        {
+          status: response.status,
+          headers: response.headers,
+          bodyText: decodeBody(response.body),
+        },
+        attempt,
+        this.now(),
+      );
+      if (delayMs === null) {
+        this.noteRoundStatus(response);
+        return response;
+      }
+      this.roundRetries += 1;
+      await new Promise<void>((resolve) =>
+        compatSetTimeout(() => resolve(), delayMs));
+    }
+  }
+
+  private async sendUrlOnce(
+    method: string,
+    url: string,
+    options: {
+      readonly headers?: Readonly<Record<string, string>>;
+      readonly body?: ArrayBuffer;
+      readonly deadlineMs?: number;
+    },
   ): Promise<WebDavHttpResponse> {
     try {
       return await this.transport({
@@ -1103,6 +1481,10 @@ export class WebDavClient {
     return url.href;
   }
 
+  /**
+   * 把 PROPFIND multistatus 条目转成内部 stat；集合/文件类型与长度由客户端
+   * 统一归一化，调用方不直接读 XML 字段。
+   */
   private toStat(entry: WebDavMultiStatusEntry): WebDavResourceStat {
     return {
       path: entry.path,
@@ -1161,12 +1543,52 @@ function sameWebDavStat(left: WebDavResourceStat, right: WebDavResourceStat): bo
     && left.lastModified === right.lastModified;
 }
 
+/** `Content-Range: bytes <start>-<end>/<total|*>`；不可解析时返回 null。 */
+function parseWebDavContentRange(raw: string): WebDavContentRange | null {
+  const match = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(raw.trim());
+  if (!match) return null;
+  const start = Number.parseInt(match[1], 10);
+  const end = Number.parseInt(match[2], 10);
+  const total = match[3] === "*" ? null : Number.parseInt(match[3], 10);
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end < start) return null;
+  if (total !== null && (!Number.isSafeInteger(total) || total <= end)) return null;
+  return { start, end, total };
+}
+
 /** 中性 RemoteError → HTTP 状态；安全前置失败按 0 记录。 */
 function remoteStatusOf(error: unknown): number {
   if (error instanceof RemoteError && Number.isFinite(error.statusCode)) {
     return error.statusCode;
   }
   return 0;
+}
+
+/**
+ * Client-level retry depth by method.
+ *
+ * GET/HEAD get one extra attempt: their bodies can be large and a timeout is
+ * already expensive. Listings and small mutations get two extra attempts, the
+ * same shape the upload loop proved on OpenList's instant 423 lock (a listing
+ * cut by two transient answers would otherwise fail a whole folder).
+ * PUT is deliberately single-shot here: `WebDavProvider.uploadFile` retries
+ * the whole conditional attempt and adjudicates a lost response by reading
+ * the remote; a second layer would multiply attempts and blur that
+ * adjudication. Control-plane PUTs (scope marker, identity ledger) keep the
+ * single attempt for the same reason: their callers own the retry semantics.
+ */
+function webDavRequestAttempts(method: string): number {
+  switch (method.toUpperCase()) {
+    case "PROPFIND":
+    case "DELETE":
+    case "MOVE":
+    case "MKCOL":
+      return 3;
+    case "GET":
+    case "HEAD":
+      return 2;
+    default:
+      return 1;
+  }
 }
 
 function decodeBody(body: ArrayBuffer): string {

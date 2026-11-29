@@ -29,6 +29,7 @@ import type {
 import type { SyncStateEnvelopeV2 } from "./state-envelope-v2";
 import type { StateManager } from "./state-manager";
 import type { AutomaticHandlingPolicy } from "./automatic-handling-policy";
+import type { SelfSyncBundleResolutionV2 } from "./file-decision-planner-v2";
 import type {
   FolderLocationResolutionChoiceV1,
   FolderLocationResolutionSnapshotV1,
@@ -88,6 +89,10 @@ export type FinalizeCanonicalContentVerificationArgs = {
   refreshVerificationDownloadUrls: (
     items: ReadonlyArray<SyncPlanItem>,
   ) => Promise<void>;
+  /** Optional EasySync self-sync bundle ordering; null keeps conflicts. */
+  resolveSelfSyncBundleConflict: (
+    items: ReadonlyArray<SyncPlanItem>,
+  ) => Promise<SelfSyncBundleResolutionV2 | null>;
 };
 
 export type FinalizeCanonicalContentVerificationOutcome = {

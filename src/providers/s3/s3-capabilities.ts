@@ -12,7 +12,7 @@
  * `scope.json`，也不发任何用户内容。
  */
 import type { ProviderCapabilities } from "../../sync/provider-capabilities";
-import { OneDriveErrorType } from "../../onedrive/types";
+import { RemoteErrorType } from "../../remote/errors";
 import { S3Error } from "./s3-errors";
 import type { S3ListedObject } from "./s3-enum-checkpoint";
 
@@ -163,7 +163,7 @@ class ProbeRecorder {
 }
 
 function isPreconditionFailed(error: unknown): boolean {
-  return error instanceof S3Error && error.type === OneDriveErrorType.PreconditionFailed;
+  return error instanceof S3Error && error.type === RemoteErrorType.PreconditionFailed;
 }
 
 function describeError(error: unknown): string {

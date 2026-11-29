@@ -131,6 +131,9 @@ interface StatusPanelState {
   planReviewDetailsState: "ready" | "recovering" | "retry";
   planReviewRefreshed: boolean;
   autoSyncPaused: boolean;
+  /** 「待同步」：本机有改动、且没有任何自动通道会接手（2026-11-29）。
+   *  只在空闲尾部替换「已同步 / 尚未同步」，不压过任何注意或运行态。 */
+  localChangesPending: boolean;
   mutationRecovery: MutationRecoveryDisplayState | null;
   latestHistory?: SyncHistoryEntry;
   progress: Readonly<SyncProgressState>;
@@ -2726,6 +2729,7 @@ export class EasySyncSyncView extends ItemView {
       planReviewDetailsState,
       planReviewRefreshed,
       autoSyncPaused: this.plugin.autoSyncPaused,
+      localChangesPending: this.plugin.shouldShowPendingLocalChanges(),
       mutationRecovery,
       latestHistory: syncState?.syncHistory[0],
       progress,
@@ -3954,7 +3958,7 @@ export class EasySyncSyncView extends ItemView {
     const t = this.plugin.i18n.t.bind(this.plugin.i18n);
 
     if (this.statusLineEl) {
-      this.statusLineEl.removeClass("is-loggedOut", "is-cancelling", "is-syncing", "is-attention", "is-offline", "is-success", "is-ready");
+      this.statusLineEl.removeClass("is-loggedOut", "is-cancelling", "is-syncing", "is-attention", "is-offline", "is-success", "is-ready", "is-pendingChanges");
       this.statusLineEl.addClass(`is-${presentation.status}`);
     }
     if (this.statusIconEl) {
@@ -4265,6 +4269,7 @@ export class EasySyncSyncView extends ItemView {
     planReviewActive: boolean;
     planReviewRefreshed: boolean;
     autoSyncPaused: boolean;
+    localChangesPending: boolean;
     mutationRecovery: MutationRecoveryDisplayState | null;
     latestHistory?: SyncHistoryEntry;
     progress: Readonly<SyncProgressState>;
@@ -4305,6 +4310,19 @@ export class EasySyncSyncView extends ItemView {
         return { status: "offline", label: t("syncView.status.offline") };
       }
       return { status: "ready", label: t("status.connecting") };
+    }
+    // 「待同步」(2026-11-29)：只在空闲尾部替换「已同步 / 尚未同步」。注意、
+    // 运行、恢复、暂停和取消都保持原档——它们本身已经说明同步没有完成，再叠
+    // 一层「待同步」会让顶部同时说两件事。与状态栏同一判据（plugin.
+    // shouldShowPendingLocalChanges），三载体的状态词因此不会打架。
+    if (
+      (status === "success" || status === "ready")
+      && state.localChangesPending
+    ) {
+      return {
+        status: "pendingChanges",
+        label: t("syncView.status.pendingChanges"),
+      };
     }
     switch (status) {
       case "cancelling":
@@ -6853,6 +6871,7 @@ export class EasySyncSyncView extends ItemView {
     container: HTMLElement,
     item: SyncPlanItem,
     rowKey?: string,
+    options: { showKeepActions?: boolean } = {},
   ): void {
     const t = this.plugin.i18n.t.bind(this.plugin.i18n);
     const details = container.createEl("details", "easy-sync-tree-item");
@@ -6883,12 +6902,14 @@ export class EasySyncSyncView extends ItemView {
     }
 
     const actions = body.createDiv("easy-sync-item-actions");
-    this.createActionChip(actions, t("syncView.conflict.keepLocal"), "accent", () => {
-      void this.runItemAction(actions, () => this.plugin.resolveConflictKeepLocal(item.path));
-    });
-    this.createActionChip(actions, t("syncView.conflict.keepRemote"), "accent", () => {
-      void this.runItemAction(actions, () => this.plugin.resolveConflictKeepRemote(item.path));
-    });
+    if (options.showKeepActions !== false) {
+      this.createActionChip(actions, t("syncView.conflict.keepLocal"), "accent", () => {
+        void this.runItemAction(actions, () => this.plugin.resolveConflictKeepLocal(item.path));
+      });
+      this.createActionChip(actions, t("syncView.conflict.keepRemote"), "accent", () => {
+        void this.runItemAction(actions, () => this.plugin.resolveConflictKeepRemote(item.path));
+      });
+    }
     this.createActionChip(actions, t("syncView.conflict.viewDetail"), "", () => {
       const modal = new ConflictDetailModal(
         this.plugin,
@@ -7033,8 +7054,37 @@ export class EasySyncSyncView extends ItemView {
       ),
     );
     if (ownBundle) {
+      body.createDiv("easy-sync-item-reason").setText(
+        t("syncView.selfBundleReview.unorderedHint"),
+      );
+      const actions = body.createDiv("easy-sync-item-actions");
+      const paths = bundle.items.map((item) => item.path);
+      this.createActionChip(
+        actions,
+        t("syncView.selfBundleReview.keepLocalAll"),
+        "accent",
+        () => {
+          void this.runItemAction(
+            actions,
+            () => this.plugin.resolveConflictsKeepLocal(paths),
+          );
+        },
+      );
+      this.createActionChip(
+        actions,
+        t("syncView.selfBundleReview.keepRemoteAll"),
+        "accent",
+        () => {
+          void this.runItemAction(
+            actions,
+            () => this.plugin.resolveConflictsKeepRemote(paths),
+          );
+        },
+      );
       for (const item of bundle.items) {
-        this.renderConflictItem(body, item, `conflict:${item.path}`);
+        this.renderConflictItem(body, item, `conflict:${item.path}`, {
+          showKeepActions: false,
+        });
       }
       return;
     }

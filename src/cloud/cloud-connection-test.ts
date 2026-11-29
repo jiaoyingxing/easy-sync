@@ -19,7 +19,12 @@ import {
   WebDavProbeConfigError,
 } from "../providers/webdav/webdav-probe";
 import { RemoteError, RemoteErrorType } from "../remote/errors";
-import type { WebDavTransport } from "../providers/webdav/webdav-probe";
+import type {
+  WebDavCapabilityProfile,
+  WebDavProbeProfileMode,
+  WebDavProbeStage,
+  WebDavTransport,
+} from "../providers/webdav/webdav-probe";
 import type {
   CloudConnectionFailureKind,
   WebDavCloudCoordinatesV1,
@@ -31,11 +36,26 @@ interface WebDavConnectionTestInput {
   readonly transport: WebDavTransport;
   /** 测试用注入；缺省真实时钟。 */
   readonly now?: () => Date;
+  /**
+   * 上次持久化的能力画像（2026-11-29）。命中时只跑安全子集复核：切换或
+   * 重存同一份配置不再重复 60 次探测请求，直接复用已测好的结论。
+   */
+  readonly cachedProfile?: WebDavCapabilityProfile | null;
+  /** 插件版本；参与画像校验（升级后能力结论可能变化）。 */
+  readonly pluginVersion?: string;
+  /** 探针阶段回调：弹窗状态行按它翻成「现在在做哪一步」。 */
+  readonly onStage?: (stage: WebDavProbeStage) => void;
 }
 
 interface WebDavConnectionTestResult {
   readonly ok: boolean;
   readonly failureKind?: CloudConnectionFailureKind;
+  /**
+   * 本次产出的画像（成功时）。调用方负责持久化，供下次配置复用；
+   * `profileMode` 说明这次是完整探针还是画像＋安全子集复核。
+   */
+  readonly profile?: WebDavCapabilityProfile;
+  readonly profileMode?: WebDavProbeProfileMode;
 }
 
 /**
@@ -61,6 +81,9 @@ export async function testWebDavConnection(
       },
       transport: input.transport,
       ...(input.now ? { now: input.now } : {}),
+      ...(input.cachedProfile ? { cachedProfile: input.cachedProfile } : {}),
+      ...(input.pluginVersion ? { pluginVersion: input.pluginVersion } : {}),
+      ...(input.onStage ? { onProbeStage: input.onStage } : {}),
     });
   } catch (error) {
     return { ok: false, failureKind: classifyTestFailure(error).kind };
@@ -70,7 +93,11 @@ export async function testWebDavConnection(
     // 探针通过即视为连接可用；受限能力不影响「能连上」这个结论，
     // 也不在本层产生任何用户可见说明。
     return probe.capabilities
-      ? { ok: true }
+      ? {
+        ok: true,
+        profile: probe.profile,
+        profileMode: probe.profileMode,
+      }
       : { ok: false, failureKind: "unknown" };
   } catch (error) {
     return { ok: false, failureKind: classifyTestFailure(error).kind };

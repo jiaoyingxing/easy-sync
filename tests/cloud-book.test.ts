@@ -19,6 +19,7 @@ import {
   liftCloudBookView,
   pushCloudBookView,
   resolveActiveCloudBookId,
+  webDavBookIdFromCoordinates,
 } from "../src/cloud/cloud-book";
 import {
   EMPTY_CLOUD_SETTINGS,
@@ -123,6 +124,34 @@ describe("F1 账本身份", () => {
     }
   });
 
+  /**
+   * 2026-11-29 修正的回归门：保存 WebDAV 配置时，活动云端**还是 OneDrive**
+   * （切换发生在测试通过之后）。如果能力画像按 `activeCloudBookDirectory`
+   * 落盘，它会被写进 OneDrive 的目录；切过去再读就落空，首次同步又得完整
+   * 探测一次——正好抵消复用的全部收益。
+   *
+   * 所以画像路径必须按**坐标**推导账本目录，且这个账本必须与切换后
+   * `resolveActiveCloudBookId` 给出的那一本完全相同。
+   */
+  it("按坐标推导的账本＝切换后活动账本（画像不能写错目录）", () => {
+    const coordinateBook = webDavBookIdFromCoordinates(webdavCoordinates);
+    const afterSwitch = resolveActiveCloudBookId({
+      "cloud-provider": "webdav",
+      "cloud-webdav": {
+        coordinates: webdavCoordinates,
+        credentialRevision: 1,
+        lastTest: null,
+      },
+    }, CLOUD_KEYS);
+    // 保存前（按坐标推）与保存后（按设置推）必须是同一本账。
+    expect(coordinateBook).toBe(afterSwitch);
+    // 而且它与 OneDrive 的账不同——否则画像会串到 OneDrive 目录里。
+    expect(coordinateBook).not.toBe(ONEDRIVE);
+    expect(cloudBookDirectory(coordinateBook)).toBe(
+      `state/profiles/${coordinateBook}`,
+    );
+  });
+
   it("OneDrive 没有分账目录，其他账有", () => {
     expect(cloudBookDirectory(ONEDRIVE)).toBeNull();
     expect(cloudBookDirectory("webdav-3f9a1c7d")).toBe(
@@ -165,6 +194,33 @@ describe("F1 账本视图：OneDrive 原地、WebDAV 另开一份", () => {
     expect(view["easy-sync-history"]).toBeUndefined();
     expect(view["sync-direction"]).toBeUndefined();
     expect(view["sync-interval"]).toBe(15);
+  });
+
+  it("1.1.3 迁移标记跟账本走：WebDAV 不继承 OneDrive 的标记", () => {
+    // 现场（2026-11-28 手机）：WebDAV 首轮提交后，1.1.3 迁移收尾读到设备层
+    // OneDrive 那次的标记，sourceStateDigest 对不上，整本账被
+    // `public-1.1.3-cutover-marker-mismatch` 加载受阻，之后每次同步都被挡。
+    const key = "easy-sync-public-1.1.3-cutover-v2";
+    const oneDriveMarker = {
+      version: 2,
+      kind: "public-1.1.3-cutover",
+      sourceStateDigest: "a".repeat(64),
+    };
+    const raw = { ...legacyPhysicalData(), [key]: oneDriveMarker };
+
+    const view = liftCloudBookView(raw, "webdav-brand-new");
+    expect(view[key]).toBeUndefined();
+
+    const webdavMarker = { ...oneDriveMarker, sourceStateDigest: "b".repeat(64) };
+    view[key] = webdavMarker;
+    const next = pushCloudBookView(raw, view, "webdav-brand-new");
+    // OneDrive 的迁移标记原样保留，WebDAV 的只进自己的命名空间。
+    expect(next[key]).toEqual(oneDriveMarker);
+    const namespace = next["easy-sync-profiles"] as Record<
+      string,
+      Record<string, unknown>
+    >;
+    expect(namespace["webdav-brand-new"]?.[key]).toEqual(webdavMarker);
   });
 });
 
@@ -341,6 +397,9 @@ describe("F1 分账键清单的完整性", () => {
     "sync-auto-conflict-policy",
     "notification-popups",
     "mobile-status-bar",
+    // 「待同步」的本机改动水位线：只描述这台设备改过什么，跟设备走；
+    // 换云本不继承别的设备的时间戳（2026-11-29）。
+    "local-change-at",
     "acknowledged-rules",
     "vault-cloud-client-warning-snooze-date",
     // 设备级身份／秘密／一次性提示
@@ -368,7 +427,7 @@ describe("F1 分账键清单的完整性", () => {
         if (!entry.endsWith(".ts")) continue;
         const text = readFileSync(full, "utf8");
         for (const match of text.matchAll(
-          /^const (KEY_[A-Z0-9_]+)(?:\s*=\s*\n?\s*)"([^"]+)"/gm,
+          /^(?:export )?const (KEY_[A-Z0-9_]+)(?:\s*=\s*\n?\s*)"([^"]+)"/gm,
         )) {
           const relative = path.relative(process.cwd(), full)
             .split(path.sep).join("/");

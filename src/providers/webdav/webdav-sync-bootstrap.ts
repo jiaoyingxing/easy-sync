@@ -33,7 +33,12 @@ import {
   type WebDavIdentityLedgerRebuildResult,
 } from "./webdav-identity-ledger";
 import { WebDavProvider } from "./webdav-provider";
-import type { WebDavProtocolFacts, WebDavTransport } from "./webdav-probe";
+import type {
+  WebDavCapabilityProfile,
+  WebDavProbeStage,
+  WebDavProtocolFacts,
+  WebDavTransport,
+} from "./webdav-probe";
 import {
   buildWebDavScopeFields,
   buildWebDavScopeId,
@@ -81,6 +86,18 @@ export interface WebDavSyncBootstrapOptions {
   readonly requestDeadlineMs?: number;
   /** 本地对远端账本的信任来源；见 `WebDavLedgerTrustOption`。 */
   readonly ledgerTrust?: WebDavLedgerTrustOption;
+  /**
+   * 能力画像（2026-11-29）。保存配置时已经完整探测过一次，首次同步引导
+   * 不必再把整套约 60 次请求重跑一遍——命中时只做安全子集复核。
+   *
+   * 这是用户明确要求的「已经测好、已经同步过的配置，切换时别再走一遍」。
+   * 缺省 null＝照旧完整探测（未接线的调用方与测试逐字不变）。
+   */
+  readonly cachedCapabilityProfile?: WebDavCapabilityProfile | null;
+  /** 插件版本；参与画像校验。 */
+  readonly pluginVersion?: string;
+  /** 探针阶段回调（只用于展示）。 */
+  readonly onProbeStage?: (stage: WebDavProbeStage) => void;
 }
 
 export interface WebDavSyncBootstrapResult {
@@ -101,6 +118,12 @@ export interface WebDavSyncBootstrapResult {
   readonly ledgerRebuilt: boolean;
   readonly capabilities: ProviderCapabilities;
   readonly protocolFacts: WebDavProtocolFacts;
+  /**
+   * 本次引导得出的能力画像；调用方应把它落盘，下次引导与配置保存即可复用。
+   * 与传入的 `cachedCapabilityProfile` 相比，`probedAt`（完整探针）或
+   * `verifiedAt`（安全子集复核）是新的。
+   */
+  readonly capabilityProfile: WebDavCapabilityProfile | null;
 }
 
 /**
@@ -160,6 +183,11 @@ export async function bootstrapWebDavSync(
     transport: options.transport,
     requestDeadlineMs: options.requestDeadlineMs,
     now,
+    ...(options.cachedCapabilityProfile
+      ? { cachedProfile: options.cachedCapabilityProfile }
+      : {}),
+    ...(options.pluginVersion ? { pluginVersion: options.pluginVersion } : {}),
+    ...(options.onProbeStage ? { onProbeStage: options.onProbeStage } : {}),
   });
   await client.initialize();
   const capabilities = client.capabilities;
@@ -170,8 +198,12 @@ export async function bootstrapWebDavSync(
     );
   }
 
+  // endpoint 只给 origin：`client.rootPath` 已经是「地址自带路径＋用户根前缀」
+  // 的完整集合路径；再把带路径的 endpoint 传进去会被
+  // `resolveWebDavScopeEndpoint` 的「两者不一致」安全规则拒绝（保存前预检与
+  // 活动云端身份也只传 origin，三处必须同源）。
   const scopeFields = await buildWebDavScopeFields({
-    endpoint: options.endpoint,
+    endpoint: new URL(options.endpoint).origin,
     rootPath: client.rootPath,
     username: options.credentials.username,
   });
@@ -262,5 +294,6 @@ export async function bootstrapWebDavSync(
     ledgerRebuilt,
     capabilities,
     protocolFacts,
+    capabilityProfile: client.capabilityProfile,
   };
 }

@@ -1,8 +1,9 @@
 {
   "name": "easy-sync",
-  "version": "1.7.3",
+  "version": "1.7.4",
   "description": "EasySync / 易同步 — Obsidian OneDrive sync with minimal setup, clear status, and controlled conflict handling",
   "main": "main.js",
+  "easySyncBuildStamp": 1795967004192,
   "scripts": {
     "typecheck": "tsc -noEmit -skipLibCheck",
     "build": "tsc -noEmit -skipLibCheck && node scripts/build-bundle.mjs && node scripts/minify-release-artifacts.mjs && node scripts/check-bundle-compat.cjs",

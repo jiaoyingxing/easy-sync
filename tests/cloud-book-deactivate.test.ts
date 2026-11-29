@@ -165,12 +165,13 @@ describe("F3-a 停用的守卫（复用现役谓词，不发明新判据）", ()
     expect(harness.notices.length).toBeGreaterThan(0);
   });
 
-  it("有未结算恢复：拒绝，且云不动", async () => {
+  it("有未结算恢复：不再拒绝——账本按云端各存一份，停用不丢恢复（2026-11-28）", async () => {
     const harness = makeHarness({ unsettled: true });
     await expect(
       internals(harness.plugin).deactivateCloudAndRestoreOneDrive(),
-    ).resolves.toBe(false);
-    expect(harness.plugin.cloudSettings.provider).toBe("webdav");
-    expect(harness.notices.length).toBeGreaterThan(0);
+    ).resolves.toBe(true);
+    expect(harness.plugin.cloudSettings.provider).toBe("onedrive");
+    // 切回来的首轮仍须手动（恢复会随那本账继续）。
+    expect(harness.plugin.activationFirstManualPending).toBe(true);
   });
 });

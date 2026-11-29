@@ -7,16 +7,43 @@
 // 运行时即可对照「代码内版本」与 manifest 版本（诊断报告技术节），不一致可被看见。
 //
 // esbuild 选项与原先内联命令逐字等价（JS API 与 CLI 产物已实测逐字节相同），
-// 只多一个 --define；版本值取自 package.json，确定性不变。
+// 只多 define；版本与构建戳都取自 package.json，确定性不变。构建戳是同一版本
+// 重新构建时的排序依据（2026-11-28 自同步冲突自动裁决）：发布构建读
+// `easySyncBuildStamp`（源码仓与公开仓读同一份投影，保持可复现）；开发部署用
+// `EASY_SYNC_BUILD_STAMP_MS` 覆盖，不投影、不发布。
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const { version } = JSON.parse(
+const pkg = JSON.parse(
   readFileSync(path.join(root, "package.json"), "utf8"),
 );
+const { version } = pkg;
+
+function resolveBuildStampOrderMs() {
+  const override = process.env.EASY_SYNC_BUILD_STAMP_MS;
+  if (override !== undefined && override.trim() !== "") {
+    const parsed = Number(override);
+    if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+      throw new Error(
+        `EASY_SYNC_BUILD_STAMP_MS must be a positive integer (got "${override}")`,
+      );
+    }
+    return parsed;
+  }
+  const baked = Number(pkg.easySyncBuildStamp ?? 0);
+  if (!Number.isSafeInteger(baked) || baked < 0) {
+    throw new Error(
+      `package.json easySyncBuildStamp must be a non-negative integer (got "${pkg.easySyncBuildStamp}")`,
+    );
+  }
+  return baked;
+}
+
+const buildStamp =
+  `easy-sync-build:v1:${resolveBuildStampOrderMs()}:${version}`;
 
 await build({
   entryPoints: [path.join(root, "src/main.ts")],
@@ -27,6 +54,7 @@ await build({
   outfile: path.join(root, "main.js"),
   define: {
     __EASY_SYNC_BUILD_VERSION__: JSON.stringify(version),
+    __EASY_SYNC_BUILD_STAMP__: JSON.stringify(buildStamp),
   },
   logLevel: "info",
 });

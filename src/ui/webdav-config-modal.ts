@@ -6,9 +6,13 @@
  *
  * 交互合同：
  * - 保存：先校验坐标，再写凭据（SecretStorage），然后做一次连接测试；
- *   测试通过才落 `lastTest.ok`，失败写 `lastTest.ok=false` 并把原因用
- *   host `Notice` 说出来（弹窗保持原状、不关闭）。进行中按钮走宿主
- *   `mod-loading`（文字隐去＋转圈），不写「正在测试…」这类专门文字。
+ *   测试通过才落 `lastTest.ok`，失败写 `lastTest.ok=false` 并保持弹窗不关。
+ *   进行中按钮走宿主 `mod-loading`（文字隐去＋转圈），弹窗内另有一行常驻
+ *   状态文字「正在验证连接…」；失败原因也留在这行里（2026-11-28 用户要求
+ *   「弹窗里直接写」，取代 2026-11-20「不写专门文字、原因只走 Notice」）。
+ *   **保存回调返回 Promise 而不是 `void`**：宿主 `ButtonComponent.onClick`
+ *   会用自己的加载态包住整个返回值；返回 `undefined` 会让类在下一个微任务
+ *   就被摘掉（2026-11-28 真机反馈：按钮只剩不可点、没有转圈）。
  * - 取消／Esc／点外部：直接关闭，不保存任何输入（没有「即改即生效」）。
  * - 已保存密码时密码框留空＝保留旧密码；填了新密码＝轮换（先递增凭据版本，
  *   让旧测试结果立即失效，再写 SecretStorage）。
@@ -50,23 +54,16 @@ type WebDavConfigSubmitResult =
   | { readonly ok: true }
   | {
     readonly ok: false;
-    /** 已本地化的一句话；界面用 Notice 呈现，不在弹窗里加错误行。 */
+    /** 已本地化的一句话；界面放进常驻状态行，失败时弹窗不关闭。 */
     readonly message: string;
     /**
      * 可选：这句话属于「根路径」字段本身（例如这个文件夹已经被占用）。
      *
      * 给了它就挂到该行的宿主原生错误态（`Setting.setErrorMessage`，1.13.0
-     * 起提供、本插件底线 1.13.4）——标红那一行＋下方红字，而不是弹一个会
-     * 消失的 Notice。没给就是普通失败，仍走 Notice。
+     * 起提供、本插件底线 1.13.4）——标红那一行＋下方红字。状态行同时保留
+     * 同一句话，即时可见。
      */
     readonly rootPrefixError?: string;
-    /**
-     * 可选：这次失败不用弹 Notice（调用方已经用别的载体说清了原因）。
-     *
-     * 两个用途：切换确认被取消（用户主动放弃，不需要报错）；守卫拦下
-     * （调用方已经弹了「正在同步／有待处理」那一条）。弹窗保持原状。
-     */
-    readonly silent?: boolean;
   };
 
 /** 提交入参：用户在弹窗里填的原始值（未规范化）。 */
@@ -88,8 +85,27 @@ interface WebDavConfigModalOptions {
   /**
    * 保存并测试。实现方负责：校验通过后的凭据写入、连接测试与持久化；
    * 返回值只决定界面是关闭还是留窗。
+   *
+   * 第二个参数是**过程汇报口**：实现方在连接测试的不同阶段调用它，弹窗
+   * 把状态行换成「正在验证连接（2/6）：测试条件写入…」这样的一句话。
+   * 有了它，用户至少能看到还在动、还差几步，而不是一条不动的文字卡很久
+   * （2026-11-29 用户反馈）。
    */
-  readonly submit: (draft: WebDavConfigDraft) => Promise<WebDavConfigSubmitResult>;
+  readonly submit: (
+    draft: WebDavConfigDraft,
+    report: WebDavConfigProgressReporter,
+  ) => Promise<WebDavConfigSubmitResult>;
+}
+
+/**
+ * 提交期的过程汇报口。
+ *
+ * 只报**阶段**：连接测试进行到哪一步（阶段键由探针给，界面负责翻成人话）。
+ * 「命中了已测过的配置」这件事也用一个阶段（`reuse:verify`）表达，不再单独
+ * 开一个 kind——否则同一句话会被说两遍（2026-11-29 review 收敛）。
+ */
+export interface WebDavConfigProgressReporter {
+  (update: { readonly kind: "stage"; readonly stage: string }): void;
 }
 
 export class WebDavConfigModal extends EasySyncModal<boolean> {
@@ -102,6 +118,8 @@ export class WebDavConfigModal extends EasySyncModal<boolean> {
   private rootPrefixRow: Setting | null = null;
   private saveButton: HTMLButtonElement | null = null;
   private cancelButton: HTMLButtonElement | null = null;
+  /** 提交期与失败原因的唯一常驻载体（2026-11-28 用户要求看得见）。 */
+  private statusEl: HTMLDivElement | null = null;
   private submitting = false;
 
   constructor(options: WebDavConfigModalOptions) {
@@ -191,6 +209,12 @@ export class WebDavConfigModal extends EasySyncModal<boolean> {
       },
     );
 
+    // 状态行：验证中与失败原因都留在这里，不再只靠会消失的 Notice。
+    // 预留一行高度（styles.css 的 min-height），出现文字时卡片不跳。
+    const statusEl = contentEl.createDiv("easy-sync-webdav-config-status");
+    statusEl.setAttribute("aria-live", "polite");
+    this.statusEl = statusEl;
+
     // 动作段在滚动区外面：它占自己的高度，卡片再矮也不会盖住字段。
     const actionsEl = contentEl.createDiv("easy-sync-webdav-config-actions");
     const footer = createEasySyncModalFooter(actionsEl);
@@ -205,9 +229,12 @@ export class WebDavConfigModal extends EasySyncModal<boolean> {
     const save = addEasySyncFooterButton(footer, {
       label: t("settings.cloudConfig.save"),
       variant: "cta",
-      onClick: () => {
-        void this.handleSave();
-      },
+      // 必须把 Promise 交给宿主：`ButtonComponent.onClick` 自己会包一层
+      // 「挂 `mod-loading` → await 返回值 → 摘掉」。回调返回 `undefined`
+      // 时它在下一个微任务就摘类，整个连接测试期间只剩禁用、没有转圈
+      // （2026-11-28 真机反馈；`setSubmitting` 的手动类只服务不包这层的
+      // 老宿主）。
+      onClick: () => this.handleSave(),
     });
     this.saveButton = save.buttonEl;
 
@@ -225,6 +252,7 @@ export class WebDavConfigModal extends EasySyncModal<boolean> {
     this.keyboardDispose = null;
     this.keyboardInsetDispose?.();
     this.keyboardInsetDispose = null;
+    this.statusEl = null;
     this.contentEl.empty();
   }
 
@@ -270,14 +298,28 @@ export class WebDavConfigModal extends EasySyncModal<boolean> {
     this.rootPrefixRow?.setErrorMessage(null);
     const requiredProblem = this.validateDraft(draft);
     if (requiredProblem) {
-      new Notice(requiredProblem, 6000);
+      this.setStatus(requiredProblem, true);
       return;
     }
 
+    this.setStatus(t("settings.webdav.config.testing"), false);
     this.setSubmitting(true);
+    // 阶段汇报口：只改状态行，不碰按钮与表单（它们同步禁用在上面那次调用）。
+    const report: WebDavConfigProgressReporter = (update) => {
+      if (!this.submitting) return;
+      const key = `settings.webdav.config.stage.${update.stage}`;
+      const line = t(key);
+      // 缺翻译时 `t` 会回退成 key 原文；那种情况下宁可显示通用那句，
+      // 也不要把 `settings.webdav.config.stage.xxx` 这种内部标识甩给用户。
+      this.setStatus(
+        line === key ? t("settings.webdav.config.testing") : line,
+        false,
+      );
+    };
     try {
-      const result = await submit(draft);
+      const result = await submit(draft, report);
       if (result.ok) {
+        this.setStatus("", false);
         new Notice(t("settings.cloudConfig.saved"), 4000);
         this.settle(true);
         return;
@@ -287,15 +329,21 @@ export class WebDavConfigModal extends EasySyncModal<boolean> {
         // 说这个机制「非常好，可以作为 UI 储备」）。宿主原生能力，不新增样式。
         this.rootPrefixRow?.setErrorMessage(result.rootPrefixError);
       }
-      // 失败：配置不落盘、弹窗保持原状。字段级的话已经挂在行上，不再弹
-      // 一个会自己消失的 Notice 重复一遍；标记了 silent 的失败由调用方
-      // 自己解释（取消切换／守卫拦下），这里一个字都不说。
-      if (!result.silent) new Notice(result.message, 8000);
+      // 失败：配置不落盘、弹窗保持原状。原因留在常驻状态行里，不再只靠
+      // 会消失的 Notice（2026-11-28 用户要求把结果写进弹窗）。
+      this.setStatus(result.message, true);
     } catch {
-      new Notice(t("settings.cloudConfig.saveFailed"), 8000);
+      this.setStatus(t("settings.cloudConfig.saveFailed"), true);
     } finally {
       this.setSubmitting(false);
     }
+  }
+
+  /** 状态行是提交期与失败原因的唯一常驻载体；空串＝清空。 */
+  private setStatus(text: string, isError: boolean): void {
+    if (!this.statusEl) return;
+    this.statusEl.setText(text);
+    this.statusEl.toggleClass("is-error", isError);
   }
 
   /** 本地前置校验：不完整或不合法就不提交、不发请求。 */

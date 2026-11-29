@@ -16,6 +16,11 @@ import {
   isEasySyncSelfSyncFilePath,
   normalizeVaultPathKey,
 } from "../obsidian-compat";
+import {
+  compareEasySyncBuildStamps,
+  parseEasySyncBuildStamp,
+} from "../build-version";
+import { compareCommunityPluginVersions } from "./community-plugin-bundle";
 
 import {
   type BaseFileEntry,
@@ -46,11 +51,24 @@ export interface FileDecisionFactsV2 {
   skippedLarge: readonly string[];
   configDir: string;
   /**
+   * Installed EasySync plugin folder (`manifest.dir`) when known. The device
+   * size gate never applies to the self-sync bundle: the feature is always on
+   * and a low threshold must not cut the plugin-update path in either
+   * direction.
+   */
+  ownPluginDir?: string;
+  /**
    * Large-file exclusion threshold in bytes (device setting). Absent or
    * non-finite disables the download-side gate — the gate may only narrow
    * the executable set, so missing evidence never widens exclusion.
    */
   maxFileSizeBytes?: number;
+  /**
+   * Hard single-upload limit for a provider without resumable upload
+   * (WebDAV). Providers with upload sessions pass undefined: their
+   * `maxSinglePutBytes` is a session cutover, not a cap.
+   */
+  providerUploadLimitBytes?: number;
 }
 
 /** Build a lookup map from path to the immutable input entry. */
@@ -170,6 +188,128 @@ export function protectEasySyncSelfSyncPlan(
 }
 
 /**
+ * Ordered outcome for one EasySync self-sync bundle conflict. `paths` are the
+ * exact conflict rows that were ordered; one-sided bundle items are checked
+ * for compatibility but not rewritten.
+ */
+export interface SelfSyncBundleResolutionV2 {
+  direction: "local" | "remote";
+  paths: string[];
+}
+
+interface SelfSyncBundleResolutionInputV2 {
+  items: readonly SyncPlanItem[];
+  /** Exact self-sync file paths under the real install folder. */
+  bundlePaths: readonly string[];
+  localManifestVersion: string | null;
+  remoteManifestVersion: string | null;
+  /** Needed only when the manifest versions are equal (or unparseable). */
+  localMainText?: string;
+  remoteMainText?: string;
+}
+
+/**
+ * Order a self-sync bundle conflict by official version first, then by the
+ * build stamp baked into main.js. Returns null when the two sides cannot be
+ * ordered, so the caller keeps the existing per-file conflict rows instead of
+ * guessing (mtime is deliberately never an input: it is device-local and
+ * user-changeable, see 同步证据分层与裁决原理).
+ *
+ * Compatibility is bundle-wide: a local win is refused when any other member
+ * already plans a Download (that would mix the two builds), and a remote win
+ * is refused when any member already plans an Upload. Any other action type
+ * (delete/retire) also refuses the whole bundle.
+ */
+export function planSelfSyncBundleResolutionV2(
+  input: SelfSyncBundleResolutionInputV2,
+): SelfSyncBundleResolutionV2 | null {
+  const bundleKeys = new Set(input.bundlePaths.map(normalizeVaultPathKey));
+  const bundleItems = input.items.filter((item) =>
+    bundleKeys.has(normalizeVaultPathKey(item.path)));
+  const conflicts = bundleItems.filter((item) =>
+    item.type === SyncActionType.Conflict);
+  if (conflicts.length === 0) return null;
+
+  let uploads = 0;
+  let downloads = 0;
+  for (const item of bundleItems) {
+    if (item.type === SyncActionType.Upload) uploads += 1;
+    else if (item.type === SyncActionType.Download) downloads += 1;
+    else if (item.type !== SyncActionType.Conflict) return null;
+  }
+
+  const direction = decideSelfSyncBundleDirectionV2(input);
+  if (direction === null) return null;
+  if (direction === "local" && downloads > 0) return null;
+  if (direction === "remote" && uploads > 0) return null;
+  return { direction, paths: conflicts.map((item) => item.path) };
+}
+
+function decideSelfSyncBundleDirectionV2(
+  input: SelfSyncBundleResolutionInputV2,
+): "local" | "remote" | null {
+  if (input.localManifestVersion && input.remoteManifestVersion) {
+    const versionComparison = compareCommunityPluginVersions(
+      input.localManifestVersion,
+      input.remoteManifestVersion,
+    );
+    if (versionComparison !== null && versionComparison !== 0) {
+      return versionComparison > 0 ? "local" : "remote";
+    }
+  }
+
+  // Same (or unparseable) manifest version: the only remaining official
+  // signal is the build stamp inside main.js. A stamped build is newer than
+  // an unstamped one because stamps only exist from this feature onward.
+  if (!input.localMainText || !input.remoteMainText) return null;
+  const localStamp = parseEasySyncBuildStamp(input.localMainText);
+  const remoteStamp = parseEasySyncBuildStamp(input.remoteMainText);
+  if (localStamp && remoteStamp) {
+    const stampComparison = compareEasySyncBuildStamps(localStamp, remoteStamp);
+    if (stampComparison === 0) return null;
+    return stampComparison > 0 ? "local" : "remote";
+  }
+  if (localStamp) return "local";
+  if (remoteStamp) return "remote";
+  return null;
+}
+
+/**
+ * Rewrite only the ordered conflict rows to the winning direction. A local win
+ * becomes an Upload conditioned on the exact NEW remote eTag that was compared
+ * in the conflict (using the older base token here would make the upload fail
+ * its If-Match and immediately re-queue the same conflict). A remote win
+ * becomes the ordinary Download of that same remote version.
+ */
+export function applySelfSyncBundleResolutionV2(
+  items: readonly SyncPlanItem[],
+  resolution: SelfSyncBundleResolutionV2,
+): SyncPlanItem[] {
+  const targetKeys = new Set(resolution.paths.map(normalizeVaultPathKey));
+  return items.map((item) => {
+    if (!targetKeys.has(normalizeVaultPathKey(item.path))) return item;
+    if (item.type !== SyncActionType.Conflict) return item;
+    if (resolution.direction === "local") {
+      if (!item.local || !item.remote) return item;
+      return {
+        type: SyncActionType.Upload,
+        path: item.path,
+        local: item.local,
+        remote: item.remote,
+        baseEtag: item.remote.eTag,
+      };
+    }
+    if (!item.remote) return item;
+    return {
+      type: SyncActionType.Download,
+      path: item.path,
+      ...(item.local ? { local: item.local } : {}),
+      remote: item.remote,
+    };
+  });
+}
+
+/**
  * Generate the file portion of a sync plan from complete three-way facts.
  */
 export function generateFileDecisionPlanV2(
@@ -181,7 +321,9 @@ export function generateFileDecisionPlanV2(
     baseEntries,
     skippedLarge,
     configDir,
+    ownPluginDir,
     maxFileSizeBytes,
+    providerUploadLimitBytes,
   } = facts;
   const localMap = toMap(localEntries);
   const remoteMap = toMap(remoteEntries);
@@ -282,8 +424,30 @@ export function generateFileDecisionPlanV2(
       base,
       configDir,
       maxFileSizeBytes,
+      ownPluginDir,
     );
-    if (item) plan.push(item);
+    if (item) {
+      // A provider without resumable upload cannot take a file over its
+      // single-PUT limit at all; planning it as Upload would fail every
+      // round (and pause auto-sync on a non-network error). Skip it with a
+      // reason the UI can show instead. The self-sync bundle stays exempt.
+      if (
+        item.type === SyncActionType.Upload
+        && local
+        && Number.isFinite(providerUploadLimitBytes)
+        && Number.isFinite(local.size)
+        && local.size > (providerUploadLimitBytes as number)
+        && !isEasySyncSelfSyncFilePath(path, configDir, undefined, ownPluginDir)
+      ) {
+        plan.push({
+          type: SyncActionType.SkipLargeFile,
+          path,
+          reason: "reason.providerUploadLimit",
+        });
+      } else {
+        plan.push(item);
+      }
+    }
   }
 
   for (const path of skippedLarge) {
@@ -308,6 +472,7 @@ function classifyFileDecision(
   base: BaseFileEntry | undefined,
   configDir: string,
   maxFileSizeBytes: number | undefined,
+  ownPluginDir: string | undefined,
 ): SyncPlanItem | null {
   const gatedDownload = (localEntry?: LocalFileEntry): SyncPlanItem => {
     if (
@@ -315,6 +480,14 @@ function classifyFileDecision(
       && Number.isFinite(maxFileSizeBytes)
       && Number.isFinite(remote.size)
       && remote.size > (maxFileSizeBytes as number)
+      // Self-sync is always on: a low device threshold must not hide the
+      // running bundle from the cloud-update download path either.
+      && !isEasySyncSelfSyncFilePath(
+        path,
+        configDir,
+        undefined,
+        ownPluginDir,
+      )
     ) {
       return { type: SyncActionType.SkipLargeFile, path, reason: "reason.fileExceedsSizeLimit" };
     }

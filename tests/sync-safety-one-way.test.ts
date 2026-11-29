@@ -1575,9 +1575,9 @@ describe("one-way local-only upload action (片④)", () => {
       createFolderPath,
       onedriveMetadata: () => (
         executor as unknown as {
-          onedrive: { getDriveItemMetadata: ReturnType<typeof vi.fn> };
+          provider: { getDriveItemMetadata: ReturnType<typeof vi.fn> };
         }
-      ).onedrive.getDriveItemMetadata,
+      ).provider.getDriveItemMetadata,
       callOrder,
       initVaultScope,
       retireLocalOnlyEntries,

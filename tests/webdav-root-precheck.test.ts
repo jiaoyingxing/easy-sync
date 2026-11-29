@@ -190,6 +190,61 @@ describe("S3 根目录只读预检", () => {
     expect(verdict).toEqual({ action: "allow", kind: "empty" });
   });
 
+  it("只剩 EasySync 探针残留时仍按空目录放行", async () => {
+    const verdict = await precheckWebDavRoot({
+      coordinates: COORDINATES,
+      password: "pw",
+      vaultName: VAULT_NAME,
+      transport: transport({
+        rootEntries: [
+          { path: "/EasySync/.easy-sync-probe-fixed-base.md", isFolder: false },
+          { path: "/EasySync/.easysync-root-probe-fixed", isFolder: false },
+        ],
+      }),
+    });
+    expect(verdict).toEqual({ action: "allow", kind: "empty" });
+  });
+
+  it("网关覆盖备份按已有内容拒绝", async () => {
+    const verdict = await precheckWebDavRoot({
+      coordinates: COORDINATES,
+      password: "pw",
+      vaultName: VAULT_NAME,
+      transport: transport({
+        rootEntries: [
+          {
+            path: "/EasySync/.openlist-backup-123e4567-e89b-12d3-a456-426614174000",
+            isFolder: false,
+          },
+        ],
+      }),
+    });
+    expect(verdict).toEqual({
+      action: "refuse",
+      kind: "existing-content",
+      entryCount: 1,
+    });
+  });
+
+  it("相似但非探针命名的用户文件仍算已有内容", async () => {
+    const verdict = await precheckWebDavRoot({
+      coordinates: COORDINATES,
+      password: "pw",
+      vaultName: VAULT_NAME,
+      transport: transport({
+        rootEntries: [
+          { path: "/EasySync/.easy-sync-probe.md", isFolder: false },
+          { path: "/EasySync/.openlist-backup-not-a-uuid", isFolder: false },
+        ],
+      }),
+    });
+    expect(verdict).toEqual({
+      action: "refuse",
+      kind: "existing-content",
+      entryCount: 2,
+    });
+  });
+
   it("被别的笔记库占用：拒绝，且指明是别的库", async () => {
     const verdict = await precheckWebDavRoot({
       coordinates: COORDINATES,

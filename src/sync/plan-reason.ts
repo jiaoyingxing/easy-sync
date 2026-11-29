@@ -44,6 +44,7 @@ export const PLAN_REASON = {
     "reason.folder.anchored-folder-missing-remote",
   fileNameNotSyncable: "reason.fileNameNotSyncable",
   fileExceedsSizeLimit: "reason.fileExceedsSizeLimit",
+  providerUploadLimit: "reason.providerUploadLimit",
   remoteScopeRecreate: "reason.remoteScopeRecreate",
 
   // —— folder 派生族（`reason.folder.${FolderPlanConflictReasonV2}`，映射见

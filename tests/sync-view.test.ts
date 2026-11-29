@@ -567,6 +567,21 @@ describe("shared sidebar detail controls", () => {
     });
   });
 
+  it("offers one whole-bundle choice for an unorderable EasySync conflict", () => {
+    const source = readSourceFile("src/ui/sync-view.ts");
+    const bundleBody = functionBody(source, "private renderBundleConflictItem(");
+    // The bundle row must carry the single whole-bundle choice and explain
+    // why it is asking at all; the member rows keep details, not keep buttons.
+    expect(bundleBody).toContain("syncView.selfBundleReview.unorderedHint");
+    expect(bundleBody).toContain("resolveConflictsKeepLocal(paths)");
+    expect(bundleBody).toContain("resolveConflictsKeepRemote(paths)");
+    expect(bundleBody).toContain("showKeepActions: false");
+
+    const conflictBody = functionBody(source, "private renderConflictItem(");
+    expect(conflictBody).toContain("options.showKeepActions !== false");
+    expect(conflictBody).toContain("syncView.conflict.viewDetail");
+  });
+
   it("uses the current visible state to choose the next global action", () => {
     expect(shouldExpandAllVisibleDetails([true, true])).toBe(false);
     expect(shouldExpandAllVisibleDetails([true, false])).toBe(true);

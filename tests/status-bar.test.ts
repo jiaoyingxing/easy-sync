@@ -36,10 +36,13 @@ interface FakeStatusBarElement {
   attrs: Record<string, string>;
   classes: Set<string>;
   clickHandler: (() => void) | null;
+  /** Host `show()`/`hide()`/`toggle()` 的最后一次可见性；undefined＝从未调用。 */
+  shown: boolean | undefined;
   empty(): void;
   addClass(...names: string[]): void;
   removeClass(...names: string[]): void;
   toggleClass(name: string, on: boolean): void;
+  toggle(show: boolean): void;
   onClickEvent(handler: () => void): void;
   setAttr(name: string, value: string): void;
   removeAttribute(name: string): void;
@@ -59,6 +62,7 @@ function createFakeStatusBarElement(
     attrs: {},
     classes: new Set<string>(),
     clickHandler: null,
+    shown: undefined,
     empty() {
       this.children = [];
     },
@@ -71,6 +75,10 @@ function createFakeStatusBarElement(
     toggleClass(name: string, on: boolean) {
       if (on) this.classes.add(name);
       else this.classes.delete(name);
+    },
+    toggle(show: boolean) {
+      this.classes.add("mod-toggle");
+      this.shown = show;
     },
     onClickEvent(handler: () => void) {
       this.clickHandler = handler;
@@ -473,6 +481,8 @@ describe("the attention members the bar was missing", () => {
  *
  * 有意例外（各有已拍板出处，不由本门覆盖）：
  *  - Ribbon 不表达离线／观察暂态轮（2026-08-29 拍板「ribbon 图标不改」，DECISIONS 在案）；
+ *  - Ribbon 不表达「待同步」（2026-11-29 拍板：它只承担入口，tooltip 本来就是
+ *    「立即同步」；该状态只属状态栏与侧栏，与离线同型）；
  *  - Ribbon 在初始化／会话待续时不动（2026-09-11 拍板，其点击本身是重试路径）；
  *  - **非同步持有者**的锁占用短语（重置／同步设置／插件核对／退出登录）仍是状态栏
  *    独有的载体级补充（2026-09-20 拍板 A2）；**同步持有者有对应档位**，由场景
@@ -486,6 +496,7 @@ type CarrierToken =
   | "cancelling"
   | "attention"
   | "offline"
+  | "pendingChanges"
   | "ready";
 
 interface CarrierScenario {
@@ -522,6 +533,7 @@ function sidebarStatusState(plugin: EasySyncPlugin): Record<string, unknown> {
       + plugin.getLocalOnlyEntryCount(),
     planReviewActive: state.planReviewActive,
     autoSyncPaused: plugin.autoSyncPaused,
+    localChangesPending: plugin.shouldShowPendingLocalChanges(),
     mutationRecovery: plugin.getMutationRecoveryDisplayState(),
     latestHistory: state.syncHistory?.[0],
     progress: plugin.progressStore.state,
@@ -533,6 +545,7 @@ function barToken(el: FakeStatusBarElement, connecting: string): CarrierToken | 
   if (el.classes.has("is-cancelling")) return "cancelling";
   if (el.classes.has("is-attention")) return "attention";
   if (el.classes.has("is-offline")) return "offline";
+  if (el.classes.has("is-pendingChanges")) return "pendingChanges";
   if (el.classes.has("is-syncing")) {
     return el.attrs["aria-label"] === "正在取消…" ? "cancelling" : "running";
   }
@@ -550,6 +563,8 @@ function sidebarToken(presentation: { status: string; label: string }, i18n: I18
       return "attention";
     case "offline":
       return "offline";
+    case "pendingChanges":
+      return "pendingChanges";
     case "syncing":
       return "running";
     case "success":
@@ -780,6 +795,19 @@ describe("three-carrier parity — the same scenario must land on the same token
       },
     },
     {
+      name: "有本机改动待同步（没有排队的自动轮）",
+      token: "pendingChanges",
+      ribbon: false,
+      apply: (p) => {
+        p.syncInterval = 0;
+        p.autoSyncChangeDelaySeconds = 0;
+        (p as never as { _stateLoaded: boolean })._stateLoaded = true;
+        setState(p, { lastSyncTime: 1, syncHistory: [{ status: "success" }] });
+        (p as never as { localChangeWatermark: { mark(at: number): void } })
+          .localChangeWatermark.mark(2);
+      },
+    },
+    {
       name: "就绪（有成功轮）",
       token: "ready",
       ribbon: true,
@@ -826,6 +854,171 @@ describe("three-carrier parity — the same scenario must land on the same token
   });
 });
 
+describe("pending local changes in the desktop bar (2026-11-29)", () => {
+  function armPending(plugin: EasySyncPlugin): void {
+    plugin.syncInterval = 0;
+    plugin.autoSyncChangeDelaySeconds = 0;
+    // 用户现场：定时与延迟都归零，但总开关仍显示开启（启动轮还开着）。
+    // 「待同步」按"有没有排队的自动轮"判断，不读总开关——这一态必须显示。
+    plugin.autoSyncOnStartup = true;
+    (plugin as never as { _stateLoaded: boolean })._stateLoaded = true;
+    // 显示翻转时会重画侧栏；测试里给一个没有叶子的工作区，render 走空。
+    plugin.app = {
+      workspace: { getLeavesOfType: () => [] },
+    } as never;
+    (plugin.state as never as { lastSyncTime: number }).lastSyncTime = 1_000;
+    (plugin as never as {
+      localChangeWatermark: { mark(at: number): void };
+    }).localChangeWatermark.mark(2_000);
+  }
+
+  function watermarkOf(plugin: EasySyncPlugin): {
+    mark(at: number): void;
+    markRoundStarted(at: number): void;
+    readonly lastChangeAt: number;
+    readonly hasPendingChange: boolean;
+  } {
+    return (plugin as never as {
+      localChangeWatermark: {
+        mark(at: number): void;
+        markRoundStarted(at: number): void;
+        readonly lastChangeAt: number;
+        readonly hasPendingChange: boolean;
+      };
+    }).localChangeWatermark;
+  }
+
+  it("keeps the icon-only slot: pending group, clock icon, no visible word", async () => {
+    const el = createFakeStatusBarElement();
+    const plugin = makePlugin(el);
+    armPending(plugin);
+    plugin.updateStatusBar();
+    await flushStatusBarFrame();
+
+    expect(el.classes.has("is-pendingChanges")).toBe(true);
+    expect(el.classes.has("is-ready")).toBe(false);
+    // 判据不是总开关：这一态出场时，设置页的「自动同步」仍显示已开启。
+    expect(plugin.isAutoSyncMasterEnabled()).toBe(true);
+    expect(plugin.autoSyncDirtyHint.pending).toBe(false);
+    expect(RIBBON_STATUS_ICONS.pendingChanges).toBe("clock");
+    const segment = segmentOf(el);
+    expect(segment.className).toBe("status-bar-item-segment");
+    // 右下角是纯图标位（2026-08-26 定稿不变）：「待同步」三个字只属侧栏，
+    // 状态栏不渲染可见短词，完整句只进 tooltip 与 aria-label。
+    expect(segment.children).toHaveLength(1);
+    expect(segment.children[0].className).toBe("status-bar-item-icon");
+    expect(el.attrs["aria-label"]).toBe("有本机改动待同步");
+  });
+
+  it("shows while an interval channel is still waiting for its next round", async () => {
+    const el = createFakeStatusBarElement();
+    const plugin = makePlugin(el);
+    armPending(plugin);
+    // 只开定时（等待下一轮、还没有排上队）：改动仍未被同步，如实提示。
+    plugin.syncInterval = 3;
+    plugin.updateStatusBar();
+    await flushStatusBarFrame();
+
+    expect(el.classes.has("is-pendingChanges")).toBe(true);
+    expect(segmentOf(el).children).toHaveLength(1);
+  });
+
+  it("stays quiet while a change-triggered round is already queued", async () => {
+    const el = createFakeStatusBarElement();
+    const plugin = makePlugin(el);
+    armPending(plugin);
+    // 修改后触发：改动一发生就排上了 debounce，几秒内会开轮，不能闪一下橙。
+    plugin.autoSyncChangeDelaySeconds = 7;
+    plugin.autoSyncDirtyHint.mark();
+    try {
+      plugin.updateStatusBar();
+      await flushStatusBarFrame();
+      expect(el.classes.has("is-ready")).toBe(true);
+      expect(el.classes.has("is-pendingChanges")).toBe(false);
+    } finally {
+      plugin.autoSyncDirtyHint.cancel();
+    }
+  });
+
+  it("re-shows once the queued round is cancelled by turning the trigger off", async () => {
+    const el = createFakeStatusBarElement();
+    const plugin = makePlugin(el);
+    armPending(plugin);
+    plugin.autoSyncChangeDelaySeconds = 7;
+    plugin.autoSyncDirtyHint.mark();
+    try {
+      // 关掉「修改后触发」会取消已排队的轮：此刻又回到"没人会接手"，
+      // 状态栏必须立刻改回橙钟，不能等下一次改动。
+      plugin.setAutoSyncChangeDelaySeconds(0);
+      await flushStatusBarFrame();
+      expect(el.classes.has("is-pendingChanges")).toBe(true);
+    } finally {
+      plugin.autoSyncDirtyHint.cancel();
+    }
+  });
+
+  it("stays silent in one-way sync (local edits are never uploaded there)", async () => {
+    const el = createFakeStatusBarElement();
+    const plugin = makePlugin(el);
+    armPending(plugin);
+    plugin.syncDirection = "one-way";
+    const state = plugin.state as never as Record<string, unknown>;
+    state.localOnlyCopyEntries = [];
+    state.localOnlyCreatedEntries = [];
+    plugin.updateStatusBar();
+    await flushStatusBarFrame();
+
+    expect(el.classes.has("is-ready")).toBe(true);
+    expect(segmentOf(el).children).toHaveLength(1);
+  });
+
+  it("clears once a healthy round covers the change", async () => {
+    const el = createFakeStatusBarElement();
+    const plugin = makePlugin(el);
+    armPending(plugin);
+    watermarkOf(plugin).markRoundStarted(2_500);
+    (plugin.state as never as { lastSyncTime: number }).lastSyncTime = 3_000;
+    (plugin as never as { settleLocalChangeWatermark(): void })
+      .settleLocalChangeWatermark.call(plugin);
+
+    expect(watermarkOf(plugin).hasPendingChange).toBe(false);
+    plugin.updateStatusBar();
+    await flushStatusBarFrame();
+    expect(el.classes.has("is-ready")).toBe(true);
+    expect(segmentOf(el).children).toHaveLength(1);
+  });
+
+  it("keeps pending when the change arrived while the round was running", async () => {
+    const el = createFakeStatusBarElement();
+    const plugin = makePlugin(el);
+    armPending(plugin);
+    watermarkOf(plugin).markRoundStarted(2_500);
+    watermarkOf(plugin).mark(3_000); // 轮中编辑：这一轮没扫到
+    (plugin.state as never as { lastSyncTime: number }).lastSyncTime = 4_000;
+    (plugin as never as { settleLocalChangeWatermark(): void })
+      .settleLocalChangeWatermark.call(plugin);
+
+    expect(watermarkOf(plugin).hasPendingChange).toBe(true);
+    plugin.updateStatusBar();
+    await flushStatusBarFrame();
+    expect(el.classes.has("is-pendingChanges")).toBe(true);
+  });
+
+  it("starts a manual sync when the pending item is clicked", async () => {
+    const el = createFakeStatusBarElement();
+    const plugin = makePlugin(el);
+    armPending(plugin);
+    const sync = vi
+      .spyOn(plugin, "startManualSync")
+      .mockResolvedValue(undefined as never);
+    (plugin as never as { initStatusBar(): void }).initStatusBar.call(plugin);
+
+    el.clickHandler!();
+
+    expect(sync).toHaveBeenCalledOnce();
+  });
+});
+
 describe("initStatusBar one-time binding", () => {
   it("adds the item class + mod-clickable and binds a single click to handleRibbonClick", () => {
     const el = createFakeStatusBarElement();
@@ -852,6 +1045,42 @@ describe("initStatusBar one-time binding", () => {
     expect(() =>
       (plugin as never as { initStatusBar: () => void }).initStatusBar.call(plugin),
     ).not.toThrow();
+  });
+});
+
+describe("状态图标开关（桌面端显隐）", () => {
+  it("hides the desktop item when the toggle is off and restores it when on", () => {
+    // 桌面常规 UI 上宿主状态栏一直可见，本插件状态项此前没有开关；
+    // 「状态图标」开关把它也纳入同一个控制（2026-11-29）。
+    const el = createFakeStatusBarElement();
+    const plugin = makePlugin(el);
+    plugin.statusIcon = true;
+    plugin.applyStatusIcon();
+    expect(el.shown).toBe(true);
+
+    plugin.statusIcon = false;
+    plugin.applyStatusIcon();
+    expect(el.shown).toBe(false);
+
+    plugin.statusIcon = true;
+    plugin.applyStatusIcon();
+    expect(el.shown).toBe(true);
+  });
+
+  it("leaves the mobile emulated UI to the strong-display path", () => {
+    // 移动端 UI 形态下状态栏整条被宿主藏起，显隐由强显路径负责；
+    // 桌面显隐入口不得抢走它（否则真机/模拟形态开关失效）。
+    const el = createFakeStatusBarElement();
+    const plugin = makePlugin(el);
+    Object.defineProperty(plugin, "platformFacts", {
+      value: { isMobile: true, isDesktop: false },
+      configurable: true,
+    });
+    plugin.statusIcon = false;
+
+    plugin.applyStatusIcon();
+
+    expect(el.shown).toBeUndefined();
   });
 });
 

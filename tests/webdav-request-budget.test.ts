@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { RemoteError } from "../src/remote/errors";
 import { WebDavClient } from "../src/providers/webdav/webdav-client";
 import { WebDavProvider } from "../src/providers/webdav/webdav-provider";
 import {
@@ -112,4 +113,51 @@ describe("WebDAV 请求计数与扫描重复度", () => {
       await harness.dispose();
     }
   }, 120_000);
+});
+
+describe("WebDAV 轮诊断：重试与失败类别", () => {
+  it("持续 500：PROPFIND 用满三次尝试，读数记 2 次重试与 1 次 server", async () => {
+    fixture.fake.setProfiles(["strict"]);
+    let attempts = 0;
+    const transport = async (request: {
+      method: string;
+      url: string;
+    }): Promise<{ status: number; headers: Record<string, string>; body: ArrayBuffer }> => {
+      const path = decodeURIComponent(new URL(request.url).pathname);
+      if (request.method === "PROPFIND" && path === "/vault/note.md") {
+        attempts += 1;
+        return { status: 500, headers: {}, body: new ArrayBuffer(0) };
+      }
+      return await fixture.transport(request as never);
+    };
+    const client = new WebDavClient({
+      endpoint,
+      credentials,
+      transport: transport as never,
+    });
+    await client.initialize();
+    client.beginRoundStats();
+
+    await expect(client.stat("note.md")).rejects.toBeInstanceOf(RemoteError);
+
+    const stats = client.roundStats();
+    expect(attempts).toBe(3);
+    expect(stats.retries).toBe(2);
+    expect(stats.status.server).toBe(1);
+    expect(stats.status.network).toBe(0);
+  });
+
+  it("503 BlockedTemporarily：不重试，读数归入 rateLimited", async () => {
+    fixture.fake.setProfiles(["strict"]);
+    const client = makeClient();
+    await client.initialize();
+    fixture.fake.setProfiles(["blocked-temporarily"]);
+    client.beginRoundStats();
+
+    await expect(client.stat("note.md")).rejects.toBeInstanceOf(RemoteError);
+
+    const stats = client.roundStats();
+    expect(stats.retries).toBe(0);
+    expect(stats.status.rateLimited).toBe(1);
+  });
 });

@@ -1,11 +1,12 @@
 /**
- * 维护页「实验性」里的 WebDAV 入口（C3）合同测试。
+ * 登录页 WebDAV 入口（C3）合同测试。
  *
- * 2026-11-24 用户拍板：WebDAV 达到主流可用前，登录条目暂放「维护 → 实验性」，
- * 不占登录页主入口；达到 B 阶段验收后再迁回。
+ * 2026-11-28 用户拍板：WebDAV 登录条目从「维护 → 实验性」迁回登录页
+ * （提前于 B 验收门，推翻 2026-11-24 的暂放决定）。两朵云的状态重新在
+ * 同一页可见，OneDrive 已登录不再像唯一入口。
  *
  * 钉四件事：
- * 1) WebDAV 行出现在维护页实验性组，且不再出现在登录页；
+ * 1) WebDAV 行出现在登录页账号行之后、同步模式行之前，维护页不再出现该行；
  * 2) 行名带「试验性」标注（2026-11-22 拍板：标注属行名，不属说明句）；
  *    未配置时说明只写「未登录」，不带上次测试时间；
  * 3) 已连接时说明只显示 host；
@@ -61,23 +62,23 @@ function webdavConnection(overrides: {
   };
 }
 
-interface MaintenanceItem {
+interface SettingsItem {
   name?: string;
   desc?: string;
   visible?: () => boolean;
   heading?: string;
-  items?: MaintenanceItem[];
+  items?: SettingsItem[];
 }
 
 function flattenMaintenance(
-  items: readonly MaintenanceItem[],
-): MaintenanceItem[] {
+  items: readonly SettingsItem[],
+): SettingsItem[] {
   return items.flatMap((item) =>
     item.items ? [item, ...flattenMaintenance(item.items)] : [item],
   );
 }
 
-function maintenanceItems(plugin: EasySyncPlugin): MaintenanceItem[] {
+function maintenanceItems(plugin: EasySyncPlugin): SettingsItem[] {
   const i18n = new I18n("zh-cn");
   const t = i18n.t.bind(i18n);
   const page = buildMaintenancePage(t, plugin, {
@@ -85,60 +86,49 @@ function maintenanceItems(plugin: EasySyncPlugin): MaintenanceItem[] {
     t,
     refresh: vi.fn(),
     noteExclusionChange: vi.fn(),
-  }) as unknown as { items: MaintenanceItem[] };
+  }) as unknown as { items: SettingsItem[] };
   return flattenMaintenance(page.items);
 }
 
-function loginItems(plugin: EasySyncPlugin): Array<{
-  name?: string;
-  desc?: string;
-  visible?: () => boolean;
-}> {
+function loginItems(plugin: EasySyncPlugin): SettingsItem[] {
   const i18n = new I18n("zh-cn");
   const page = buildLoginPage(i18n.t.bind(i18n), plugin) as unknown as {
-    items: Array<{ name?: string; desc?: string; visible?: () => boolean }>;
+    items: SettingsItem[];
   };
   return page.items;
 }
 
-describe("maintenance experimental WebDAV entry", () => {
-  it("places the WebDAV row in the experimental group and removes it from login", () => {
+describe("login-page WebDAV entry", () => {
+  it("places the WebDAV row between the account and sync-mode rows", () => {
     const i18n = new I18n("zh-cn");
     const t = i18n.t.bind(i18n);
-    const items = maintenanceItems(pluginWith());
-    const experimental = items.find(
-      (item) => item.heading === t("settings.experimental.heading"),
-    );
-    const webdavRow = items.find(
-      (item) => item.name === t("settings.webdav.connection.name"),
-    );
-    const lanRow = items.find(
-      (item) => item.name === t("settings.lanAcceleration.name"),
-    );
+    const items = loginItems(pluginWith());
+    const names = items.map((item) => item.name);
 
-    expect(experimental).toBeDefined();
-    expect(webdavRow).toBeDefined();
-    expect(lanRow).toBeDefined();
-    const experimentalIndex = items.indexOf(experimental!);
-    const webdavIndex = items.indexOf(webdavRow!);
-    const lanIndex = items.indexOf(lanRow!);
-    expect(webdavIndex).toBeGreaterThan(experimentalIndex);
-    expect(webdavIndex).toBeLessThan(lanIndex);
+    // 2026-11-28 迁回：账号行 → WebDAV 行 → 同步模式行。
+    expect(names).toEqual([
+      t("settings.account.name"),
+      t("settings.webdav.connection.name"),
+      t("settings.syncMode.name"),
+    ]);
 
     // 行名带「试验性」标注（逐字钉住）；说明只写「未登录」，不带上次测试时间，
     // 也不带标注（2026-11-22 用户拍板：标注属行名，不属说明句）。
-    expect(webdavRow!.name).toContain("试验性");
-    expect(webdavRow!.desc).toBe(t("settings.webdav.connection.desc.unconfigured"));
-    expect(webdavRow!.desc).not.toContain("试验性");
+    const webdavRow = items[1];
+    expect(webdavRow.name).toContain("试验性");
+    expect(webdavRow.desc).toBe(t("settings.webdav.connection.desc.unconfigured"));
+    expect(webdavRow.desc).not.toContain("试验性");
 
-    // 登录页不再出现 WebDAV 行（2026-11-24 暂时收进维护页）。
-    const loginNames = loginItems(pluginWith()).map((item) => item.name);
-    expect(loginNames).not.toContain(t("settings.webdav.connection.name"));
+    // 维护页不再出现 WebDAV 行；实验性组只剩局域网加速。
+    const maintenanceNames = maintenanceItems(pluginWith())
+      .map((item) => item.name);
+    expect(maintenanceNames).not.toContain(t("settings.webdav.connection.name"));
+    expect(maintenanceNames).toContain(t("settings.lanAcceleration.name"));
   });
 
   it("shows host only and no test time in the connected description", () => {
     const t = new I18n("zh-cn").t.bind(new I18n("zh-cn"));
-    const items = maintenanceItems(pluginWith({
+    const items = loginItems(pluginWith({
       cloudSettings: { provider: "webdav", webdav: webdavConnection() },
       hasSavedWebDavPassword: true,
     }));
