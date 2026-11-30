@@ -2092,7 +2092,7 @@ body.easy-sync-android .modal.easy-sync-prompt-modal button.mod-destructive:not(
 }
 
 /* Contact buttons shared by the About author row and the support page top row
-   (one renderContactButtonsRow): icon and label on one line; the Xiaohongshu
+   (one renderContactButtonsRow): icon and label on one line; the RedNote
    icon keeps its brand red. */
 .easy-sync-settings-about-contact-setting .setting-item-control {
   align-items: center;

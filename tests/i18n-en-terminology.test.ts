@@ -62,4 +62,14 @@ describe("en copy contracts", () => {
       "you chose “Keep on this device” for {count} file(s)",
     );
   });
+
+  it("uses the official English brand name for 小红书", () => {
+    // 2026-11-30: the pinyin "Xiaohongshu" is not the app's English name; the
+    // official brand is RedNote. Domains and identifiers stay as-is.
+    expect(en["settings.about.contact.xiaohongshu"]).toBe("RedNote");
+    expect(en["settings.about.feedback.desc"]).toContain("on RedNote");
+    for (const [key, value] of VALUES) {
+      expect(value, `en.${key}`).not.toMatch(/Xiaohongshu/);
+    }
+  });
 });

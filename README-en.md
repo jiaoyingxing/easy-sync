@@ -293,4 +293,4 @@ If it stays slow, report as described in section 8 and include a diagnostic repo
 EasySync is open source under the [MIT License](LICENSE).
 
 - Having trouble? Generate a **Diagnostic report** from EasySync settings and include the complete report when you file an issue at [GitHub Issues](https://github.com/jiaoyingxing/easy-sync/issues).
-- Product discussion: search for **焦应行** on Xiaohongshu 🔍
+- Product discussion: search for **焦应行** on RedNote 🔍
