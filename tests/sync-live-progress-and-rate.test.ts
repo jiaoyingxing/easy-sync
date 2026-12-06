@@ -14,6 +14,7 @@ import { describe, expect, it, vi } from "vitest";
 import { sha256Hex } from "../src/crypto";
 import type { LocalFileEntry } from "../src/sync/types";
 import { SyncExecutor } from "../src/sync/sync-executor";
+import { ONEDRIVE_PROVIDER_PROFILE } from "../src/onedrive/capabilities";
 import { UploadConcurrencyPolicy } from "../src/sync/upload-concurrency-policy";
 import type { StateManager } from "../src/sync/state-manager";
 import type { LocalScanner } from "../src/sync/local-scanner";
@@ -64,7 +65,7 @@ async function makeScenario(input: {
   scanAll?: (
     onProgress?: (current: number, total?: number) => void,
   ) => Promise<unknown>;
-  /** Extra provider facts, e.g. `transferByteSignal: "whole-body"` (WebDAV). */
+  /** Extra provider facts; a whole-body profile is the WebDAV shape. */
   providerOverrides?: Record<string, unknown>;
 }): Promise<{ executor: SyncExecutor; state: StateManager }> {
   const entries: LocalFileEntry[] = [];
@@ -528,7 +529,9 @@ describe("transfer rate denominator", () => {
     try {
       const { executor } = await makeScenario({
         files,
-        providerOverrides: { transferByteSignal: "whole-body" },
+        providerOverrides: {
+          profile: { ...ONEDRIVE_PROVIDER_PROFILE, byteSignal: "whole-body" },
+        },
         uploadFile: async ({ path, content, report }) => {
           report?.(0, content.byteLength);
           await sleep(500);

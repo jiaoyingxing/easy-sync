@@ -3476,7 +3476,7 @@ describe("canonical plan large-file gate wiring", () => {
         "    const snapshot = buildStaleIdentityResolutionSnapshotV1(",
         "\n    );",
       );
-      // 2. V2 计划重建闭包（runStep5PrepareCanonicalPlanCandidate）。
+      // 2. V2 计划重建闭包（runStep13PrepareCanonicalPlanCandidate）。
       pinSite(
         "      buildCanonicalPlanCandidateV2({",
         "\n      });",

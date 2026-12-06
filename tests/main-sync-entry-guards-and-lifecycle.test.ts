@@ -675,8 +675,10 @@ describe("main sync entry guards", () => {
         actionType: SyncActionType.RetryLater,
       }),
     ]);
-    expect(executorSource).toContain("completionFileSize,\n          item.renameFrom,");
-    expect(executorSource).toContain("fileSize,\n            item.renameFrom,");
+    expect(executorSource).toMatch(
+      /\n\s+completionFileSize,\s+item\.renameFrom,/,
+    );
+    expect(executorSource).toMatch(/\n\s+fileSize,\s+item\.renameFrom,/);
   });
 
   it("renders the sidebar after every completed file while a round produces rows", () => {
@@ -1059,7 +1061,10 @@ describe("main sync entry guards", () => {
       }
     }
 
-    expect(commands.map((command) => command.id)).toEqual([
+    // The first three are this test's own subject (the always-on entries).
+    // Later registrations are asserted by their own tests, so this only pins
+    // the prefix instead of the complete command list (2026-11-30).
+    expect(commands.map((command) => command.id).slice(0, 3)).toEqual([
       "start-sync",
       "show-detail",
       "open-recovery",
@@ -1086,9 +1091,9 @@ describe("main sync entry guards", () => {
     // 不能等用户再进一次设置页（2026-11-29 把桌面端接入同一个开关）。
     expect(toggleStatusBarItem).toHaveBeenCalledWith(true);
 
-    // Startup-time mark, update reminder, auth+state background start, vault
-    // lifecycle listeners.
-    expect(layoutReadyCallbacks).toHaveLength(4);
+    // Startup-time mark, update reminder, cloud-only file-list projection,
+    // auth+state background start, vault lifecycle listeners.
+    expect(layoutReadyCallbacks).toHaveLength(5);
     layoutReadyCallbacks.forEach((callback) => callback());
     await vi.advanceTimersByTimeAsync(0);
     await vi.advanceTimersByTimeAsync(0);
@@ -1309,8 +1314,9 @@ describe("main sync entry guards", () => {
     vi.spyOn(unjoined as never, "beginSyncNotice").mockImplementation(() => undefined);
     vi.spyOn(unjoined as never, "updateStatusBar").mockImplementation(() => undefined);
     // 首同步流程的代表性入口：命中即证明启动轮进了不该进的分支。
-    const unjoinedFirstSyncFlow = vi.spyOn(unjoined as never, "maybeRunRsMigrationOffer")
-      .mockResolvedValue("fresh");
+    const unjoinedFirstSyncFlow =
+      vi.spyOn(unjoined.rsMigrationController, "maybeRunOffer")
+        .mockResolvedValue("fresh");
     const unjoinedRun = vi.fn().mockResolvedValue(okResult());
     unjoined.syncExecutor = { isRunning: false, run: unjoinedRun } as never;
 

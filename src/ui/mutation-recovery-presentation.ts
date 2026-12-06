@@ -1,4 +1,5 @@
 import type { LocaleStrings } from "../i18n/types";
+import { manualResolutionExitAllowedFor } from "../sync/manual-resolution-entry";
 import type {
   ManualMutationResolutionChoiceV1,
   ManualMutationResolutionSnapshotV1,
@@ -209,24 +210,6 @@ export function resolveOrdinaryResolutionActions(
   }
   // Neither side holds the file: identical facts, settled before this surface.
   return null;
-}
-
-/**
- * Block reasons under which the fixed recovery review exit may be offered.
- * facts-changed is the classified shape. state-unavailable also qualifies:
- * that stamp describes how the LAST round ended, not what the record is, and
- * the resolution flow re-inspects both sides and refuses on any uncertainty
- * at decision time — offering the exit there only stops a transient crash
- * stamp from freezing a resolvable record behind "export or reset" (field
- * reports 2026-09-28). Corrupt evidence, account change, and scope recovery
- * keep their own dedicated exits, and eligibility itself stays gated by
- * canResolveMutationRecovery.
- */
-export function manualResolutionExitAllowedFor(
-  blockReason: MutationRecoveryBlockReason | null | undefined,
-): boolean {
-  return blockReason === "facts-changed"
-    || blockReason === "state-unavailable";
 }
 
 export function mutationRecoveryBlockReasonText(

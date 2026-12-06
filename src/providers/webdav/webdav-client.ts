@@ -17,7 +17,11 @@
  * - 根集合必须可写：坚果云 `/dav/` 本身不能直接放文件，必须选一个子文件夹。
  */
 import type { ProviderCapabilities } from "../../sync/provider-capabilities";
-import { compatSetTimeout, hostPlatformFacts } from "../../obsidian-compat";
+import {
+  compatClearTimeout,
+  compatSetTimeout,
+  hostPlatformFacts,
+} from "../../obsidian-compat";
 import {
   buildWebDavBasicAuthorization,
   buildWebDavUrl,
@@ -80,6 +84,69 @@ export const WEBDAV_TEMP_FILE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 const WEBDAV_TEMP_FILE_PATTERN = /^([0-9a-z]+)-([0-9a-f]+)$/;
 
+/**
+ * 同波并发写回读的最小批大小（与 provider 的父目录聚合阈值同值）。
+ * 少于 3 个时逐文件 `PROPFIND Depth 0` 更省；达到 3 个才换一次父目录
+ * `Depth 1` 列表。阈值降到 2 会让 3 文件波在第三个 MOVE 完成前提前冲刷，
+ * 反而多出一次逐文件 stat（2026-12-03 实测）。
+ */
+const WEBDAV_READBACK_BATCH_MIN_PATHS = 3;
+
+/**
+ * 冲刷时改用父目录列表的最小条目数。立即冲刷仍要 3 个（避免第三个 MOVE
+ * 未完成时提前列表）；但定时器/收尾冲刷时 2 个也已经确定，列表最多两次
+ * 请求且同时给出两个 ETag，优于两次逐文件 stat。
+ */
+const WEBDAV_READBACK_LISTING_MIN_PATHS = 2;
+
+/**
+ * 等待同波写回读的最长时间。攒到 `WEBDAV_READBACK_BATCH_MIN_PATHS` 个会立即
+ * 合批；不足 3 个时最多等这么久，避免一个慢上传把已完成的文件无限扣住。
+ * 单文件 PUT+MOVE 在公网约 3 秒，等待窗必须覆盖这个量级，否则计时器每次
+ * 只等到 1 个，批量回读永远退化成逐文件 stat。
+ */
+const WEBDAV_READBACK_BATCH_MAX_WAIT_MS = 3_000;
+
+/**
+ * A batched readback listing is retried once after this short wait when a
+ * MOVE'd path is not visible yet. One extra listing beats N per-file stats on
+ * a gateway that serialises writes; the per-file stat remains the last resort.
+ */
+const WEBDAV_READBACK_BATCH_RETRY_MS = 400;
+
+interface PendingWebDavReadback {
+  /** 相对同步根、已去掉前导斜杠的路径（与 `list` 返回的 relativePath 同形）。 */
+  readonly relativePath: string;
+  readonly bytes: Uint8Array;
+  readonly resolve: (stat: WebDavResourceStat) => void;
+  readonly reject: (error: unknown) => void;
+}
+
+interface WebDavWriteSlot {
+  /** 本次写已走到回读阶段；幂等。 */
+  enterReadback(): void;
+  /** 本次写结束（成功或失败）；最后一个传输结束时冲刷待回读项。幂等。 */
+  finish(): void;
+}
+
+/** `note.md` → ""；`folder/note.md` → "folder"。入参无前导斜杠。 */
+function readbackParent(relativePath: string): string {
+  const slash = relativePath.lastIndexOf("/");
+  return slash === -1 ? "" : relativePath.slice(0, slash);
+}
+
+/** 响应头大小写不敏感读取（真实 transport 与 fake 的大小写不一致）。 */
+function responseHeader(
+  response: WebDavHttpResponse,
+  name: string,
+): string | null {
+  const lower = name.toLowerCase();
+  for (const [key, value] of Object.entries(response.headers)) {
+    if (key.toLowerCase() === lower) return value;
+  }
+  return null;
+}
+
 export interface WebDavClientCredentials {
   readonly username: string;
   readonly password: string;
@@ -127,6 +194,17 @@ export interface WebDavWriteResult {
   /** 实际使用的安全策略；诊断需要知道这次是否走了临时名+MOVE。 */
   readonly strategy: "conditional-put" | "staged-move" | "conditional-update";
 }
+
+/** 条件 GET 的结果；`not-modified` 只证明这个文件没变，不证明整棵树没变。 */
+type WebDavConditionalReadResult =
+  | { readonly status: "not-modified" }
+  | { readonly status: "missing" }
+  | {
+      readonly status: "ok";
+      readonly bytes: Uint8Array;
+      readonly eTag: string | null;
+      readonly lastModified: string | null;
+    };
 
 /** 单次 Range 读取的请求区间；`end` 为闭区间，省略表示到文件末尾。 */
 interface WebDavByteRange {
@@ -274,6 +352,19 @@ export class WebDavReadbackMismatchError extends Error {
 }
 
 /**
+ * 刚结束的列表条目与随后 GET 到的内容不再一致（大小或响应 ETag 变了）。
+ *
+ * 只用于把列表元数据当作 stat 复用的读路径：调用方应退回一次独立的
+ * `stat` + GET，不能把「新内容 + 旧 ETag」绑定成同一版本。
+ */
+export class WebDavListingStaleError extends Error {
+  constructor(readonly path: string) {
+    super(`WebDAV listing entry changed before its content read: ${path}`);
+    this.name = "WebDavListingStaleError";
+  }
+}
+
+/**
  * Range 响应自相矛盾：206 的 `Content-Range` 与请求区间不符、或 206 body
  * 长度不等于期望长度。分块下载遇到它必须丢弃已写前缀，不能把混版本字节
  * 继续拼下去。
@@ -346,6 +437,18 @@ export class WebDavClient {
    * reports a missing parent clears the flag and recreates them once.
    */
   private stagedMoveDirectoriesReady = false;
+  /**
+   * Collections this client has already ensured in the current round.
+   *
+   * `ensureCollection` is idempotent on the server, but every call is still a
+   * full round trip; a first sync ensures `.easy-sync` in the protocol layer
+   * and again in the staged-MOVE path, plus once per control object. The set
+   * is cleared by `beginRoundStats` (a new round re-observes the premise),
+   * by a missing-parent write, and after deleting the collection.
+   */
+  private readonly ensuredCollections = new Set<string>();
+  /** Collections this session created (MKCOL 201/204, not "already exists"). */
+  private readonly createdCollections = new Set<string>();
   /** 画像命中时只跑的安全子集结果之外，完整探针产出的新画像。 */
   private lastProbeProfile: WebDavCapabilityProfile | null = null;
   private readonly cachedProfile: WebDavCapabilityProfile | null;
@@ -360,6 +463,17 @@ export class WebDavClient {
   private cachedUncertainCapabilities: ReadonlySet<WebDavProbedCapability> = new Set();
   /** At most one write-triggered re-probe per round. */
   private writeReprobeUsed = false;
+  /**
+   * Writes that have not reached their post-write readback yet. Concurrent
+   * writes of one upload wave use this to share one parent Depth-1 listing
+   * instead of one Depth-0 PROPFIND per file; a lone write keeps the old
+   * per-file stat.
+   */
+  private transferringWrites = 0;
+  /** Pending post-write readbacks grouped by parent path. */
+  private pendingReadbacks = new Map<string, PendingWebDavReadback[]>();
+  private readbackFlushTimer: ReturnType<typeof compatSetTimeout> | null = null;
+  private readbackFlush: Promise<void> | null = null;
 
   constructor(options: WebDavClientOptions) {
     const endpointUrl = assertWebDavProbeSecurity(options.endpoint, options.credentials);
@@ -421,6 +535,15 @@ export class WebDavClient {
     this.roundRetries = 0;
     this.roundStatus = { network: 0, rateLimited: 0, server: 0, locked: 0 };
     this.writeReprobeUsed = false;
+    // A round is the boundary at which the remote premise is re-observed:
+    // a collection ensured last round must not be assumed to still exist.
+    this.ensuredCollections.clear();
+    this.createdCollections.clear();
+  }
+
+  /** 本机刚证明某集合缺失（写入 404/409）时，撤销同轮的去重提示。 */
+  invalidateEnsuredCollections(): void {
+    this.ensuredCollections.clear();
   }
 
   /** 本轮请求数与列表次数；只作诊断，不参与计划或重试判断。 */
@@ -713,6 +836,131 @@ export class WebDavClient {
   }
 
   /**
+   * 用刚结束的 Depth-1 列表条目代替一次独立 `stat` 读取文件。
+   *
+   * 省掉的是「列表已给出大小/ETag 之后又问一遍」的那次 PROPFIND。列表与
+   * GET 之间仍可能被第三方改写，因此响应带 ETag 时必须与列表条目一致；
+   * 大小不符或 ETag 变了抛 `WebDavListingStaleError`，调用方退回
+   * `stat` + `readFile`，不能把新字节绑定到旧 ETag。服务器 GET 不回 ETag
+   * 时保持与 `readFile(id, { stat })` 相同的「只有大小」证据。
+   */
+  async readFileFromListing(
+    relativePath: string,
+    listed: WebDavResourceStat,
+  ): Promise<{ bytes: Uint8Array; stat: WebDavResourceStat }> {
+    const absolute = this.resolve(relativePath);
+    if (listed.kind !== "file") {
+      throw webDavRemoteError({ status: 405, now: this.now() });
+    }
+    const response = await this.send("GET", absolute, {
+      deadlineMs: this.transferDeadlineMs(listed.size ?? 0),
+    });
+    if (response.status === 404) {
+      throw webDavRemoteError({ status: 404, headers: response.headers, now: this.now() });
+    }
+    if (!isWebDavSuccessStatus(response.status)) {
+      this.throwFor(response);
+    }
+    const bytes = new Uint8Array(response.body);
+    if (listed.size !== null && bytes.byteLength !== listed.size) {
+      throw new WebDavListingStaleError(absolute);
+    }
+    const readETag = responseHeader(response, "etag");
+    if (
+      readETag !== null
+      && listed.eTag !== null
+      && readETag !== listed.eTag
+    ) {
+      throw new WebDavListingStaleError(absolute);
+    }
+    return { bytes, stat: listed };
+  }
+
+  /**
+   * 单次 GET 同时拿到正文和强 ETag，省掉读控制对象前的独立 `stat`。
+   *
+   * 响应 ETag 就是这次表示的版本证明；服务器不回 ETag（或只回弱 ETag）时
+   * 退回 `stat` + 长度核对，与 `readById` 原本的两请求证据一致。只用于小
+   * 控制文件，调用方仍按字节上限校验。
+   */
+  async readFileWithObservedETag(
+    relativePath: string,
+  ): Promise<{ bytes: Uint8Array; stat: WebDavResourceStat }> {
+    const absolute = this.resolve(relativePath);
+    const response = await this.send("GET", absolute, {
+      deadlineMs: this.deadlineMs,
+    });
+    if (response.status === 404) {
+      throw webDavRemoteError({ status: 404, headers: response.headers, now: this.now() });
+    }
+    if (!isWebDavSuccessStatus(response.status)) {
+      this.throwFor(response);
+    }
+    const bytes = new Uint8Array(response.body);
+    const eTag = responseHeader(response, "etag");
+    const relative = this.relativeOf(absolute);
+    if (
+      relative !== null
+      && eTag !== null
+      && eTag.trim().length > 0
+      && !isWeakETag(eTag)
+    ) {
+      return {
+        bytes,
+        stat: {
+          path: absolute,
+          relativePath: relative,
+          kind: "file",
+          size: bytes.byteLength,
+          eTag,
+          weakETag: false,
+          lastModified: responseHeader(response, "last-modified"),
+        },
+      };
+    }
+    const stat = await this.stat(relativePath);
+    if (!stat) {
+      throw webDavRemoteError({ status: 404, now: this.now() });
+    }
+    if (stat.kind !== "file") {
+      throw webDavRemoteError({ status: 405, now: this.now() });
+    }
+    if (stat.size !== null && bytes.byteLength !== stat.size) {
+      throw new WebDavReadbackMismatchError(absolute, stat.size, bytes.byteLength);
+    }
+    return { bytes, stat };
+  }
+
+  /**
+   * 条件 GET：不先 stat，直接带 `If-None-Match` 读一个小控制文件。
+   *
+   * 304 只证明这个文件本身没变；调用方不能据此推断用户文件树或删除。
+   * 服务器忽略条件头时返回 200 + 正文，调用方用正文摘要自行比较。ETag
+   * 缺失时返回 null，由调用方 fail-closed。
+   */
+  async readFileConditional(
+    relativePath: string,
+    ifNoneMatch: string,
+  ): Promise<WebDavConditionalReadResult> {
+    const absolute = this.resolve(relativePath);
+    const response = await this.send("GET", absolute, {
+      headers: { "If-None-Match": ifNoneMatch },
+      deadlineMs: this.deadlineMs,
+    });
+    if (response.status === 304) return { status: "not-modified" };
+    if (response.status === 404) return { status: "missing" };
+    if (!isWebDavSuccessStatus(response.status)) {
+      this.throwFor(response);
+    }
+    return {
+      status: "ok",
+      bytes: new Uint8Array(response.body),
+      eTag: responseHeader(response, "etag"),
+      lastModified: responseHeader(response, "last-modified"),
+    };
+  }
+
+  /**
    * 按字节区间读取（桌面 W6 固定分块下载的底座）。
    *
    * - 请求发 `Range: bytes=<start>-<end>`（省略 end 即 `bytes=<start>-`）；
@@ -868,29 +1116,40 @@ export class WebDavClient {
         }
       }
     }
-    if (capabilities.conditionalCreate) {
-      const response = await this.send("PUT", absolute, {
-        headers: {
-          "If-None-Match": "*",
-          "Content-Type": options.contentType ?? "application/octet-stream",
-        },
-        body: toBuffer(bytes),
-        deadlineMs: this.transferDeadlineMs(bytes.byteLength),
-      });
-      if (response.status === 412 || response.status === 409) {
-        throw new WebDavTargetExistsError(absolute);
+    const slot = this.beginWrite();
+    try {
+      if (capabilities.conditionalCreate) {
+        const response = await this.send("PUT", absolute, {
+          headers: {
+            "If-None-Match": "*",
+            "Content-Type": options.contentType ?? "application/octet-stream",
+          },
+          body: toBuffer(bytes),
+          deadlineMs: this.transferDeadlineMs(bytes.byteLength),
+        });
+        if (response.status === 412 || response.status === 409) {
+          throw new WebDavTargetExistsError(absolute);
+        }
+        if (!isWebDavSuccessStatus(response.status)) {
+          this.throwFor(response);
+        }
+        return {
+          stat: await this.readback(relativePath, bytes, slot),
+          strategy: "conditional-put",
+        };
       }
-      if (!isWebDavSuccessStatus(response.status)) {
-        this.throwFor(response);
+      if (capabilities.serverSideMove) {
+        return {
+          stat: await this.createViaMove(absolute, bytes, options, slot),
+          strategy: "staged-move",
+        };
       }
-      return { stat: await this.readback(relativePath, bytes), strategy: "conditional-put" };
+      throw new WebDavUnsafeCreateError(
+        "WebDAV server supports neither conditional create nor a verified non-overwriting MOVE; refusing to create files",
+      );
+    } finally {
+      slot.finish();
     }
-    if (capabilities.serverSideMove) {
-      return { stat: await this.createViaMove(absolute, bytes, options), strategy: "staged-move" };
-    }
-    throw new WebDavUnsafeCreateError(
-      "WebDAV server supports neither conditional create nor a verified non-overwriting MOVE; refusing to create files",
-    );
   }
 
   /**
@@ -920,21 +1179,29 @@ export class WebDavClient {
       throw new WebDavUnsafeUpdateError("WebDAV update requires a non-empty If-Match ETag");
     }
     const absolute = this.resolve(relativePath);
-    const response = await this.send("PUT", absolute, {
-      headers: {
-        "If-Match": ifMatch,
-        "Content-Type": options.contentType ?? "application/octet-stream",
-      },
-      body: toBuffer(bytes),
-      deadlineMs: this.transferDeadlineMs(bytes.byteLength),
-    });
-    if (response.status === 412 || response.status === 409) {
-      throw new WebDavPreconditionFailedError(absolute);
+    const slot = this.beginWrite();
+    try {
+      const response = await this.send("PUT", absolute, {
+        headers: {
+          "If-Match": ifMatch,
+          "Content-Type": options.contentType ?? "application/octet-stream",
+        },
+        body: toBuffer(bytes),
+        deadlineMs: this.transferDeadlineMs(bytes.byteLength),
+      });
+      if (response.status === 412 || response.status === 409) {
+        throw new WebDavPreconditionFailedError(absolute);
+      }
+      if (!isWebDavSuccessStatus(response.status)) {
+        this.throwFor(response);
+      }
+      return {
+        stat: await this.readback(relativePath, bytes, slot),
+        strategy: "conditional-update",
+      };
+    } finally {
+      slot.finish();
     }
-    if (!isWebDavSuccessStatus(response.status)) {
-      this.throwFor(response);
-    }
-    return { stat: await this.readback(relativePath, bytes), strategy: "conditional-update" };
   }
 
   /**
@@ -1050,9 +1317,15 @@ export class WebDavClient {
 
   /** 创建集合；已存在（405 或 201）按成功处理，父级缺失按 Conflict 失败。 */
   async ensureCollection(relativePath: string): Promise<void> {
+    const key = relativePath.replace(/^\/+|\/+$/g, "");
+    if (this.ensuredCollections.has(key)) return;
     const absolute = this.resolve(relativePath);
     const response = await this.send("MKCOL", absolute);
-    if (isWebDavCollectionExistsStatus(response.status)) return;
+    if (isWebDavCollectionExistsStatus(response.status)) {
+      this.ensuredCollections.add(key);
+      if (response.status !== 405) this.createdCollections.add(key);
+      return;
+    }
     this.throwFor(response);
   }
 
@@ -1129,6 +1402,13 @@ export class WebDavClient {
     if (!isWebDavSuccessStatus(response.status)) {
       this.throwFor(response);
     }
+    // The collection is gone; any later create in this round must re-ensure it.
+    const key = relativePath.replace(/^\/+|\/+$/g, "");
+    this.ensuredCollections.delete(key);
+    this.createdCollections.delete(key);
+    for (const ensured of [...this.ensuredCollections]) {
+      if (ensured.startsWith(`${key}/`)) this.ensuredCollections.delete(ensured);
+    }
   }
 
   /**
@@ -1146,17 +1426,21 @@ export class WebDavClient {
     const olderThanMs = Number.isFinite(options.olderThanMs) && (options.olderThanMs ?? 0) > 0
       ? (options.olderThanMs as number)
       : WEBDAV_TEMP_FILE_MAX_AGE_MS;
-    const directoryStat = await this.stat(directory);
-    if (!directoryStat || directoryStat.kind !== "collection") {
+    if (this.createdCollections.has(directory)) {
+      // We created this directory in the current session, so it cannot hold a
+      // stale temporary file from an earlier run. Skip the listing.
       return {
         directory,
-        directoryPresent: directoryStat !== null,
+        directoryPresent: true,
         listingComplete: true,
         scanned: 0,
         deleted: [],
         failures: [],
       };
     }
+    // The listing itself proves the directory exists and is a collection; a
+    // separate stat only repeated the same question (same rule as the
+    // protocol-directory observation).
     let listing: WebDavListResult;
     try {
       listing = await this.list(directory);
@@ -1164,7 +1448,7 @@ export class WebDavClient {
       if (error instanceof RemoteError && error.statusCode === 404) {
         return {
           directory,
-          directoryPresent: true,
+          directoryPresent: false,
           listingComplete: true,
           scanned: 0,
           deleted: [],
@@ -1213,6 +1497,7 @@ export class WebDavClient {
     absolute: string,
     bytes: Uint8Array,
     options: { readonly contentType?: string },
+    slot: WebDavWriteSlot,
   ): Promise<WebDavResourceStat> {
     await this.ensureStagedMoveDirectories();
     const temp = this.resolve(`.easy-sync/tmp/create-${randomSuffix()}`);
@@ -1227,6 +1512,7 @@ export class WebDavClient {
       // `.easy-sync/tmp`, or the control directory was reset). Recreate once
       // and retry; a second failure is a real conflict.
       this.stagedMoveDirectoriesReady = false;
+      this.ensuredCollections.clear();
       await this.ensureStagedMoveDirectories();
       put = await putTemp();
     }
@@ -1254,10 +1540,79 @@ export class WebDavClient {
     if (relative === null) {
       throw new WebDavReadbackMismatchError(absolute, bytes.byteLength, null);
     }
-    return await this.readback(relative, bytes);
+    return await this.readback(relative, bytes, slot);
   }
 
-  private async readback(relativePath: string, bytes: Uint8Array): Promise<WebDavResourceStat> {
+  /**
+   * Begin a write and count it as "still transferring" until it reaches its
+   * post-write readback. Concurrent writes of one upload wave can then share
+   * one parent Depth-1 listing instead of issuing one Depth-0 PROPFIND per
+   * file; a lone write keeps the old per-path stat.
+   */
+  private beginWrite(): WebDavWriteSlot {
+    this.transferringWrites += 1;
+    let settled = false;
+    const leave = (flush: boolean): void => {
+      if (settled) return;
+      settled = true;
+      this.transferringWrites = Math.max(0, this.transferringWrites - 1);
+      if (flush && this.transferringWrites === 0) {
+        void this.flushPendingReadbacks();
+      }
+    };
+    return {
+      enterReadback: () => leave(false),
+      finish: () => leave(true),
+    };
+  }
+
+  /**
+   * Post-write readback.
+   *
+   * A single write (or two) keeps the original per-file `PROPFIND Depth 0`.
+   * When at least three writes are in flight in one wave, the readbacks are
+   * grouped by parent and settled by one `Depth 1` listing. The listing
+   * returns the same server-side metadata the per-file stat would; a missing
+   * path, an incomplete listing, or a failed listing falls back to the
+   * per-file stat. The size gate is unchanged.
+   *
+   * Safety boundary: this changes *when* the same server stat is read, not
+   * what proves the upload. A batched readback can observe a third-party
+   * write that lands between our MOVE and the listing; the per-file readback
+   * has the same window, just smaller. The wait is therefore bounded, and a
+   * missing entry is re-read individually rather than inferred.
+   */
+  private async readback(
+    relativePath: string,
+    bytes: Uint8Array,
+    slot: WebDavWriteSlot,
+  ): Promise<WebDavResourceStat> {
+    slot.enterReadback();
+    const normalized = relativePath.replace(/^\/+/, "");
+    const parent = readbackParent(normalized);
+    const pending = this.pendingReadbacks.get(parent);
+    const shouldBatch = this.transferringWrites > 0
+      || (pending !== undefined && pending.length > 0);
+    if (!shouldBatch) {
+      return await this.readbackStat(normalized, bytes);
+    }
+    return await new Promise<WebDavResourceStat>((resolve, reject) => {
+      const entries = pending ?? [];
+      entries.push({ relativePath: normalized, bytes, resolve, reject });
+      this.pendingReadbacks.set(parent, entries);
+      if (entries.length >= WEBDAV_READBACK_BATCH_MIN_PATHS
+        || this.transferringWrites === 0) {
+        void this.flushPendingReadbacks();
+      } else {
+        this.scheduleReadbackFlush();
+      }
+    });
+  }
+
+  private async readbackStat(
+    relativePath: string,
+    bytes: Uint8Array,
+  ): Promise<WebDavResourceStat> {
     const stat = await this.stat(relativePath);
     if (!stat) {
       throw new WebDavReadbackMismatchError(this.resolve(relativePath), bytes.byteLength, null);
@@ -1266,6 +1621,108 @@ export class WebDavClient {
       throw new WebDavReadbackMismatchError(this.resolve(relativePath), bytes.byteLength, stat.size);
     }
     return stat;
+  }
+
+  private scheduleReadbackFlush(): void {
+    if (this.readbackFlushTimer !== null) return;
+    this.readbackFlushTimer = compatSetTimeout(() => {
+      this.readbackFlushTimer = null;
+      void this.flushPendingReadbacks();
+    }, WEBDAV_READBACK_BATCH_MAX_WAIT_MS);
+  }
+
+  private async flushPendingReadbacks(): Promise<void> {
+    if (this.readbackFlush !== null) return this.readbackFlush;
+    if (this.readbackFlushTimer !== null) {
+      compatClearTimeout(this.readbackFlushTimer);
+      this.readbackFlushTimer = null;
+    }
+    const groups = [...this.pendingReadbacks];
+    this.pendingReadbacks.clear();
+    if (groups.length === 0) return;
+    const flushing = (async () => {
+      await Promise.all(groups.map(async ([parent, entries]) => {
+        if (entries.length === 0) return;
+        if (entries.length < WEBDAV_READBACK_LISTING_MIN_PATHS) {
+          await Promise.all(entries.map((entry) =>
+            this.resolveReadbackWithStat(entry)));
+          return;
+        }
+        try {
+          const settleFrom = (
+            listing: WebDavResourceStat[],
+          ): PendingWebDavReadback[] => {
+            const byPath = new Map(
+              listing.map((entry) => [entry.relativePath, entry]),
+            );
+            const missing: PendingWebDavReadback[] = [];
+            for (const entry of entries) {
+              const stat = byPath.get(entry.relativePath);
+              if (!stat) {
+                missing.push(entry);
+                continue;
+              }
+              this.settleReadback(entry, stat);
+            }
+            return missing;
+          };
+          const first = await this.list(parent);
+          if (!first.complete) throw new Error("readback listing incomplete");
+          let missing = settleFrom(first);
+          if (missing.length > 0) {
+            // Some gateways make a MOVE visible a moment after answering it.
+            // One short re-list is cheaper than one PROPFIND per missing file
+            // (Nutstore serialises writes; 12 wave files measured 35 PROPFIND
+            // on the 2026-12-03 live run). A still-missing entry keeps the
+            // per-file stat fallback below.
+            await new Promise<void>((resolve) =>
+              compatSetTimeout(resolve, WEBDAV_READBACK_BATCH_RETRY_MS));
+            try {
+              const retry = await this.list(parent);
+              if (retry.complete) missing = settleFrom(retry);
+            } catch {
+              // Keep the first listing's missing set; the stat fallback wins.
+            }
+          }
+          await Promise.all(missing.map((entry) =>
+            this.resolveReadbackWithStat(entry)));
+        } catch {
+          await Promise.all(entries.map((entry) =>
+            this.resolveReadbackWithStat(entry)));
+        }
+      }));
+    })();
+    this.readbackFlush = flushing;
+    try {
+      await flushing;
+    } finally {
+      if (this.readbackFlush === flushing) this.readbackFlush = null;
+      if (this.pendingReadbacks.size > 0) void this.flushPendingReadbacks();
+    }
+  }
+
+  private async resolveReadbackWithStat(entry: PendingWebDavReadback): Promise<void> {
+    try {
+      entry.resolve(await this.readbackStat(entry.relativePath, entry.bytes));
+    } catch (error) {
+      entry.reject(error);
+    }
+  }
+
+  private settleReadback(
+    entry: PendingWebDavReadback,
+    stat: WebDavResourceStat,
+  ): void {
+    if (stat.kind !== "file"
+      || (stat.size !== null && stat.size !== entry.bytes.byteLength)) {
+      entry.reject(new WebDavReadbackMismatchError(
+        this.resolve(entry.relativePath),
+        entry.bytes.byteLength,
+        stat.size,
+      ));
+      return;
+    }
+    entry.resolve(stat);
   }
 
   private async deleteQuietly(absolutePath: string): Promise<void> {

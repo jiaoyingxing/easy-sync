@@ -144,4 +144,141 @@ describe("WebDAV 枚举断点：跨轮续扫", () => {
       await fake.stop();
     }
   }, 120_000);
+
+  it("appends one page per journal line instead of rewriting all seen items", async () => {
+    const fake = new FakeWebDavServer({
+      rootPath: WEBDAV_COLD_START_ROOT_PATH,
+      username: WEBDAV_COLD_START_USERNAME,
+      password: WEBDAV_COLD_START_PASSWORD,
+    });
+    const started = await fake.start();
+    const injector = new FaultInjector(
+      createLoopbackWebDavTransport({ port: started.port }),
+    );
+    const harness = await createWebDavColdStartHarness({
+      server: fake,
+      port: started.port,
+      transport: injector.transport,
+      profiles: ["strict"],
+    });
+    try {
+      // Seven top-level folders make the BFS emit two successful pages before
+      // the seventh folder fails. The journal must carry the root page plus
+      // the six-folder batch page, not a rewritten union of both.
+      for (let index = 1; index <= 7; index += 1) {
+        fake.seedFile(
+          `${WEBDAV_COLD_START_ROOT_PATH}/f${index}/a.md`,
+          `a${index}`,
+        );
+      }
+      injector.arm({
+        match: (request) =>
+          request.method === "PROPFIND"
+          && pathOf(request) === `${WEBDAV_COLD_START_ROOT_PATH}/f7`
+          && headerValue(request, "depth") === "1",
+        statuses: [502],
+        repeatLast: true,
+      });
+      const failed = await harness.runRound("manual");
+      expect(failed.success).toBe(false);
+
+      const journalPath = [...harness.files.keys()].find((path) =>
+        path.endsWith("runtime/cache/remote-enum-checkpoint.json"));
+      expect(journalPath).toBeTruthy();
+      const raw = harness.files.get(journalPath!) ?? "";
+      const lines = raw.trimEnd().split(/\r?\n/);
+      expect(lines).toHaveLength(3);
+      const header = JSON.parse(lines[0]!) as {
+        kind?: string;
+        schemaVersion?: number;
+      };
+      expect(header).toMatchObject({
+        kind: "easy-sync-remote-enum-journal",
+        schemaVersion: 1,
+      });
+      const firstPage = JSON.parse(lines[1]!) as { values: unknown[] };
+      const secondPage = JSON.parse(lines[2]!) as { values: unknown[] };
+      expect(firstPage.values).toHaveLength(7);
+      expect(secondPage.values).toHaveLength(6);
+
+      const checkpoint = await harness.state.getRemoteEnumCheckpoint();
+      expect(checkpoint?.items).toHaveLength(13);
+      expect(checkpoint?.nextUrl).toBeTruthy();
+    } finally {
+      await harness.closeState();
+      await harness.dispose();
+      await fake.stop();
+    }
+  }, 120_000);
+
+  it("upgrades a legacy JSON checkpoint and keeps appending pages", async () => {
+    const fake = new FakeWebDavServer({
+      rootPath: WEBDAV_COLD_START_ROOT_PATH,
+      username: WEBDAV_COLD_START_USERNAME,
+      password: WEBDAV_COLD_START_PASSWORD,
+    });
+    const started = await fake.start();
+    const harness = await createWebDavColdStartHarness({
+      server: fake,
+      port: started.port,
+      transport: createLoopbackWebDavTransport({ port: started.port }),
+      profiles: ["strict"],
+    });
+    try {
+      const first = { id: "legacy-1", name: "legacy-1" } as never;
+      const second = { id: "legacy-2", name: "legacy-2" } as never;
+      const legacy = {
+        scopeFingerprint: "legacy-scope",
+        nextUrl: "legacy-next",
+        items: [first],
+        startedAt: 1,
+        updatedAt: 2,
+      };
+      await harness.state.saveRemoteEnumCheckpoint(legacy);
+      expect((await harness.state.getRemoteEnumCheckpoint())?.items).toHaveLength(1);
+
+      await harness.state.appendRemoteEnumPage(
+        { ...legacy, nextUrl: "journal-next", updatedAt: 3 },
+        { values: [first], nextUrl: "journal-next", updatedAt: 3 },
+      );
+      const journalPath = [...harness.files.keys()].find((path) =>
+        path.endsWith("runtime/cache/remote-enum-checkpoint.json"));
+      expect(journalPath).toBeTruthy();
+      let lines = (harness.files.get(journalPath!) ?? "").trimEnd().split(/\r?\n/);
+      expect(lines).toHaveLength(2);
+      expect(JSON.parse(lines[0]!) as { kind?: string }).toMatchObject({
+        kind: "easy-sync-remote-enum-journal",
+      });
+      expect((await harness.state.getRemoteEnumCheckpoint())?.items).toHaveLength(1);
+
+      await harness.state.appendRemoteEnumPage(
+        {
+          ...legacy,
+          items: [first, second],
+          nextUrl: "journal-next-2",
+          updatedAt: 4,
+        },
+        { values: [second], nextUrl: "journal-next-2", updatedAt: 4 },
+      );
+      lines = (harness.files.get(journalPath!) ?? "").trimEnd().split(/\r?\n/);
+      expect(lines).toHaveLength(3);
+      const checkpoint = await harness.state.getRemoteEnumCheckpoint();
+      expect(checkpoint?.items).toHaveLength(2);
+      expect(checkpoint?.nextUrl).toBe("journal-next-2");
+
+      // A crash can leave a torn final append. The last complete page remains
+      // resumable; the torn tail is ignored.
+      harness.files.set(
+        journalPath!,
+        `${harness.files.get(journalPath!)}${"{\"nextUrl\":\"torn"}`,
+      );
+      const afterTornTail = await harness.state.getRemoteEnumCheckpoint();
+      expect(afterTornTail?.items).toHaveLength(2);
+      expect(afterTornTail?.nextUrl).toBe("journal-next-2");
+    } finally {
+      await harness.closeState();
+      await harness.dispose();
+      await fake.stop();
+    }
+  }, 120_000);
 });

@@ -69,6 +69,10 @@ import {
 import { lanTransferPhaseIcon } from "../sync/lan-transfer-activity";
 import { ConfirmModal } from "./confirm-modal";
 import { applyDestructiveButton } from "./destructive-button";
+import {
+  cloudDeleteDestinationLine,
+  localDeleteDestinationLine,
+} from "./delete-destination";
 import { formatFileSize } from "./file-comparison-modal";
 import { EmptyFolderResolutionModal } from "./empty-folder-resolution-modal";
 import { ConflictDetailModal } from "./conflict-detail-modal";
@@ -312,6 +316,34 @@ export function resolveSyncViewPrimaryAction(input: {
     cta: authEntry.cta,
     disabled: authEntry.disabled,
   };
+}
+
+/** Cancellable = a full round, an armed sync entry, or the one side action
+ *  this panel offers an exit for: a download back to this device. Other side
+ *  actions keep their existing disabled "processing" state. */
+export function resolveSyncViewCanCancel(input: {
+  fullSyncRunning: boolean;
+  sideActionRunning: boolean;
+  progress: Readonly<SyncProgressState>;
+  syncEntryCancellable: boolean;
+}): boolean {
+  const downloadSideActionRunning = input.sideActionRunning
+    && input.progress.activityKind === "sideAction"
+    && input.progress.currentActionType === SyncActionType.Download;
+  return input.fullSyncRunning
+    || downloadSideActionRunning
+    || input.syncEntryCancellable;
+}
+
+/** The cancel label follows the activity: a cloud-only fetch is a download,
+ *  not a sync round. Kept pure so the copy branch has a behaviour test. */
+export function resolveSyncViewCancelLabelKey(
+  progress: Readonly<SyncProgressState>,
+): "syncView.cancelDownload" | "syncView.cancelSync" {
+  return progress.activityKind === "sideAction"
+    && progress.currentActionType === SyncActionType.Download
+    ? "syncView.cancelDownload"
+    : "syncView.cancelSync";
 }
 
 export function resolveRemoteScopeRecoveryFailurePresentation(
@@ -1279,9 +1311,33 @@ function planDisplayRowPath(row: SyncPlanDisplayRow): string | null {
   return row.pluginConflict ? null : row.item.path;
 }
 
+/** Folder planner rows whose visible content is a real user decision. They
+ *  follow the same default-open rule as conflicts and pending deletes: the
+ *  reason and the only exit must not hide behind a collapsed row. File-level
+ *  identity rows and device-level rows keep their existing behaviour. */
+const FOLDER_DECISION_ISSUE_CODES: ReadonlySet<string> = new Set([
+  "unanchored-shared-folder",
+  "anchored-folder-missing-local",
+  "anchored-folder-missing-remote",
+  "folder-location-choice",
+  "local-rename-evidence-conflict",
+  "local-subtree-changed",
+  "remote-subtree-changed",
+  "target-occupied",
+  "parent-chain-incomplete",
+  "released-files-in-folder",
+]);
+
+function issueCodeFromRowKey(key: string): string | undefined {
+  if (!key.startsWith("issue:")) return undefined;
+  const code = key.split(":")[2];
+  return code && code.length > 0 ? code : undefined;
+}
+
 /** 决策行＝折叠里藏着该条目唯一出口的行（冲突、插件捆绑冲突、插件待决策、
- *  待确认删除、更新提示）；只读行（问题、跳过、普通计划行）的出口在顶部主动作
- *  或自动轮次，不靠行内展开。key 前缀就是行身份族，见两处 build*DisplayRows。 */
+ *  待确认删除、更新提示、文件夹身份/位置决策）；只读行（问题、跳过、普通计划行）
+ *  的出口在顶部主动作或自动轮次，不靠行内展开。key 前缀就是行身份族，见两处
+ *  build*DisplayRows。 */
 export function isDecisionRowKey(key: string): boolean {
   return key.startsWith("conflict:")
     || key.startsWith("delete:")
@@ -1290,7 +1346,9 @@ export function isDecisionRowKey(key: string): boolean {
     // 片④ 本机独有条目：唯一出口（「上传到云端」）只在展开区。
     || key.startsWith("localOnly:")
     // 更新提示行：唯一出口（「去更新」）只在展开区，默认展开（2026-10-28 拍板）。
-    || key.startsWith("update:");
+    || key.startsWith("update:")
+    // 文件夹决策行：原因与唯一出口在展开区，默认展开（2026-12-04 用户目测）。
+    || FOLDER_DECISION_ISSUE_CODES.has(issueCodeFromRowKey(key) ?? "");
 }
 
 /** 成批的待确认删除：同一区域会出现两条及以上逐条删除行——与界面给出批量
@@ -1552,6 +1610,12 @@ export function formatPendingIssueChipLabel(
     return null;
   }
   if (
+    issue.issueCode !== undefined
+    && FOLDER_DECISION_ISSUE_CODES.has(issue.issueCode)
+  ) {
+    return t("syncView.fileStatus.pendingConfirmation");
+  }
+  if (
     actionType === SyncActionType.RetryLater
     || actionType === SyncActionType.FolderDeferred
   ) {
@@ -1567,38 +1631,70 @@ export function formatPendingIssueChipLabel(
   return t("syncView.fileStatus.error");
 }
 
+/** True when the latest completed round stopped before ordinary planning, so
+ *  the visible folder rows were not re-evaluated by that round. Plan-review
+ *  pauses are excluded: the body switches to the plan section instead of
+ *  showing these rows. */
+export function resolveLastRunStalled(
+  history: readonly SyncHistoryEntry[],
+): boolean {
+  const latest = history[0];
+  return latest?.runFacts?.ordinaryPlanning === "not-entered"
+    && latest.runFacts.planReviewPaused !== true;
+}
+
+/** Folder decision rows keep their "pending confirmation" chip normally; when
+ *  the latest round stalled before planning, the truthful chip is "not checked
+ *  this round" so the user does not read an old row as fresh. */
+export function resolvePendingIssueChipLabel(
+  issue: Pick<PendingIssue, "actionType" | "issueCode">,
+  stalled: boolean,
+  t: (key: string) => string,
+): string | null {
+  if (
+    stalled
+    && issue.issueCode !== undefined
+    && FOLDER_DECISION_ISSUE_CODES.has(issue.issueCode)
+  ) {
+    return t("syncView.fileStatus.notRechecked");
+  }
+  return formatPendingIssueChipLabel(issue, t);
+}
+
 /**
  * Body of the shared-folder identity confirmation. The user is asked to answer
- * one question ("are these the same folder?"), so the dialog first shows the
- * facts they can check themselves: how much each side holds, how many names
- * match with equal size, and what only one side has. Counts come from the
- * frozen snapshot, so the numbers cannot drift between opening and confirming.
+ * one question ("merge these two folders?"), so the dialog first shows the
+ * merge profile the planner already computed: how much is provably identical,
+ * what needs individual review, what only one side has, and how much would
+ * move. The counts come from the frozen snapshot, so they cannot drift between
+ * opening and confirming.
  */
 export function sharedFolderIdentityConfirmLines(
   snapshot: Pick<SharedFolderIdentityResolutionSnapshotV1, "path" | "summary">,
   t: (key: string, params?: Record<string, string | number>) => string,
 ): string[] {
   const summary = snapshot.summary;
+  const merge = summary.merge;
   const lines = [
     t("syncView.sharedFolderIdentity.confirmIntro", { path: snapshot.path }),
-    t("syncView.sharedFolderIdentity.confirmSummary", {
-      localFiles: summary.localFiles,
-      localFolders: summary.localFolders,
-      remoteFiles: summary.remoteFiles,
-      remoteFolders: summary.remoteFolders,
+    t("syncView.sharedFolderIdentity.confirmSameContent", {
+      count: merge.sameContentFiles,
     }),
-    t("syncView.sharedFolderIdentity.confirmSameName", {
-      sameName: summary.sameNameFiles,
-      sameSize: summary.sameSizeFiles,
+    t("syncView.sharedFolderIdentity.confirmNeedsReview", {
+      count: merge.needsReviewFiles,
     }),
     t("syncView.sharedFolderIdentity.confirmUnique", {
-      localOnly: summary.localOnlyFiles,
-      remoteOnly: summary.remoteOnlyFiles,
+      localOnly: merge.localOnlyFiles,
+      remoteOnly: merge.remoteOnlyFiles,
+    }),
+    t("syncView.sharedFolderIdentity.confirmTransfer", {
+      count: merge.transferFiles,
+      size: formatSize(merge.transferBytes),
     }),
   ];
-  if (summary.previouslySyncedFiles > 0) {
-    lines.push(t("syncView.sharedFolderIdentity.confirmSynced", {
-      count: summary.previouslySyncedFiles,
+  if (merge.releasedRemoteOnlyFiles > 0) {
+    lines.push(t("syncView.sharedFolderIdentity.confirmReleased", {
+      count: merge.releasedRemoteOnlyFiles,
     }));
   }
   if (summary.localFiles === 0 && summary.localFolders === 0) {
@@ -1607,7 +1703,7 @@ export function sharedFolderIdentityConfirmLines(
   if (summary.remoteFiles === 0 && summary.remoteFolders === 0) {
     lines.push(t("syncView.sharedFolderIdentity.confirmRemoteEmpty"));
   }
-  lines.push(t("syncView.sharedFolderIdentity.confirmOutro"));
+  lines.push(t("syncView.sharedFolderIdentity.confirmOutcome"));
   return lines;
 }
 
@@ -1886,6 +1982,10 @@ export class EasySyncSyncView extends ItemView {
   private planGroupExpandedState = new Map<SyncActionGroup, boolean>();
   private collapseToggleButtonEl: HTMLButtonElement | null = null;
   private renderedBodyMode: SyncViewBodyMode = "idle";
+  /** Latest round stopped before ordinary planning; folder decision rows are
+   *  still from an older plan and must say so instead of implying this round
+   *  rechecked them. Presentation-only flag, set once per full rebuild. */
+  private lastRunStalled = false;
   private renderedPlanReviewRevision = -1;
   private autoRebuiltPlanReviewRevision = -1;
   // 会话级基线：本视图首次展示当前审阅时的修订号（计划正文首次渲染时记下，
@@ -2469,6 +2569,9 @@ export class EasySyncSyncView extends ItemView {
     this.clearUpdateNotesRenderChildren();
     container.empty();
     container.addClass("easy-sync-view");
+    this.lastRunStalled = resolveLastRunStalled(
+      syncState?.syncHistory ?? [],
+    );
 
     this.renderToolbar(container);
     this.renderStatusPanel(container, statusState);
@@ -2573,10 +2676,16 @@ export class EasySyncSyncView extends ItemView {
     this.nonRetryableTerminationKeys = null;
     const progress = this.plugin.progressStore.state;
     const fullSyncRunning = this.plugin.syncExecutor?.isRunning ?? false;
-    // 可取消＝轮在跑，或入口只读准备期已 armed（2026-10-10 R1：那段等待此前
-    // 没有任何出口，现在复用现役「取消同步」；弹框/写事务期间不 armed）。
-    const canCancel = fullSyncRunning || this.plugin.isSyncEntryCancellable;
     const sideActionRunning = this.plugin.syncExecutor?.hasSideActionsInFlight ?? false;
+    // 可取消＝轮在跑、入口只读准备期已 armed（2026-10-10 R1），或正在取回
+    // 已释放文件（2026-12-02：下载也是侧动作，此前只有禁用的「处理中…」）。
+    // 其它侧动作保持现役的禁用态，不扩大取消面。
+    const canCancel = resolveSyncViewCanCancel({
+      fullSyncRunning,
+      sideActionRunning,
+      progress,
+      syncEntryCancellable: this.plugin.isSyncEntryCancellable,
+    });
     const isRunning = isAnySyncActivityRunning(
       progress,
       fullSyncRunning,
@@ -2644,7 +2753,13 @@ export class EasySyncSyncView extends ItemView {
       this.recoveryDetailsKey = null;
       this.recoveryDetailsOpen = false;
     }
-    const updatePrompt = this.plugin.getUpdatePromptState();
+    // A running full sync owns the surface: the update row would invite a
+    // manual host update while EasySync may be writing the very same bundle.
+    // Hide it for the whole round (including entry preparation); after the
+    // round the ordinary gate re-evaluates from the fresh installed version.
+    const updatePrompt = fullSyncRunning || syncEntryInProgress
+      ? null
+      : this.plugin.getUpdatePromptState();
     const bodyMode = resolveSyncViewBodyMode({
       planReviewActive,
       hasSyncState: Boolean(syncState),
@@ -3788,6 +3903,7 @@ export class EasySyncSyncView extends ItemView {
       actions,
       state,
       t,
+      cancelLabelKey: resolveSyncViewCancelLabelKey(state.progress),
     });
   }
 
@@ -3805,14 +3921,15 @@ export class EasySyncSyncView extends ItemView {
     actions: ReturnType<HTMLElement["createDiv"]>;
     state: StatusPanelState;
     t: EasySyncPlugin["i18n"]["t"];
+    cancelLabelKey: "syncView.cancelDownload" | "syncView.cancelSync";
   }): void {
-    const { action, actions, state, t } = args;
+    const { action, actions, state, t, cancelLabelKey } = args;
     switch (action.kind) {
       case "cancel": {
         const cancelButton = new ButtonComponent(actions)
-          .setButtonText(t("syncView.cancelSync"));
-        // Cancelling drops this round's progress, but starting again rebuilds
-        // it: tinted tier, not the destroy tier (2026-11-27).
+          .setButtonText(t(cancelLabelKey));
+        // Same button as cancel-sync, same tinted tier and same click handler:
+        // only the label follows the activity (2026-11-27 / 2026-12-02).
         applyDestructiveButton(cancelButton);
         cancelButton.onClick(() => {
           void this.plugin.cancelSync();
@@ -4947,6 +5064,11 @@ export class EasySyncSyncView extends ItemView {
     pendingDeletes: SyncPlanItem[],
   ): void {
     const t = this.plugin.i18n.t.bind(this.plugin.i18n);
+    const localDestination = localDeleteDestinationLine(
+      this.plugin.app.vault,
+      "localFiles",
+      t,
+    );
     const actions = container.createDiv("easy-sync-plan-execute");
     actions.addClass("easy-sync-primary-actions");
     actions.dataset.easySyncPlanRow = "batch-delete";
@@ -4964,14 +5086,12 @@ export class EasySyncSyncView extends ItemView {
           const confirmed = await new ConfirmModal(
             this.plugin.app,
             t("syncView.delete.confirmAllTitle", { count: paths.length }),
-            t("syncView.delete.confirmAll", { count: paths.length }),
+            t("syncView.delete.confirmAction"),
             t("confirm.cancel"),
             t,
             {
-              message: t("syncView.delete.confirmAllMessage", {
-                count: paths.length,
-              }),
-              warning: t("syncView.delete.confirmAllWarning"),
+              message: t("syncView.delete.confirmAllMessage"),
+              lines: [localDestination],
               // Deleting the whole pending-delete batch removes user files.
               danger: "destroy",
             },
@@ -5160,12 +5280,29 @@ export class EasySyncSyncView extends ItemView {
     if (rowKey) details.dataset.easySyncPlanRow = rowKey;
     const summary = details.createEl("summary", "easy-sync-tree-row");
     this.addCollapseIcon(summary);
+    // 设备级记录异常行没有路径，不能套用普通文件行的空路径＋文件夹图标＋
+    // 「未同步」；标题、图标与状态 chip 仍借用同一组槽位，不新增载体
+    // （2026-12-03 用户过目：旧形态看不懂「仅云端文件记录」是什么）。
+    const cloudOnlyRecordIssue =
+      issue.issueCode === "cloud-only-records-unreadable";
     const action = resolveSyncActionPresentation(issue.actionType);
     const actionIcon = summary.createSpan("easy-sync-tree-status-icon");
-    setIcon(actionIcon, action.icon);
-    const pathEl = summary.createSpan("easy-sync-tree-path");
-    configureFilePath(details, pathEl, issue.path, true);
-    const chipLabel = formatPendingIssueChipLabel(issue, t);
+    setIcon(actionIcon, cloudOnlyRecordIssue ? "alert-triangle" : action.icon);
+    if (cloudOnlyRecordIssue) {
+      // The only device-level case left is a record family that belongs to
+      // another cloud; every other shape is rebuilt and shown as file rows.
+      summary.createSpan("easy-sync-tree-label").setText(
+        t("syncView.cloudOnly.recordScopeMismatchTitle"),
+      );
+    } else {
+      const pathEl = summary.createSpan("easy-sync-tree-path");
+      configureFilePath(details, pathEl, issue.path, true);
+    }
+    const chipLabel = cloudOnlyRecordIssue
+      // Reuse the existing deferred-row chip; this is a waiting/blocked state,
+      // not a new status vocabulary.
+      ? t("syncView.fileStatus.notSynced")
+      : resolvePendingIssueChipLabel(issue, this.lastRunStalled, t);
     if (chipLabel) summary.createSpan("easy-sync-tree-chip").setText(chipLabel);
     // scope-crossing 行的出口按当前去向记录分流：有覆盖 hint 的移出行才
     // 渲染撤销/确认双按钮；漂移与设置形态没有去向证据，恢复通用「重新检
@@ -5181,6 +5318,17 @@ export class EasySyncSyncView extends ItemView {
         scopeCrossingExitKind === "folder"
           ? t("syncView.scopeCrossing.rowReasonFolder")
           : issue.reason,
+      );
+    }
+    if (
+      this.lastRunStalled
+      && issue.issueCode !== undefined
+      && FOLDER_DECISION_ISSUE_CODES.has(issue.issueCode)
+    ) {
+      // The row is still actionable, but the latest round did not re-evaluate
+      // it. Say why instead of presenting an old reason as this round's result.
+      body.createDiv("easy-sync-item-reason").setText(
+        t("syncView.pendingIssue.notRecheckedThisRound"),
       );
     }
     if (nestedIssues.length > 0) {
@@ -5269,6 +5417,16 @@ export class EasySyncSyncView extends ItemView {
           },
         );
         return;
+      case "stale-identity-keep-both":
+        this.createActionChip(
+          actions,
+          t("syncView.staleIdentity.resolveKeepBoth"),
+          "accent",
+          () => {
+            void this.openStaleIdentityResolution(issue.path);
+          },
+        );
+        return;
       case "shared-folder-identity":
         this.createActionChip(
           actions,
@@ -5314,6 +5472,19 @@ export class EasySyncSyncView extends ItemView {
           "accent",
           () => {
             void this.openScopeCrossingConfirm(issue.path);
+          },
+        );
+        return;
+      case "released-files-folder":
+        // 本机删掉的文件夹里只剩「仅云端」文件。这里只开复核弹框：删云端与
+        // 取回都在弹框里由用户选，行本身不做任何自动决定（`DECISIONS`
+        // 2026-12-03.06）。
+        this.createActionChip(
+          actions,
+          t("syncView.folderSubtree.review"),
+          "accent",
+          () => {
+            void this.openEmptyFolderResolution(issue.path);
           },
         );
         return;
@@ -5368,6 +5539,10 @@ export class EasySyncSyncView extends ItemView {
       }));
       return;
     }
+    if (notice.kind === "retired") {
+      new Notice(t("notice.staleIdentity.retired", { path }));
+      return;
+    }
     new Notice(t(factsChangedKey, { path }));
   }
 
@@ -5389,21 +5564,39 @@ export class EasySyncSyncView extends ItemView {
         return;
       }
       const snapshot = entry.snapshot;
+      // target-occupied is the one active-forget shape whose user-facing
+      // outcome is "keep both folders": the old cloud folder stays where it is
+      // and the moved local folder stays where the user put it. Other
+      // active-forget shapes keep the neutral "detach old identity" copy
+      // because their next plan may merge instead.
+      const keepBoth = snapshot.kind === "folder-active-forget"
+        && snapshot.issueCode === "target-occupied";
       const confirmed = await new ConfirmModal(
         this.plugin.app,
-        t("syncView.staleIdentity.confirmTitle"),
-        t("syncView.staleIdentity.confirm"),
+        t(keepBoth
+          ? "syncView.staleIdentity.keepBothTitle"
+          : "syncView.staleIdentity.confirmTitle"),
+        t(keepBoth
+          ? "syncView.staleIdentity.keepBothConfirm"
+          : "syncView.staleIdentity.confirm"),
         t("confirm.cancel"),
         t,
         {
-          message: t(
-            snapshot.kind === "folder-active-forget"
-              ? "syncView.staleIdentity.activeForgetMessage"
-              : snapshot.kind === "folder-missing-remote"
-                ? "syncView.staleIdentity.folderMessage"
-                : "syncView.staleIdentity.fileMessage",
-            { path },
-          ),
+          ...(keepBoth
+            ? {
+                message: t("syncView.staleIdentity.keepBothMessage", { path }),
+                lines: [t("syncView.staleIdentity.keepBothOutcome")],
+              }
+            : {
+                message: t(
+                  snapshot.kind === "folder-active-forget"
+                    ? "syncView.staleIdentity.activeForgetMessage"
+                    : snapshot.kind === "folder-missing-remote"
+                      ? "syncView.staleIdentity.folderMessage"
+                      : "syncView.staleIdentity.fileMessage",
+                  { path },
+                ),
+              }),
         },
       ).awaitConfirm();
       if (!confirmed) return;
@@ -5465,6 +5658,11 @@ export class EasySyncSyncView extends ItemView {
     if (!this.lockResolutionRow(rowKey)) return;
     this.emptyFolderResolutionOpening = true;
     const t = this.plugin.i18n.t.bind(this.plugin.i18n);
+    const deleteDestination = cloudDeleteDestinationLine(
+      this.plugin.activeCloudReadiness().provider,
+      "folder",
+      t,
+    );
     try {
       const snapshot = await this.plugin.getEmptyFolderResolutionSnapshot(path);
       if (!snapshot) {
@@ -5474,6 +5672,7 @@ export class EasySyncSyncView extends ItemView {
             this.plugin.app,
             subtree,
             t,
+            deleteDestination,
           ).awaitChoice();
           // The modal interaction is over — release the shared guard before
           // the settlement so other rows stay clickable (same immediate-
@@ -5494,6 +5693,7 @@ export class EasySyncSyncView extends ItemView {
         this.plugin.app,
         snapshot,
         t,
+        deleteDestination,
       ).awaitChoice();
       if (!choice) return;
       // The modal interaction is over — release the shared guard before the
@@ -5526,6 +5726,11 @@ export class EasySyncSyncView extends ItemView {
     if (!this.lockResolutionRow(rowKey)) return;
     this.emptyFolderResolutionOpening = true;
     const t = this.plugin.i18n.t.bind(this.plugin.i18n);
+    const deleteDestination = cloudDeleteDestinationLine(
+      this.plugin.activeCloudReadiness().provider,
+      "folder",
+      t,
+    );
     try {
       const snapshot =
         await this.plugin.getFolderLocationResolutionSnapshot(path);
@@ -5537,6 +5742,7 @@ export class EasySyncSyncView extends ItemView {
         this.plugin.app,
         snapshot,
         t,
+        deleteDestination,
       ).awaitChoice();
       if (!choice) return;
       // The modal interaction is over — release the shared guard before the
@@ -5738,6 +5944,17 @@ export class EasySyncSyncView extends ItemView {
       ? snapshot.keepLocal
       : snapshot.keepRemote;
     const t = this.plugin.i18n.t.bind(this.plugin.i18n);
+    const provider = this.plugin.activeCloudReadiness().provider;
+    const localDestination = localDeleteDestinationLine(
+      this.plugin.app.vault,
+      "file",
+      t,
+    );
+    const cloudDestination = cloudDeleteDestinationLine(
+      provider,
+      "file",
+      t,
+    );
     const localPresent = snapshot.local.filter((fact) => fact.exists);
     const remotePresent = snapshot.remote.filter((fact) => fact.exists);
     const contentDiverged = Boolean(snapshot.sourcePath)
@@ -5779,13 +5996,15 @@ export class EasySyncSyncView extends ItemView {
         this.plugin.app,
         t(keepLocal
           ? "syncView.mutationResolution.deleteConfirmTitleRemote"
-          : "syncView.mutationResolution.deleteConfirmTitleLocal"),
+          : "syncView.mutationResolution.deleteConfirmTitleLocal", {
+          path: keepLocal ? remote.path : local.path,
+        }),
         t("syncView.mutationResolution.deleteConfirm"),
         t("confirm.cancel"),
         t,
         {
+          message: keepLocal ? cloudDestination : localDestination,
           steps,
-          warning: t("syncView.mutationResolution.deleteConfirmWarning"),
           // Deletes the only surviving copy on the other side.
           danger: "destroy",
         },
@@ -5797,11 +6016,19 @@ export class EasySyncSyncView extends ItemView {
     // disappears keeps the question and the consequence in one sentence.
     const deletesLocal = choice === "keep-remote";
     const bundle = snapshot.bundleReview;
+    // On a move record the losing copy can sit on either record path, not just
+    // `snapshot.path` (2026-10-31).
+    const deleted = deletesLocal
+      ? snapshot.local.find((fact) => fact.exists)
+      : snapshot.remote.find((fact) => fact.exists);
+    const deletedPath = deleted?.path ?? snapshot.path;
     const title = bundle
       ? t("syncView.mutationResolution.deleteConfirmTitle")
       : t(deletesLocal
         ? "syncView.mutationResolution.deleteConfirmTitleLocal"
-        : "syncView.mutationResolution.deleteConfirmTitleRemote");
+        : "syncView.mutationResolution.deleteConfirmTitleRemote", {
+        path: deletedPath,
+      });
     const message = bundle
       ? t("syncView.mutationResolution.deleteConfirmMessage", {
           path: bundle.displayName ?? bundle.pluginId ?? snapshot.path,
@@ -5810,19 +6037,7 @@ export class EasySyncSyncView extends ItemView {
             ? "syncView.conflict.keepLocal"
             : "syncView.conflict.keepRemote"),
         })
-      : (() => {
-          // Name the copy that disappears. On a move record it can sit on
-          // either record path, not just `snapshot.path` (2026-10-31).
-          const deleted = deletesLocal
-            ? snapshot.local.find((fact) => fact.exists)
-            : snapshot.remote.find((fact) => fact.exists);
-          return t(deletesLocal
-            ? "syncView.mutationResolution.deleteConfirmMessageLocal"
-            : "syncView.mutationResolution.deleteConfirmMessageRemote", {
-              path: deleted?.path ?? snapshot.path,
-              size: formatFileSize(deleted?.size ?? 0),
-            });
-        })();
+      : deletesLocal ? localDestination : cloudDestination;
     return new ConfirmModal(
       this.plugin.app,
       title,
@@ -5831,7 +6046,6 @@ export class EasySyncSyncView extends ItemView {
       t,
       {
         message,
-        warning: t("syncView.mutationResolution.deleteConfirmWarning"),
         // Deletes the only surviving copy on the other side.
         danger: "destroy",
       },
@@ -6265,6 +6479,20 @@ export class EasySyncSyncView extends ItemView {
         `${base}${oneWaySuffix}${decisionNote}`,
       );
     };
+    // 首次接上云端的两类审阅（首建／加入已有同步）多一条范围入口：这时计划
+    // 只按当前范围算好，用户想先少同步一些，唯一可做的事就是改范围。按钮复用
+    // 现役文件行的小动作档（`.easy-sync-action-chip`），落地仍是设置页的现役
+    // 范围事务——本屏不新增弹框、摘要行或状态文案；改完关设置窗即触发既有的
+    // 一次计划重算（`SyncExclusionEditSession`），新计划照常等待确认。
+    const renderAdjustScopeAction = (): void => {
+      const actions = panel.createDiv("easy-sync-item-actions");
+      this.createActionChip(
+        actions,
+        t("syncPlan.adjustScope"),
+        "accent",
+        () => this.plugin.openPluginSettings(),
+      );
+    };
 
     if (planReviewRefreshed) {
       // 计划在展示期间被重新生成：同一个说明槽位改说既有的「已更新」句
@@ -6274,15 +6502,21 @@ export class EasySyncSyncView extends ItemView {
       );
     } else if (activationReviewKind === "v2-migration") {
       renderSummaryLine(t("syncPlan.migrationSummary"));
-    } else if (activationReviewKind === "v2-cloud-join") {
+    } else if (
+      activationReviewKind === "v2-cloud-join"
+      || activationReviewKind === "v2-first-sync"
+    ) {
+      // 2026-12-02 拍板：首建与加入已有同步共用同一句确认闸门话术。
+      // 这句只说「确认后才按计划同步」，不再陈述首次／加入的差异；
+      // 调整范围由下方的「调整范围」按钮承接，不再写进句子。
       renderSummaryLine(t("syncPlan.cloudJoinSummary"));
-    } else if (activationReviewKind === "v2-first-sync") {
-      renderSummaryLine(t("syncPlan.firstSyncSummary"));
     } else if (activationReviewKind === "v2-rs-adoption") {
       renderSummaryLine(t("syncPlan.rsAdoptionSummary"));
-    } else if (items.some(
-      (item) => item.type === SyncActionType.RecreateRemoteScope,
-    )) {
+    } else if (
+      items.some(
+        (item) => item.type === SyncActionType.RecreateRemoteScope,
+      )
+    ) {
       renderSummaryLine(t("syncPlan.remoteScopeRecreateSummary"));
     } else if (
       // Ordinary plans only: the note states the confirm button's boundary
@@ -6298,24 +6532,22 @@ export class EasySyncSyncView extends ItemView {
       panel.createDiv("setting-item-description").setText(oneWayNote);
     }
 
-    if (counts && items.length === 0) {
-      const rows: Array<[string, number]> = [
-        [t("syncAction.group.upload"), counts.uploads],
-        [t("syncAction.group.download"), counts.downloads],
-        [t("syncAction.summary.folderChanges"), counts.folders ?? 0],
-        [t("syncAction.group.delete"), counts.deletes],
-        [t("syncAction.group.conflict"), counts.conflicts],
-        [t("syncAction.group.skip"), counts.skipped],
-      ];
-      // 全 0 时不渲染（零文案、零结构变化）：单向模式下"只有本机独有内容"
-      // 会走到这里，否则会留下一个空的计数行。
-      const present = rows.filter(([, count]) => count > 0);
-      if (present.length > 0) {
-        panel.createDiv("easy-sync-plan-counts").setText(
-          present.map(([label, count]) => `${label} ${count}`).join(" · "),
-        );
-      }
+    // 范围入口按**审阅类型**判断，不跟着说明句的分支走：改完范围后计划会被
+    // 重新生成，同一个说明槽位改说「同步计划已更新」——若按钮挂在流程句分支
+    // 里，用户调整一次之后按钮就消失，没法再调第二次。审阅类型在重算期间不变，
+    // 因此这条入口在两屏里都在。
+    if (
+      activationReviewKind === "v2-first-sync"
+      || activationReviewKind === "v2-cloud-join"
+    ) {
+      renderAdjustScopeAction();
     }
+
+    // 明细缺失时不再补一行纯计数（2026-12-02 用户拍板删除）：那行只会在
+    // 明细恢复失败的屏上出现，而该屏确认早已禁用、数字拿不了也动不了，属
+    // 「不靠旧计数猜测动作」的反面。恢复成功的路径由 `shouldAutoRebuildPlanReview`
+    // 自动重算接管；仍失败时这一屏留给「暂时无法显示同步计划明细。」与顶部
+    // 「恢复计划明细」出口。计数与明细的唯一展示面是下方的分组行尾。
 
     if (items.length > 0) {
       this.renderPlanGroups(panel, items, conflicts, pendingDeletes);

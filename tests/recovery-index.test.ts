@@ -99,6 +99,11 @@ function makeState(input: {
     string,
     { hash: string; size: number; at: number; content?: string }
   >;
+  histories?: Record<
+    string,
+    readonly { hash: string; size: number; at: number }[]
+  >;
+  versionContents?: Record<string, string>;
 }) {
   const baselines = input.baselines ?? {};
   return {
@@ -120,6 +125,12 @@ function makeState(input: {
     }),
     deletionLedgerEntries: (input.ledger ?? []) as readonly DeletionLedgerEntryV1[],
     getBaseContent: vi.fn(async (path: string) => baselines[path]?.content),
+    ancestorHistoryForPath: vi.fn(
+      (path: string) => input.histories?.[path] ?? [],
+    ),
+    getBaseContentByHash: vi.fn(
+      async (hash: string) => input.versionContents?.[hash],
+    ),
     baselineFactsForPath: vi.fn((path: string) => {
       const facts = baselines[path];
       return facts === undefined
@@ -347,6 +358,99 @@ describe("RecoveryIndexV1.listRecoveryEntries (path)", () => {
       },
     ]);
     expect(cloud.listDriveItemVersionsById).toHaveBeenCalledWith("note-item-id");
+  });
+
+  it("lists older confirmed baselines as additional sync snapshots", async () => {
+    const oldHash = "cd".repeat(32);
+    const oldContent = "# older baseline\n";
+    const oldAt = BASELINE_AT - 1000;
+    const state = makeState({
+      baselines: {
+        [NOTE_PATH]: {
+          hash: NOTE_HASH,
+          size: 2048,
+          at: BASELINE_AT,
+          content: "# baseline\n",
+        },
+      },
+      histories: {
+        [NOTE_PATH]: [{
+          hash: oldHash,
+          size: new TextEncoder().encode(oldContent).byteLength,
+          at: oldAt,
+        }],
+      },
+      versionContents: { [oldHash]: oldContent },
+    });
+    const { index } = makeIndex({
+      archives: {},
+      state,
+      cloud: makeCloud({}),
+    });
+
+    const entries = await index.listRecoveryEntries({
+      scope: { path: NOTE_PATH },
+      now: NOW,
+    });
+    const baselines = entries.filter(
+      (entry) => entry.source === "sync-baseline",
+    );
+    expect(baselines.map((entry) => ({
+      at: entry.at,
+      size: entry.size,
+      hash: entry.handle?.kind === "sync-baseline"
+        ? entry.handle.hash
+        : undefined,
+    }))).toEqual([
+      { at: BASELINE_AT, size: 2048, hash: NOTE_HASH },
+      {
+        at: oldAt,
+        size: new TextEncoder().encode(oldContent).byteLength,
+        hash: oldHash,
+      },
+    ]);
+    const history = baselines.find((entry) =>
+      entry.handle?.kind === "sync-baseline"
+      && entry.handle.hash === oldHash)!;
+    await expect(index.readRecoveryContent(history)).resolves.toEqual({
+      kind: "text",
+      text: oldContent,
+    });
+  });
+
+  it("never falls back to the current baseline for a missing history hash", async () => {
+    const state = makeState({
+      baselines: {
+        [NOTE_PATH]: {
+          hash: NOTE_HASH,
+          size: 2048,
+          at: BASELINE_AT,
+          content: "# current baseline\n",
+        },
+      },
+    });
+    const { index } = makeIndex({
+      archives: {},
+      state,
+      cloud: makeCloud({}),
+    });
+    const entry: RecoveryEntryV1 = {
+      source: "sync-baseline",
+      path: NOTE_PATH,
+      at: BASELINE_AT - 1000,
+      size: 10,
+      availability: "available",
+      handle: {
+        kind: "sync-baseline",
+        hash: "cd".repeat(32),
+        baselinePath: NOTE_PATH,
+      },
+    };
+
+    await expect(index.readRecoveryContent(entry)).resolves.toEqual({
+      kind: "unavailable",
+      reason: "content-unavailable",
+    });
   });
 
   it("reports the cloud source as unavailable when the path has no committed remote identity", async () => {

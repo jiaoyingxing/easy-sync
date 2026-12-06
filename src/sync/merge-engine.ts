@@ -6,8 +6,7 @@
  * are marked with git-style conflict markers.
  */
 
-import { computeDiff } from "../ui/diff-engine";
-import type { DiffLine } from "../ui/diff-engine";
+import { computeDiff, type DiffLine } from "../diff-engine";
 const MERGE_MAX_TOTAL_LINES = 20_000;
 
 interface MergeResult {

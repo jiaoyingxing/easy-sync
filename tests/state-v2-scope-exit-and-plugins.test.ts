@@ -687,7 +687,9 @@ describe("V1 to V2 controlled production activation", () => {
       uploaded: 0,
       downloaded: 0,
       deleted: 0,
-      foldersDeleted: 1,
+      // The plan-pre dead-lineage pass now folds the dead anchor state-only
+      // before planning, so no folder-delete action remains to count.
+      foldersDeleted: 0,
       conflicts: 0,
       errors: 0,
     });
@@ -3758,6 +3760,168 @@ describe("V1 to V2 controlled production activation", () => {
     expect(first.continueAfterConfirmedDescendantFileReconstruction)
       .toBeUndefined();
     expect(harness.mutations.downloadFile).toHaveBeenCalledTimes(12);
+  });
+
+  it("reads reconstruction evidence remote versions in one batch per wave", async () => {
+    const {
+      harness,
+      remotePluginFile,
+    } = await stageConfirmedDescendantWithoutFolderAnchors({
+      seedFileAnchor: true,
+    });
+    const { allPaths } = await addHashlessReconstructionFiles(
+      harness,
+      remotePluginFile.parentReference!.id!,
+      12,
+    );
+    harness.client.getFileMetadata.mockClear();
+    harness.client.getFileMetadataByPaths.mockClear();
+
+    const result = await harness.executor.run("manual");
+
+    expect(result).toMatchObject({
+      success: true,
+      conflicts: 0,
+      deferred: 0,
+      errors: 0,
+    });
+    // Twelve hashless files = three four-file waves. Each wave answers its
+    // current remote versions with one path batch for evidence and one id
+    // batch for the post-download version check; no per-file metadata read
+    // remains on either side of the wave.
+    expect(harness.client.getFileMetadataByPaths).toHaveBeenCalledTimes(3);
+    expect(
+      harness.client.getFileMetadataByPaths.mock.calls.map(
+        ([, paths]) => [...paths],
+      ),
+    ).toEqual([
+      allPaths.slice(0, 4),
+      allPaths.slice(4, 8),
+      allPaths.slice(8, 12),
+    ]);
+    const versionVerifyCalls =
+      harness.client.getDriveItemMetadataByIds.mock.calls.filter(
+        ([, reason]) => reason === "downloadVersionVerify",
+      );
+    expect(versionVerifyCalls).toHaveLength(3);
+    expect(versionVerifyCalls.map(([ids]) => ids.length)).toEqual([4, 4, 4]);
+    expect(harness.client.getFileMetadata).not.toHaveBeenCalled();
+    for (const path of allPaths) {
+      expect(harness.state.getBaseEntry(path)).toBeDefined();
+    }
+  });
+
+  it("mints download URLs for reconstruction waves before the content reads", async () => {
+    const {
+      harness,
+      remotePluginFile,
+    } = await stageConfirmedDescendantWithoutFolderAnchors({
+      seedFileAnchor: true,
+    });
+    const { allPaths } = await addHashlessReconstructionFiles(
+      harness,
+      remotePluginFile.parentReference!.id!,
+      12,
+    );
+    const target = harness.remoteItemState.find(
+      (item) => item.id === "reconstruction-file-0",
+    )!;
+    target["@microsoft.graph.downloadUrl"] =
+      "https://cdn.example/reconstruction-0";
+    harness.mutations.downloadFile.mockClear();
+    harness.client.getDriveItemMetadataByIds.mockClear();
+
+    const result = await harness.executor.run("manual");
+
+    expect(result).toMatchObject({
+      success: true,
+      conflicts: 0,
+      deferred: 0,
+      errors: 0,
+    });
+    expect(harness.client.getDriveItemMetadataByIds).toHaveBeenCalled();
+    expect(harness.mutations.downloadFile).toHaveBeenCalledWith(
+      "testVault",
+      allPaths[0],
+      "https://cdn.example/reconstruction-0",
+      "reconstruction-file-0",
+      expect.any(Number),
+    );
+  });
+
+  it("treats a moved hashless version as a failed reconstruction wave", async () => {
+    const {
+      harness,
+      remotePluginFile,
+    } = await stageConfirmedDescendantWithoutFolderAnchors({
+      seedFileAnchor: true,
+    });
+    const { allPaths } = await addHashlessReconstructionFiles(
+      harness,
+      remotePluginFile.parentReference!.id!,
+      12,
+    );
+    harness.mutations.downloadFile.mockClear();
+    const readByIds = harness.client.getDriveItemMetadataByIds
+      .getMockImplementation();
+    harness.client.getDriveItemMetadataByIds.mockImplementation(
+      async (ids, reason) => {
+        const byId = await readByIds!(ids, reason);
+        if (reason === "downloadVersionVerify") {
+          const drifted = byId.get("reconstruction-file-0");
+          if (drifted) {
+            byId.set("reconstruction-file-0", {
+              ...drifted,
+              eTag: "etag-reconstruction-0-drifted",
+            });
+          }
+        }
+        return byId;
+      },
+    );
+
+    const result = await harness.executor.run("manual");
+
+    expect(result).toMatchObject({
+      success: false,
+      deferred: 1,
+      errors: 1,
+      continueAfterConfirmedDescendantFileReconstruction: true,
+      descendantFileReconstructionRetryableFailure: true,
+    });
+    // The whole wave is retried; nothing from it is published.
+    expect(harness.mutations.downloadFile).toHaveBeenCalledTimes(4);
+    expect(harness.state.getBaseEntry(allPaths[0])).toBeUndefined();
+    expect(harness.state.confirmedDescendantFileReconstruction).not.toBeNull();
+  });
+
+  it("falls back to per-path evidence reads when the batch reader fails", async () => {
+    const {
+      harness,
+      remotePluginFile,
+    } = await stageConfirmedDescendantWithoutFolderAnchors({
+      seedFileAnchor: true,
+    });
+    const { allPaths } = await addHashlessReconstructionFiles(
+      harness,
+      remotePluginFile.parentReference!.id!,
+      12,
+    );
+    harness.client.getFileMetadataByPaths.mockRejectedValueOnce(
+      new Error("batch unavailable"),
+    );
+
+    const result = await harness.executor.run("manual");
+
+    expect(result).toMatchObject({
+      success: true,
+      conflicts: 0,
+      deferred: 0,
+      errors: 0,
+    });
+    for (const path of allPaths) {
+      expect(harness.state.getBaseEntry(path)).toBeDefined();
+    }
   });
 
   it("keeps settled reconstruction checkpoints when the single visible sync is cancelled", async () => {

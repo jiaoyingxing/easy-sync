@@ -895,6 +895,82 @@ describe("F24 same-path folder identity replacement (provably retired anchor)", 
     ]);
   });
 
+  it("resets dead descendant anchors when the user confirms the shared identity", () => {
+    // 2026-12-04 实测定形：旧文件夹连同远端 id 消失后，提交过的文件/子文件夹
+    // 锚点仍指着死 id。确认「合并」后它们必须按 2026-12-03.10 第 5 条重置，否则
+    // 普通规划会把死锚点读成「云端删除了这些文件」，反过来要求删除本机内容。
+    const current = identityEnvelope({
+      folders: [
+        { id: "inbox-new", name: "Inbox" },
+        { id: "sub-new", name: "sub", parentId: "inbox-new" },
+        { id: "elsewhere", name: "Elsewhere" },
+      ],
+      files: [
+        { id: "note-new", name: "note.md", parentId: "inbox-new" },
+        { id: "outside-live", name: "keep.md", parentId: "elsewhere" },
+      ],
+      folderAnchors: [
+        retiredFolderAnchor("inbox-old", "Inbox"),
+        retiredFolderAnchor("sub-old", "Inbox/sub"),
+      ],
+      fileAnchors: [
+        // Dead id, same relative path + same strong hash/size as the live one.
+        equalReadFileAnchor("note-old", "Inbox/note.md"),
+        // Dead id and no live counterpart: history reset, local-only again.
+        equalReadFileAnchor("gone-old", "Inbox/gone.md"),
+        // A live identity outside the confirmed subtree is not touched.
+        equalReadFileAnchor("outside-live", "Elsewhere/keep.md"),
+      ],
+    });
+    const localFiles: LocalFileEntry[] = [
+      { path: "Inbox/note.md", hash: hashA, size: 10, mtime: 1, binary: false },
+      { path: "Inbox/gone.md", hash: hashA, size: 10, mtime: 1, binary: false },
+    ];
+
+    const reduced = acceptScopeExpansionFolderAnchorsV2({
+      envelope: current,
+      localFiles,
+      localFolders: [
+        { path: "Inbox" },
+        { path: "Inbox/sub" },
+        { path: "Elsewhere" },
+      ],
+      localFolderScanComplete: true,
+      remoteIdentityComplete: true,
+      authorizedFolders: [{
+        path: "Inbox",
+        driveId: "inbox-new",
+        parentId: scope.filesRootId,
+        name: "Inbox",
+        eTag: "etag-inbox-new",
+      }],
+      allowRetiredAnchorSupersede: true,
+      confirmedAt: 5,
+    });
+
+    expect(reduced.status).toBe("accepted");
+    const fileAnchors = reduced.envelope.anchors.byAnchorId;
+    // Same content: rebound to the live same-path identity, still equal-read.
+    expect(fileAnchors["file:note-old"]).toMatchObject({
+      remoteId: "note-new",
+      lastPath: "Inbox/note.md",
+      contentHash: hashA,
+      size: 10,
+      confirmedBy: "equal-read",
+      confirmedAt: 5,
+    });
+    // No live counterpart: the dead anchor retires; the file is local-only.
+    expect(fileAnchors["file:gone-old"]).toBeUndefined();
+    // Outside the confirmed subtree, untouched.
+    expect(fileAnchors["file:outside-live"]).toMatchObject({
+      remoteId: "outside-live",
+      lastPath: "Elsewhere/keep.md",
+    });
+    // Dead descendant folder identity retires with the old lineage.
+    expect(Object.keys(reduced.envelope.folderAnchors!.byAnchorId).sort())
+      .toEqual(["folder:inbox-new"]);
+  });
+
   it("keeps the scope-expansion adoption fail-closed without an identity decision", () => {
     // The scope-expansion path must never rebind a remote id that was replaced
     // while the path was out of scope: only the explicit shared-folder

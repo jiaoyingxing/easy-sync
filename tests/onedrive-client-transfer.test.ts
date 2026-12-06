@@ -1394,6 +1394,60 @@ describe("OneDriveClient.downloadFile", () => {
     expect(requestSpy).toHaveBeenCalledTimes(4);
   });
 
+  it("treats a host-aborted CDN fetch as a dead channel and finishes via requestUrl (2026-12-06 手机切后台)", async () => {
+    const originalWindow = (globalThis as { window?: unknown }).window;
+    const content = new Uint8Array([1, 2, 3, 4]).buffer;
+    // Obsidian mobile aborts in-flight WebView requests when the app is
+    // backgrounded. The rejection is an AbortError whose signal was never
+    // aborted by this run, so it must not be read as a user cancel.
+    const fetchSpy = vi.fn().mockRejectedValue(
+      Object.assign(new Error("AbortError"), { name: "AbortError" }),
+    );
+    (globalThis as { window?: unknown }).window = { fetch: fetchSpy };
+    const requestSpy = vi.spyOn(obsidian, "requestUrl").mockImplementation((request) => {
+      const url = String(request.url);
+      if (url.includes("?select=")) {
+        return Promise.resolve({
+          status: 200,
+          headers: {},
+          json: {
+            id: "file-id",
+            name: "recording.m4a",
+            size: content.byteLength,
+            file: {},
+            "@microsoft.graph.downloadUrl": "https://download.example/recording.m4a",
+          },
+        });
+      }
+      return Promise.resolve({
+        status: 200,
+        headers: {},
+        arrayBuffer: content,
+      });
+    });
+    const client = new OneDriveClient(async () => "token");
+
+    try {
+      await expect(client.downloadFile(
+        "testVault",
+        "recording.m4a",
+        undefined,
+        "file-id",
+        content.byteLength,
+      )).resolves.toEqual(content);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(requestSpy.mock.calls.some(([request]) =>
+        String(request.url) === "https://download.example/recording.m4a",
+      )).toBe(true);
+    } finally {
+      if (originalWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = originalWindow;
+      }
+    }
+  });
+
   it("keeps ordinary Graph 401 responses classified as auth expiry", async () => {
     const requestSpy = vi.spyOn(obsidian, "requestUrl").mockRejectedValueOnce({
       status: 401,
@@ -1823,6 +1877,44 @@ describe("OneDriveClient.uploadFile", () => {
     expect(chunkMetrics?.retriedBytes).toBe(chunkMetrics?.effectiveBytes);
     expect(JSON.stringify(summary)).not.toContain("upload.example");
     expect(JSON.stringify(summary)).not.toContain("secret");
+  });
+
+  it("falls back to requestUrl when the host aborts the chunk fetch (2026-12-06 手机切后台)", async () => {
+    const originalWindow = (globalThis as { window?: unknown }).window;
+    const fetchSpy = vi.fn().mockRejectedValue(
+      Object.assign(new Error("AbortError"), { name: "AbortError" }),
+    );
+    (globalThis as { window?: unknown }).window = { fetch: fetchSpy };
+    const requestSpy = vi.spyOn(obsidian, "requestUrl")
+      .mockResolvedValueOnce({
+        status: 200,
+        headers: {},
+        json: { uploadUrl: "https://upload.example/session" },
+      })
+      .mockResolvedValueOnce({
+        status: 201,
+        headers: {},
+        json: { id: "uploaded", name: "large.bin" },
+      });
+    const client = new OneDriveClient(async () => "token");
+
+    try {
+      await expect(client.uploadFile(
+        "testVault",
+        "large.bin",
+        new ArrayBuffer(10 * 1024 * 1024 + 1),
+      )).resolves.toMatchObject({ id: "uploaded" });
+      expect(fetchSpy).toHaveBeenCalled();
+      // The host abort is not this run's cancel: the chunk goes through the
+      // host's requestUrl channel instead of failing the upload.
+      expect(requestSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      if (originalWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = originalWindow;
+      }
+    }
   });
 
   it("aborts a timed-out chunk fetch, queries session state, then resumes", async () => {

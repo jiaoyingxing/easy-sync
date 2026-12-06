@@ -32,7 +32,6 @@ import {
   bindModalKeyboardDismissal,
   createEasySyncModalFooter,
   EasySyncModal,
-  keepModalFocusOnBody,
 } from "./easy-sync-modal";
 import {
   validateWebDavCoordinates,
@@ -238,9 +237,8 @@ export class WebDavConfigModal extends EasySyncModal<boolean> {
     });
     this.saveButton = save.buttonEl;
 
-    // 焦点收回弹窗本体：宿主会把 3px focus-visible ring 落在第一个控件上，
-    // 视觉上像「已经在编辑地址」。
-    keepModalFocusOnBody(this);
+    // 焦点收回弹窗本体由基类 EasySyncModal.open() 统一处理（2026-12-01），
+    // 这里不再重复调用。
     // 手机软键盘：按「聚焦字段实际被盖住多少」给表单滚动段补滚动余量。
     // 弹窗本身位置与尺寸始终不动（2026-11-22 用户要求）。
     this.keyboardInsetDispose = bindModalKeyboardInset(formEl);

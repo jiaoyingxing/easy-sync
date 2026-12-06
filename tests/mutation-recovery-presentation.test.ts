@@ -752,26 +752,25 @@ describe("resolveOrdinaryResolutionActions (2026-10-25 empty-side naming)", () =
 
   it("pins the visible copy and the body slot", () => {
     const zh = new I18n("zh-cn");
-    expect(zh.t("syncView.mutationResolution.title")).toBe("选择以哪一侧为准");
+    expect(zh.t("syncView.mutationResolution.title")).toBe("保留哪一份？");
     expect(zh.t("syncView.mutationResolution.description")).toBe(
-      "上次操作结果无法确认，请核对后选择。",
+      "上次操作结果无法确认。保留一侧后，另一侧会被删除。",
     );
-    expect(zh.t("syncView.mutationResolution.deleteConfirmWarning")).toBe(
-      "执行前会再核对两侧，有变化就停止。",
-    );
+    expect(zh.t("syncView.mutationResolution.localTitle")).toBe("本机");
+    expect(zh.t("syncView.mutationResolution.remoteTitle")).toBe("云端");
+    expect(zh.t("syncView.mutationResolution.keepLocalVersion")).toBe("保留本机");
+    expect(zh.t("syncView.mutationResolution.keepRemoteVersion")).toBe("保留云端");
+    expect(zh.t("confirm.defer")).toBe("暂不处理");
     expect(zh.t("syncView.mutationResolution.action.deleteRemote")).toBe(
       "删除云端文件",
     );
     expect(zh.t("syncView.mutationResolution.deleteConfirm")).toBe("删除");
-    expect(zh.t("syncView.mutationResolution.deleteConfirmTitleRemote")).toBe(
-      "删除云端这份文件？",
-    );
-    const message = zh.t("syncView.mutationResolution.deleteConfirmMessageRemote", {
+    expect(zh.t("syncView.mutationResolution.deleteConfirmTitleRemote", {
       path: "a.mp4",
-      size: "134.5 MB",
-    });
-    expect(message).toContain("只存在于云端");
-    expect(message).toContain("都不再有这份文件");
+    })).toBe("删除「a.mp4」？");
+    expect(zh.t("syncView.mutationResolution.deleteConfirmTitleLocal", {
+      path: "a.mp4",
+    })).toBe("删除「a.mp4」？");
     expect(zh.t("syncView.mutationResolution.noAvailableActionsMoveDiverged"))
       .toContain("请不要删除任何一侧");
     expect(zh.t("syncView.mutationResolution.noAvailableActionsMoveMismatch", {
@@ -786,6 +785,8 @@ describe("resolveOrdinaryResolutionActions (2026-10-25 empty-side naming)", () =
       "utf8",
     );
     expect(modal).toContain("resolveOrdinaryResolutionActions(");
+    expect(modal).toContain("createEasySyncDisclosure(");
+    expect(modal).toContain('"conflictDetail.newer"');
     expect(modal).toMatch(
       /body\.createEl\("p", \{\s*text: this\.t\("syncView\.mutationResolution\.description"\)/,
     );

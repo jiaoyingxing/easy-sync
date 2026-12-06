@@ -34,7 +34,6 @@ import { EasySyncModal } from "./easy-sync-modal";
 import {
   bindModalKeyboardDismissal,
   bindModalKeyboardInset,
-  keepModalFocusOnBody,
 } from "./easy-sync-modal";
 import { ConfirmModal } from "./confirm-modal";
 import { SequentialSettingsUpdateQueue } from "./sequential-settings-update-queue";
@@ -211,7 +210,6 @@ export class ConfigSyncModal extends EasySyncModal {
         this.handleCommunityPluginInventoryRevision(revision);
       });
     this.modalEl.addClass("easy-sync-settings-modal");
-    keepModalFocusOnBody(this);
     this.keyboardDismissDisposer = bindModalKeyboardDismissal(this);
     if (this.initialView === "scope") {
       this.renderScope();

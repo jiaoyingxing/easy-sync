@@ -56,8 +56,12 @@ export type FakeWebDavProfile =
   | "root-files-forbidden"
   /** 坚果云画像：集合 PROPFIND 不带 ETag（W3e 实测 `eTag=null`）。 */
   | "no-collection-etag"
+  /** 服务器忽略 GET/HEAD 的 If-None-Match：条件读永远回 200。 */
+  | "ignore-conditional-get"
   /** 坚果云画像：请求过多时 503 + BlockedTemporarily XML。 */
   | "blocked-temporarily"
+  /** 远端空间已满：写入（PUT／MKCOL）一律 507 Insufficient Storage。 */
+  | "storage-full"
   /** 坚果云画像：Depth 1 超过 750 条时用 `Link: …?mk=…; rel="next"` 分页。 */
   | "paginate-750"
   /** 分页画像的负向变体：next 指向别的 origin。 */
@@ -299,6 +303,16 @@ export class FakeWebDavServer {
       return;
     }
 
+    // 写面满盘：只拒绝写入，读写事实仍可观察（真实服务器在满盘时同样
+    // 允许 PROPFIND／GET）。507 不是瞬时失败，客户端不得重试。
+    if (
+      this.profiles.has("storage-full")
+      && (method === "PUT" || method === "MKCOL" || method === "MOVE" || method === "COPY")
+    ) {
+      this.respond(response, record, 507);
+      return;
+    }
+
     switch (method) {
       case "PROPFIND":
         await this.handlePropfind(request, response, record);
@@ -445,6 +459,15 @@ export class FakeWebDavServer {
     }
     if (resource.kind === "collection") {
       this.respond(response, record, 405);
+      return;
+    }
+    if (record.ifNoneMatch !== null
+      && !this.profiles.has("ignore-conditional-get")
+      && (record.ifNoneMatch.trim() === "*"
+        || this.weakETagMatches(record.ifNoneMatch, resource))) {
+      record.status = 304;
+      response.writeHead(304, { ETag: this.eTagOf(resource) });
+      response.end();
       return;
     }
     const headers = {

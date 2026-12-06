@@ -156,8 +156,11 @@ function failureKindForRemoteError(error: RemoteError): CloudConnectionFailureKi
       return "rateLimited";
     case RemoteErrorType.NetworkError:
       return "network";
-    case RemoteErrorType.ServerError:
     case RemoteErrorType.InsufficientStorage:
+      // 507 是确定的「远端空间已满」答复（2026-11-30）：与普通 5xx 分开，
+      // 否则界面会建议用户重启网关或换服务，而真正要做的是腾空间。
+      return "storageFull";
+    case RemoteErrorType.ServerError:
     case RemoteErrorType.Conflict:
     case RemoteErrorType.PreconditionFailed:
     case RemoteErrorType.RangeNotSatisfiable:
@@ -175,6 +178,8 @@ function failureKindForStatus(status: number): CloudConnectionFailureKind {
   if (status === 403) return "forbidden";
   if (status === 404) return "notFound";
   if (status === 429) return "rateLimited";
+  // 未带类型的 507 同样是「空间已满」；其余 4xx/5xx 沿用原分档。
+  if (status === 507) return "storageFull";
   if (status >= 400 && status < 500) return "config";
   if (status >= 500) return "service";
   return "unknown";

@@ -4,7 +4,6 @@ import {
   bindModalKeyboardDismissal,
   createEasySyncModalFooter,
   EasySyncModal,
-  keepModalFocusOnBody,
 } from "./easy-sync-modal";
 import type { I18nFn } from "./confirm-modal";
 
@@ -151,7 +150,6 @@ export class SyncModeGateModal extends EasySyncModal<boolean> {
         this.settle(true);
       },
     });
-    keepModalFocusOnBody(this);
     bindModalKeyboardDismissal(this);
   }
 

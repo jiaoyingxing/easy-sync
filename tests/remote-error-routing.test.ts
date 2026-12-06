@@ -8,8 +8,9 @@ import {
   OneDriveError,
   OneDriveErrorType,
   RemoteVaultScopeIdentityError,
+  ResponseByteBudgetError,
 } from "../src/onedrive/types";
-import { ResponseByteBudgetError } from "../src/onedrive/client";
+
 import { AuthError, AuthErrorType } from "../src/auth/types";
 import {
   isAuthFailure,

@@ -4,6 +4,7 @@ import { SyncActionType } from "../src/sync/types";
 import type { MutationIntent, RemoteFileEntry } from "../src/sync/types";
 import type { LocalScanner } from "../src/sync/local-scanner";
 import { SyncExecutor, type SyncResult } from "../src/sync/sync-executor";
+import { installTestRound } from "./helpers/round-context";
 import { normalizeRemotePathKey } from "../src/sync/canonical-plan-v2";
 import { projectRemoteIndexV2 } from "../src/sync/remote-index-v2";
 import {
@@ -100,14 +101,14 @@ function caseAliasHarness(options: {
         [{ path: localSpelling, hash, size, eTag }],
       )
     : makeActiveV2State([], []);
-  const executor = new SyncExecutor(
+  const executor = installTestRound(new SyncExecutor(
     onedrive,
     scanner,
     state,
     "testVault",
     undefined,
     undefined,
-  );
+  ));
   (executor as unknown as { activeSyncScope: typeof scope })
     .activeSyncScope = scope;
   return { executor, state, vault, liveName: () => livePath };

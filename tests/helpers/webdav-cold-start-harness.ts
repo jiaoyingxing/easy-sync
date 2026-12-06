@@ -26,6 +26,7 @@ import {
   type SyncResult,
   type SyncRunOptions,
 } from "../../src/sync/sync-executor";
+import { installTestRound } from "./round-context";
 import type {
   LocalFileEntry,
   LocalFolderEntry,
@@ -113,6 +114,8 @@ export interface WebDavColdStartHarnessOptions {
   /** 传给 `SyncExecutor` 的首同步 provider scope；缺省用本夹具推导的 full
    *  scope。负向用例可传不匹配的 scope 证明引擎不会合并。 */
   readonly executorProviderScope?: SyncScope;
+  /** 传 `false` 时不安装测试上下文（专门验证“无轮”行为）。 */
+  readonly round?: false;
   /**
    * 本机是否已确认远端身份账本（W2b-2）。
    *
@@ -274,6 +277,9 @@ function createLocalState(options: WebDavColdStartHarnessOptions): {
     }),
     write: vi.fn(async (path: string, value: string) => {
       local.files.set(path, value);
+    }),
+    append: vi.fn(async (path: string, value: string) => {
+      local.files.set(path, (local.files.get(path) ?? "") + value);
     }),
     process: vi.fn(async (
       path: string,
@@ -637,6 +643,7 @@ async function openSession(
     // W2b2b2：首同步 full scope 来源；不传时 OneDrive 保持四元旧行为。
     options.executorProviderScope ?? shared.scope,
   );
+  if (options.round !== false) installTestRound(executor);
   return { client, provider, state, executor, providerCalls, diagErrors };
 }
 

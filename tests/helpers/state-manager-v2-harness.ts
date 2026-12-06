@@ -219,10 +219,7 @@ export function makeHarness(input?: {
     write: vi.fn(async (path: string, value: string) => {
       if (
         failNextIndexedDbWitnessWrite
-        && path.startsWith(
-          `${paths.stateV2IndexedDbRecoveryDir}/confirmed-`,
-        )
-        && path.endsWith(".json.next")
+        && path === `${paths.stateV2IndexedDbRecoveryDir}/confirmed.jsonl`
       ) {
         failNextIndexedDbWitnessWrite = false;
         throw new Error("indexeddb witness write failed");

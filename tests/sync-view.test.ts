@@ -26,6 +26,8 @@ import {
   isConflictBatchExcludedPath,
   isDecisionRowKey,
   resolveDecisionRowDefaultOpen,
+  resolveLastRunStalled,
+  resolvePendingIssueChipLabel,
   isPlanReviewRefreshedSinceShown,
   isToolbarBulkToggleTarget,
   collectHistorySkipRows,
@@ -35,6 +37,8 @@ import {
   resolvePlanReviewDetailsState,
   resolveRemoteScopeRecoveryFailurePresentation,
   resolveSyncViewBodyMode,
+  resolveSyncViewCanCancel,
+  resolveSyncViewCancelLabelKey,
   resolveSyncViewPrimaryAction,
   resolveSyncViewProgressPanelVisibility,
   resolveSyncViewStatusDetailMode,
@@ -49,6 +53,7 @@ import {
   trimFilePathPrefix,
 } from "../src/ui/sync-view";
 import { I18n } from "../src/i18n";
+import { cloudDeleteDestinationLine } from "../src/ui/delete-destination";
 import en from "../src/i18n/en";
 import zhCN from "../src/i18n/zh-cn";
 import { SyncActionType } from "../src/sync/types";
@@ -760,6 +765,21 @@ describe("shared sidebar detail controls", () => {
     expect(isDecisionRowKey("adoption:resp")).toBe(true);
     expect(isDecisionRowKey("update:available")).toBe(true);
     expect(isDecisionRowKey("issue:upload:timeout:a.md")).toBe(false);
+    expect(isDecisionRowKey("issue:folderDeferred:unanchored-shared-folder:Notes"))
+      .toBe(true);
+    expect(isDecisionRowKey("issue:folderDeferred:target-occupied:Notes"))
+      .toBe(true);
+    expect(isDecisionRowKey("issue:folderDeferred:released-files-in-folder:Notes"))
+      .toBe(true);
+    expect(isDecisionRowKey("issue:folderDeferred:identity-replacement-ambiguous:Notes/a.md"))
+      .toBe(false);
+    expect(isDecisionRowKey("issue:folderDeferred::Notes")).toBe(false);
+    expect(resolveDecisionRowDefaultOpen(
+      "issue:folderDeferred:target-occupied:Notes",
+      {},
+    )).toBe(true);
+    expect(resolveDecisionRowDefaultOpen("issue:upload:timeout:a.md", {}))
+      .toBe(false);
     expect(isDecisionRowKey("row:Upload:a.md")).toBe(false);
     expect(isDecisionRowKey("batch-delete")).toBe(false);
   });
@@ -938,7 +958,7 @@ describe("sync view status copy and scrolling layout", () => {
     });
 
     expect(zhDelete).toContain("在所选一侧不存在");
-    expect(zhDelete).toContain("删除另一侧现有的副本");
+    expect(zhDelete).toContain("删除另一侧现有的内容");
     expect(zh.t("syncView.mutationResolution.previousAction", { action: "上传本机文件" }))
       .toBe("上次操作：上传本机文件");
     expect(en.t("syncView.mutationResolution.previousAction", { action: "Upload local file" }))
@@ -957,7 +977,9 @@ describe("sync view status copy and scrolling layout", () => {
     ].join("\n")).not.toMatch(/安全归并|reduced safely|verification evidence/);
 
     const modalSource = readSourceFile("src/ui/mutation-recovery-resolution-modal.ts");
-    expect(modalSource).toContain("formatFileSize(fact.size ?? 0)");
+    expect(modalSource).toContain(
+      'fact.size !== undefined ? formatFileSize(fact.size) : "—"',
+    );
     expect(modalSource).not.toContain(")：${");
   });
 
@@ -966,25 +988,20 @@ describe("sync view status copy and scrolling layout", () => {
     const en = new I18n("en");
     const modalSource = readSourceFile("src/ui/empty-folder-resolution-modal.ts");
 
-    expect([
-      zh.t("syncView.emptyFolder.deleteUnavailableDescription"),
-      zh.t("syncView.emptyFolder.deleteDescription"),
-    ].join("\n")).not.toMatch(/版本凭据|身份和版本/);
-    expect([
-      en.t("syncView.emptyFolder.deleteUnavailableDescription"),
-      en.t("syncView.emptyFolder.deleteDescription"),
-    ].join("\n")).not.toMatch(/folder version|identity and version/i);
-    // The delete option is the single destructive confirmation (2026-09-29 拍板)：
-    // the consequence sentence that used to live in the second gate must stay
-    // visible on the option itself.
-    expect(zh.t("syncView.emptyFolder.deleteDescription"))
-      .toContain("影响其他设备看到的云端内容");
-    expect(zh.t("syncView.emptyFolder.deleteDescription"))
-      .toContain("仍为空且没有变化");
-    expect(en.t("syncView.emptyFolder.deleteDescription"))
-      .toContain("other devices");
-    expect(en.t("syncView.emptyFolder.deleteDescription"))
-      .toContain("still empty and unchanged");
+    expect(zh.t("syncView.emptyFolder.deleteUnavailableDescription"))
+      .not.toMatch(/版本凭据|身份和版本/);
+    expect(en.t("syncView.emptyFolder.deleteUnavailableDescription"))
+      .not.toMatch(/folder version|identity and version/i);
+    // The delete option is the single destructive confirmation (2026-09-29
+    // 拍板). Its consequence line now comes from the caller and names the
+    // destination; the internal recheck sentence is gone.
+    expect(modalSource).toContain("? this.deleteDestination");
+    expect(modalSource).not.toContain('"syncView.emptyFolder.deleteDescription"');
+    expect(modalSource).not.toContain('"syncView.folderSubtree.deleteDescription"');
+    expect(cloudDeleteDestinationLine("onedrive", "folder", zh.t.bind(zh)))
+      .toBe("文件夹将移入 OneDrive 回收站。");
+    expect(cloudDeleteDestinationLine("webdav", "folder", en.t.bind(en)))
+      .toBe("The folder will be permanently deleted.");
     expect(modalSource).toContain(
       '.setName(this.t("syncView.emptyFolder.restoreTitle"))',
     );
@@ -997,34 +1014,52 @@ describe("sync view status copy and scrolling layout", () => {
     expect(modalSource).toContain(
       '.setButtonText(this.t("syncView.emptyFolder.deleteConfirm"))',
     );
+    expect(modalSource).toContain("addDropdown(");
+    expect(modalSource).not.toContain('contentEl.createEl("h3"');
+    expect(modalSource).toContain('.setDesc(this.t("delete.restoreFolderDescription"))');
+    expect(zh.t("syncView.emptyFolder.bind")).toBe("应用");
+    expect(zh.t("syncView.emptyFolder.delete")).toBe("删除云端文件夹");
+    expect(zh.t("syncView.emptyFolder.deleteConfirm")).toBe("删除");
     expect(zh.t("syncView.folderSubtree.review")).toBe("核对文件夹");
-    expect(zh.t("syncView.folderSubtree.description", { path: "问题" }))
-      .toContain("上次同步确认的云端内容");
-    expect(en.t("syncView.folderSubtree.description", { path: "Issues" }))
-      .toContain("cloud contents confirmed by the last sync");
+    expect(zh.t("syncView.folderSubtree.restoreTitle")).toBe("恢复到本机");
+    expect(zh.t("syncView.folderSubtree.restore")).toBe("恢复");
+    expect(zh.t("syncView.folderSubtree.deleteTitle")).toBe("删除云端文件夹");
+    expect(zh.t("syncView.folderSubtree.delete")).toBe("删除");
+    expect(zh.t("syncView.folderSubtree.description", {
+      path: "问题",
+      folders: 2,
+      files: 5,
+    })).toContain("是否恢复？");
+    expect(en.t("syncView.folderSubtree.description", {
+      path: "Issues",
+      folders: 2,
+      files: 5,
+    })).toContain("Restore it?");
+    expect(zh.t("syncView.folderSubtree.summary")).toBe("查看云端内容");
+    expect(modalSource).toContain("createEasySyncDisclosure(");
     expect([
       zh.t("syncView.folderSubtree.deleteUnavailableDescription"),
       en.t("syncView.folderSubtree.deleteUnavailableDescription"),
     ].join("\n")).not.toMatch(/版本凭据|version proof/i);
     expect(modalSource).toContain('if ("members" in this.snapshot)');
     expect(modalSource).toContain('this.renderSubtreeReview(contentEl)');
-    expect(modalSource).toContain(
-      '.setName(this.t("syncView.folderSubtree.restoreTitle"))',
-    );
+    // 普通缺本机文件夹与「本机删掉、云端只剩已释放文件」共用这套复核，
+    // 但后者的两个选项名各自说清后果（2026-12-03 文件夹决策行）。
+    expect(modalSource).toContain('"syncView.folderSubtree.restoreTitle"');
+    expect(modalSource).toContain('"syncView.folderSubtree.releasedRestoreTitle"');
     expect(modalSource).toContain(
       '.setButtonText(this.t("syncView.folderSubtree.restore"))',
     );
-    expect(modalSource).toContain(
-      '.setName(root?.remoteETag\n        ? this.t("syncView.folderSubtree.deleteTitle")',
-    );
+    expect(modalSource).toContain('"syncView.folderSubtree.deleteTitle"');
+    expect(modalSource).toContain('"syncView.folderSubtree.releasedDeleteTitle"');
     expect(modalSource).toContain(
       '.setButtonText(this.t("syncView.folderSubtree.delete"))',
     );
     expect(zh.t("syncView.folderLocation.resolve")).toBe("选择位置");
     expect(zh.t("syncView.folderLocation.description", { path: "原文件夹" }))
-      .toContain("请选择同步后使用的位置");
+      .toContain("位置不同");
     expect(en.t("syncView.folderLocation.description", { path: "Original" }))
-      .toContain("Choose the location to use after syncing");
+      .toContain("different locations");
     expect(modalSource).toContain('if ("localPath" in this.snapshot)');
     expect(modalSource).toContain('this.renderLocationReview(contentEl)');
     expect(modalSource).toContain(
@@ -1322,35 +1357,39 @@ describe("sync view status copy and scrolling layout", () => {
         localFolders: 3,
         remoteFiles: 11,
         remoteFolders: 3,
-        sameNameFiles: 10,
-        sameSizeFiles: 8,
-        localOnlyFiles: 2,
-        remoteOnlyFiles: 1,
-        previouslySyncedFiles: 12,
+        merge: {
+          sameContentFiles: 8,
+          needsReviewFiles: 2,
+          localOnlyFiles: 2,
+          remoteOnlyFiles: 1,
+          transferFiles: 3,
+          transferBytes: 2048,
+          releasedRemoteOnlyFiles: 0,
+        },
       },
     };
 
-    expect(zh.t("syncView.sharedFolderIdentity.resolve")).toBe("查看");
+    expect(zh.t("syncView.sharedFolderIdentity.resolve")).toBe("合并文件夹");
     expect(zh.t("syncView.sharedFolderIdentity.confirmTitle"))
-      .toBe("确认文件夹身份");
+      .toBe("合并成一个文件夹？");
     expect(sharedFolderIdentityConfirmLines(snapshot, zh.t.bind(zh))).toEqual([
-      "“.obsidian/plugins”未登记，无法自动匹配。",
-      "本机共 12 个文件 / 3 个文件夹，云端共 11 个文件 / 3 个文件夹。",
-      "同名文件 10 个，其中 8 个大小一致。",
-      "本机独有 2 个，云端独有 1 个。",
-      "本机曾同步过 12 个文件。",
-      "请确认是同一文件夹后继续。",
+      "“.obsidian/plugins”在本机和云端都有内容。确认后会把它们当成同一个文件夹，按文件逐个核对。",
+      "内容相同：8 个",
+      "同名但需单独处理：2 个",
+      "仅本机：2 个；仅云端：1 个",
+      "需要上传或下载：3 个，约 2.0 KB",
+      "两边独有的文件都会保留；同名但需单独处理的文件会出现普通文件冲突。",
     ]);
-    expect(en.t("syncView.sharedFolderIdentity.resolve")).toBe("Review");
+    expect(en.t("syncView.sharedFolderIdentity.resolve")).toBe("Merge folder");
     expect(en.t("syncView.sharedFolderIdentity.confirmTitle"))
-      .toBe("Confirm folder identity");
+      .toBe("Merge into one folder?");
     expect(sharedFolderIdentityConfirmLines(snapshot, en.t.bind(en))).toEqual([
-      "“.obsidian/plugins” is not registered, so EasySync cannot match it automatically.",
-      "This device has 12 files / 3 folders; the cloud has 11 files / 3 folders.",
-      "10 files have the same name on both sides; 8 of them are the same size.",
-      "Only on this device: 2; only in the cloud: 1.",
-      "12 files here were synced before.",
-      "Confirm they are the same folder to continue.",
+      "“.obsidian/plugins” has content on both this device and in the cloud. If you continue, EasySync will treat them as one folder and reconcile the files one by one.",
+      "Same content: 8",
+      "Same name, needs review: 2",
+      "Only on this device: 2; only in the cloud: 1",
+      "To upload or download: 3, about 2.0 KB",
+      "Unique files on either side are kept. Files with the same name that need review will appear as ordinary file conflicts.",
     ]);
     expect(zh.t("notice.sharedFolderIdentity.failed", {
       path: ".obsidian/plugins",
@@ -1371,21 +1410,26 @@ describe("sync view status copy and scrolling layout", () => {
         localFolders: 0,
         remoteFiles: 4,
         remoteFolders: 0,
-        sameNameFiles: 0,
-        sameSizeFiles: 0,
-        localOnlyFiles: 0,
-        remoteOnlyFiles: 4,
-        previouslySyncedFiles: 0,
+        merge: {
+          sameContentFiles: 0,
+          needsReviewFiles: 0,
+          localOnlyFiles: 0,
+          remoteOnlyFiles: 4,
+          transferFiles: 4,
+          transferBytes: 4096,
+          releasedRemoteOnlyFiles: 0,
+        },
       },
     };
 
     expect(sharedFolderIdentityConfirmLines(snapshot, zh.t.bind(zh))).toEqual([
-      "“Clippings”未登记，无法自动匹配。",
-      "本机共 0 个文件 / 0 个文件夹，云端共 4 个文件 / 0 个文件夹。",
-      "同名文件 0 个，其中 0 个大小一致。",
-      "本机独有 0 个，云端独有 4 个。",
+      "“Clippings”在本机和云端都有内容。确认后会把它们当成同一个文件夹，按文件逐个核对。",
+      "内容相同：0 个",
+      "同名但需单独处理：0 个",
+      "仅本机：0 个；仅云端：4 个",
+      "需要上传或下载：4 个，约 4.0 KB",
       "本机文件夹是空的。",
-      "请确认是同一文件夹后继续。",
+      "两边独有的文件都会保留；同名但需单独处理的文件会出现普通文件冲突。",
     ]);
   });
 
@@ -2402,12 +2446,50 @@ describe("buildSyncViewContentKey", () => {
     expect(label(SyncActionType.FolderDeferred)).toBe("未同步");
     expect(formatPendingIssueChipLabel({
       actionType: SyncActionType.FolderDeferred,
+      issueCode: "unanchored-shared-folder",
+    }, zh.t.bind(zh))).toBe("待确认");
+    expect(formatPendingIssueChipLabel({
+      actionType: SyncActionType.FolderDeferred,
+      issueCode: "target-occupied",
+    }, zh.t.bind(zh))).toBe("待确认");
+    expect(formatPendingIssueChipLabel({
+      actionType: SyncActionType.FolderDeferred,
       issueCode: "one-way-folder-retained",
     }, zh.t.bind(zh))).toBe("未同步");
     expect(label(SyncActionType.RetryLater)).toBe("未同步");
     expect(label(SyncActionType.SkipLargeFile)).toBe("跳过");
     expect(label(SyncActionType.SkipIgnoredPath)).toBe("跳过");
     expect(label(SyncActionType.AuthExpired)).toBeNull();
+  });
+
+  it("marks folder decisions as not checked when the last round stalled before planning", () => {
+    const zh = new I18n("zh-cn");
+    const history = (
+      runFacts: Record<string, unknown>,
+      planReviewPaused = false,
+    ) => [{
+      runFacts: {
+        termination: "cancelled",
+        ordinaryPlanning: "not-entered",
+        userFileChanges: "unknown",
+        ...(planReviewPaused ? { planReviewPaused: true } : {}),
+        ...runFacts,
+      },
+    }] as unknown as Parameters<typeof resolveLastRunStalled>[0];
+
+    expect(resolveLastRunStalled(history({}))).toBe(true);
+    expect(resolveLastRunStalled(history({}, true))).toBe(false);
+    expect(resolveLastRunStalled(history({ ordinaryPlanning: "entered" })))
+      .toBe(false);
+    expect(resolveLastRunStalled([])).toBe(false);
+    expect(resolvePendingIssueChipLabel({
+      actionType: SyncActionType.FolderDeferred,
+      issueCode: "target-occupied",
+    }, true, zh.t.bind(zh))).toBe("未核对");
+    expect(resolvePendingIssueChipLabel({
+      actionType: SyncActionType.FolderDeferred,
+      issueCode: "target-occupied",
+    }, false, zh.t.bind(zh))).toBe("待确认");
   });
 
   it("renders no per-row generic retry affordance for issue rows", () => {
@@ -4597,7 +4679,6 @@ describe("buildSyncViewContentKey", () => {
     );
     const migrationIndex = section.indexOf('"syncPlan.migrationSummary"');
     const joinIndex = section.indexOf('"syncPlan.cloudJoinSummary"');
-    const firstSyncIndex = section.indexOf('"syncPlan.firstSyncSummary"');
     const recreateIndex = section.indexOf(
       '"syncPlan.remoteScopeRecreateSummary"',
     );
@@ -4605,14 +4686,73 @@ describe("buildSyncViewContentKey", () => {
     expect(decisionNoteIndex).toBeGreaterThan(-1);
     expect(migrationIndex).toBeGreaterThan(decisionNoteIndex);
     expect(joinIndex).toBeGreaterThan(migrationIndex);
-    expect(firstSyncIndex).toBeGreaterThan(joinIndex);
-    expect(recreateIndex).toBeGreaterThan(firstSyncIndex);
+    // 2026-12-02 拍板：首建与加入共用同一句确认闸门话术，不再有首建专属句。
+    expect(section).not.toContain('"syncPlan.firstSyncSummary"');
+    expect(recreateIndex).toBeGreaterThan(joinIndex);
     expect(boundaryIndex).toBeGreaterThan(recreateIndex);
     // The deferred note must flow through the same slot, not a second block.
     expect(section).toContain("renderSummaryLine");
     expect(section).toContain("hasDecisionRows");
     expect(section).toContain("SyncActionType.Conflict");
     expect(section).toContain("SyncActionType.ConfirmLocalDelete");
+  });
+
+  it("offers the scope entry only on the two first-cloud reviews", () => {
+    // 2026-12-02 拍板：首次同步与加入已有同步这两类审阅多一颗「调整范围」
+    // 小按钮，落地仍是现役设置页范围事务（本屏不新增弹框 / 摘要行 / 状态文案）。
+    // 升级、旧仓库接管、重建目录与普通计划保持原样。
+    const source = readSourceFile("src/ui/sync-view.ts");
+    const sectionStart = source.indexOf("private renderPlanReviewSection");
+    const sectionEnd = source.indexOf("private renderPlanGroups", sectionStart);
+    const section = source.slice(sectionStart, sectionEnd);
+
+    const helperStart = section.indexOf("const renderAdjustScopeAction");
+    expect(helperStart).toBeGreaterThan(-1);
+    const helper = section.slice(
+      helperStart,
+      section.indexOf("};", helperStart),
+    );
+    // 复用文件行小动作档，动作直通现役设置页入口。
+    expect(helper).toContain('"easy-sync-item-actions"');
+    expect(helper).toContain("this.createActionChip(");
+    expect(helper).toContain('t("syncPlan.adjustScope")');
+    expect(helper).toContain('"accent"');
+    expect(helper).toContain("this.plugin.openPluginSettings()");
+
+    // 只有这两类审阅会画它；判断按审阅类型，不跟着说明句分支——改完范围后
+    // 说明槽切成「同步计划已更新」，按钮必须仍在，用户才能再调第二次。
+    // 全段只有一处调用点（分支链之后的单一闸门），不是每个流程句各挂一颗。
+    const callSites = section.match(/renderAdjustScopeAction\(\);/g) ?? [];
+    expect(callSites.length).toBe(1);
+    const callIndex = section.indexOf("renderAdjustScopeAction();");
+    const gate = section.slice(callIndex - 700, callIndex + 40);
+    expect(gate).toContain('activationReviewKind === "v2-first-sync"');
+    expect(gate).toContain('activationReviewKind === "v2-cloud-join"');
+    // 两个流程句分支只写字，不带按钮（按钮的判定在分支链之后的单独一处）。
+    // 2026-12-02 起首建与加入共用同一个分支和同一句，不得再出现首建专属句。
+    const sharedBranchStart = section.indexOf(
+      'activationReviewKind === "v2-cloud-join"',
+    );
+    const sharedBranch = section.slice(
+      sharedBranchStart,
+      section.indexOf(
+        '} else if (activationReviewKind === "v2-rs-adoption")',
+        sharedBranchStart,
+      ),
+    );
+    expect(sharedBranch).toContain('activationReviewKind === "v2-first-sync"');
+    expect(sharedBranch).toContain("renderSummaryLine");
+    expect(sharedBranch).not.toContain("renderAdjustScopeAction()");
+    for (const excluded of [
+      'activationReviewKind === "v2-migration"',
+      "remoteScopeRecreateSummary",
+      "confirmBoundarySummary",
+    ]) {
+      const branchStart = section.indexOf(excluded);
+      expect(branchStart).toBeGreaterThan(-1);
+      expect(section.slice(branchStart, branchStart + 200))
+        .not.toContain("renderAdjustScopeAction()");
+    }
   });
 
   it("keeps the top status row as the only visible plan heading", () => {
@@ -4856,13 +4996,17 @@ describe("buildSyncViewContentKey", () => {
     // `pendingIssueExitKind` 的 stale-identity 类，本行只按类分发 chip；
     // 判定侧的「有真实出口」读同一函数（用例名与项数不变）。
     expect(row).toContain('case "stale-identity":');
-    expect(row).toContain('t("syncView.staleIdentity.resolve")');
+    expect(row).toContain('"syncView.staleIdentity.resolve"');
+    expect(row).toContain('"syncView.staleIdentity.resolveKeepBoth"');
     expect(openMethod).toContain(
       "if (this.staleIdentityResolutionOpening) return",
     );
     expect(openMethod.match(/new ConfirmModal\(/g)).toHaveLength(1);
     expect(openMethod).toContain('"syncView.staleIdentity.folderMessage"');
     expect(openMethod).toContain('"syncView.staleIdentity.fileMessage"');
+    expect(openMethod).toContain('"syncView.staleIdentity.keepBothTitle"');
+    expect(openMethod).toContain('"syncView.staleIdentity.keepBothMessage"');
+    expect(openMethod).toContain('"syncView.staleIdentity.keepBothOutcome"');
     expect(openMethod).toContain("if (!confirmed) return");
     expect(openMethod).toContain(
       "this.plugin.retireReviewedStaleIdentity(snapshot)",
@@ -5055,7 +5199,9 @@ describe("buildSyncViewContentKey", () => {
     expect(section).toContain("new ConfirmModal(");
     expect(section).toContain('t("syncView.delete.confirmAllTitle"');
     expect(section).toContain('t("syncView.delete.confirmAllMessage"');
-    expect(section).toContain('t("syncView.delete.confirmAllWarning"');
+    expect(section).toContain('t("syncView.delete.confirmAction")');
+    expect(section).toContain("localDeleteDestinationLine(");
+    expect(section).toContain("lines: [localDestination]");
     // Batch delete removes user files: solid destructive tier.
     expect(section).toContain('danger: "destroy"');
     expect(section).toContain(".awaitConfirm()");
@@ -5299,6 +5445,17 @@ describe("buildSyncViewContentKey · update reminder row (2026-10-13 修复)", (
       source.indexOf("this.lastContentKey = contentKey"),
     );
     expect(keyCall).toContain("updatePrompt,");
+  });
+
+  it("hides the update row while a full sync owns the surface", () => {
+    const source = readSourceFile("src/ui/sync-view.ts");
+    const start = source.indexOf("const updatePrompt =");
+    const slice = source.slice(start, start + 400);
+    // 同步期间（含入口准备）用户可能手动去宿主更新，和自同步正在写的正是
+    // 同一套文件；行必须让位给同步进度，轮末再由新鲜已装版本重新判定。
+    expect(slice).toContain("fullSyncRunning || syncEntryInProgress");
+    expect(slice).toContain("? null");
+    expect(slice).toContain("this.plugin.getUpdatePromptState()");
   });
 
   it("renders the full release notes inline from the update row", () => {
@@ -6408,6 +6565,105 @@ describe("resolveSyncViewPrimaryAction (finding ⑧, C9 P1)", () => {
   });
 });
 
+describe("cancel download affordance (2026-12-02)", () => {
+  const progress = (
+    overrides: Partial<SyncProgressState>,
+  ): SyncProgressState => ({
+    phase: "executing",
+    current: 1,
+    total: 2,
+    currentFile: "attachments/report.pdf",
+    currentItemBytes: 0,
+    currentItemTotalBytes: 0,
+    currentItemComplete: false,
+    cancelRequested: false,
+    completedFiles: [],
+    completedCount: 0,
+    startedAt: 1_000,
+    ...overrides,
+  });
+
+  it("offers cancel while a released-file download is running", () => {
+    expect(resolveSyncViewCanCancel({
+      fullSyncRunning: false,
+      sideActionRunning: true,
+      progress: progress({
+        activityKind: "sideAction",
+        currentActionType: SyncActionType.Download,
+      }),
+      syncEntryCancellable: false,
+    })).toBe(true);
+  });
+
+  it("does not widen cancel to other side actions", () => {
+    expect(resolveSyncViewCanCancel({
+      fullSyncRunning: false,
+      sideActionRunning: true,
+      progress: progress({
+        activityKind: "sideAction",
+        currentActionType: SyncActionType.ConfirmLocalDelete,
+      }),
+      syncEntryCancellable: false,
+    })).toBe(false);
+  });
+
+  it("keeps the existing round and sync-entry cancellation", () => {
+    expect(resolveSyncViewCanCancel({
+      fullSyncRunning: true,
+      sideActionRunning: false,
+      progress: progress({
+        activityKind: "fullSync",
+        currentActionType: SyncActionType.Download,
+      }),
+      syncEntryCancellable: false,
+    })).toBe(true);
+    expect(resolveSyncViewCanCancel({
+      fullSyncRunning: false,
+      sideActionRunning: false,
+      progress: progress({ activityKind: "fullSync" }),
+      syncEntryCancellable: true,
+    })).toBe(true);
+  });
+
+  it("labels the download cancel separately from a round cancel", () => {
+    expect(resolveSyncViewCancelLabelKey(progress({
+      activityKind: "sideAction",
+      currentActionType: SyncActionType.Download,
+    }))).toBe("syncView.cancelDownload");
+    expect(resolveSyncViewCancelLabelKey(progress({
+      activityKind: "fullSync",
+      currentActionType: SyncActionType.Download,
+    }))).toBe("syncView.cancelSync");
+    expect(resolveSyncViewCancelLabelKey(progress({
+      activityKind: "sideAction",
+      currentActionType: SyncActionType.ConfirmLocalDelete,
+    }))).toBe("syncView.cancelSync");
+  });
+
+  it("pins the cancel-download copy in both locales", () => {
+    expect(zhCN["syncView.cancelDownload"]).toBe("取消下载");
+    expect(en["syncView.cancelDownload"]).toBe("Cancel download");
+    expect(zhCN["cloudOnly.notice.downloadCancelled"])
+      .toBe("已取消下载；文件仍在云端，可以稍后重试。");
+    expect(en["cloudOnly.notice.downloadCancelled"])
+      .toBe("Download cancelled. The file is still in the cloud; try again later.");
+  });
+
+  it("renders both cancel labels through the same button and tier", () => {
+    // 用户拍板（2026-12-02）：取消下载与取消同步同构同样式，只换文案；
+    // 不给下载取消另开一个普通档分支。
+    const source = readSourceFile("src/ui/sync-view.ts");
+    const start = source.indexOf('case "cancel": {');
+    const end = source.indexOf('case "processing": {', start);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const cancelCase = source.slice(start, end);
+    expect(cancelCase).toContain(".setButtonText(t(cancelLabelKey))");
+    expect(cancelCase).toContain("applyDestructiveButton(cancelButton)");
+    expect(cancelCase).not.toContain('cancelLabelKey === "syncView.cancelSync"');
+  });
+});
+
 describe("continuous click-in for resolution rows", () => {
   it("filters pendingIssues by queued side-action paths like conflicts and deletes", () => {
     const source = readSourceFile("src/ui/sync-view.ts");
@@ -6929,6 +7185,7 @@ describe("history reveal on failed retry (2026-11-19)", () => {
 describe("sync entry window presentation (2026-10-10 拍板)", () => {
   const viewSource = readSourceFile("src/ui/sync-view.ts");
   const mainSource = readSourceFile("src/main.ts");
+  const statusRibbonSource = readSourceFile("src/ui/status-ribbon-controller.ts");
 
   const baseState = () => ({
     isLoggedIn: true,
@@ -7040,12 +7297,17 @@ describe("sync entry window presentation (2026-10-10 拍板)", () => {
     expect(viewSource).toContain("syncing: state.isRunning || state.syncEntryInProgress,");
     expect(viewSource).toContain("isRunning: state.isRunning || state.syncEntryInProgress,");
     expect(viewSource).toContain("cancelling: state.progress.cancelRequested,");
-    // 入口只读准备期 armed 时主动作必须变可取消（R1）——落点在 canCancel 组合。
+    // 入口只读准备期 armed 时主动作必须变可取消（R1）——落点在 canCancel 组合；
+    // 2026-12-02 起取回下载也进这个组合，按钮文案另走同一份 progress 事实。
+    expect(viewSource).toContain("const canCancel = resolveSyncViewCanCancel({");
     expect(viewSource).toContain(
-      "const canCancel = fullSyncRunning || this.plugin.isSyncEntryCancellable;",
+      "syncEntryCancellable: this.plugin.isSyncEntryCancellable,",
+    );
+    expect(viewSource).toContain(
+      "cancelLabelKey: resolveSyncViewCancelLabelKey(state.progress),",
     );
     expect(mainSource).toContain('case "sync": return "status.syncing";');
-    expect(mainSource).toContain("|| this.isSyncEntryInProgress,");
+    expect(statusRibbonSource).toContain("|| this.isSyncEntryInProgress,");
 
     // 锁取得/释放时侧栏必须跟着重绘：只刷状态栏会让面板停在点同步前的样子。
     const acquireStart = mainSource.indexOf("private acquireOpLock");
@@ -7391,15 +7653,19 @@ describe("one-way local-only rows (片④)", () => {
     expect(deletion).toContain('t("syncView.delete.reject"), "", () => {');
   });
 
-  it("skips the plan-review count row when every count is zero", () => {
+  it("never renders a counts-only row when plan details are missing", () => {
+    // 2026-12-02 用户拍板删除：只有计数、没有明细的那一屏曾经补一行
+    // 「上传 N · 下载 N · …」。它只在明细恢复失败时出现，而该屏确认早已
+    // 禁用、数字拿不了也动不了，属设计合同「不靠旧计数猜测动作」的反面。
+    // 明细缺口的唯一出口是「暂时无法显示同步计划明细。」＋顶部「恢复计划明细」。
     const source = readSourceFile("src/ui/sync-view.ts");
-    const start = source.indexOf(
-      "const present = rows.filter(([, count]) => count > 0);",
-    );
-    expect(start).toBeGreaterThanOrEqual(0);
-    const slice = source.slice(start, start + 400);
-    expect(slice).toContain("if (present.length > 0)");
-    expect(slice).toContain("easy-sync-plan-counts");
+    const sectionStart = source.indexOf("private renderPlanReviewSection");
+    const sectionEnd = source.indexOf("private renderPlanGroups", sectionStart);
+    const section = source.slice(sectionStart, sectionEnd);
+    expect(section).not.toContain("easy-sync-plan-counts");
+    expect(section).not.toContain("syncAction.summary.fileMoves");
+    // 计数与明细的唯一展示面是分组行尾（历史与分组共用同一份标签表）。
+    expect(source).toContain('"syncAction.summary.fileMoves"');
   });
 });
 
@@ -7721,5 +7987,35 @@ describe("sync view live transfer signal", () => {
     view.plugin.getLanTransferIndicator = () => null;
     view.plugin.getTransferRateReading = () => ({ kbps: 1, level: "high" });
     expect(view.hasLiveTransferSignal()).toBe(true);
+  });
+});
+
+describe("设备级仅云端记录异常行", () => {
+  it("复用待处理槽位：只解释另一个云端，不给动作", () => {
+    const source = readSourceFile("src/ui/sync-view.ts");
+    const rowStart = source.indexOf("  private renderPendingIssue(");
+    expect(rowStart).toBeGreaterThanOrEqual(0);
+    const row = source.slice(rowStart, rowStart + 6000);
+    // The row is device-level: no empty path, no folder icon.
+    expect(row).toContain(
+      'issue.issueCode === "cloud-only-records-unreadable"',
+    );
+    expect(row).toContain('"alert-triangle"');
+    // Lost/unreadable records are rebuilt as ordinary file rows; the only
+    // device-level title left is the family that belongs to another cloud.
+    expect(row).toContain("syncView.cloudOnly.recordScopeMismatchTitle");
+    expect(row).not.toContain("syncView.cloudOnly.recordIssueTitle");
+    // The chip reuses the existing deferred-row label; no new vocabulary and
+    // no second explanatory paragraph.
+    expect(row).toContain('t("syncView.fileStatus.notSynced")');
+    expect(row).not.toContain("recordIssueChip");
+    expect(row).not.toContain("recordsRecoveryHint");
+    // No manual action: neither a recovery chip nor a "can recover" gate.
+    expect(row).not.toContain("cloud-only-recovery");
+    expect(row).not.toContain("recoverCloudOnlyFiles");
+    // Waiting is a status, not a decision: it must not default-expand.
+    expect(source).not.toContain(
+      'key.includes(":cloud-only-records-unreadable:")',
+    );
   });
 });

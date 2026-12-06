@@ -27,21 +27,26 @@ import type {
   SyncScope,
 } from "../../src/sync/types";
 import { SyncExecutor } from "../../src/sync/sync-executor";
+import { installTestRound } from "./round-context";
 import type { SyncResult } from "../../src/sync/sync-executor";
 import {
   emptyDeletionLedgerV1,
   upsertDeletionLedgerEntryV1,
   type DeletionLedgerEntryV1,
 } from "../../src/sync/deletion-ledger";
-import { OneDriveClient, ResponseByteBudgetError } from "../../src/onedrive/client";
-import { ONEDRIVE_CAPABILITIES } from "../../src/onedrive/capabilities";
-import { OneDriveError, OneDriveErrorType, type DriveItem } from "../../src/onedrive/types";
+import { OneDriveClient } from "../../src/onedrive/client";
+import {
+  ONEDRIVE_CAPABILITIES,
+  ONEDRIVE_PROVIDER_PROFILE,
+} from "../../src/onedrive/capabilities";
+import { OneDriveError, OneDriveErrorType, ResponseByteBudgetError, type DriveItem } from "../../src/onedrive/types";
 import { V2StateRefusalError } from "../../src/sync/v2-state-refusal";
 import type { LocalScanner } from "../../src/sync/local-scanner";
 import type { PendingIssue } from "../../src/sync/types";
 import { generateFileDecisionPlanV2 } from "../../src/sync/file-decision-planner-v2";
 import { StateManager } from "../../src/sync/state-manager";
 import { I18n } from "../../src/i18n";
+import { applyProviderSurface } from "./provider-surface";
 import { SyncProgressStore } from "../../src/sync/sync-progress";
 import type { DiagnosticLogger } from "../../src/sync/diagnostic-logger";
 import { EasySyncNoticeCenter } from "../../src/ui/notice-center";
@@ -60,6 +65,7 @@ import {
   upsertBaseStateEnvelopeV2,
 } from "../../src/sync/file-state-controller-v2";
 import type { SyncAnchorV2 } from "../../src/sync/state-envelope-v2";
+import { convergeDeadFolderFactsV2 } from "../../src/sync/dead-folder-convergence";
 import { createFileStateShadowEnvelopeV2 } from "./file-state-shadow-v2";
 import {
   makePublic113InterruptedUploadBatch,
@@ -143,8 +149,20 @@ export function makeDownloadLocalStore(onWrite?: () => Promise<void>) {
 }
 
 export function makeMockOneDrive(overrides: Record<string, unknown> = {}) {
-  return {
-    capabilities: ONEDRIVE_CAPABILITIES,
+  const capabilities = (overrides.capabilities ?? ONEDRIVE_CAPABILITIES) as typeof ONEDRIVE_CAPABILITIES;
+  const profile = overrides.profile ?? {
+    ...ONEDRIVE_PROVIDER_PROFILE,
+    identity: capabilities.stableIdentity ? "stable-id" : "path",
+    changeFeed: capabilities.deltaCursor ? "cursor" : "full-scan",
+    conditionalDelete: capabilities.conditionalDelete,
+    singlePutLimitBytes: capabilities.resumableUpload
+      ? undefined
+      : capabilities.maxSinglePutBytes,
+    capabilities,
+  };
+  const base = {
+    capabilities,
+    profile,
     downloadBaseline: vi.fn().mockResolvedValue(null),
     downloadFile: vi.fn().mockImplementation(
       (_v: string, _p: string, _u?: string, _d?: string, s = 0, onProgress?: (d: number, t: number) => void) => {
@@ -185,6 +203,8 @@ export function makeMockOneDrive(overrides: Record<string, unknown> = {}) {
     listFiles: vi.fn().mockResolvedValue([]),
     ...overrides,
   } as unknown as OneDriveClient;
+  applyProviderSurface(base, "onedrive");
+  return base;
 }
 
 export function remoteStateStub() {
@@ -203,6 +223,15 @@ export function remoteStateStub() {
     prunePendingIssues: vi.fn().mockResolvedValue(undefined),
     reconcilePendingIssues: vi.fn().mockResolvedValue(undefined),
     pendingIssues: [],
+    // 「仅云端」记录族的默认空态：本夹具没有释放过任何文件，所以两个集合
+    // 为空、损坏标志为假——与生产 StateManager 在「从没用过本功能」时的
+    // 答案一致。需要模拟已释放文件的用例通过 `makeActiveV2State` 的
+    // overrides 覆盖。
+    cloudOnlyPaths: [] as readonly string[],
+    cloudOnlyRemoteIds: [] as readonly string[],
+    cloudOnlyRecords: null,
+    cloudOnlyRecordsCorrupt: false,
+    cloudOnlyRecordsNeverSeen: true,
     getSizeExclusionBaseline: vi.fn((): string[] => [...sizeExclusionBaseline]),
     commitSizeExclusionBaseline: vi.fn(async (paths: readonly string[]) => {
       sizeExclusionBaseline.splice(0, sizeExclusionBaseline.length, ...paths);
@@ -368,6 +397,74 @@ export function makeActiveV2State(
     ) => sameSyncScope(record.intent.scope, currentScope) ? record : null),
     retireMutationCheckpointIfReflected: vi.fn().mockResolvedValue(false),
     getCommittedV2Envelope: vi.fn(() => structuredClone(envelope)),
+    // Production folds a provably dead folder lineage state-only before the
+    // plan (sync-executor retireDeadFolderFactsBeforePlan). Older tests using
+    // remoteStateStub omit the method and are skipped by the executor's
+    // typeof guard; this active mock implements the anchor/row part so the
+    // shape harness can pin the plan-pre pass itself.
+    retireDeadFolderFacts: vi.fn(async (
+      input: Parameters<StateManager["retireDeadFolderFacts"]>[0],
+    ): Promise<Awaited<ReturnType<StateManager["retireDeadFolderFacts"]>>> => {
+      const empty = {
+        retiredFolderAnchors: 0,
+        retiredFileAnchors: 0,
+        retiredIssuePaths: [] as string[],
+        retiredFolderRemoteIds: [] as string[],
+        retiredFolderPaths: [] as string[],
+        retiredFileRemoteIds: [] as string[],
+      };
+      if (!sameSyncScope(envelope.scope, input.scope)) {
+        return { status: "blocked", ...empty, reason: "scope-changed" };
+      }
+      const result = convergeDeadFolderFactsV2({
+        envelope,
+        issuePaths: input.issuePaths,
+        localFiles: input.localFiles,
+        localFolders: input.localFolders,
+        localFolderScanComplete: input.localFolderScanComplete,
+        includeFilePath: input.includeFilePath,
+        includeFolderPath: input.includeFolderPath,
+        ...(input.preserveFolderPath
+          ? { preserveFolderPath: input.preserveFolderPath }
+          : {}),
+        committedAt: input.now ?? 2,
+      });
+      if (result.status === "rejected") {
+        return { status: "blocked", ...empty, reason: result.reason };
+      }
+      if (result.status === "unchanged") {
+        return { status: "none", ...empty };
+      }
+      envelope = result.envelope;
+      const roots = result.retiredFolderPaths;
+      const belowRoot = (path: string): boolean => roots.some((root) =>
+        path === root || path.startsWith(`${root}/`));
+      for (const family of [
+        "pendingIssues",
+        "pendingConflicts",
+        "pendingRemoteDeletes",
+      ] as const) {
+        const list = state[family] as Array<{ path: string }>;
+        const kept = list.filter((item) => !belowRoot(item.path));
+        list.splice(0, list.length, ...kept);
+      }
+      const retiredIds = new Set([
+        ...result.retiredFolderRemoteIds,
+        ...result.retiredFileRemoteIds,
+      ]);
+      const hints = state.localFolderMoveHints as Array<{ remoteId: string }>;
+      const keptHints = hints.filter((hint) => !retiredIds.has(hint.remoteId));
+      hints.splice(0, hints.length, ...keptHints);
+      return {
+        status: "accepted",
+        retiredFolderAnchors: result.retiredFolderAnchors,
+        retiredFileAnchors: result.retiredFileAnchors,
+        retiredIssuePaths: result.retiredIssuePaths,
+        retiredFolderRemoteIds: result.retiredFolderRemoteIds,
+        retiredFolderPaths: result.retiredFolderPaths,
+        retiredFileRemoteIds: result.retiredFileRemoteIds,
+      };
+    }),
     // The real manager also exposes the live read-only view its per-item
     // readers use; the mock must answer it so those readers keep working.
     peekCommittedV2Envelope: vi.fn(() => envelope),
@@ -680,7 +777,11 @@ export function makeActiveV2State(
     expectedRecord: MutationLedgerEntryV1;
     entry: BaseFileEntry;
     oldRemoteId: string;
+    remote?: RemoteFileEntry;
   }) => {
+    if (input.remote) {
+      await state.applyRemoteMutations([input.remote], []);
+    }
     const index = state.mutationLedger.findIndex(
       (record) => record.intent.operationId
         === input.expectedRecord.intent.operationId,
@@ -1180,6 +1281,8 @@ export async function makeManualResolutionHarness(input: {
   hostWriteLog?: string[];
   i18n?: I18n;
   noticeCenter?: EasySyncNoticeCenter;
+  /** 传 `false` 时不安装测试上下文（专门验证“无轮”行为）。 */
+  round?: false;
 }) {
   const encoder = new TextEncoder();
   const localBytes = new Map<string, ArrayBuffer>();
@@ -1632,6 +1735,7 @@ export async function makeManualResolutionHarness(input: {
     undefined,
     input.noticeCenter,
   );
+  if (input.round !== false) installTestRound(executor);
   return {
     adapter,
     deleteItem,
@@ -1682,6 +1786,7 @@ export const makeStaleTreeCommitProbe = async (decide: (
   attempt: number,
 ) => "reject" | "succeed",
   gateShape: (typeof BASE_UPSERT_GATE_SHAPES)[number] = BASE_UPSERT_GATE_SHAPES[0],
+  options: { round?: false } = {},
 ) => {
   const uploadedContent = new Uint8Array([1, 2, 3]).buffer;
   const uploadedHash = await sha256Hex(uploadedContent);
@@ -1765,6 +1870,7 @@ export const makeStaleTreeCommitProbe = async (decide: (
     state,
     "testVault",
   );
+  if (options.round !== false) installTestRound(executor);
   const rebuild = vi.fn().mockResolvedValue([]);
   (executor as unknown as { rebuildRemoteStateFromIdentitySnapshot: unknown })
     .rebuildRemoteStateFromIdentitySnapshot = rebuild;

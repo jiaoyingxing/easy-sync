@@ -2038,13 +2038,53 @@ describe("OneDriveClient.detectExistingEasySyncRepositories", () => {
     return requests.filter((url) => url.includes("/.easy-sync:/children"));
   }
 
-  it("reports absence when the vaults directory does not exist", async () => {
+  it("reports unknown, not absence, when the vaults listing keeps returning 404", async () => {
+    // 2026-12-01 现场纠正：这个函数从不先确保 App Folder 存在，所以 404 同时
+    // 覆盖"真是新账号"和"这次没读到"。判成 none 会让首同步静默建出重复仓库，
+    // 现场就是这样让两台设备各同步各的。因此重试一次后仍 404 报 unknown。
+    let calls = 0;
     vi.spyOn(obsidian, "requestUrl").mockImplementation(async () => {
+      calls++;
       throw httpError(404, "Not Found");
     });
     const client = new OneDriveClient(async () => "token");
     await expect(client.detectExistingEasySyncRepositories("任意库"))
-      .resolves.toEqual({ kind: "none" });
+      .resolves.toEqual({ kind: "unknown", reason: "vaults-listing-not-found" });
+    // 列举重试一次（共 2 次）；并发的同名快通道另有 1 次，同属 404。
+    // 关键是不无限重试。
+    expect(calls).toBeLessThanOrEqual(3);
+  });
+
+  it("recovers when the retried vaults listing succeeds", async () => {
+    // 一次偶发 404 之后读到真实清单：仍是"有别的仓库"，不能因为抖动判成空。
+    let vaultsCalls = 0;
+    vi.spyOn(obsidian, "requestUrl").mockImplementation(async (options) => {
+      const url = options.url;
+      if (url.includes("/vaults:/children")) {
+        vaultsCalls++;
+        if (vaultsCalls === 1) throw httpError(404, "Not Found");
+        return {
+          status: 200,
+          headers: {},
+          json: {
+            value: [{ id: "vault-a", name: "别人的库", folder: {} }],
+          },
+        };
+      }
+      // 控制目录探测：别人的库确实带协议槽。
+      if (url.includes("/vaults/%E5%88%AB%E4%BA%BA%E7%9A%84%E5%BA%93/.easy-sync:/children")
+        || url.includes("/vaults/别人的库/.easy-sync:/children")) {
+        return {
+          status: 200,
+          headers: {},
+          json: { value: [{ id: "p2", name: "protocol-v2.json" }] },
+        };
+      }
+      throw httpError(404, "Not Found");
+    });
+    const client = new OneDriveClient(async () => "token");
+    await expect(client.detectExistingEasySyncRepositories("我的库"))
+      .resolves.toEqual({ kind: "others", repositories: ["别人的库"] });
   });
 
   it("keeps only directories that carry a protocol slot, across probe batches", async () => {

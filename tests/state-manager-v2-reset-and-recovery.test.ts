@@ -121,6 +121,46 @@ describe("StateManager V2 production controller", () => {
     }
   });
 
+  it("quarantines a state artifact the adapter cannot delete so reset can finish", async () => {
+    const harness = makeHarness({ indexedDbActive: true });
+    const state = new StateManager(harness.plugin);
+    let databaseId = "";
+    try {
+      await state.load();
+      databaseId = state.activeV2StorageAuthorityEvidence.databaseId ?? "";
+      expect(harness.files.has(paths.stateV2AuthorityWitnessFile)).toBe(true);
+      const baseRemove = harness.rawAdapter.remove.getMockImplementation()!;
+      harness.rawAdapter.remove.mockImplementation(async (path: string) => {
+        if (
+          path === paths.stateV2AuthorityWitnessFile
+          || path.startsWith(`${paths.tmpDir}/quarantine/`)
+        ) {
+          throw new Error("Unable to delete file");
+        }
+        return baseRemove(path);
+      });
+      const baseRmdir = harness.rawAdapter.rmdir.getMockImplementation()!;
+      harness.rawAdapter.rmdir.mockImplementation(async (
+        path: string,
+        recursive: boolean,
+      ) => {
+        if (path === paths.tmpDir) throw new Error("directory busy");
+        return baseRmdir(path, recursive);
+      });
+
+      await expect(state.reset()).resolves.toBeUndefined();
+      expect(harness.files.has(paths.stateV2AuthorityWitnessFile)).toBe(false);
+      expect([...harness.files.keys()].some((path) =>
+        path.startsWith(`${paths.tmpDir}/quarantine/`),
+      )).toBe(true);
+    } finally {
+      await state.close();
+      if (databaseId) {
+        await deleteDB(stateV2ActiveIndexedDbDatabaseName(databaseId));
+      }
+    }
+  });
+
   // R1（账本 §十三）：reset() 删工件前必须排空 V2/PluginData 提交队列，
   // 与 resetPreservingIsolatedMutationRecovery 的既有排空对齐；否则排队中的
   // 提交可在 IndexedDB 删除后落地，正中「reset 不得盲重放」铁律。
@@ -574,10 +614,6 @@ describe("StateManager V2 production controller", () => {
         `${paths.ancestorsV2Dir}/${ancestorHash}.txt`,
         ancestorText,
       );
-      harness.files.set(paths.ancestorManifestV2File, JSON.stringify({
-        schemaVersion: 2,
-        textHashes: [ancestorHash],
-      }));
       await state.load();
       databaseId = state.activeV2StorageAuthorityEvidence.databaseId ?? "";
       expect(state.activeV2StorageAuthorityEvidence.kind).toBe(authorityKind);
@@ -626,12 +662,7 @@ describe("StateManager V2 production controller", () => {
       expect(harness.files.get(
         `${paths.ancestorsV2Dir}/${ancestorHash}.txt`,
       )).toBe(ancestorText);
-      expect(JSON.parse(
-        harness.files.get(paths.ancestorManifestV2File)!,
-      )).toEqual({
-        schemaVersion: 2,
-        textHashes: [ancestorHash],
-      });
+      expect(harness.files.has(paths.ancestorManifestV2File)).toBe(false);
       expect([...harness.files.keys()].some((path) =>
         path.startsWith(`${paths.tmpDir}/`)
       )).toBe(false);
@@ -1535,10 +1566,6 @@ describe("StateManager V2 production controller", () => {
       const ancestorPath =
         `${paths.ancestorsV2Dir}/${ancestorHash}.txt`;
       harness.files.set(ancestorPath, ancestorText);
-      harness.files.set(paths.ancestorManifestV2File, JSON.stringify({
-        schemaVersion: 2,
-        textHashes: [ancestorHash],
-      }));
       await state.load();
       databaseId = state.activeV2StorageAuthorityEvidence.databaseId ?? "";
 
@@ -1546,7 +1573,6 @@ describe("StateManager V2 production controller", () => {
       // cache disappears. Reset must retain the file identity, not turn the
       // missing regenerable body into a permanent blocker.
       harness.files.delete(ancestorPath);
-      harness.files.delete(paths.ancestorManifestV2File);
       await state.resetPreservingIsolatedMutationRecovery([retained]);
 
       expect(state.getCommittedV2Envelope()?.anchors.byAnchorId[

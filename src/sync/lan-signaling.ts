@@ -666,6 +666,11 @@ export async function publishLanSignalOffer(
     now?: number;
     ttlMs?: number;
     randomBytes?: (length: number) => Uint8Array;
+    /** Host path for a presence-nonce session: publish the offer first and let
+     *  the active-pointer CAS finish in the background. The new joiner reads
+     *  the offer directly; the pointer is only a compatibility discovery path
+     *  for older joiners, so it must not delay the answer/ICE path. */
+    backgroundActivePointer?: boolean;
   },
 ): Promise<LanSignalPublishResult> {
   const now = input.now ?? Date.now();
@@ -724,6 +729,34 @@ export async function publishLanSignalOffer(
   // joiner tolerates a pointer that appears before its offer (offer polling).
   const offerPath = signalObjectPath(session.sessionId, "offer", "host");
   const offerText = serializeSignalRecord(record);
+  if (input.backgroundActivePointer === true) {
+    let written: { path: string; eTag: string };
+    try {
+      written = await transport.writeText(offerPath, offerText, {
+        createOnly: true,
+      });
+    } catch (error) {
+      if (!(error instanceof LanSignalPreconditionError)) {
+        throw error instanceof Error
+          ? error
+          : new Error("LAN signal offer write failed");
+      }
+      const existing = await transport.readText(offerPath);
+      if (existing !== null && existing.text === offerText) {
+        return { status: "published", session, eTag: existing.eTag };
+      }
+      return { status: "conflict" };
+    }
+    // Compatibility only: old joiners still discover through active.json.
+    // A failure here must not affect the new nonce-session joiner.
+    void commitActivePointer(transport, {
+      pairing: input.pairing,
+      session,
+      pointerText,
+      now,
+    }).catch(() => undefined);
+    return { status: "published", session, eTag: written.eTag };
+  }
   const offerOutcome = transport.writeText(offerPath, offerText, {
     createOnly: true,
   }).then(
@@ -790,6 +823,9 @@ export async function readLanSignalOffer(
     now?: number;
     /** Session just read from the active pointer; skips a second pointer read. */
     activeSession?: LanSignalSession;
+    /** The session id came from the signed presence request, so the active
+     *  pointer is not the discovery path and its read is skipped. */
+    skipActivePointer?: boolean;
   },
 ): Promise<LanSignalRecordReadResult> {
   const now = input.now ?? Date.now();
@@ -799,40 +835,42 @@ export async function readLanSignalOffer(
   if (!isLanSignalSession(input.session)) {
     return { status: "rejected", reason: "invalid-session" };
   }
-  if (input.activeSession !== undefined) {
-    if (
-      input.activeSession.sessionId !== input.session.sessionId
-      || !isLanSignalSession(input.activeSession)
-    ) {
-      return { status: "rejected", reason: "session-inactive" };
-    }
-  } else {
-    const active = await readLanSignalActiveSession(transport, {
-      pairing: input.pairing,
-      now,
-    });
-    if (active.status === "rejected") {
-      return { status: "rejected", reason: active.reason };
-    }
-    if (
-      active.status === "expired"
-      || active.status !== "active"
-      || active.session.sessionId !== input.session.sessionId
-    ) {
-      // The pointer is gone/changed: check the terminal marker only on this
-      // slow path, so a normal join still reads one pointer + one offer.
-      const closed = await readCloseMarker(transport, {
+  if (input.skipActivePointer !== true) {
+    if (input.activeSession !== undefined) {
+      if (
+        input.activeSession.sessionId !== input.session.sessionId
+        || !isLanSignalSession(input.activeSession)
+      ) {
+        return { status: "rejected", reason: "session-inactive" };
+      }
+    } else {
+      const active = await readLanSignalActiveSession(transport, {
         pairing: input.pairing,
-        session: input.session,
         now,
       });
-      if (closed.status === "closed" || closed.status === "rejected") {
-        return closed;
+      if (active.status === "rejected") {
+        return { status: "rejected", reason: active.reason };
       }
-      return {
-        status: "rejected",
-        reason: active.status === "expired" ? "expired" : "session-inactive",
-      };
+      if (
+        active.status === "expired"
+        || active.status !== "active"
+        || active.session.sessionId !== input.session.sessionId
+      ) {
+        // The pointer is gone/changed: check the terminal marker only on this
+        // slow path, so a normal join still reads one pointer + one offer.
+        const closed = await readCloseMarker(transport, {
+          pairing: input.pairing,
+          session: input.session,
+          now,
+        });
+        if (closed.status === "closed" || closed.status === "rejected") {
+          return closed;
+        }
+        return {
+          status: "rejected",
+          reason: active.status === "expired" ? "expired" : "session-inactive",
+        };
+      }
     }
   }
   return readSessionRecord(transport, {
@@ -854,6 +892,9 @@ export async function writeLanSignalAnswer(
     now?: number;
     /** Session just read from the active pointer; skips a second pointer read. */
     activeSession?: LanSignalSession;
+    /** The session id came from the signed presence request, so the active
+     *  pointer is not the discovery path and its read is skipped. */
+    skipActivePointer?: boolean;
   },
 ): Promise<LanSignalAnswerWriteResult> {
   const now = input.now ?? Date.now();
@@ -872,26 +913,28 @@ export async function writeLanSignalAnswer(
     return { status: "rejected", reason: "invalid-sdp" };
   }
 
-  if (input.activeSession !== undefined) {
-    if (
-      !isLanSignalSession(input.activeSession)
-      || input.activeSession.sessionId !== input.session.sessionId
-    ) {
-      return { status: "rejected", reason: "session-inactive" };
-    }
-  } else {
-    const active = await readLanSignalActiveSession(transport, {
-      pairing: input.pairing,
-      now,
-    });
-    if (active.status === "none" || active.status === "expired") {
-      return { status: "rejected", reason: "session-inactive" };
-    }
-    if (active.status === "rejected") {
-      return { status: "rejected", reason: active.reason };
-    }
-    if (active.session.sessionId !== input.session.sessionId) {
-      return { status: "rejected", reason: "session-inactive" };
+  if (input.skipActivePointer !== true) {
+    if (input.activeSession !== undefined) {
+      if (
+        !isLanSignalSession(input.activeSession)
+        || input.activeSession.sessionId !== input.session.sessionId
+      ) {
+        return { status: "rejected", reason: "session-inactive" };
+      }
+    } else {
+      const active = await readLanSignalActiveSession(transport, {
+        pairing: input.pairing,
+        now,
+      });
+      if (active.status === "none" || active.status === "expired") {
+        return { status: "rejected", reason: "session-inactive" };
+      }
+      if (active.status === "rejected") {
+        return { status: "rejected", reason: active.reason };
+      }
+      if (active.session.sessionId !== input.session.sessionId) {
+        return { status: "rejected", reason: "session-inactive" };
+      }
     }
   }
 

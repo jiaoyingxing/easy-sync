@@ -509,6 +509,54 @@ body:not(.is-mobile) .easy-sync-plugin-search {
   margin-bottom: var(--size-4-1);
 }
 
+.easy-sync-disclosure {
+  margin: var(--size-4-1) 0 var(--size-4-2);
+}
+
+.easy-sync-disclosure > summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: var(--size-4-2) 0;
+  cursor: pointer;
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+  font-weight: var(--font-normal);
+  line-height: 1.5;
+  list-style: none;
+}
+
+.easy-sync-disclosure > summary::-webkit-details-marker {
+  display: none;
+}
+
+.easy-sync-disclosure-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-faint);
+}
+
+.easy-sync-disclosure-icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+.easy-sync-disclosure ul {
+  max-height: 240px;
+  overflow: auto;
+  margin: 0 0 var(--size-4-2);
+  padding-left: 18px;
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+  line-height: 1.6;
+  list-style: none;
+}
+
+.easy-sync-disclosure li {
+  margin: 2px 0;
+}
+
 body.is-mobile .easy-sync-empty-folder-modal .setting-item {
   align-items: stretch;
   flex-direction: column;
@@ -703,6 +751,14 @@ body.is-mobile .easy-sync-empty-folder-modal .setting-item-control button {
   text-align: left;
   font-weight: 500;
   background: var(--background-secondary);
+}
+
+/* Phone: keep the row label on one line; the two fact columns share the
+   remaining width and may wrap their timestamps instead. */
+body.is-phone .easy-sync-metadata-table th:first-child,
+body.is-phone .easy-sync-metadata-table td:first-child {
+  width: 1%;
+  white-space: nowrap;
 }
 
 .easy-sync-meta-highlight {
@@ -903,6 +959,66 @@ body.is-mobile .easy-sync-bundle-overview .easy-sync-bundle-diff-link {
   background: var(--background-secondary);
   border-radius: 4px;
   margin: 8px 0;
+}
+
+/* Native binary preview: the host renders the media; no custom drawing.
+   Images fill their column width so portrait media uses the available space
+   instead of sitting inside a narrow centered box. Height follows the image's
+   own aspect ratio; a single image uses the full content width. */
+.easy-sync-binary-preview {
+  margin: var(--size-4-3) 0;
+}
+
+.easy-sync-binary-preview-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: var(--size-4-1);
+}
+
+.easy-sync-binary-preview-grid.is-single,
+.easy-sync-binary-preview-grid.is-stacked {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.easy-sync-binary-preview-side {
+  min-width: 0;
+  padding: var(--size-4-1);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-s);
+  background: var(--background-primary-alt);
+}
+
+.easy-sync-binary-preview-label {
+  margin-bottom: var(--size-4-1);
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+}
+
+.easy-sync-binary-preview-media {
+  display: block;
+  width: 100%;
+  height: auto;
+  object-fit: contain;
+  border-radius: var(--radius-s);
+  background: var(--background-primary);
+}
+
+/* Conflict detail keeps its three actions in one row on phones: the host's
+   column-reverse stack costs more vertical space than the choice needs. */
+body.is-phone .easy-sync-conflict-detail .easy-sync-modal-footer,
+body.is-mobile .easy-sync-conflict-detail .easy-sync-modal-footer {
+  flex-direction: row;
+}
+
+body.is-phone .easy-sync-conflict-detail .easy-sync-modal-footer button,
+body.is-mobile .easy-sync-conflict-detail .easy-sync-modal-footer button {
+  flex: 1 1 0;
+  width: auto;
+  min-width: 0;
+  padding-left: var(--size-4-1);
+  padding-right: var(--size-4-1);
+  white-space: nowrap;
 }
 
 /* Content-detail fixed-footer action colors (2026-10-25「颜色＝后果」): the
@@ -1645,12 +1761,6 @@ body.theme-dark.is-mobile .view-content.easy-sync-view > .easy-sync-status-panel
   font-size: var(--font-ui-smaller);
 }
 
-.easy-sync-plan-counts {
-  display: block;
-  padding: 2px 4px;
-  color: var(--text-muted);
-  font-size: var(--font-ui-smaller);
-}
 
 .easy-sync-plan-virtual-list {
   position: relative;
@@ -1775,6 +1885,31 @@ body.is-mobile .easy-sync-local-only-batch-actions button {
   align-items: center;
   color: var(--text-faint);
   flex-shrink: 0;
+}
+
+/* 高亮标记（2026-12-02）：这屏唯一要用户记住的一条规则。
+   只为 span 定背景，不碰字号与字色——正文段落本身不挂类、直接继承宿主
+   （实测 15px 正常字色），与 ConfirmModal / ResultModal 的弹框正文一致。
+   早期版本曾为这里新建过一条 font-size: --font-ui-medium 的段落规则，属多余
+   （继承已是同一个值），已删。 */
+.easy-sync-vault-join-rule-mark {
+  background: rgba(255, 208, 0, 0.32);
+  border-radius: var(--radius-s);
+  padding: 1px 4px;
+  color: var(--text-normal);
+}
+
+/* Vault join guide (2026-12-01): the join steps became an ordered list. The old
+   single paragraph packed rename + case rules + no-re-upload + copy hint into
+   one breath; users could not tell what to do first. Steps use normal body
+   size (the user's explicit note: 弹框正文不要用系统次要小字). */
+.easy-sync-vault-join-steps {
+  margin: 0;
+  padding-left: 1.4em;
+  color: var(--text-normal);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 
 /* Vault join repository list (carrier 20261003-2128 R1): compact rows, one
@@ -2970,4 +3105,117 @@ body.is-mobile
 .easy-sync-lan-session-manual > summary {
   cursor: pointer;
   color: var(--text-muted);
+}
+
+/* 「仅云端」虚拟行的状态图标。
+   它是宿主后缀标签（pdf / m4a / xlsx）左侧的普通行内兄弟，不是绝对定位元素
+   —— 宿主的标签本来就占着右边缘，绝对定位会直接压在上面（2026-12-01 实测
+   重叠）。复用宿主自己的 `align-self: center` 语义，行高仍由宿主测量决定。 */
+.easy-sync-cloud-only-status {
+  display: inline-flex;
+  align-items: center;
+  align-self: center;
+  flex: 0 0 auto;
+  /* 左侧留白把图标与文件名分开（此前只有右侧间距，图标紧贴文件名）；
+     右侧 6px 让它与后缀标签也不粘连。 */
+  margin-inline-start: 6px;
+  margin-inline-end: 6px;
+  /* 蓝色表示「文件在云端、本机只是释放了」：绿色已被右下角「已同步」云朵占用，
+     同一列表里再出一个绿云容易被读成「同步完成」。使用宿主的强调色变量，主题
+     切换自动跟随；没有该变量时回退到一组可读的蓝色。 */
+  color: var(--color-blue, #4c8dff);
+  cursor: pointer;
+}
+
+/* 三态共用同一个槽位，只有图形与色彩变化：
+   已释放＝蓝云；下载中＝蓝色下箭头（`download`）；云端已没有＝橙云＋斜线。
+   已释放与下载中同为蓝色，但图形完全不同，不会认错。
+   进度、字节与失败原因都由侧栏同步面板承接，这里不出现第二个元素。 */
+.easy-sync-cloud-only-status.is-missing {
+  color: var(--color-orange, #d29922);
+}
+
+.easy-sync-cloud-only-status:hover {
+  filter: brightness(1.15);
+}
+
+.easy-sync-cloud-only-status .svg-icon {
+  width: 14px;
+  height: 14px;
+  stroke-width: 2;
+}
+
+/* 「仅云端」详情卡：文件名 + 事实行列表。 */
+.easy-sync-cloud-only-detail-name {
+  margin-bottom: 12px;
+  font-size: var(--font-ui-medium);
+  font-weight: var(--font-semibold);
+  word-break: break-all;
+}
+
+.easy-sync-cloud-only-detail-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 16px;
+}
+
+/* 「云端已没有」时补一句：记录不删任何文件，回收站里可能还能找回。 */
+.easy-sync-cloud-only-detail-hint {
+  margin-top: -6px;
+  margin-bottom: 16px;
+  font-size: var(--font-ui-small);
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+.easy-sync-cloud-only-detail-row {
+  display: flex;
+  /* 首行对齐：值很长折成多行时，图标与标签仍停在第一行，不随整块垂直居中。
+     图标高度另按一行文本的行盒设置（见下条），所以单行时三者中心重合。 */
+  align-items: flex-start;
+  gap: 8px;
+  font-size: var(--font-ui-small);
+}
+
+.easy-sync-cloud-only-detail-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  /* 与一行文本的**实际**行盒同高：`1lh` 取继承行高，不按比例猜。
+     2026-12-02 首次错位时改用 `calc(1em * var(--line-height-normal, 1.5))`，
+     但详情卡实际行高是 1.3（16.9px），图标容器按 1.5（19.5px）算高，
+     图标中心比文字低约 1.15px（用户 2026-12-04 再次现场）。现在图标在
+     真实行盒内居中，首行对齐与折行行为不变。 */
+  height: 1lh;
+  color: var(--text-muted);
+  flex: 0 0 auto;
+}
+
+.easy-sync-cloud-only-detail-icon .svg-icon {
+  width: 14px;
+  height: 14px;
+}
+
+.easy-sync-cloud-only-detail-label {
+  color: var(--text-muted);
+  flex: 0 0 auto;
+  min-width: 4em;
+}
+
+.easy-sync-cloud-only-detail-value {
+  color: var(--text-normal);
+  word-break: break-all;
+}
+
+/* 大文件的尺寸是下载前唯一需要多看一眼的事实：只给这个值上色加粗，
+   不加说明句、不加按钮、不弹第二个框。阈值见 `cloud-only-eviction.ts`。 */
+.easy-sync-cloud-only-detail-value.is-large {
+  color: var(--color-orange, #d29922);
+  font-weight: var(--font-semibold);
+}
+
+.easy-sync-cloud-only-detail-value.is-very-large {
+  color: var(--color-red, #f85149);
+  font-weight: var(--font-bold, 700);
 }

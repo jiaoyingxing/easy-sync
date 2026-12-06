@@ -38,6 +38,11 @@ interface EmptyFolderResolutionFactsV1 {
   includeFilePath?: (path: string) => boolean;
   includeFolderPath?: (path: string) => boolean;
   preserveFolderPath?: (path: string) => boolean;
+  /** Release records at or below the reviewed root. Present only for the
+   *  folder whose local copy was deleted while cloud-only files remained; the
+   *  modal then offers "delete the cloud copies too" / "download them back"
+   *  instead of the generic restore/delete wording. */
+  releasedPaths?: readonly string[];
 }
 
 interface FolderSubtreeReviewMemberV1 {
@@ -66,6 +71,10 @@ export interface FolderSubtreeReviewSnapshotV1 {
   path: string;
   scope: SyncScope;
   issuePaths: string[];
+  /** Set for a folder whose only local evidence is its own deletion: the
+   *  users's two options are about these released files. Absent for the
+   *  ordinary missing-local review. */
+  releasedPaths?: string[];
   members: FolderSubtreeReviewMemberV1[];
 }
 
@@ -237,14 +246,35 @@ export function buildFolderSubtreeReviewSnapshotV1(
   const rootIssue = missingLocalIssues.find((item) =>
     item.path === requestedPath || isDescendant(requestedPath, item.path),
   ) ?? missingLocalIssues.find((item) => isDescendant(item.path, requestedPath));
-  if (!rootIssue?.remoteId) return null;
+  // A folder deleted locally whose only remaining cloud content is released
+  // files does not surface as a `anchored-folder-missing-local` conflict: the
+  // planner emits `delete-remote` for the folder. The review body is identical
+  // — every member is a cloud object the user is choosing one outcome for — so
+  // accept that shape too, but only while the release records are actually the
+  // reason this folder cannot be deleted (2026-12-03 released-folder row).
+  const releasedHint = (facts.releasedPaths ?? [])
+    .filter((path) => path === requestedPath || isDescendant(path, requestedPath));
+  if (releasedHint.length === 0 && !rootIssue?.remoteId) return null;
+  const releasedRoot = rootIssue?.remoteId
+    ? null
+    : plan.items.find((item) =>
+        item.type === "delete-remote"
+        && item.remoteId
+        && (item.path === requestedPath || isDescendant(requestedPath, item.path)),
+      ) ?? plan.items.find((item) =>
+        item.type === "delete-remote"
+        && item.remoteId
+        && isDescendant(item.path, requestedPath),
+      );
+  const rootPath = rootIssue?.remoteId ? rootIssue.path : releasedRoot?.path;
+  const rootRemoteId = rootIssue?.remoteId ?? releasedRoot?.remoteId;
+  if (!rootPath || !rootRemoteId) return null;
 
-  const rootPath = rootIssue.path;
-  const rootAnchor = state.folderAnchorByRemoteId.get(rootIssue.remoteId);
+  const rootAnchor = state.folderAnchorByRemoteId.get(rootRemoteId);
   if (
     !rootAnchor
     || rootAnchor.lastPath !== rootPath
-    || state.remotePathById.get(rootIssue.remoteId) !== rootPath
+    || state.remotePathById.get(rootRemoteId) !== rootPath
   ) return null;
 
   if (
@@ -304,9 +334,14 @@ export function buildFolderSubtreeReviewSnapshotV1(
   ).length;
   if (members.length !== expectedMemberCount) return null;
 
-  const issuePaths = missingLocalIssues
-    .map((item) => item.path)
-    .filter((path) => path === rootPath || isDescendant(path, rootPath));
+  const issuePaths = rootIssue?.remoteId
+    ? missingLocalIssues
+      .map((item) => item.path)
+      .filter((path) => path === rootPath || isDescendant(path, rootPath))
+    : [rootPath];
+  const releasedPaths = facts.releasedPaths
+    ?.filter((released) => released === rootPath || isDescendant(released, rootPath))
+    .sort((left, right) => left.localeCompare(right));
   const snapshot = {
     version: 1 as const,
     sourceCommitSeq: state.meta.commitSeq,
@@ -314,6 +349,7 @@ export function buildFolderSubtreeReviewSnapshotV1(
     path: rootPath,
     scope: { ...state.scope },
     issuePaths,
+    ...(releasedPaths && releasedPaths.length > 0 ? { releasedPaths } : {}),
     members,
   };
   return {

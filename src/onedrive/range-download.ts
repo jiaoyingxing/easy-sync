@@ -40,16 +40,16 @@
 import type { DiagnosticLogger } from "../sync/diagnostic-logger";
 import {
   hostPlatformFacts,
+  isAbortError,
+  sleepWithAbort,
+  throwIfAborted,
   type HostPlatformFacts,
 } from "../obsidian-compat";
 import { OneDriveError, OneDriveErrorType } from "./types";
 import {
   createDownloadStallWatchdog,
   createSlowConnectionGate,
-  isAbortError,
   requestErrorMessage,
-  sleepWithAbort,
-  throwIfAborted,
   type SlowLinkEvidence,
 } from "./download-stream-guards";
 import type { RangeWindow } from "./download-range-policy";

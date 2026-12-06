@@ -71,7 +71,7 @@ function matchingParen(text: string, open: number): number {
 
 /**
  * `functionBody`（tests/helpers/source-scope.ts）把对象字面量返回类型
- * （`): { ... } {`）的第一个 `{` 当成函数体，于是 `runStep5PrepareExecutablePlan`
+ * （`): { ... } {`）的第一个 `{` 当成函数体，于是 `runStep14PrepareExecutablePlan`
  * 只能取到签名与返回类型（772 字符）。这里在同样的「签名 + 括号配对」前提上
  * 继续向后走：跳过返回类型里的类型字面量块（其前一个有效字符是
  * `: | & , ( [ < =`），第一个不满足该条件的 `{` 才是方法正文。
@@ -147,8 +147,8 @@ function countTopLevelArguments(argumentText: string): number {
 // 守卫钉住 N1 循环体首行与 N2 同形(纯行号漂移无关)。
 describe("recovery verification loop stop checks", () => {
   it("N1 verification loop checks shouldStop before the first download", () => {
-    expect(source).toContain(
-      "for (const { node, path } of verificationCandidates) {\n      if (this.shouldStop(result, operationEpoch)) return result;",
+    expect(source).toMatch(
+      /for \(const \{ node, path \} of verificationCandidates\) \{\s+if \(this\.shouldStop\(result, operationEpoch\)\) return result;/,
     );
   });
 });
@@ -161,7 +161,7 @@ describe("recovery verification loop stop checks", () => {
 // 不是「所有入口都被覆盖」的语义证明。
 describe("community plugin plan protection gate", () => {
   const entries = [
-    "private runStep5PrepareExecutablePlan(",
+    "private runStep14PrepareExecutablePlan(",
     "private async sealAndRunStagedFolderMoveContinuation(",
     "private async continueStagedTopologyRoots(",
     "private async runV2CorruptStateEvidenceCollection(",
@@ -172,7 +172,7 @@ describe("community plugin plan protection gate", () => {
     for (const signature of entries) {
       // functionBody 只能处理返回类型不含对象字面量的声明；第一个入口的
       // 返回类型是 `{ ... } | { ... }`，用 methodBody 补上。
-      const body = signature === "private runStep5PrepareExecutablePlan("
+      const body = signature === "private runStep14PrepareExecutablePlan("
         ? methodBody(source, signature)
         : functionBody(source, signature);
       expect(
@@ -235,15 +235,18 @@ describe("community plugin downgrade error routing", () => {
 
 // D11:verifyDownloadedPayload 的第四个参数表示「远端版本已由调用方核验过」。
 // 本闸钉住恢复链唯一的 `(path, remote, downloaded, true)` 字面调用在
-// restoreReceiptedUploadLocal 内。现役代码另有三个既有的 true 调用
-// （2026-08-09 批次预取 / 冲突裁决替换两处），各自在调用前已完成远端身份
-// 核验；本闸把它们连同前置条件一起钉住，任何新增的四参调用都会当场红。
-// 本闸保护当前四处有据可依的 true 调用，不构成「第四参永远只为 true 于这
-// 四处」的语义证明。
+// restoreReceiptedUploadLocal 内。现役代码另有四条有据可依的 true 调用：
+// 2026-08-09 批次预取、冲突裁决替换两处，以及 2026-12-04 的下载后批量复核
+// （执行下载窗口与后代基线重建共用同一 helper）和同一换轮里的「延迟到批次
+// 复核」调用；每条都在调用前或其所属批次里完成了远端身份核验，本闸把前置
+// 条件一起钉住，任何新增的四参调用都会当场红。本闸保护当前五处有据可依的
+// true 调用，不构成「第四参永远只为 true 于这五处」的语义证明。
 describe("verifyDownloadedPayload remote-version bypass gate", () => {
   const specialCall = "verifyDownloadedPayload(path, remote, downloaded, true)";
   const compactBatchCall =
-    "verifyDownloadedPayload(item.path,item.remote!,prepared[index].downloaded!,true,)";
+    "verifyDownloadedPayload(item.path,item.remote!,downloaded[index]!,true,)";
+  const compactDeferredCall =
+    "verifyDownloadedPayload(item.path,remote,{size:remoteContent.byteLength,hash:downloadedHash},true,)";
   const compactReviewedCall =
     "verifyDownloadedPayload(path,queuedConflict.remote!,{size:content.byteLength,hash},true,)";
 
@@ -254,6 +257,15 @@ describe("verifyDownloadedPayload remote-version bypass gate", () => {
       "private async restoreReceiptedUploadLocal(",
     );
     expect(restore).toContain(specialCall);
+  });
+
+  it("pairs the deferred true call with the reconstruction batch verify", () => {
+    const settle = methodBody(
+      source,
+      "private async settleConfirmedDescendantFileReconstructionBatch(",
+    );
+    expect(settle).toContain("verifyHashlessDownloadedGroup(");
+    expect(settle).toContain("{ deferRemoteVersionVerify },");
   });
 
   it("all other calls pass three arguments; each audited true call keeps its precondition", () => {
@@ -287,6 +299,12 @@ describe("verifyDownloadedPayload remote-version bypass gate", () => {
           ).toContain(
             "refreshedMetadataMatchesIdentity(current, item.remote!.driveId, item.remote!.eTag)",
           );
+        } else if (compact === compactDeferredCall) {
+          fourArgumentKinds.push("deferred-group-verified");
+          expect(
+            before,
+            "deferred true call must sit in the deferred-verify branch",
+          ).toContain("if (deferRemoteVersionVerify) {");
         } else if (compact === compactReviewedCall) {
           fourArgumentKinds.push("reviewed-remote-version");
           expect(
@@ -305,6 +323,7 @@ describe("verifyDownloadedPayload remote-version bypass gate", () => {
     }
     expect(fourArgumentKinds.sort()).toEqual([
       "batch-metadata-verified",
+      "deferred-group-verified",
       "restore-receipted",
       "reviewed-remote-version",
       "reviewed-remote-version",

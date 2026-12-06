@@ -41,9 +41,44 @@ interface EasySyncModalOptionView {
 export abstract class EasySyncModal<TResult = void> extends Modal {
   private pendingResolve: ((value: TResult) => void) | null = null;
 
+  /**
+   * Whether opening this modal should pull focus onto the dialog body.
+   *
+   * `true` is the house default and the reason it lives here rather than in
+   * each subclass: 1.13+ `Modal.open()` parks focus on the first focusable
+   * control in the same tick as `onOpen()`, which puts a 3px `:focus-visible`
+   * ring on it. On a button that reads as "something was already chosen"
+   * before the user decided anything; on a select or input it reads as
+   * "already editing". A subclass that forgets an explicit call cannot
+   * reintroduce that, because the behaviour is inherited.
+   *
+   * A modal that genuinely wants a specific control focused (the recovery
+   * modal focuses its search box on desktop) sets this to `false` inside its
+   * own `onOpen` before moving focus. `onOpen` runs synchronously from
+   * `super.open()`, so the flag is already settled when the base reads it.
+   */
+  protected keepBodyFocusOnOpen = true;
+
   constructor(app: App) {
     super(app);
     this.containerEl.addClass("easy-sync-modal-container");
+  }
+
+  /**
+   * Apply the no-focus-on-open rule around the host's open sequence.
+   *
+   * `super.open()` runs the host's focus handling and then `onOpen()`, so by
+   * the time this returns the subclass has had its say (`keepBodyFocusOnOpen`,
+   * or a deliberate `focus()` of its own). `keepModalFocusOnBody` then moves
+   * focus to the body in a microtask — after the host's tick, before first
+   * paint — so no ring flashes and Tab still starts at the first control.
+   *
+   * Subclasses overriding `open()` for single-instance gating must keep
+   * calling `super.open()`, which they already do for the host's own setup.
+   */
+  override open(): void {
+    super.open();
+    if (this.keepBodyFocusOnOpen) keepModalFocusOnBody(this);
   }
 
   /** Register the awaiting promise's resolver and open the modal. */

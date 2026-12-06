@@ -9,7 +9,8 @@ import type { ManualResolutionEntryReason } from "../sync/manual-resolution-entr
 type ManualResolutionNotice =
   | { kind: "entry"; key: string }
   | { kind: "facts-changed" }
-  | { kind: "name-mismatch" };
+  | { kind: "name-mismatch" }
+  | { kind: "retired" };
 
 export function resolveManualResolutionNotice(
   reason: ManualResolutionEntryReason,
@@ -29,6 +30,8 @@ export function resolveManualResolutionNotice(
       return { kind: "entry", key: "notice.sideActionPendingWork" };
     case "name-mismatch":
       return { kind: "name-mismatch" };
+    case "already-gone":
+      return { kind: "retired" };
     default:
       return { kind: "facts-changed" };
   }

@@ -3,6 +3,7 @@ import type { DataAdapter } from "obsidian";
 import {
   StateEnvelopeV2Store,
   stateV2EnvelopeHeader,
+  validateEnvelope,
   type StateEnvelopeV2Paths,
   type SyncStateEnvelopeV2,
 } from "../src/sync/state-envelope-v2";
@@ -82,8 +83,34 @@ describe("StateEnvelopeV2Store", () => {
     expect(await store.hasRecoveryJournal()).toBe(false);
   });
 
-  it("round-trips optional remote content-version evidence without requiring it", async () => {
-    const { adapter } = makeAdapter();
+  it("validates bounded ancestor history and tolerates an empty list", () => {
+    const withHistory = (history: unknown) => {
+      const candidate = envelope();
+      (candidate.anchors.byAnchorId.anchor as unknown as Record<string, unknown>)
+        .previousAncestorHashes = history;
+      return candidate;
+    };
+    expect(() => validateEnvelope(withHistory([]))).not.toThrow();
+    expect(() => validateEnvelope(withHistory([
+      { hash: "b".repeat(64), size: 1, at: 1 },
+    ]))).not.toThrow();
+    expect(() => validateEnvelope(withHistory([
+      { hash: "b".repeat(64), size: 1, at: 1 },
+      { hash: "b".repeat(64), size: 1, at: 2 },
+    ]))).toThrow();
+    expect(() => validateEnvelope(withHistory([
+      { hash: "a".repeat(64), size: 1, at: 1 },
+    ]))).toThrow();
+    expect(() => validateEnvelope(withHistory(
+      Array.from({ length: 9 }, (_, index) => ({
+        hash: String.fromCharCode(98 + index).repeat(64),
+        size: 1,
+        at: index,
+      })),
+    ))).toThrow();
+  });
+
+  it("round-trips optional remote content-version evidence without requiring it", async () => {    const { adapter } = makeAdapter();
     const store = new StateEnvelopeV2Store(adapter, paths);
     const committed = envelope();
     committed.remoteIndex.itemsById.file!.cTag = "ctag-content-1";

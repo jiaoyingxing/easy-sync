@@ -81,6 +81,21 @@ export function isExcludedFromOneWaySyncPath(
 }
 
 /**
+ * Paths that never get a user-visible conflict copy: the plugin/config blocks
+ * stay on the existing keep-side actions so a copy cannot land inside the
+ * running bundle, a community plugin package, or a managed Obsidian setting.
+ * Same protected set as one-way mode; the wrapper names the conflict-copy use
+ * without duplicating the recognizer chain.
+ */
+export function isExcludedFromConflictCopyPath(
+  path: string,
+  configDir: string,
+  pluginId = "easy-sync",
+): boolean {
+  return isExcludedFromOneWaySyncPath(path, configDir, pluginId);
+}
+
+/**
  * Folder-level recognition inside `${configDir}/plugins/`: the same prefix shape
  * `isCommunityPluginFolderPreservedByPolicy` uses, without its participation
  * gate (this predicate answers "which block does this path belong to", not

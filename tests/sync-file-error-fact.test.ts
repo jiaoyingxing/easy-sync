@@ -395,6 +395,7 @@ describe("失败身份证据：只作证据，不回流进判据", () => {
       "src/sync/sync-executor.ts",
       "src/sync/sync-progress.ts",
       "src/sync/types.ts",
+      "src/ui/sync-panel-controller.ts",
     ];
     const consumers: string[] = [];
     for (const file of listSourceFiles("src")) {

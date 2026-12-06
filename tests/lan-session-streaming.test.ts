@@ -3,6 +3,10 @@ import type { DataAdapter } from "obsidian";
 import { sha256Hex } from "../src/crypto";
 import {
   LAN_PARTITION_BYTES,
+  LAN_REQUEST_FIRST_FRAME_MS,
+  LAN_REQUEST_PROGRESS_MS,
+  LAN_SERVE_ACK_WAIT_MS,
+  LAN_SERVE_HANDLER_WAIT_MS,
   LanPartitionWriter,
   LanPeerSession,
   createLanContentSource,
@@ -408,6 +412,270 @@ describe("LanPeerSession streaming request", () => {
   });
 });
 
+describe("LanPeerSession transfer bounds", () => {
+  it("fails a request that never produces its first frame", async () => {
+    vi.useFakeTimers();
+    try {
+      const dc = new FakeDataChannel();
+      const session = new LanPeerSession(
+        new FakePeerConnection() as unknown as RTCPeerConnection,
+        dc as unknown as RTCDataChannel,
+      );
+      const assertion = expect(
+        session.requestBytes({ ...HINT, size: MIB }),
+      ).rejects.toThrow("produced no data");
+
+      await vi.advanceTimersByTimeAsync(LAN_REQUEST_FIRST_FRAME_MS + 1);
+      await assertion;
+      // A stalled transfer must not leave the channel usable for the next file.
+      expect(dc.readyState).toBe("closed");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("fails the receiver request when the sender rejects it", async () => {
+    const dc = new FakeDataChannel();
+    const session = new LanPeerSession(
+      new FakePeerConnection() as unknown as RTCPeerConnection,
+      dc as unknown as RTCDataChannel,
+    );
+    const pending = session.requestBytes({ ...HINT, size: MIB });
+    dc.emit("message", {
+      data: JSON.stringify({
+        type: "result",
+        ok: false,
+        error: "file has no synced base entry",
+      }),
+    });
+
+    await expect(pending).rejects.toThrow("file has no synced base entry");
+  });
+
+  it("keeps a request alive while the sender reports a pending upload", async () => {
+    vi.useFakeTimers();
+    try {
+      const dc = new FakeDataChannel();
+      const session = new LanPeerSession(
+        new FakePeerConnection() as unknown as RTCPeerConnection,
+        dc as unknown as RTCDataChannel,
+      );
+      const payload = bytes(MIB);
+      const payloadHash = await sha256Hex(payload);
+      const pending = session.requestBytes({ ...HINT, size: MIB });
+      dc.emit("message", {
+        data: JSON.stringify({
+          type: "pending",
+          protocol: "easy-sync-lan-session-v1",
+          path: HINT.path,
+          eTag: HINT.eTag,
+          size: MIB,
+          retryAfterMs: 45_000,
+        }),
+      });
+
+      // Past the default first-frame window, but inside the sender-declared
+      // upload window: the request must stay open.
+      await vi.advanceTimersByTimeAsync(LAN_REQUEST_FIRST_FRAME_MS + 10_000);
+      dc.emit("message", {
+        data: JSON.stringify({
+          type: "meta",
+          protocol: "easy-sync-lan-session-v1",
+          path: HINT.path,
+          eTag: HINT.eTag,
+          size: MIB,
+          sha256: payloadHash,
+        }),
+      });
+      dc.emit("message", { data: payload });
+      dc.emit("message", {
+        data: JSON.stringify({ type: "done", size: MIB, sha256: payloadHash }),
+      });
+
+      await expect(pending).resolves.toEqual({
+        bytes: payload,
+        sha256: payloadHash,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ignores a pending frame for a different request", async () => {
+    vi.useFakeTimers();
+    try {
+      const dc = new FakeDataChannel();
+      const session = new LanPeerSession(
+        new FakePeerConnection() as unknown as RTCPeerConnection,
+        dc as unknown as RTCDataChannel,
+      );
+      const assertion = expect(
+        session.requestBytes({ ...HINT, size: MIB }),
+      ).rejects.toThrow("produced no data");
+      dc.emit("message", {
+        data: JSON.stringify({
+          type: "pending",
+          protocol: "easy-sync-lan-session-v1",
+          path: "another/file.bin",
+          eTag: HINT.eTag,
+          size: MIB,
+          retryAfterMs: 45_000,
+        }),
+      });
+
+      await vi.advanceTimersByTimeAsync(LAN_REQUEST_FIRST_FRAME_MS + 1);
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("fails a transfer that goes silent mid-stream", async () => {
+    vi.useFakeTimers();
+    try {
+      const dc = new FakeDataChannel();
+      const session = new LanPeerSession(
+        new FakePeerConnection() as unknown as RTCPeerConnection,
+        dc as unknown as RTCDataChannel,
+      );
+      const assertion = expect(
+        session.requestBytes({ ...HINT, size: MIB }),
+      ).rejects.toThrow("stalled");
+      dc.emit("message", {
+        data: JSON.stringify({
+          type: "meta",
+          protocol: "easy-sync-lan-session-v1",
+          path: HINT.path,
+          eTag: HINT.eTag,
+          size: MIB,
+          sha256: "ab".repeat(32),
+        }),
+      });
+      dc.emit("message", { data: bytes(256 * 1024) });
+
+      await vi.advanceTimersByTimeAsync(LAN_REQUEST_PROGRESS_MS + 1);
+      await assertion;
+      expect(dc.readyState).toBe("closed");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("fails when the sink never finishes after the last chunk", async () => {
+    vi.useFakeTimers();
+    try {
+      const dc = new FakeDataChannel();
+      const session = new LanPeerSession(
+        new FakePeerConnection() as unknown as RTCPeerConnection,
+        dc as unknown as RTCDataChannel,
+      );
+      const payload = bytes(MIB);
+      const payloadHash = await sha256Hex(payload);
+      const sink: LanPartitionSink = {
+        write: () => new Promise<void>(() => undefined),
+        append: () => new Promise<void>(() => undefined),
+      };
+      const assertion = expect(
+        session.requestToSink({ ...HINT, size: MIB }, sink),
+      ).rejects.toThrow("did not finish");
+      dc.emit("message", {
+        data: JSON.stringify({
+          type: "meta",
+          protocol: "easy-sync-lan-session-v1",
+          path: HINT.path,
+          eTag: HINT.eTag,
+          size: MIB,
+          sha256: payloadHash,
+        }),
+      });
+      dc.emit("message", { data: payload });
+      dc.emit("message", {
+        data: JSON.stringify({ type: "done", size: MIB, sha256: payloadHash }),
+      });
+
+      await vi.advanceTimersByTimeAsync(LAN_SERVE_ACK_WAIT_MS + 1);
+      await assertion;
+      expect(dc.readyState).toBe("closed");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("bounds the sender's serve handler so one request cannot park the channel", async () => {
+    vi.useFakeTimers();
+    try {
+      const dc = new FakeDataChannel();
+      const session = new LanPeerSession(
+        new FakePeerConnection() as unknown as RTCPeerConnection,
+        dc as unknown as RTCDataChannel,
+      );
+      session.serveRequests(() => new Promise(() => undefined));
+      dc.emit("message", {
+        data: JSON.stringify({
+          type: "request",
+          protocol: "easy-sync-lan-session-v1",
+          path: HINT.path,
+          eTag: HINT.eTag,
+          size: MIB,
+        }),
+      });
+
+      await vi.advanceTimersByTimeAsync(LAN_SERVE_HANDLER_WAIT_MS + 1);
+      const result = dc.sent
+        .filter((entry) => typeof entry === "string")
+        .map((entry) => JSON.parse(entry) as { type?: string; error?: string })
+        .find((frame) => frame.type === "result");
+      expect(result).toMatchObject({
+        ok: false,
+        error: expect.stringContaining("handler timed out"),
+      });
+      session.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("bounds the sender's wait for the receiver's final ack", async () => {
+    vi.useFakeTimers();
+    try {
+      const dc = new FakeDataChannel();
+      const session = new LanPeerSession(
+        new FakePeerConnection() as unknown as RTCPeerConnection,
+        dc as unknown as RTCDataChannel,
+      );
+      const payload = bytes(MIB);
+      const payloadHash = await sha256Hex(payload);
+      session.serveRequests(async () => ({ bytes: payload, sha256: payloadHash }));
+      dc.emit("message", {
+        data: JSON.stringify({
+          type: "request",
+          protocol: "easy-sync-lan-session-v1",
+          path: HINT.path,
+          eTag: HINT.eTag,
+          size: MIB,
+        }),
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(dc.sent.some((entry) =>
+        typeof entry === "string"
+        && (JSON.parse(entry) as { type?: string }).type === "done")).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(LAN_SERVE_ACK_WAIT_MS + 1);
+      const result = dc.sent
+        .filter((entry) => typeof entry === "string")
+        .map((entry) => JSON.parse(entry) as { type?: string; error?: string })
+        .find((frame) => frame.type === "result");
+      expect(result).toMatchObject({
+        ok: false,
+        error: expect.stringContaining("did not acknowledge"),
+      });
+      session.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("LanPeerSession liveness", () => {
   it("answers a ping with the same nonce", async () => {
     const dc = new FakeDataChannel();
@@ -427,6 +695,39 @@ describe("LanPeerSession liveness", () => {
       data: JSON.stringify({ type: "pong", nonce: sent.nonce }),
     });
     expect(session.getHealth(5_000).healthy).toBe(true);
+  });
+
+  it("keeps an idle channel healthy from inbound pings alone", async () => {
+    const dc = new FakeDataChannel();
+    let clock = 1_000;
+    const session = new LanPeerSession(
+      new FakePeerConnection() as unknown as RTCPeerConnection,
+      dc as unknown as RTCDataChannel,
+      () => clock,
+    );
+    // The sender's heartbeat is the only traffic while no file is moving; the
+    // receiver must count that inbound ping as liveness.
+    dc.emit("message", {
+      data: JSON.stringify({ type: "ping", nonce: 1 }),
+    });
+    clock += 4_000;
+    expect(session.getHealth(6_000).healthy).toBe(true);
+    clock += 7_000;
+    expect(session.getHealth(6_000).healthy).toBe(false);
+  });
+
+  it("times out a channel that never receives a frame", async () => {
+    const dc = new FakeDataChannel();
+    let clock = 1_000;
+    const session = new LanPeerSession(
+      new FakePeerConnection() as unknown as RTCPeerConnection,
+      dc as unknown as RTCDataChannel,
+      () => clock,
+    );
+    // The old "nothing to judge yet" state returned healthy forever; a peer
+    // that never answers must still release the session.
+    clock += 7_000;
+    expect(session.getHealth(6_000).healthy).toBe(false);
   });
 
   it("counts running transfers as liveness while pongs lag", async () => {
@@ -566,7 +867,15 @@ describe("LanPeerSession sender completion", () => {
     await Promise.resolve();
     await Promise.resolve();
     // Bytes are on the wire but the receiver has not acknowledged them yet.
-    expect(JSON.parse(String(dc.sent.at(-1)))).toMatchObject({ type: "done" });
+    // The `done` frame is the last control frame; payload frames before it are
+    // ArrayBuffers, so only string frames are parseable.
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      if (dc.sent.some((entry) => typeof entry === "string"
+        && (JSON.parse(entry) as { type?: string }).type === "done")) break;
+      await Promise.resolve();
+    }
+    expect(dc.sent.some((entry) => typeof entry === "string"
+      && (JSON.parse(entry) as { type?: string }).type === "done")).toBe(true);
     expect(served).toEqual([]);
 
     dc.emit("message", {

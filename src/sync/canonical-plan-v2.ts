@@ -14,6 +14,7 @@ import {
   type SelfSyncBundleResolutionV2,
 } from "./file-decision-planner-v2";
 import { describeError, normalizeVaultPathKey } from "../obsidian-compat";
+import type { RemoteNamingPolicy } from "./provider-naming-policy";
 import {
   planFolderStateFromViewV2,
   type FolderPlanConflictReasonV2,
@@ -89,7 +90,6 @@ import {
   type SyncScope,
   type VersionToken,
   type WeakContentFingerprint,
-  isPathIdentityProviderKind,
 } from "./types";
 
 const MAX_UNANCHORED_DESCENDANT_EVIDENCE = 10;
@@ -100,11 +100,21 @@ interface CanonicalPlanFactsV2 {
   localFolders: readonly LocalFolderEntry[];
   localFolderScanComplete: boolean;
   skippedLarge: readonly string[];
+  /**
+   * Paths whose bytes are deliberately absent on this device (the user
+   * released them; the cloud copy is what remains). Optional: absent keeps
+   * every existing caller and fixture byte-identical.
+   */
+  cloudOnlyPaths?: readonly string[];
+  /** Remote ids of the same records, for stable-identity rename planning. */
+  cloudOnlyRemoteIds?: readonly string[];
   /** Device large-file exclusion threshold in bytes; absent disables the download gate. */
   maxFileSizeBytes?: number;
   /** Hard single-upload limit for a provider without resumable upload
    *  (WebDAV); providers with upload sessions pass undefined. */
   providerUploadLimitBytes?: number;
+  /** 远端命名策略；缺省为 OneDrive 历史口径。 */
+  namingPolicy?: RemoteNamingPolicy;
   /** Installed EasySync plugin folder (`manifest.dir`); exempt from the size gate. */
   ownPluginDir?: string;
   localMoveHints?: readonly LocalFolderMoveHintV1[];
@@ -144,6 +154,13 @@ interface CanonicalPlanFactsV2 {
    * providers, which cannot move a collection.
    */
   allowCaseOnlyFolderRename?: boolean;
+  /**
+   * Two-way plans outside a scope-expansion round may hand a dead-anchor /
+   * live-same-path shadow pair with no descendant file anchors to the existing
+   * shared-folder review. Absent keeps the ordinary delete/create reading for
+   * one-way and legacy callers.
+   */
+  allowSamePathSharedFolderReview?: boolean;
 }
 
 /** One path-identity folder rename that is executed file by file. */
@@ -384,9 +401,11 @@ export function buildCanonicalPlanCandidateFromStateV2(
     remoteEntries: fileFacts.remoteEntries,
     baseEntries: fileFacts.baseEntries,
     skippedLarge: input.skippedLarge.filter(includeFilePath),
+    cloudOnlyPaths: input.cloudOnlyPaths?.filter(includeFilePath),
     configDir: input.configDir,
     maxFileSizeBytes: input.maxFileSizeBytes,
     providerUploadLimitBytes: input.providerUploadLimitBytes,
+    namingPolicy: input.namingPolicy,
     ownPluginDir: input.ownPluginDir,
   });
 
@@ -860,6 +879,8 @@ interface CanonicalPlannedFileMovementsInputV2 {
   remoteFilesById: ReadonlyMap<string, RemoteFileEntry>;
   localFileMoveHints?: readonly LocalFolderMoveHintV1[];
   remoteIdentityMoves?: ReadonlyMap<string, { remoteId: string; path: string }>;
+  cloudOnlyPaths?: readonly string[];
+  cloudOnlyRemoteIds?: readonly string[];
 }
 
 /**
@@ -880,12 +901,21 @@ function collectPlannedFileMoveTargetsV2({
   remoteFilesById,
   localFileMoveHints,
   remoteIdentityMoves,
+  cloudOnlyPaths,
+  cloudOnlyRemoteIds,
 }: CanonicalPlannedFileMovementsInputV2): Map<string, string> {
   const targets = new Map<string, string>();
   for (const action of planIdentityRenamesFromStateV2(
     state,
     localFiles,
-    { projectedFolderIdentities, plannedFolderCreates, localFileMoveHints, remoteIdentityMoves },
+    {
+      projectedFolderIdentities,
+      plannedFolderCreates,
+      localFileMoveHints,
+      remoteIdentityMoves,
+      cloudOnlyPaths,
+      cloudOnlyRemoteIds,
+    },
   )) {
     if (action.type !== "move-local") continue;
     if (
@@ -1006,6 +1036,7 @@ function composeCanonicalActionsV2(
     recreateRemoteDeletedFolderWithLocalContent:
       (input.syncDirection ?? DEFAULT_SYNC_DIRECTION) !== "one-way",
     allowCaseOnlyFolderRename: input.allowCaseOnlyFolderRename,
+    allowSamePathSharedFolderReview: input.allowSamePathSharedFolderReview,
   });
   // Path-identity providers cannot move a collection. Rewrite a pure local
   // folder rename into target creates plus per-file remote moves before any
@@ -1075,6 +1106,8 @@ function composeCanonicalActionsV2(
     remoteFilesById,
     localFileMoveHints: input.localFileMoveHints,
     remoteIdentityMoves: input.remoteIdentityMoves,
+    cloudOnlyPaths: input.cloudOnlyPaths,
+    cloudOnlyRemoteIds: input.cloudOnlyRemoteIds,
   });
   const createItems: SyncPlanItem[] = [];
   const moveItems: SyncPlanItem[] = [];
@@ -1217,6 +1250,8 @@ function composeCanonicalActionsV2(
     deferredItems,
     localFileMoveHints: input.localFileMoveHints,
     remoteIdentityMoves: input.remoteIdentityMoves,
+    cloudOnlyPaths: input.cloudOnlyPaths,
+    cloudOnlyRemoteIds: input.cloudOnlyRemoteIds,
   });
   fileItems = identityResult.fileItems;
   const {
@@ -2035,6 +2070,8 @@ function applyIdentityRenameActionsV2(args: {
   deferredItems: SyncPlanItem[];
   localFileMoveHints?: readonly LocalFolderMoveHintV1[];
   remoteIdentityMoves?: ReadonlyMap<string, { remoteId: string; path: string }>;
+  cloudOnlyPaths?: readonly string[];
+  cloudOnlyRemoteIds?: readonly string[];
 }): {
   fileItems: SyncPlanItem[];
   identityItems: SyncPlanItem[];
@@ -2053,6 +2090,8 @@ function applyIdentityRenameActionsV2(args: {
     deferredItems,
     localFileMoveHints,
     remoteIdentityMoves,
+    cloudOnlyPaths,
+    cloudOnlyRemoteIds,
   } = args;
   let { fileItems } = args;
   const identityItems: SyncPlanItem[] = [];
@@ -2061,7 +2100,14 @@ function applyIdentityRenameActionsV2(args: {
   for (const action of planIdentityRenamesFromStateV2(
     state,
     localFiles,
-    { projectedFolderIdentities, plannedFolderCreates, localFileMoveHints, remoteIdentityMoves },
+    {
+      projectedFolderIdentities,
+      plannedFolderCreates,
+      localFileMoveHints,
+      remoteIdentityMoves,
+      cloudOnlyPaths,
+      cloudOnlyRemoteIds,
+    },
   )) {
     if (action.type === "conflict" && !includeFilePath(action.path)) continue;
     if (
@@ -2441,11 +2487,10 @@ export async function finalizeCanonicalPlanCandidateV2(
     ? Number.POSITIVE_INFINITY
     : 10;
   const oneWay = (input.syncDirection ?? DEFAULT_SYNC_DIRECTION) === "one-way";
-  // 2026-11-28 B：路径身份云端的单向同步保留云端删除确认行。显式入参优先，
-  // 否则由候选 scope 的后端种类判定（WebDAV／S3）。
+  // 2026-11-28 B：路径身份云端的单向同步保留云端删除确认行。执行器从
+  // `profile.identity` 显式传入；规划器不再读后端种类。
   const pathIdentityRemoteDeletesNeedConfirmation =
-    input.pathIdentityRemoteDeletesNeedConfirmation
-    ?? isPathIdentityProviderKind(input.candidate.scope.providerKind);
+    input.pathIdentityRemoteDeletesNeedConfirmation === true;
 
   const identityCandidateCount =
     identityMoveVerifications.length + identityReplacements.length;
@@ -3444,6 +3489,7 @@ export function sealCanonicalPlanV2(
     input.sourceEnvelope,
     input.finalized.baseUpserts,
     input.committedEnvelope.meta.committedAt,
+    { advanceHistory: !input.unpublishedMigrationCandidate },
   );
   let expectedEnvelope = attachBaseAncestorHashesV2(
     input.sourceEnvelope,

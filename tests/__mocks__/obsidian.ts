@@ -70,6 +70,12 @@ export const requireApiVersion = vi.fn((_version: string) => true);
 
 // Notice — constructor shows a notification
 export class Notice {
+  /** Every notice created in this test process; tests that assert feedback
+   *  reset it before/after. */
+  static created: Array<{
+    message: string | DocumentFragment;
+    duration?: number;
+  }> = [];
   noticeEl = {
     classList: {
       add: (..._tokens: string[]) => undefined,
@@ -79,7 +85,9 @@ export class Notice {
   messageEl = this.noticeEl;
   hidden = false;
 
-  constructor(_message: string | DocumentFragment, _duration?: number) {}
+  constructor(message: string | DocumentFragment, duration?: number) {
+    Notice.created.push({ message, duration });
+  }
   setMessage(_message: string | DocumentFragment): this { return this; }
   hide(): void { this.hidden = true; }
 }
@@ -117,6 +125,9 @@ export function createMockElement(): HTMLElement {
     dataset: {} as Record<string, string>,
     innerHTML: "",
     textContent: "",
+    // Last click handler registered via `addEventListener("click", …)`. Modal
+    // suites drive a control by calling it; see the note there.
+    __click: undefined as ((event?: unknown) => void) | undefined,
     style: {} as Record<string, string>,
   };
   element.empty = () => {
@@ -177,6 +188,39 @@ export function createMockElement(): HTMLElement {
   element.closest = () => null;
   element.querySelector = () => null;
   element.querySelectorAll = () => [] as unknown[];
+  // Real elements accept listeners; the stub records them so tests can drive
+  // a handler directly. Without this, a modal that builds a clickable control
+  // in `onOpen` could not be opened at all in tests — and since the Modal stub
+  // now runs `onOpen()` (as the host does), that gap became reachable.
+  //
+  // `__click` mirrors the single-handler shorthand the modal tests use to
+  // drive a row/button. It is written here rather than in each test file
+  // because several suites install a private `ensureListeners` shim that only
+  // fires when `addEventListener` is *missing* — now that the stub provides
+  // one, those shims go quiet and every click-driven case would silently stop
+  // exercising the handler.
+  element.listeners = [] as Array<{
+    type: string;
+    fn: (event: unknown) => void;
+    capture: boolean;
+  }>;
+  element.addEventListener = (
+    type: string,
+    fn: (event: unknown) => void,
+    capture?: boolean | AddEventListenerOptions,
+  ) => {
+    (element.listeners as Array<{ type: string; fn: (event: unknown) => void; capture: boolean }>)
+      .push({ type, fn, capture: capture === true });
+    // A suite may already have installed its own `__click` (the WebDAV config
+    // tests wrap `ButtonComponent.onClick` to record the instance and forward
+    // the handler's promise). Overwriting it here would silently replace a
+    // helper that returns a value with one that does not, which is precisely
+    // the contract those tests pin.
+    if (type === "click" && element.__click === undefined) {
+      element.__click = fn;
+    }
+  };
+  element.removeEventListener = () => undefined;
   // 官方动态样式口子（obsidianmd/no-static-styles-assignment 指向它）。
   element.setCssProps = (props: Record<string, string>) => {
     Object.assign(element.style as Record<string, string>, props);
@@ -194,8 +238,21 @@ export class Modal {
 
   constructor(_app?: App) {}
   setTitle(_title: string): void {}
-  open(): void {}
-  close(): void {}
+  /**
+   * The host runs `onOpen()` as part of `open()` — that is the whole point of
+   * the hook, and code that reads state set up in `onOpen` (the base class's
+   * `keepBodyFocusOnOpen` flag) depends on the ordering. An empty stub hid a
+   * real ordering bug in the tests, so mirror the host: open, then let the
+   * subclass build its body.
+   */
+  open(): void {
+    this.onOpen();
+  }
+  close(): void {
+    this.onClose();
+  }
+  onOpen(): void {}
+  onClose(): void {}
 }
 
 export abstract class FuzzySuggestModal<T> extends Modal {
@@ -826,5 +883,20 @@ export class ItemView {
 }
 
 export function setIcon(_el: HTMLElement, _icon: string): void {}
+
+/** Registers a custom glyph id; the real host exposes this since 1.0. */
+export const registeredIcons = new Map<string, string>();
+export function addIcon(iconId: string, svgContent: string): void {
+  registeredIcons.set(iconId, svgContent);
+}
+
+/**
+ * The host's icon inventory. The mock starts empty, which models a host that
+ * ships no Lucide glyphs at all — the state that exercises the fallback path.
+ * Tests that need "the host has this icon" push the id in.
+ */
+export function getIconIds(): string[] {
+  return [...registeredIcons.keys()];
+}
 
 export function setTooltip(_el: HTMLElement, _tooltip: string): void {}

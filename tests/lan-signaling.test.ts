@@ -153,6 +153,8 @@ class FakeLanSignalTransport implements LanSignalTransport {
   readonly operations: string[] = [];
   failWrites: Array<{ path: string; options?: LanSignalWriteOptions }> = [];
   failDeletes: string[] = [];
+  /** Test-only gates: a write to this path waits until the promise resolves. */
+  readonly writeGates = new Map<string, Promise<void>>();
   private sequence = 0;
 
   async readText(path: string): Promise<LanSignalTextObject | null> {
@@ -168,6 +170,8 @@ class FakeLanSignalTransport implements LanSignalTransport {
   ): Promise<{ path: string; eTag: string }> {
     this.writePaths.push(path);
     this.operations.push(`write:${path}`);
+    const gate = this.writeGates.get(path);
+    if (gate !== undefined) await gate;
     const rejected = this.failWrites.find((entry) => entry.path === path
       && (entry.options?.createOnly === undefined
         || entry.options.createOnly === options?.createOnly)
@@ -411,6 +415,48 @@ describe("LAN signaling contract", () => {
     expect(offer.record.mac).toMatch(/^[a-f0-9]{64}$/);
   });
 
+  it("publishes the offer before the background active pointer", async () => {
+    const transport = new FakeLanSignalTransport();
+    const pairing = await fixedPairing();
+    const session: LanSignalSession = {
+      sessionId: "d".repeat(32),
+      createdAt: 1_000,
+      expiresAt: 1_000 + LAN_SIGNAL_TTL_MS,
+    };
+    let releaseActiveWrite: () => void = () => undefined;
+    transport.writeGates.set(
+      LAN_SIGNAL_ACTIVE_PATH,
+      new Promise<void>((resolve) => {
+        releaseActiveWrite = resolve;
+      }),
+    );
+    const published = await publishLanSignalOffer(transport, {
+      pairing,
+      sdp: HOST_SDP,
+      session,
+      now: 1_000,
+      backgroundActivePointer: true,
+    });
+    expect(published.status).toBe("published");
+    if (published.status !== "published") return;
+    expect(transport.files.has(offerPath(session))).toBe(true);
+    // The offer is readable while the compatibility pointer is still pending.
+    expect(transport.files.has(LAN_SIGNAL_ACTIVE_PATH)).toBe(false);
+
+    const offer = await readLanSignalOffer(transport, {
+      pairing,
+      session,
+      now: 1_000,
+      skipActivePointer: true,
+    });
+    expect(offer.status).toBe("ready");
+
+    releaseActiveWrite();
+    await vi.waitFor(() => {
+      expect(transport.files.has(LAN_SIGNAL_ACTIVE_PATH)).toBe(true);
+    });
+  });
+
   it("normalizes SDP and rejects ambiguous DTLS fingerprints", () => {
     expect(normalizeLanSignalSdp("  v=0\r\n\r\n")).toBe("v=0\n");
     expect(extractLanSignalFingerprint(HOST_SDP)).toBe(HOST_FINGERPRINT);
@@ -492,6 +538,47 @@ describe("LAN signaling contract", () => {
     expect(candidates.status).toBe("ready");
     if (candidates.status !== "ready" || candidates.record.type !== "candidates") return;
     expect(candidates.record.payload.candidates).toHaveLength(2);
+  });
+
+  it("reads an offer and writes an answer from a session id supplied by presence", async () => {
+    const transport = new FakeLanSignalTransport();
+    const pairing = await fixedPairing();
+    const session: LanSignalSession = {
+      sessionId: "c".repeat(32),
+      createdAt: 1_000,
+      expiresAt: 1_000 + LAN_SIGNAL_TTL_MS,
+    };
+    const published = await publishLanSignalOffer(transport, {
+      pairing,
+      sdp: HOST_SDP,
+      session,
+      now: 1_000,
+    });
+    expect(published.status).toBe("published");
+    // The pointer is still written for older joiners, but a session id from
+    // the signed presence request must not depend on it.
+    expect(transport.files.has(LAN_SIGNAL_ACTIVE_PATH)).toBe(true);
+    await transport.delete(LAN_SIGNAL_ACTIVE_PATH);
+    transport.readPaths.length = 0;
+
+    const offer = await readLanSignalOffer(transport, {
+      pairing,
+      session,
+      now: 1_000,
+      skipActivePointer: true,
+    });
+    expect(offer.status).toBe("ready");
+    expect(transport.readPaths).not.toContain(LAN_SIGNAL_ACTIVE_PATH);
+
+    const answer = await writeLanSignalAnswer(transport, {
+      pairing,
+      session,
+      sdp: JOINER_SDP,
+      now: 1_001,
+      skipActivePointer: true,
+    });
+    expect(answer.status).toBe("written");
+    expect(transport.readPaths).not.toContain(LAN_SIGNAL_ACTIVE_PATH);
   });
 
   it("supports answer and candidate reads in parallel", async () => {

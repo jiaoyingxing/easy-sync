@@ -318,6 +318,7 @@ describe("reviewed stale identity retirement", () => {
     );
     expect(reviewed).toMatchObject({
       kind: "folder-active-forget",
+      issueCode: "local-rename-evidence-conflict",
       path: "Notes",
       folderAnchors: [{ anchorId: "folder:notes", remoteId: "notes" }],
       primaryRemote: { remoteId: "notes", status: "present", kind: "folder" },
@@ -343,6 +344,71 @@ describe("reviewed stale identity retirement", () => {
     expect(replanned.items).not.toContainEqual(expect.objectContaining({
       reason: "local-rename-evidence-conflict",
     }));
+  });
+
+  it("retires a path-only descendant anchor together with the folder lineage", () => {
+    const envelope = baseEnvelope();
+    envelope.remoteIndex.itemsById.notes = {
+      id: "notes",
+      parentId: scope.filesRootId,
+      name: "Notes",
+      kind: "folder",
+      eTag: "notes-etag",
+    };
+    envelope.folderAnchors!.byAnchorId["folder:notes"] = {
+      anchorId: "folder:notes",
+      remoteId: "notes",
+      lastPath: "Notes",
+      parentRemoteId: scope.filesRootId,
+      remoteETag: "notes-etag",
+      confirmedGeneration: 1,
+      confirmedAt: 1,
+    };
+    envelope.anchors.byAnchorId["file-path:Notes/a.md"] = {
+      anchorId: "file-path:Notes/a.md",
+      lastPath: "Notes/a.md",
+      contentHash: hash,
+      size: 4,
+      confirmedAt: 1,
+      confirmedBy: "equal-read",
+    };
+
+    const reviewed = buildStaleIdentityResolutionSnapshotV1(
+      "Notes",
+      "local-rename-evidence-conflict",
+      facts(envelope, [], [{ path: "notes" }]),
+    );
+    expect(reviewed).toMatchObject({
+      kind: "folder-active-forget",
+      path: "Notes",
+      fileAnchors: [{
+        anchorId: "file-path:Notes/a.md",
+        lastPath: "Notes/a.md",
+      }],
+    });
+
+    const retired = retireReviewedStaleIdentityV2(envelope, reviewed!, 20);
+    expect(retired).toMatchObject({
+      status: "accepted",
+      retiredFolderAnchors: 1,
+      retiredFileAnchors: 1,
+    });
+    if (retired.status !== "accepted") throw new Error("expected acceptance");
+    expect(retired.envelope.anchors.byAnchorId).toEqual({});
+    expect(retired.envelope.remoteIndex.itemsById.notes).toBeDefined();
+  });
+
+  it("reports why the snapshot stayed unavailable", () => {
+    const reasons: string[] = [];
+    const reviewed = buildStaleIdentityResolutionSnapshotV1(
+      "Missing",
+      "target-occupied",
+      facts(baseEnvelope(), []),
+      (reason) => reasons.push(reason),
+    );
+
+    expect(reviewed).toBeNull();
+    expect(reasons).toEqual(["deferred-row-mismatch"]);
   });
 
   it("refuses active-forget once the remote folder itself is gone", () => {

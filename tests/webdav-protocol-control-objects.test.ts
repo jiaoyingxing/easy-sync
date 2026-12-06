@@ -196,6 +196,15 @@ describe("W2b2b1 控制对象发现", () => {
     ).rejects.toBeInstanceOf(WebDavSharedProtocolSlotError);
   });
 
+  it("控制目录本身是文件时抛错，不当作空控制目录", async () => {
+    fixture.fake.seedFile("/vault/.easy-sync", "not-a-directory");
+    const { provider } = await createProvider();
+
+    await expect(
+      provider.readSharedSyncProtocolObjects("vault"),
+    ).rejects.toBeInstanceOf(WebDavSharedProtocolSlotError);
+  });
+
   it("同名重复槽位时抛错", async () => {
     fixture.fake.seedFile(V2_REMOTE, '{"v":2}');
     const { provider } = await createProvider({
@@ -232,6 +241,34 @@ describe("W2b2b1 控制对象发现", () => {
     await expect(
       provider.readSharedSyncProtocolObjects("vault"),
     ).rejects.toMatchObject({ type: RemoteErrorType.ServerError });
+  });
+
+  it("一次观察只列一次目录、每个槽位一次 GET（不再逐槽位 stat）", async () => {
+    fixture.fake.seedFile(V2_REMOTE, '{"v":2}');
+    fixture.fake.seedFile(V3_REMOTE, '{"v":3}');
+    const { provider } = await createProvider();
+    const before = fixture.fake.requests.length;
+
+    await expect(
+      provider.readSharedSyncProtocolObjects("vault"),
+    ).resolves.toMatchObject({
+      v2: { content: '{"v":2}' },
+      v3: { content: '{"v":3}' },
+    });
+    expect(
+      fixture.fake.requests.slice(before).map((request) => request.method),
+    ).toEqual(["PROPFIND", "GET", "GET"]);
+
+    const cached = fixture.fake.requests.length;
+    await expect(
+      provider.readSharedSyncProtocolObjects("vault"),
+    ).resolves.toMatchObject({
+      v2: { content: '{"v":2}' },
+      v3: { content: '{"v":3}' },
+    });
+    expect(
+      fixture.fake.requests.slice(cached).map((request) => request.method),
+    ).toEqual(["PROPFIND"]);
   });
 });
 

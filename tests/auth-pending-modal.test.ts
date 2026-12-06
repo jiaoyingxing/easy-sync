@@ -97,12 +97,15 @@ describe("AuthPendingModal browser-attempt failure", () => {
   it("surfaces the failure once with a notice and the rewritten waiting text — modal stays open for retry", async () => {
     const show = vi.fn();
     const modal = makeFailedModal(show);
-    const messageEl = { setText: vi.fn() };
-    (modal as unknown as { messageEl: unknown }).messageEl = messageEl;
     let settled: { action: string } | null = null;
     void modal.awaitAction().then((result) => {
       settled = result;
     });
+    // Substitute the message element AFTER `awaitAction()` opened the modal:
+    // the host runs `onOpen()` from `open()` (and the test double now mirrors
+    // that), so a stub installed beforehand would be replaced by the real one.
+    const messageEl = { setText: vi.fn() };
+    (modal as unknown as { messageEl: unknown }).messageEl = messageEl;
 
     const tick = () => (modal as unknown as { onAuthTick: () => void }).onAuthTick();
     tick();

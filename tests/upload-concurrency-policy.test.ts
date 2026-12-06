@@ -9,6 +9,7 @@ import { RemoteError, RemoteErrorType } from "../src/remote/errors";
 import {
   DESKTOP_UPLOAD_MAX_CONCURRENCY,
   MOBILE_UPLOAD_MAX_CONCURRENCY,
+  PATH_IDENTITY_UPLOAD_INITIAL_CONCURRENCY,
   PATH_IDENTITY_UPLOAD_MAX_CONCURRENCY,
   buildUploadConcurrencyOptions,
   isConcurrencyNeutralUploadFailure,
@@ -215,10 +216,10 @@ describe("UploadConcurrencyPolicy (AIMD)", () => {
   });
 });
 
-describe("path-identity upload depth (2026-11-29)", () => {
-  it("starts path-identity at three and caps there", () => {
+describe("path-identity upload depth (2026-11-29, ceiling 5 on 2026-12-02)", () => {
+  it("starts path-identity at three and can climb to five on desktop", () => {
     expect(buildUploadConcurrencyOptions(false, undefined)).toEqual({
-      initialConcurrency: PATH_IDENTITY_UPLOAD_MAX_CONCURRENCY,
+      initialConcurrency: PATH_IDENTITY_UPLOAD_INITIAL_CONCURRENCY,
       maxConcurrency: PATH_IDENTITY_UPLOAD_MAX_CONCURRENCY,
     });
     expect(buildUploadConcurrencyOptions(false, 2)).toEqual({
@@ -227,11 +228,24 @@ describe("path-identity upload depth (2026-11-29)", () => {
     });
 
     const policy = new UploadConcurrencyPolicy(
+      false,
+      buildUploadConcurrencyOptions(false, undefined),
+    );
+    expect(policy.limit).toBe(3);
+    expect(policy.maxLimit).toBe(5);
+    expect(feedWindow(policy).map((change) => change.to)).toEqual([4]);
+    expect(feedWindow(policy).map((change) => change.to)).toEqual([5]);
+    expect(feedWindow(policy)).toEqual([]);
+    expect(policy.limit).toBe(5);
+  });
+
+  it("clamps the path-identity ceiling to the mobile platform maximum", () => {
+    const policy = new UploadConcurrencyPolicy(
       true,
       buildUploadConcurrencyOptions(false, undefined),
     );
     expect(policy.limit).toBe(3);
-    expect(policy.maxLimit).toBe(3);
+    expect(policy.maxLimit).toBe(MOBILE_UPLOAD_MAX_CONCURRENCY);
     expect(feedWindows(policy, 3)).toEqual([]);
   });
 

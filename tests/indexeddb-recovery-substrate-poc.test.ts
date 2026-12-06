@@ -29,6 +29,7 @@ class MemoryRecoveryAdapter {
   /** Number of pre-operation WebKit auto-commit failures per operation. */
   readonly webkitTransactionFailures = new Map<string, number>();
   readonly mtimes = new Map<string, number>();
+  readonly existsCalls: string[] = [];
 
   private failBefore(operation: "write" | "rename" | "remove"): void {
     const remaining = this.webkitTransactionFailures.get(operation) ?? 0;
@@ -40,6 +41,7 @@ class MemoryRecoveryAdapter {
   }
 
   async exists(path: string): Promise<boolean> {
+    this.existsCalls.push(path);
     return this.files.has(path) || this.folders.has(path);
   }
 
@@ -189,9 +191,14 @@ describe("IndexedDB authority recovery substrate", () => {
     const preparedDeltaBytes = (
       await files.read(recovery.deltaPath(4))
     ).length;
-    const commitWitnessBytes = (
-      await files.read(recovery.commitWitnessPath(4))
-    ).length;
+    const commitWitnessLog = await files.read(
+      recovery.commitWitnessLogPath(),
+    );
+    const commitWitnessBytes = commitWitnessLog
+      .trimEnd()
+      .split("\n")
+      .at(-1)!
+      .length;
     const totalCommitBytes = preparedDeltaBytes + commitWitnessBytes;
     expect(totalCommitBytes).toBeLessThan(4_096);
     expect(totalCommitBytes).toBeLessThan(checkpointBytes / 1_000);
@@ -351,9 +358,9 @@ describe("IndexedDB authority recovery substrate", () => {
     await expect(renamed.prepareDelta(source, next)).rejects.toThrow(
       "response loss after rename",
     );
-    renamedFiles.failAfterRename.add(renamed.commitWitnessPath(4));
+    renamedFiles.failAfterWrite.add(renamed.commitWitnessLogPath());
     await expect(renamed.confirmCommittedDelta(next)).rejects.toThrow(
-      "response loss after rename",
+      "response loss after write",
     );
     expect(await canonicalEnvelopeDigest(await renamed.rebuild()))
       .toBe(await canonicalEnvelopeDigest(next));
@@ -614,6 +621,192 @@ describe("IndexedDB authority recovery substrate", () => {
     expect(delta.folderAnchorUpserts).toEqual([]);
     expect(await canonicalEnvelopeDigest(await recovery.rebuild()))
       .toBe(await canonicalEnvelopeDigest(next));
+  });
+
+  it("reads a legacy per-commit witness beside the append log", async () => {
+    const source = createLargeV2Envelope(10);
+    const next = nextEnvelope(source, "b".repeat(64), "etag-next");
+    const files = new MemoryRecoveryAdapter();
+    const recovery = recoveryStore(files);
+    await recovery.publishCheckpoint(source);
+    await recovery.prepareDelta(source, next);
+    await recovery.confirmCommittedDelta(next);
+
+    const logRaw = await files.read(recovery.commitWitnessLogPath());
+    const witnessLine = logRaw.trimEnd().split("\n").at(-1)!;
+    await files.remove(recovery.commitWitnessLogPath());
+    await files.write(recovery.commitWitnessPath(4), witnessLine);
+
+    await expect(recovery.needsCommitWitness(4)).resolves.toBe(false);
+    expect(await canonicalEnvelopeDigest(await recovery.rebuild()))
+      .toBe(await canonicalEnvelopeDigest(next));
+  });
+
+  it("ignores an interrupted final witness-log line", async () => {
+    const source = createLargeV2Envelope(10);
+    const next = nextEnvelope(source, "b".repeat(64), "etag-next");
+    const files = new MemoryRecoveryAdapter();
+    const recovery = recoveryStore(files);
+    await recovery.publishCheckpoint(source);
+    await recovery.prepareDelta(source, next);
+    await recovery.confirmCommittedDelta(next);
+
+    const logRaw = await files.read(recovery.commitWitnessLogPath());
+    await files.write(
+      recovery.commitWitnessLogPath(),
+      `${logRaw}{"schemaVersion":1`,
+    );
+
+    expect(await canonicalEnvelopeDigest(await recovery.rebuild()))
+      .toBe(await canonicalEnvelopeDigest(next));
+  });
+
+  it("fails closed on a corrupted complete witness-log line", async () => {
+    const source = createLargeV2Envelope(10);
+    const next = nextEnvelope(source, "b".repeat(64), "etag-next");
+    const files = new MemoryRecoveryAdapter();
+    const recovery = recoveryStore(files);
+    await recovery.publishCheckpoint(source);
+    await recovery.prepareDelta(source, next);
+    await recovery.confirmCommittedDelta(next);
+
+    const logRaw = await files.read(recovery.commitWitnessLogPath());
+    await files.write(
+      recovery.commitWitnessLogPath(),
+      `${logRaw}{"schemaVersion":1}\n`,
+    );
+
+    await expect(recovery.rebuild()).rejects.toThrow(
+      "recovery record is unsupported",
+    );
+  });
+
+  it("proves the recovery directory once per session", async () => {
+    const source = createLargeV2Envelope(10);
+    const next = nextEnvelope(source, "b".repeat(64), "etag-next");
+    const afterNext = nextEnvelope(next, "c".repeat(64), "etag-after");
+    const files = new MemoryRecoveryAdapter();
+    const recovery = recoveryStore(files);
+    await recovery.publishCheckpoint(source);
+    files.existsCalls.length = 0;
+
+    await recovery.prepareDelta(source, next);
+    await recovery.confirmCommittedDelta(next);
+    await recovery.prepareDelta(next, afterNext);
+    await recovery.confirmCommittedDelta(afterNext);
+
+    expect(
+      files.existsCalls.filter((path) => path === "recovery"),
+    ).toHaveLength(0);
+  });
+
+  it("overwrites an uncommitted staged record when the target is absent", async () => {
+    const source = createLargeV2Envelope(10);
+    const next = nextEnvelope(source, "b".repeat(64), "etag-next");
+    const files = new MemoryRecoveryAdapter();
+    const recovery = recoveryStore(files);
+    await recovery.publishCheckpoint(source);
+    await files.write(`${recovery.deltaPath(4)}.next`, "stale");
+
+    await recovery.prepareDelta(source, next);
+    expect(files.files.has(`${recovery.deltaPath(4)}.next`)).toBe(false);
+    await recovery.confirmCommittedDelta(next);
+    expect(await canonicalEnvelopeDigest(await recovery.rebuild()))
+      .toBe(await canonicalEnvelopeDigest(next));
+  });
+
+  it("compacts covered witness-log entries after a checkpoint", async () => {
+    const source = createLargeV2Envelope(10);
+    const next = nextEnvelope(source, "b".repeat(64), "etag-next");
+    const afterNext = nextEnvelope(next, "c".repeat(64), "etag-after");
+    const files = new MemoryRecoveryAdapter();
+    const recovery = recoveryStore(files);
+    await recovery.publishCheckpoint(source);
+    await recovery.prepareDelta(source, next);
+    await recovery.confirmCommittedDelta(next);
+    await recovery.prepareDelta(next, afterNext);
+    await recovery.confirmCommittedDelta(afterNext);
+
+    await recovery.compact(afterNext);
+
+    const log = await files.read(recovery.commitWitnessLogPath());
+    expect(log.trimEnd().split("\n")).toHaveLength(1);
+    expect(await canonicalEnvelopeDigest(await recovery.rebuild()))
+      .toBe(await canonicalEnvelopeDigest(afterNext));
+  });
+
+  it("repairs an interrupted witness-log tail before the next append", async () => {
+    const source = createLargeV2Envelope(10);
+    const next = nextEnvelope(source, "b".repeat(64), "etag-next");
+    const afterNext = nextEnvelope(next, "c".repeat(64), "etag-after");
+    const files = new MemoryRecoveryAdapter();
+    const recovery = recoveryStore(files);
+    await recovery.publishCheckpoint(source);
+    await recovery.prepareDelta(source, next);
+    await recovery.confirmCommittedDelta(next);
+
+    const raw = await files.read(recovery.commitWitnessLogPath());
+    await files.write(
+      recovery.commitWitnessLogPath(),
+      `${raw}{"schemaVersion":1`,
+    );
+
+    // A restarted store re-reads the tail; the next append must truncate the
+    // partial line instead of sealing it as a malformed complete record.
+    const restarted = recoveryStore(files);
+    await restarted.prepareDelta(next, afterNext);
+    await restarted.confirmCommittedDelta(afterNext);
+    await restarted.settleCommitWitnesses();
+
+    expect(await canonicalEnvelopeDigest(await restarted.rebuild()))
+      .toBe(await canonicalEnvelopeDigest(afterNext));
+  });
+
+  it("coalesces queued witnesses and settles them in commit order", async () => {
+    const source = createLargeV2Envelope(10);
+    const next = nextEnvelope(source, "b".repeat(64), "etag-next");
+    const afterNext = nextEnvelope(next, "c".repeat(64), "etag-after");
+    const files = new MemoryRecoveryAdapter();
+    const recovery = recoveryStore(files);
+    await recovery.publishCheckpoint(source);
+    await recovery.prepareDelta(source, next);
+    await recovery.confirmCommittedDelta(next);
+    await recovery.prepareDelta(next, afterNext);
+    await recovery.confirmCommittedDelta(afterNext);
+
+    await recovery.settleCommitWitnesses();
+
+    const log = await files.read(recovery.commitWitnessLogPath());
+    const lines = log.trimEnd().split("\n");
+    expect(lines).toHaveLength(3);
+    expect(JSON.parse(lines[1]).commitSeq).toBe(4);
+    expect(JSON.parse(lines[2]).commitSeq).toBe(5);
+    expect(await canonicalEnvelopeDigest(await recovery.rebuild()))
+      .toBe(await canonicalEnvelopeDigest(afterNext));
+  });
+
+  it("surfaces a background witness append failure on settle and the next commit", async () => {
+    const source = createLargeV2Envelope(10);
+    const next = nextEnvelope(source, "b".repeat(64), "etag-next");
+    const afterNext = nextEnvelope(next, "c".repeat(64), "etag-after");
+    const third = nextEnvelope(afterNext, "d".repeat(64), "etag-third");
+    const files = new MemoryRecoveryAdapter();
+    const recovery = recoveryStore(files);
+    await recovery.publishCheckpoint(source);
+    await recovery.prepareDelta(source, next);
+    await recovery.confirmCommittedDelta(next);
+
+    files.failAfterWrite.add(recovery.commitWitnessLogPath());
+    await recovery.prepareDelta(next, afterNext);
+    await recovery.confirmCommittedDelta(afterNext);
+    await expect(recovery.settleCommitWitnesses()).rejects.toThrow(
+      "response loss after write",
+    );
+
+    await recovery.prepareDelta(afterNext, third);
+    await expect(recovery.confirmCommittedDelta(third)).rejects.toThrow(
+      "response loss after write",
+    );
   });
 });
 

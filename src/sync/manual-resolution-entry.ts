@@ -5,8 +5,13 @@
  * changed" — even when a sync round was merely running or the state layer was
  * still busy recovering.
  *
- * This file owns that single classification; the callers own wording.
+ * This file owns that classification and the sibling rule naming the block
+ * reasons under which the fixed recovery review exit may be offered — one
+ * rule for the engine's verdict and for the sidebar's button, so the two can
+ * never disagree. The callers own wording.
  */
+import type { MutationRecoveryBlockReason } from "./types";
+
 export type ManualResolutionEntryReason =
   /** The entry may open. */
   | "ready"
@@ -24,6 +29,12 @@ export type ManualResolutionEntryReason =
   | "evidence-corrupt"
   /** The reviewed facts are no longer current, or cannot be re-derived. */
   | "facts-changed"
+  /**
+   * The row's whole tracked lineage is provably gone on both sides (complete
+   * scan + complete remote index). The side action already retired the dead
+   * row and anchors state-only; there is nothing left to resolve.
+   */
+  | "already-gone"
   /**
    * The local and remote names are identity-equal but not byte-equal (letter
    * case or Unicode normalisation only), so the pair can never be confirmed as
@@ -61,4 +72,22 @@ export function classifyManualResolutionEntry(flags: {
   if (flags.stateLoadRecoveryBlock) return "state-load-blocked";
   if (flags.remoteScopeRecovery) return "scope-recovery";
   return "ready";
+}
+
+/**
+ * Block reasons under which the fixed recovery review exit may be offered.
+ * facts-changed is the classified shape. state-unavailable also qualifies:
+ * that stamp describes how the LAST round ended, not what the record is, and
+ * the resolution flow re-inspects both sides and refuses on any uncertainty
+ * at decision time — offering the exit there only stops a transient crash
+ * stamp from freezing a resolvable record behind "export or reset" (field
+ * reports 2026-09-28). Corrupt evidence, account change, and scope recovery
+ * keep their own dedicated exits, and eligibility itself stays gated by
+ * canResolveMutationRecovery.
+ */
+export function manualResolutionExitAllowedFor(
+  blockReason: MutationRecoveryBlockReason | null | undefined,
+): boolean {
+  return blockReason === "facts-changed"
+    || blockReason === "state-unavailable";
 }

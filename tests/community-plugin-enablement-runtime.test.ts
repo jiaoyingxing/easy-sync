@@ -2,6 +2,11 @@ import { describe, expect, it, vi } from "vitest";
 import { Platform, requireApiVersion } from "obsidian";
 import { sha256Hex } from "../src/crypto";
 import type { OneDriveClient } from "../src/onedrive/client";
+import {
+  ONEDRIVE_CAPABILITIES,
+  ONEDRIVE_PROVIDER_PROFILE,
+} from "../src/onedrive/capabilities";
+import { applyProviderSurface } from "./helpers/provider-surface";
 import { OneDriveError, OneDriveErrorType } from "../src/onedrive/types";
 import {
   SyncExecutor,
@@ -503,7 +508,9 @@ function makeOneDrive(
   remoteContent: ArrayBuffer | null,
   overrides: Record<string, unknown> = {},
 ): OneDriveClient {
-  return {
+  const base = {
+    capabilities: ONEDRIVE_CAPABILITIES,
+    profile: ONEDRIVE_PROVIDER_PROFILE,
     downloadBaseline: vi.fn().mockResolvedValue(null),
     downloadFile: vi.fn().mockResolvedValue(remoteContent ?? new ArrayBuffer(0)),
     uploadFile: vi.fn().mockResolvedValue({
@@ -528,6 +535,8 @@ function makeOneDrive(
     setAbortSignal: vi.fn(),
     ...overrides,
   } as unknown as OneDriveClient;
+  applyProviderSurface(base, "onedrive");
+  return base;
 }
 
 function makeExecutor(options: {
@@ -3290,6 +3299,8 @@ describe("community plugin enablement runtime", () => {
         currentFile: string;
         currentItemBytes: number;
         currentItemTotalBytes: number;
+        processedCurrent: number | undefined;
+        provisionalRows: number;
       }> = [];
       const { executor } = makeExecutor({
         localEntries: [],
@@ -3329,6 +3340,22 @@ describe("community plugin enablement runtime", () => {
             currentItemBytes: progressStore.state.currentItemBytes,
             currentItemTotalBytes:
               progressStore.state.currentItemTotalBytes,
+            processedCurrent: progressStore.state.processedCurrent,
+            provisionalRows: progressStore.provisionalFilePaths().length,
+          });
+        },
+        // 与主入口 handleFileComplete 同形：真实完成原位替换预览行。
+        onFileComplete: (path, actionType, success, reason, fileSize) => {
+          progressStore.completeCurrentItem();
+          progressStore.addCompletedFile({
+            path,
+            status: success
+              ? SyncProgressStore.actionToStatus(actionType)
+              : "error",
+            actionType,
+            reason,
+            fileSize,
+            ...(success ? {} : { failedAt: Date.now() }),
           });
         },
       });
@@ -3354,6 +3381,15 @@ describe("community plugin enablement runtime", () => {
           pluginIds.length * 2,
         );
       }
+      // 预取阶段的字节完成即抬计数、亮预览行（与批量管线/单文件车道同拍）：
+      // 设备只差插件包时，整段预下载不再停在 0/N、列表也不是空的。
+      expect(progressSnapshots.some((snapshot) =>
+        (snapshot.processedCurrent ?? 0) >= 1
+        && snapshot.provisionalRows >= 1,
+      )).toBe(true);
+      // 轮末：预览被真实完成原位替换，前瞻清空。
+      expect(progressStore.state.processedCurrent).toBeUndefined();
+      expect(progressStore.provisionalFilePaths()).toEqual([]);
       expect(peakManifestReads).toBeGreaterThan(1);
       expect(peakManifestReads).toBeLessThanOrEqual(3);
       expect(state.setCommunityPluginManifestObservations)
@@ -4286,6 +4322,87 @@ describe("community plugin enablement runtime", () => {
           `${getEasySyncPaths(".obsidian").tmpDir}/downloads/${mainPath}.part`,
         ),
       ).toBeUndefined();
+    } finally {
+      Platform.isMobile = previousMobile;
+      Platform.isMobileApp = previousMobileApp;
+      Platform.isDesktop = previousDesktop;
+    }
+  });
+
+  it("routes a selected mobile plugin bundle member through the LAN source", async () => {
+    const previousMobile = Platform.isMobile;
+    const previousMobileApp = Platform.isMobileApp;
+    const previousDesktop = Platform.isDesktop;
+    Platform.isMobile = true;
+    Platform.isMobileApp = true;
+    Platform.isDesktop = false;
+    try {
+      const mainPath = ".obsidian/plugins/calendar/main.js";
+      const manifestPath = ".obsidian/plugins/calendar/manifest.json";
+      const mainContent = bytes("m".repeat(1024 * 1024));
+      const manifestContent = bytes(PLUGIN_MANIFEST_TEXT);
+      const remoteMain = await remoteEntry(mainPath, mainContent);
+      const remoteManifest = await remoteEntry(manifestPath, manifestContent);
+      const downloadFile = vi.fn(async (
+        _vaultName: string,
+        path: string,
+      ) => {
+        if (path === manifestPath) return manifestContent;
+        throw new Error(`unexpected cloud bundle download: ${path}`);
+      });
+      const downloadFileWithLan = vi.fn(async (
+        _vaultName: string,
+        path: string,
+      ) => {
+        if (path === mainPath) return mainContent;
+        if (path === manifestPath) return manifestContent;
+        throw new Error(`unexpected LAN bundle download: ${path}`);
+      });
+      const shouldAttemptLan = vi.fn(() => true);
+      const memory = makeMemoryAdapter({});
+      const { executor } = makeExecutor({
+        localEntries: [],
+        localFolders: REMOTE_FOLDERS.map((folder) => ({
+          path: folder.path,
+          mtime: 1,
+        })),
+        remoteEntries: [remoteManifest, remoteMain],
+        remoteContent: null,
+        adapter: memory.adapter,
+        oneDrive: makeOneDrive(null, {
+          downloadFile,
+          downloadFileWithLan,
+          downloadFileToPathWithLan: vi.fn(),
+          shouldAttemptLan,
+        }),
+        policy: {
+          version: 1,
+          files: { mode: "selected", pluginIds: ["calendar"] },
+          data: { mode: "none", pluginIds: [] },
+        },
+      });
+
+      const result = await executor.run("manual");
+
+      expect(result).toMatchObject({ success: true, errors: 0, downloaded: 2 });
+      expect(shouldAttemptLan).toHaveBeenCalled();
+      const lanCall = downloadFileWithLan.mock.calls.find(
+        (call) => call[1] === mainPath,
+      );
+      expect(lanCall).toBeDefined();
+      expect(lanCall?.[6]).toMatchObject({
+        path: mainPath,
+        eTag: remoteMain.eTag,
+        size: mainContent.byteLength,
+        expectedSha256: remoteMain.sha256Hash,
+      });
+      // The member's bytes must not take the cloud fallback once LAN served
+      // them; the manifest preflight may still read its own small file.
+      expect(downloadFile.mock.calls.some((call) => call[1] === mainPath))
+        .toBe(false);
+      const committed = memory.binary.get(mainPath);
+      expect(committed?.byteLength).toBe(mainContent.byteLength);
+      expect(await sha256Hex(committed!)).toBe(await sha256Hex(mainContent));
     } finally {
       Platform.isMobile = previousMobile;
       Platform.isMobileApp = previousMobileApp;

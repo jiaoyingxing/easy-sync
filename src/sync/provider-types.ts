@@ -55,6 +55,9 @@ export interface DriveItem {
   deleted?: { state?: string };
 }
 
+/** 中性名（刀 7 7.6）；字段与历史 `DriveItem` 逐字相同。 */
+export type RemoteItem = DriveItem;
+
 /** Delta query response */
 export interface DeltaResponse {
   value: DriveItem[];
@@ -81,6 +84,9 @@ export interface DriveItemVersion {
    *  a one-shot credential, not a stable identity — never persist it). */
   "@microsoft.graph.downloadUrl"?: string;
 }
+
+/** 中性名（刀 7 7.6）；字段与历史 `DriveItemVersion` 逐字相同。 */
+export type RemoteItemVersion = DriveItemVersion;
 
 /**
  * One settled page of a delta enumeration (join 弱网「稍后重试」案C,
@@ -136,3 +142,72 @@ export type OneDriveMetadataReason =
   | "contentVerificationRefresh"
   | "blockedRecoveryVersionHistory"
   | "other";
+
+/** 中性名（刀 7 7.6）；字符串值与历史 `OneDriveMetadataReason` 相同。 */
+export type RemoteMetadataReason = OneDriveMetadataReason;
+
+/** 运行度量的端点分类（诊断 JSON 的历史键名不变）。 */
+type ProviderRunMetricsEndpointCategory =
+  | "metadata"
+  | "delta"
+  | "simpleUpload"
+  | "uploadSessionCreate"
+  | "uploadSessionChunk"
+  | "uploadSessionStatus"
+  | "uploadSessionCancel"
+  | "downloadUrl"
+  | "contentFallback";
+
+/** 运行度量的请求状态分类（诊断 JSON 的历史键名不变）。 */
+type ProviderRunMetricsAttemptStatusCategory =
+  | "success"
+  | "cancelled"
+  | "auth"
+  | "forbidden"
+  | "notFound"
+  | "conflict"
+  | "precondition"
+  | "rangeNotSatisfiable"
+  | "rateLimited"
+  | "insufficientStorage"
+  | "serverError"
+  | "network"
+  | "unknown";
+
+interface ProviderMetadataReasonRunMetrics {
+  attempts: number;
+  succeeded: number;
+  failed: number;
+  cancelled: number;
+  elapsedMs: number;
+}
+
+interface ProviderEndpointRunMetrics {
+  attempts: number;
+  succeeded: number;
+  failed: number;
+  cancelled: number;
+  elapsedMs: number;
+  effectiveBytes: number;
+  failedBytes: number;
+  retriedBytes: number;
+  peakConcurrency: number;
+  statusCategories: Partial<Record<ProviderRunMetricsAttemptStatusCategory, number>>;
+}
+
+/** 一轮网络与传输度量摘要（刀 7 7.6 中性名）；字段与诊断 JSON 形状不变。 */
+export interface ProviderRunMetricsSummary {
+  schemaVersion: 2;
+  tokenAcquisition: {
+    attempts: number;
+    elapsedMs: number;
+    maxElapsedMs: number;
+  };
+  totals: Omit<ProviderEndpointRunMetrics, "statusCategories">;
+  endpoints: Partial<
+    Record<ProviderRunMetricsEndpointCategory, ProviderEndpointRunMetrics>
+  >;
+  metadataReasons: Partial<
+    Record<RemoteMetadataReason, ProviderMetadataReasonRunMetrics>
+  >;
+}

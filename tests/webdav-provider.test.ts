@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { DataAdapter } from "obsidian";
 import {
   WebDavClient,
@@ -151,6 +151,24 @@ describe("WebDAV provider 能力与初始化", () => {
 });
 
 describe("WebDAV provider 全量扫描", () => {
+  it("scanWebDavFolders 只列请求的目录并容忍已删除子目录", async () => {
+    const { provider } = await createProvider();
+    seedUserTree();
+
+    const items = await provider.scanWebDavFolders(
+      "vault",
+      ["", "a", "gone"],
+    );
+    expect(idsOf(items)).toEqual([
+      ".easysync-user-file.md",
+      "a",
+      "a/b.md",
+      "a/sub",
+      "empty",
+      "root.md",
+    ]);
+  });
+
   it("合成根／文件／文件夹／父路径并排除控制面", async () => {
     const { provider } = await createProvider();
     seedUserTree();
@@ -441,6 +459,28 @@ describe("WebDAV provider 元数据", () => {
     expect(root?.folder).toEqual({});
 
     expect(await provider.getDriveItemMetadataById("missing")).toBeNull();
+  });
+
+  it("中性别名与历史名指向同一实现，历史名委托", async () => {
+    const { provider } = await createProvider();
+    seedUserTree();
+
+    const getNeutral = vi.spyOn(provider, "getRemoteItemMetadata");
+    expect(await provider.getDriveItemMetadata("vault", "a/b.md"))
+      .toMatchObject({ id: "a/b.md" });
+    expect(getNeutral).toHaveBeenCalledWith("vault", "a/b.md");
+
+    const listNeutral = vi.spyOn(provider, "listRemoteItemVersionsById");
+    expect(await provider.listDriveItemVersionsById("a/b.md")).toEqual([]);
+    expect(listNeutral).toHaveBeenCalledWith("a/b.md", undefined);
+
+    const restoreNeutral = vi.spyOn(provider, "restoreDeletedRemoteItemById");
+    await expect(provider.restoreDeletedDriveItemById("a/b.md"))
+      .rejects.toMatchObject({ graphCode: "capability-missing" });
+    expect(restoreNeutral).toHaveBeenCalledWith("a/b.md");
+
+    expect(await provider.getRemoteItemMetadata("vault", "a/b.md"))
+      .toMatchObject({ id: "a/b.md" });
   });
 
   it("getFileMetadata 暴露 eTag／cTag／size／mtime，不伪造强内容指纹", async () => {
@@ -814,7 +854,9 @@ describe("WebDAV provider 下载", () => {
     fixture.fake.seedFile("/vault/a/big.bin", "hello");
     events.length = 0;
 
-    expect(provider.transferByteSignal).toBe("whole-body");
+    expect(provider.profile.byteSignal).toBe("whole-body");
+    expect("transferByteSignal" in provider).toBe(false);
+    expect("reuseVerifiedProtocolCreateObservation" in provider).toBe(false);
 
     const content = await provider.downloadFile(
       "vault",

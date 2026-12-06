@@ -44,6 +44,7 @@ import {
   decorateSettingsRootRowIcons,
 } from "./settings-root-icons";
 import {
+  applyAccountQuotaChip,
   applyAutoSyncChangeDelayRow,
   applyAutoSyncOnStartupRow,
   applyAutomaticHandlingRow,
@@ -844,6 +845,9 @@ export function buildLoginPage(
               }
             }
           });
+          // 详情句尾的只读容量 chip（2026-12-01）：只在登录页真正渲染时读取；
+          // 缓存、TTL 与账号键在 plugin.refreshDriveQuota()。
+          applyAccountQuotaChip(setting, t, plugin);
         },
       },
       {
@@ -1238,23 +1242,28 @@ function buildSettingRuleRow(
         "easy-sync-setting-rule-acknowledged",
         acknowledged,
       );
+      // 行内唯一动作，用宿主实心档（`setCta()`）着色：普通档在灰色说明行里
+      // 太不显眼，用户看不出这是可点的（2026-12-01 用户反馈）。
       setting.addButton((button) => {
-        button.setButtonText(t("settings.rules.acknowledge")).onClick(() => {
-          void (async () => {
-            try {
-              await plugin.acknowledgeSettingRule(ruleId);
-            } catch {
-              new Notice(t("notice.settingsSaveFailed"));
-              return;
-            }
-            setting.settingEl.setCssProps({ display: "none" });
-            setting.settingEl.toggleClass(
-              "easy-sync-setting-rule-acknowledged",
-              true,
-            );
-            host.refresh();
-          })();
-        });
+        button
+          .setButtonText(t("settings.rules.acknowledge"))
+          .setCta()
+          .onClick(() => {
+            void (async () => {
+              try {
+                await plugin.acknowledgeSettingRule(ruleId);
+              } catch {
+                new Notice(t("notice.settingsSaveFailed"));
+                return;
+              }
+              setting.settingEl.setCssProps({ display: "none" });
+              setting.settingEl.toggleClass(
+                "easy-sync-setting-rule-acknowledged",
+                true,
+              );
+              host.refresh();
+            })();
+          });
       });
     },
   };

@@ -16,6 +16,7 @@ import type { WebDavTransport } from "../../src/providers/webdav/webdav-probe";
 import { WebDavClient } from "../../src/providers/webdav/webdav-client";
 import { WebDavProvider } from "../../src/providers/webdav/webdav-provider";
 import { SyncExecutor } from "../../src/sync/sync-executor";
+import { installTestRound } from "./round-context";
 import type { SyncCallbacks, SyncMode, SyncResult } from "../../src/sync/sync-executor";
 import type { LocalScanner } from "../../src/sync/local-scanner";
 import type { DiagnosticLogger } from "../../src/sync/diagnostic-logger";
@@ -78,6 +79,8 @@ export interface WebDavSyncExecutorHarnessOptions {
   readonly stateOverrides?: Record<string, unknown>;
   /** 可选诊断记录器；根缺失用例用它证明具体失败原因。 */
   readonly diag?: DiagnosticLogger;
+  /** 传 `false` 时不安装测试上下文（专门验证“无轮”行为）。 */
+  readonly round?: false;
 }
 
 export interface ProviderCall {
@@ -310,6 +313,7 @@ export async function createWebDavSyncExecutorHarness(
     undefined,
     options.diag,
   );
+  if (options.round !== false) installTestRound(executor);
 
   const fileCompleteCalls: Array<{
     path: string;

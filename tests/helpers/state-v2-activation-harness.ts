@@ -9,6 +9,11 @@ import EasySyncPlugin, {
 } from "../../src/main";
 import type { OneDriveClient } from "../../src/onedrive/client";
 import {
+  ONEDRIVE_CAPABILITIES,
+  ONEDRIVE_PROVIDER_PROFILE,
+} from "../../src/onedrive/capabilities";
+import { applyProviderSurface } from "./provider-surface";
+import {
   OneDriveError,
   OneDriveErrorType,
   RemoteVaultScopeIdentityError,
@@ -510,7 +515,6 @@ export function makeHarness(input?: {
   let loseNextV1BackupWriteResponse = false;
   let loseNextManifestStagedWriteResponse = false;
   let failNextManifestCommittedRead = false;
-  let failNextAncestorManifestRename = false;
   let failNextStateRename = false;
   let failNextAuthorityWitnessWrite = false;
   let loseNextAuthorityWitnessWriteResponse = false;
@@ -704,14 +708,6 @@ export function makeHarness(input?: {
           files.set(to, staged!);
           throw new Error("migration hold completion rename response lost");
         }
-      }
-      if (
-        failNextAncestorManifestRename
-        && from === paths.ancestorManifestV2NextFile
-        && to === paths.ancestorManifestV2File
-      ) {
-        failNextAncestorManifestRename = false;
-        throw new Error("ancestor manifest rename interrupted");
       }
       const value = files.get(from);
       if (value !== undefined) {
@@ -1079,6 +1075,8 @@ export function makeHarness(input?: {
     }),
   };
   const client = {
+    capabilities: ONEDRIVE_CAPABILITIES,
+    profile: ONEDRIVE_PROVIDER_PROFILE,
     downloadBaseline: vi.fn().mockResolvedValue(null),
     initVaultScope: vi.fn().mockResolvedValue({
       driveId: scope.driveId,
@@ -1187,13 +1185,26 @@ export function makeHarness(input?: {
           : 0,
       };
     }),
-    getDriveItemMetadataByIds: vi.fn(async (ids: readonly string[]) => {
+    getDriveItemMetadataByIds: vi.fn(async (
+      ids: readonly string[],
+      _metadataReason?: string,
+    ) => {
       const byId = new Map<string, DriveItem | null>();
       for (const id of ids) {
         const item = remoteItemState.find((candidate) => candidate.id === id);
         byId.set(id, item ?? null);
       }
       return byId;
+    }),
+    getFileMetadataByPaths: vi.fn(async (
+      _vaultName: string,
+      paths: readonly string[],
+    ) => {
+      const byPath = new Map<string, DriveItem | null>();
+      for (const path of paths) {
+        byPath.set(path, findRemoteItemByPath(remoteItemState, path) ?? null);
+      }
+      return byPath;
     }),
     getDriveItemMetadata: vi.fn(async (_vaultName: string, path: string) => {
       const item = findRemoteItemByPath(remoteItemState, path);
@@ -1288,6 +1299,8 @@ export function makeHarness(input?: {
     ...mutations,
   } as unknown as OneDriveClient;
 
+  applyProviderSurface(client, "onedrive");
+
   const state = new StateManager(plugin);
   const diag = {
     log: vi.fn(),
@@ -1358,9 +1371,6 @@ export function makeHarness(input?: {
     },
     failManifestCommittedReadOnce: () => {
       failNextManifestCommittedRead = true;
-    },
-    failAncestorManifestRenameOnce: () => {
-      failNextAncestorManifestRename = true;
     },
     failStateRenameOnce: () => { failNextStateRename = true; },
     failAuthorityWitnessWriteOnce: () => {

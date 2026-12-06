@@ -77,13 +77,10 @@ describe("plan confirm boundary sentence and cloud join summary", () => {
       en.t("syncPlan.confirmExecute"),
     );
     expect(zh.t("syncPlan.cloudJoinSummary")).not.toContain("登记");
-    expect(zh.t("syncPlan.firstSyncSummary")).toBe(
-      // 2026-10-12 用户过目的修订（唯一改动＝"这台"→"本设备"，去掉双「这」）。
-      "这是本设备的首次同步。确认后按下方计划建立同步。",
-    );
-    expect(en.t("syncPlan.firstSyncSummary")).toBe(
-      "This is the first sync for this device. After you confirm, EasySync will set up sync according to the plan below.",
-    );
+    // 2026-12-02 用户拍板：首建与加入已有同步共用这句确认闸门话术；
+    // 不再单独维护首建句（范围调整由「调整范围」按钮承接）。
+    expect(zh.t("syncPlan.adjustScope")).toBe("调整范围");
+    expect(en.t("syncPlan.adjustScope")).toBe("Adjust scope");
     expect(zh.t("syncPlan.remoteScopeRecreateSummary")).toBe(
       "原云端同步目录无法继续使用。确认后重新创建目录并核对内容。",
     );

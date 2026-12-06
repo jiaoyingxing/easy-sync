@@ -26,6 +26,10 @@ import { sameSyncScope } from "./types";
 const CHECKPOINT_PREFIX = "checkpoint-";
 const COMMIT_PREFIX = "commit-";
 const COMMIT_WITNESS_PREFIX = "confirmed-";
+/** Append-only commit-witness log. Legacy per-commit `confirmed-N.json`
+ *  records remain readable; new commits append one line here. */
+const COMMIT_WITNESS_LOG_NAME = "confirmed.jsonl";
+const COMMIT_WITNESS_LOG_KIND = "indexeddb-recovery-commit-witness-log";
 const FILE_SUFFIX = ".json";
 const STAGED_SUFFIX = ".next";
 
@@ -128,6 +132,11 @@ interface StateV2IndexedDbRecoveryCommitWitnessV1 {
   recordDigest: string;
 }
 
+interface StateV2IndexedDbRecoveryCommitWitnessLogHeaderV1 {
+  schemaVersion: 1;
+  kind: "indexeddb-recovery-commit-witness-log";
+}
+
 interface StateV2IndexedDbPreparedRecoveryDelta {
   previousCommitSeq: number;
   nextCommitSeq: number;
@@ -151,6 +160,19 @@ interface StateV2IndexedDbFutureDeltaSnapshot {
 }
 
 export class StateV2IndexedDbRecoveryStore {
+  /** Session cache for the recovery directory existence check. A missing
+   *  directory surfaces as a write error on the next publication; that path
+   *  clears the cache so the following commit recreates it. */
+  private directoryReady = false;
+  /** Session cache for the append-only witness log header/newline state. */
+  private witnessLogHeaderReady = false;
+  private witnessLogNeedsNewline = false;
+  /** Witnesses waiting for the background append lane (FIFO, coalesced). */
+  private pendingCommitWitnesses: StateV2IndexedDbRecoveryCommitWitnessV1[] = [];
+  private witnessFlushTail: Promise<void> = Promise.resolve();
+  private witnessFlushRunning = false;
+  private witnessFlushError: unknown = null;
+
   constructor(
     private readonly adapter: DataAdapter,
     readonly directory: string,
@@ -174,18 +196,232 @@ export class StateV2IndexedDbRecoveryStore {
     return `${this.directory}/${COMMIT_WITNESS_PREFIX}${formatSeq(commitSeq)}${FILE_SUFFIX}`;
   }
 
+  commitWitnessLogPath(): string {
+    return `${this.directory}/${COMMIT_WITNESS_LOG_NAME}`;
+  }
+
+  /**
+   * Read the append-only witness log.
+   *
+   * A file whose last line has no terminating newline was interrupted during
+   * an append; that tail is ignored because it was never a complete record.
+   * A malformed *complete* line or header fails closed. Duplicate commit
+   * sequences are accepted only when they carry the same record digest.
+   * Legacy `confirmed-N.json` records are read separately by the callers.
+   */
+  private async readCommitWitnessLog(): Promise<{
+    witnesses: StateV2IndexedDbRecoveryCommitWitnessV1[];
+    needsNewline: boolean;
+    headerReady: boolean;
+  }> {
+    const path = this.commitWitnessLogPath();
+    let raw: string;
+    try {
+      raw = await this.adapter.read(path);
+    } catch {
+      return { witnesses: [], needsNewline: false, headerReady: false };
+    }
+    if (raw.length === 0) {
+      return { witnesses: [], needsNewline: false, headerReady: false };
+    }
+    const needsNewline = !raw.endsWith("\n");
+    const lines = raw.split("\n");
+    // Drop the trailing empty segment (complete file) or the partial line left
+    // by an interrupted append.
+    lines.pop();
+    if (lines.length === 0) {
+      // Only a partial header is present; the next append rewrites the header.
+      return { witnesses: [], needsNewline, headerReady: false };
+    }
+    let header: unknown;
+    try {
+      header = JSON.parse(lines[0]);
+    } catch {
+      throw new Error(
+        "IndexedDB recovery commit witness log header is unreadable",
+      );
+    }
+    if (
+      !isRecord(header)
+      || header.schemaVersion !== 1
+      || header.kind !== COMMIT_WITNESS_LOG_KIND
+    ) {
+      throw new Error(
+        "IndexedDB recovery commit witness log header is unsupported",
+      );
+    }
+    const byCommitSeq = new Map<
+      number,
+      StateV2IndexedDbRecoveryCommitWitnessV1
+    >();
+    for (const line of lines.slice(1)) {
+      if (line.trim() === "") continue;
+      const value = await parseAndVerifyRecord(line);
+      if (value.kind !== "indexeddb-recovery-commit-witness") {
+        throw new Error(
+          "IndexedDB recovery commit witness log entry is unsupported",
+        );
+      }
+      const existing = byCommitSeq.get(value.commitSeq);
+      if (existing && existing.recordDigest !== value.recordDigest) {
+        throw new Error(
+          "IndexedDB recovery commit witness log contains conflicting entries",
+        );
+      }
+      byCommitSeq.set(value.commitSeq, value);
+    }
+    return {
+      witnesses: [...byCommitSeq.values()].sort(
+        (left, right) => left.commitSeq - right.commitSeq,
+      ),
+      needsNewline,
+      headerReady: true,
+    };
+  }
+
+  /** Append one witness synchronously. The first append of a session uses this
+   *  path so the log header exists before later commits rely on the coalescing
+   *  background lane. */
+  private async appendCommitWitness(
+    witness: StateV2IndexedDbRecoveryCommitWitnessV1,
+  ): Promise<void> {
+    await this.appendCommitWitnessBatch([witness]);
+  }
+
+  /** Append one or more witnesses. The header and first line are one write;
+   *  later lines use `adapter.append` (or a read+rewrite fallback). */
+  private async appendCommitWitnessBatch(
+    witnesses: readonly StateV2IndexedDbRecoveryCommitWitnessV1[],
+  ): Promise<void> {
+    if (witnesses.length === 0) return;
+    await this.ensureDirectory();
+    const path = this.commitWitnessLogPath();
+    if (!this.witnessLogHeaderReady) {
+      const state = await this.readCommitWitnessLog();
+      this.witnessLogHeaderReady = state.headerReady;
+      this.witnessLogNeedsNewline = state.needsNewline;
+    }
+    const lines = witnesses
+      .map((witness) => `${JSON.stringify(witness)}\n`)
+      .join("");
+    try {
+      if (!this.witnessLogHeaderReady) {
+        const header: StateV2IndexedDbRecoveryCommitWitnessLogHeaderV1 = {
+          schemaVersion: 1,
+          kind: COMMIT_WITNESS_LOG_KIND,
+        };
+        await this.adapter.write(path, `${JSON.stringify(header)}\n${lines}`);
+        this.witnessLogHeaderReady = true;
+        this.witnessLogNeedsNewline = false;
+        return;
+      }
+      if (this.witnessLogNeedsNewline) {
+        // A crash left a partial final line. Sealing it would turn that tail
+        // into a complete malformed record on the next read, so truncate to the
+        // last complete line and rewrite the log with the new lines instead.
+        const raw = await this.adapter.read(path);
+        const lastNewline = raw.lastIndexOf("\n");
+        const repaired = lastNewline >= 0 ? raw.slice(0, lastNewline + 1) : "";
+        await this.adapter.write(path, `${repaired}${lines}`);
+        this.witnessLogNeedsNewline = false;
+        return;
+      }
+      const adapter = this.adapter as DataAdapter & {
+        append?: (path: string, data: string) => Promise<void>;
+      };
+      if (typeof adapter.append === "function") {
+        await adapter.append.call(adapter, path, lines);
+      } else {
+        const existing = await this.adapter.read(path);
+        await this.adapter.write(path, `${existing}${lines}`);
+      }
+      this.witnessLogNeedsNewline = false;
+    } catch (error) {
+      // The log or its directory may have vanished; re-prove both on the next
+      // commit instead of appending into an unknown tail.
+      this.directoryReady = false;
+      this.witnessLogHeaderReady = false;
+      throw error;
+    }
+  }
+
+  /** Queue one witness for the background append lane. A single FIFO flush
+   *  coalesces all witnesses that arrive before it starts, so several batch
+   *  commits share one append. */
+  private enqueueCommitWitness(
+    witness: StateV2IndexedDbRecoveryCommitWitnessV1,
+  ): void {
+    if (this.witnessFlushError !== null) throw this.witnessFlushFailure();
+    this.pendingCommitWitnesses.push(witness);
+    if (this.witnessFlushRunning) return;
+    this.witnessFlushRunning = true;
+    this.witnessFlushTail = Promise.resolve().then(async () => {
+      try {
+        while (this.pendingCommitWitnesses.length > 0) {
+          const batch = this.pendingCommitWitnesses.splice(0);
+          await this.appendCommitWitnessBatch(batch);
+        }
+      } catch (error) {
+        this.witnessFlushError = error;
+        throw error;
+      } finally {
+        this.witnessFlushRunning = false;
+      }
+    });
+    // The next commit or settle observes the stored error; keep the rejected
+    // tail from surfacing as an unhandled rejection when no one is waiting.
+    void this.witnessFlushTail.catch(() => undefined);
+  }
+
+  /** Await every queued witness append. Required before any recovery read and
+   *  at round end or shutdown. */
+  async settleCommitWitnesses(): Promise<void> {
+    for (;;) {
+      await this.witnessFlushTail.catch(() => undefined);
+      if (this.witnessFlushError !== null) {
+        throw this.witnessFlushFailure();
+      }
+      if (!this.witnessFlushRunning && this.pendingCommitWitnesses.length === 0) {
+        return;
+      }
+    }
+  }
+
+  private witnessFlushFailure(): Error {
+    const error = this.witnessFlushError;
+    return error instanceof Error
+      ? error
+      : new Error(describeError(error));
+  }
+
+  /** Resolve one witness from the append log or a legacy per-commit file. */
+  private async readCommitWitnessForSeq(
+    commitSeq: number,
+  ): Promise<StateV2IndexedDbRecoveryCommitWitnessV1 | null> {
+    const log = await this.readCommitWitnessLog();
+    const fromLog = log.witnesses.find(
+      (witness) => witness.commitSeq === commitSeq,
+    );
+    const legacyPath = this.commitWitnessPath(commitSeq);
+    if (!await this.adapter.exists(legacyPath)) return fromLog ?? null;
+    const legacy = await this.readCommitWitness(legacyPath);
+    if (fromLog && fromLog.recordDigest !== legacy.recordDigest) {
+      throw new Error(
+        "IndexedDB recovery commit witness log conflicts with a legacy record",
+      );
+    }
+    return legacy;
+  }
+
   async needsCommitWitness(commitSeq: number): Promise<boolean> {
+    await this.settleCommitWitnesses();
     await this.ensureDirectory();
     await this.recoverStagedRecords();
     const deltaPath = this.deltaPath(commitSeq);
-    const witnessPath = this.commitWitnessPath(commitSeq);
-    const [hasDelta, hasWitness] = await Promise.all([
-      this.adapter.exists(deltaPath),
-      this.adapter.exists(witnessPath),
-    ]);
+    const hasDelta = await this.adapter.exists(deltaPath);
+    const witness = await this.readCommitWitnessForSeq(commitSeq);
     if (!hasDelta) {
-      if (hasWitness) {
-        await this.readCommitWitness(witnessPath);
+      if (witness) {
         throw new Error(
           "IndexedDB recovery commit witness is missing its delta",
         );
@@ -193,8 +429,7 @@ export class StateV2IndexedDbRecoveryStore {
       return false;
     }
     const delta = await this.readDelta(deltaPath);
-    if (!hasWitness) return true;
-    const witness = await this.readCommitWitness(witnessPath);
+    if (!witness) return true;
     if (
       witness.envelopeDigest !== delta.nextEnvelopeDigest
       || witness.deltaRecordDigest !== delta.recordDigest
@@ -499,10 +734,12 @@ export class StateV2IndexedDbRecoveryStore {
       timings.canonicalMs += performance.now() - recordDigestStartedAt;
     }
     const publishStartedAt = performance.now();
-    await this.publishImmutable(
-      this.commitWitnessPath(committed.meta.commitSeq),
-      witness,
-    );
+    if (this.witnessFlushError !== null) throw this.witnessFlushFailure();
+    if (!this.witnessLogHeaderReady) {
+      await this.appendCommitWitness(witness);
+    } else {
+      this.enqueueCommitWitness(witness);
+    }
     if (timings) timings.recoveryMs += performance.now() - publishStartedAt;
   }
 
@@ -526,6 +763,7 @@ export class StateV2IndexedDbRecoveryStore {
         "IndexedDB recovery active envelope digest does not match",
       );
     }
+    await this.settleCommitWitnesses();
     await this.ensureDirectory();
     await this.recoverStagedRecords();
     const observed = await this.readFutureDeltaSnapshot(
@@ -561,12 +799,10 @@ export class StateV2IndexedDbRecoveryStore {
       );
     }
     if (
-      await this.adapter.exists(
-        this.commitWitnessPath(confirmed.delta.nextCommitSeq),
-      )
+      await this.readCommitWitnessForSeq(confirmed.delta.nextCommitSeq)
     ) {
       throw new Error(
-        "IndexedDB recovery future prepared delta gained a commit witness",
+        "IndexedDB recovery future commit witness blocks delta retirement",
       );
     }
 
@@ -590,6 +826,7 @@ export class StateV2IndexedDbRecoveryStore {
   }
 
   async rebuild(): Promise<SyncStateEnvelopeV2> {
+    await this.settleCommitWitnesses();
     await this.ensureDirectory();
     await this.recoverStagedRecords();
     const { files } = await this.adapter.list(this.directory);
@@ -617,12 +854,24 @@ export class StateV2IndexedDbRecoveryStore {
     const commitWitnessPaths = files
       .filter((path) => isCommittedWitnessPath(this.directory, path))
       .sort();
-    const commitWitnesses = await Promise.all(
+    const legacyWitnesses = await Promise.all(
       commitWitnessPaths.map((path) => this.readCommitWitness(path)),
     );
-    const witnessByCommitSeq = new Map(
-      commitWitnesses.map((witness) => [witness.commitSeq, witness]),
-    );
+    const witnessLog = await this.readCommitWitnessLog();
+    const witnessByCommitSeq = new Map<
+      number,
+      StateV2IndexedDbRecoveryCommitWitnessV1
+    >();
+    for (const witness of [...legacyWitnesses, ...witnessLog.witnesses]) {
+      const existing = witnessByCommitSeq.get(witness.commitSeq);
+      if (existing && existing.recordDigest !== witness.recordDigest) {
+        throw new Error(
+          "IndexedDB recovery commit witness log conflicts with a legacy record",
+        );
+      }
+      witnessByCommitSeq.set(witness.commitSeq, witness);
+    }
+    const commitWitnesses = [...witnessByCommitSeq.values()];
     const deltaByCommitSeq = new Map(
       deltas.map((delta) => [delta.nextCommitSeq, delta]),
     );
@@ -680,6 +929,7 @@ export class StateV2IndexedDbRecoveryStore {
   async compact(
     envelope: SyncStateEnvelopeV2,
   ): Promise<void> {
+    await this.settleCommitWitnesses();
     await this.publishCheckpoint(envelope);
     const exact = await this.readCheckpoint(
       this.checkpointPath(envelope.meta.commitSeq),
@@ -716,6 +966,38 @@ export class StateV2IndexedDbRecoveryStore {
         await this.removeRecoveryRecordIfPresent(path);
       }
     }
+    await this.compactCommitWitnessLog(envelope.meta.commitSeq);
+  }
+
+  /** Rewrite the append-only witness log without entries already covered by
+   *  the compaction checkpoint. The rewrite goes through a staged exact
+   *  read-back and rename; a crash leaves the old log intact, and the leftover
+   *  staged file is ignored until the next compaction overwrites it. */
+  private async compactCommitWitnessLog(upToSeq: number): Promise<void> {
+    const state = await this.readCommitWitnessLog();
+    if (!state.headerReady) return;
+    const keep = state.witnesses.filter(
+      (witness) => witness.commitSeq > upToSeq,
+    );
+    if (keep.length === state.witnesses.length) return;
+    const header: StateV2IndexedDbRecoveryCommitWitnessLogHeaderV1 = {
+      schemaVersion: 1,
+      kind: COMMIT_WITNESS_LOG_KIND,
+    };
+    const serialized = `${JSON.stringify(header)}\n${
+      keep.map((witness) => `${JSON.stringify(witness)}\n`).join("")
+    }`;
+    const path = this.commitWitnessLogPath();
+    const staged = `${path}${STAGED_SUFFIX}`;
+    await this.adapter.write(staged, serialized);
+    if (await this.adapter.read(staged) !== serialized) {
+      throw new Error(
+        "IndexedDB recovery commit witness log compaction failed exact read-back",
+      );
+    }
+    await this.adapter.rename(staged, path);
+    this.witnessLogHeaderReady = true;
+    this.witnessLogNeedsNewline = false;
   }
 
   /** Idempotent retirement for compaction: a WebKit auto-commit error can
@@ -739,6 +1021,7 @@ export class StateV2IndexedDbRecoveryStore {
     ) {
       throw new Error("IndexedDB recovery compaction threshold is invalid");
     }
+    await this.settleCommitWitnesses();
     await this.ensureDirectory();
     const { files } = await this.adapter.list(this.directory);
     let staleRecords = 0;
@@ -767,7 +1050,11 @@ export class StateV2IndexedDbRecoveryStore {
         if (staleRecords >= minimumStaleRecords) return true;
       }
     }
-    return false;
+    const witnessLog = await this.readCommitWitnessLog();
+    const staleLogWitnesses = witnessLog.witnesses.filter(
+      (witness) => witness.commitSeq <= commitSeq,
+    ).length;
+    return staleRecords + staleLogWitnesses >= minimumStaleRecords;
   }
 
   private async publishImmutable(
@@ -777,9 +1064,17 @@ export class StateV2IndexedDbRecoveryStore {
       | StateV2IndexedDbRecoveryDeltaV1
       | StateV2IndexedDbRecoveryCommitWitnessV1,
   ): Promise<void> {
-    await retryIndexedDbTransaction(
-      () => this.publishImmutableOnce(target, value),
-    );
+    try {
+      await retryIndexedDbTransaction(
+        () => this.publishImmutableOnce(target, value),
+      );
+    } catch (error) {
+      // The cached directory proof is only valid while writes keep working.
+      // A failed publication may mean the directory vanished; clear it so the
+      // next commit re-proves it instead of writing into a missing parent.
+      this.directoryReady = false;
+      throw error;
+    }
   }
 
   private async publishImmutableOnce(
@@ -807,15 +1102,13 @@ export class StateV2IndexedDbRecoveryStore {
       }
       return;
     }
-    if (await this.adapter.exists(staged)) {
-      if (await this.adapter.read(staged) !== serialized) {
-        throw new Error(
-          "IndexedDB recovery staging already contains different bytes",
-        );
-      }
-    } else {
-      await this.adapter.write(staged, serialized);
-    }
+    // The target is absent, so this publication owns the commit sequence: a
+    // stale `.next` from a crashed attempt is uncommitted and is deliberately
+    // overwritten here. The target-exists branch above keeps the strict
+    // committed/staged disagreement guard; the retired-future-delta path keeps
+    // its own two-file comparison. Writing directly removes one `exists` from
+    // the normal immutable-publication path.
+    await this.adapter.write(staged, serialized);
     // The exact read-back happens once, before the move: it proves that the
     // bytes about to become an immutable committed record are the intended
     // ones, and a mismatch still rejects while the target path is absent, so a
@@ -1070,12 +1363,15 @@ export class StateV2IndexedDbRecoveryStore {
   }
 
   private async ensureDirectoryOnce(): Promise<void> {
-    if (await this.adapter.exists(this.directory)) return;
-    try {
-      await this.adapter.mkdir(this.directory);
-    } catch (error) {
-      if (!await this.adapter.exists(this.directory)) throw error;
+    if (this.directoryReady) return;
+    if (!await this.adapter.exists(this.directory)) {
+      try {
+        await this.adapter.mkdir(this.directory);
+      } catch (error) {
+        if (!await this.adapter.exists(this.directory)) throw error;
+      }
     }
+    this.directoryReady = true;
   }
 }
 

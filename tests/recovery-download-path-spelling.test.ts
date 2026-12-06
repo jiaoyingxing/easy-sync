@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { TFile } from "obsidian";
 import { SyncExecutor, type SyncResult } from "../src/sync/sync-executor";
+import { installTestRound } from "./helpers/round-context";
 import { normalizeRemotePathKey } from "../src/sync/canonical-plan-v2";
 import { isOrdinaryFileRecoveryRecord } from "../src/sync/conservative-reset-recovery";
 import { projectRemoteIndexV2 } from "../src/sync/remote-index-v2";
@@ -191,7 +192,7 @@ function spellingExecutor(
     shouldSyncPath: vi.fn().mockReturnValue(true),
     shouldSyncFolderPath: vi.fn().mockReturnValue(true),
   } as unknown as LocalScanner;
-  const executor = new SyncExecutor(
+  const executor = installTestRound(new SyncExecutor(
     onedrive,
     scanner,
     state,
@@ -199,7 +200,7 @@ function spellingExecutor(
     undefined,
     undefined,
     diag,
-  );
+  ));
   (executor as unknown as { activeSyncScope: SyncScope })
     .activeSyncScope = scope;
   return { executor, onedrive, diag };
@@ -509,7 +510,7 @@ function convergentExecutor(
     warn: vi.fn(),
     isEnabled: vi.fn(() => true),
   } as unknown as DiagnosticLogger;
-  const executor = new SyncExecutor(
+  const executor = installTestRound(new SyncExecutor(
     onedrive,
     scanner,
     state,
@@ -517,7 +518,7 @@ function convergentExecutor(
     undefined,
     undefined,
     diag,
-  );
+  ));
   (executor as unknown as { activeSyncScope: SyncScope })
     .activeSyncScope = scope;
   return {

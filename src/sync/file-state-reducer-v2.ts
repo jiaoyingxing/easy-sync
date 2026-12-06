@@ -1,3 +1,4 @@
+import { advanceAncestorHistoryV2 } from "./ancestor-history-v2";
 import { projectRemoteIndexV2, type RemoteIndexV2, type RemoteNodeV2 } from "./remote-index-v2";
 import {
   advanceRemoteIdentityLineageV2,
@@ -835,6 +836,11 @@ function applyBaseUpsert(
   const preserveAncestor = prior?.contentHash === base.hash
     ? prior.ancestorHash
     : undefined;
+  const previousAncestorHashes = advanceAncestorHistoryV2(
+    prior,
+    base.hash,
+    completedAt,
+  );
   const confirmedBy = confirmationFor(action);
   const remoteIdentityLineage = advanceRemoteIdentityLineageV2(
     prior,
@@ -857,6 +863,7 @@ function applyBaseUpsert(
     remoteETag: base.eTag,
     ...(remote.cTag ? { remoteCTag: remote.cTag } : {}),
     ancestorHash: preserveAncestor,
+    ...(previousAncestorHashes ? { previousAncestorHashes } : {}),
     ...(remoteIdentityLineage
       ? { remoteIdentityLineage }
       : {}),

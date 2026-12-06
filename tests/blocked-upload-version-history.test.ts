@@ -377,7 +377,7 @@ describe("blocked upload evidence wiring through the executor (C2 + C8)", () => 
     const listVersions = vi.fn(async () => FIELD_MAIN_JS_VERSIONS);
     const log = vi.fn();
     const onedrive = {
-      listDriveItemVersionsById: listVersions,
+      listRemoteItemVersionsById: listVersions,
     } as unknown as OneDriveClient;
     const scanner = {
       vault: {

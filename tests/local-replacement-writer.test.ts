@@ -503,7 +503,23 @@ describe("远端修改时间还原（2026-11-22 桌面）", () => {
     expect(restorableLocalMtime(-1, DESKTOP_FACTS)).toBeUndefined();
     expect(restorableLocalMtime(Number.POSITIVE_INFINITY, DESKTOP_FACTS))
       .toBeUndefined();
-    // 移动端一律不还原。
+    // 移动端默认不还原。
     expect(restorableLocalMtime(REMOTE_MTIME, ANDROID_FACTS)).toBeUndefined();
+  });
+
+  it("lets the released-file fetch restore a time on mobile too", () => {
+    // 2026-12-02：取回已释放文件时，手机也要把「释放前本机时间」写回去，
+    // 否则列表在取回后又按「下载完成的现在」重排。释放只开放非笔记文件，
+    // 2026-11-22「手机给 .md 自己盖章」的理由在这里不成立。
+    expect(
+      restorableLocalMtime(REMOTE_MTIME, ANDROID_FACTS, { allowMobile: true }),
+    ).toBe(REMOTE_MTIME);
+    // 可信性门仍然生效：时间不可信时连手机也不传。
+    expect(
+      restorableLocalMtime(5, ANDROID_FACTS, { allowMobile: true }),
+    ).toBeUndefined();
+    expect(
+      restorableLocalMtime(undefined, ANDROID_FACTS, { allowMobile: true }),
+    ).toBeUndefined();
   });
 });

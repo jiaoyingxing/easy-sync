@@ -8,6 +8,21 @@ import type {
 } from "./types";
 import { sameSyncScope } from "./types";
 
+/**
+ * A durable mutation receipt was refused by the ordinary-file evidence gate.
+ *
+ * The message keeps the historical operator-facing text. The type exists only
+ * so the executor can tell a record-local evidence refusal apart from a
+ * storage failure before it decides whether the record may settle through its
+ * identity rebind or be isolated. It carries no authority of its own.
+ */
+export class MutationReceiptEvidenceError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "MutationReceiptEvidenceError";
+  }
+}
+
 /** Every file path whose identity or checkpoint belongs to one ledger entry. */
 export function conservativeResetRecordPaths(
   record: Readonly<MutationLedgerEntryV1>,

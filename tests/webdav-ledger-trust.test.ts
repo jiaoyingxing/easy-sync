@@ -20,7 +20,7 @@ import {
   mayTrustWebDavLedger,
   readWebDavLedgerRebuildMarker,
   type WebDavLedgerRebuildMarkerV1,
-} from "../src/cloud/webdav-ledger-trust";
+} from "../src/sync/webdav-ledger-trust";
 import { serializeIdentityLedger } from "../src/providers/webdav/webdav-identity-ledger";
 import {
   createWebDavColdStartHarness,

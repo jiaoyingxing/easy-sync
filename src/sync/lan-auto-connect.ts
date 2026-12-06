@@ -19,13 +19,13 @@
  * part of the static startup closure.
  */
 import {
+  LAN_SIGNAL_TTL_MS,
   cleanupExpiredLanSignalSessions,
   closeLanSignalSession,
   pollLanSignal,
   provisionLanPairing,
   publishLanSignalOffer,
   readLanPairing,
-  readLanSignalActiveSession,
   readLanSignalAnswer,
   readLanSignalCandidates,
   readLanSignalOffer,
@@ -65,8 +65,17 @@ import {
   type HostPlatformFacts,
 } from "../obsidian-compat";
 
-/** Idle watcher period (cloud control read while nothing is happening). */
-export const LAN_WATCHER_IDLE_INTERVAL_MS = 8_000;
+/**
+ * Idle watcher period (cloud control read while nothing is happening).
+ *
+ * 2026-12-02 user decision: accept the backoff. The old 4 s cadence cost the
+ * desktop about 900 control-plane GETs per hour (~21,600/day) even when no
+ * phone was around. 15 s cuts that to ~240/hour; a request written after a
+ * long idle can wait up to 15 s, which is the accepted trade. Foreground,
+ * online and round-end events still call `pokeWatcher()` for an immediate poll,
+ * and a request keeps the 1.5 s cadence for ten minutes after it is seen.
+ */
+export const LAN_WATCHER_IDLE_INTERVAL_MS = 15_000;
 /** Watcher period while a valid request was seen in the recent window. */
 export const LAN_WATCHER_ACTIVE_INTERVAL_MS = 1_500;
 /** How long one valid request keeps the watcher in the fast mode. */
@@ -75,8 +84,10 @@ export const LAN_WATCHER_ACTIVE_WINDOW_MS = 10 * 60_000;
  * Acquirer: overall window to find the active pointer and its offer.
  *
  * Field measurement 2026-11-20 (Graph control plane ~1.4 s per request):
- * request write → watcher sees it (≤ idle poll) → offer + pointer publish
- * (~5 s) → active read → answer write → channel open lands at roughly 19–20 s.
+ * request write → watcher sees it (≤ idle poll) → offer publish (~5 s) →
+ * answer write → channel open lands at roughly 19–20 s. The acquirer now
+ * polls the presence-nonce session directly, so there is no active-pointer
+ * read on this path.
  * A 15 s window gave up just before the peer could answer, and the phone then
  * spent minutes on a 79 KB/s cloud download that a 20 s wait would have
  * avoided. The window is deliberately larger than the handshake, not the
@@ -126,8 +137,13 @@ export const LAN_HOST_CHANNEL_WAIT_MS = 20_000;
  * gather keeps every candidate inside the SDP, so no candidate file is ever
  * written on the critical path (RFC 8838 explicitly anticipates this trade-off
  * and says trickle pays off in proportion to signalling RTT).
+ *
+ * 2026-12-02: reduced from 3 s to 1.5 s for first-connect latency. Host
+ * candidates on a LAN normally finish in tens of milliseconds; a candidate
+ * that appears after the snapshot is still published by `pushCandidates` and
+ * read by the peer's 5 s candidate poll.
  */
-export const LAN_AUTO_CONNECT_ICE_WINDOW_MS = 3_000;
+export const LAN_AUTO_CONNECT_ICE_WINDOW_MS = 1_500;
 /**
  * Candidate poll deadline.
  *
@@ -151,6 +167,12 @@ const CANDIDATE_POLL_MS = 1_000;
 export const LAN_TRANSFER_SILENCE_MS = 6_000;
 /** Sender-side heartbeat cadence on an idle open channel. */
 export const LAN_HEARTBEAT_INTERVAL_MS = 2_000;
+/**
+ * Sender: how long a LAN request may wait for this device's own upload of the
+ * same path. The upload keeps running in parallel; the receiver gets a
+ * `pending` frame so it waits instead of switching to the cloud.
+ */
+const LAN_SERVE_UPLOAD_WAIT_MS = 45_000;
 
 /** Timer seam so tests can drive both roles without real waits. */
 export interface LanAutoConnectTimers {
@@ -288,7 +310,18 @@ export class LanAutoConnectManager {
     if (!this.deps.platform.isDesktopApp || this.deps.platform.isMobileApp) {
       return;
     }
-    if (this.hostSession !== null || this.watcherPolling) return;
+    // Foreground/online/round-end are the moments a stale host session is most
+    // likely to still hold the watcher. Check it here instead of waiting for
+    // the next heartbeat tick, which the host may throttle in the background.
+    if (this.hostSession !== null) {
+      const health = this.hostSession.session.getHealth(LAN_TRANSFER_SILENCE_MS);
+      // A serve in flight owns the liveness decision: pongs can lag behind a
+      // busy receiver, and the payload watchdog plus the ack/drain bounds are
+      // the signals that actually describe that transfer.
+      if (health.healthy || this.hostSession.session.isServing()) return;
+      this.closeHostSession("peer-silent");
+    }
+    if (this.watcherPolling) return;
     this.scheduleWatcher(0);
   }
 
@@ -317,6 +350,29 @@ export class LanAutoConnectManager {
     this.pairing = null;
     this.pairingVerified = false;
     this.lastStep = "stopped";
+  }
+
+  /**
+   * Drop cloud-specific state without stopping the manager.
+   *
+   * The signaling adapter caches the room it was built for. When the active
+   * cloud changes (OneDrive ↔ WebDAV), keeping that adapter would write the
+   * old cloud's control files while the executor already downloads from the
+   * new one. Close both roles, forget the pairing/nonce caches, and let the
+   * next tick/acquire build an adapter for the new cloud.
+   */
+  resetTransport(): void {
+    this.closeHostSession("transport-reset");
+    this.closeAcquirerSession("transport-reset");
+    this.transport = null;
+    this.pairing = null;
+    this.pairingVerified = false;
+    this.nonces.clear();
+    this.ownNonces.clear();
+    this.lastRequestSeenAt = null;
+    this.watcherIntervalMs = LAN_WATCHER_IDLE_INTERVAL_MS;
+    this.syncPhaseFromSessions();
+    this.lastStep = "transport-reset";
   }
 
   /** Read-only state for host-side verification. */
@@ -360,9 +416,15 @@ export class LanAutoConnectManager {
   prewarm(): void {
     if (this.stopped) return;
     if (!this.deps.platform.isMobileApp) return;
-    if (this.acquirerSession !== null
-      && this.acquirerSession.dc.readyState === "open") {
-      return;
+    if (this.acquirerSession !== null) {
+      // An open channel that stopped answering is worse than no channel: the
+      // first download would spend its whole LAN window on it. Drop it and
+      // acquire fresh instead of treating `readyState` as health.
+      const health = this.acquirerSession.session.getHealth(
+        LAN_TRANSFER_SILENCE_MS,
+      );
+      if (health.healthy) return;
+      this.closeAcquirerSession(health.open ? "peer-silent" : "channel-not-open");
     }
     if (this.acquireInFlight !== null) return;
     const now = this.timers.now();
@@ -410,8 +472,9 @@ export class LanAutoConnectManager {
     }
     const cached = this.acquirerSession;
     if (cached !== null) {
-      if (cached.dc.readyState === "open") return Promise.resolve(cached.source);
-      this.closeAcquirerSession("channel-not-open");
+      const health = cached.session.getHealth(LAN_TRANSFER_SILENCE_MS);
+      if (health.healthy) return Promise.resolve(cached.source);
+      this.closeAcquirerSession(health.open ? "peer-silent" : "channel-not-open");
     }
     if (this.acquireInFlight === null) {
       const now = this.timers.now();
@@ -456,7 +519,7 @@ export class LanAutoConnectManager {
   /** True when a live channel is cached and safe to hand out. */
   private isAcquirerReady(): boolean {
     return this.acquirerSession !== null
-      && this.acquirerSession.dc.readyState === "open";
+      && this.acquirerSession.session.getHealth(LAN_TRANSFER_SILENCE_MS).healthy;
   }
 
   private currentSource(): LanContentSource | null {
@@ -506,8 +569,22 @@ export class LanAutoConnectManager {
       return null;
     }
     this.lastStep = "request-written";
-    // One absolute deadline covers discovery, the offer read and the answer:
-    // per-step windows would add to ~30 s on a slow control plane.
+    this.log("request-written", "LAN presence request written", {
+      result: "ok",
+      elapsedMs: this.timers.now() - startedAt,
+    });
+    // The presence nonce is a signed, single-use 32-hex id. Use it as the
+    // session id so the host can publish the offer directly to this session;
+    // the active pointer is still written for older joiners but is no longer
+    // this acquirer's discovery path.
+    const signalSessionNow = this.timers.now();
+    const signalSession: LanSignalSession = {
+      sessionId: nonce,
+      createdAt: signalSessionNow,
+      expiresAt: signalSessionNow + LAN_SIGNAL_TTL_MS,
+    };
+    // One absolute deadline covers the offer read and the answer: per-step
+    // windows would add to ~30 s on a slow control plane.
     const offerDeadline = this.timers.now() + LAN_ACQUIRE_OFFER_WAIT_MS;
     const remainingOfferMs = (): number => Math.max(
       0,
@@ -516,34 +593,12 @@ export class LanAutoConnectManager {
     let pc: RTCPeerConnection | null = null;
     let session: LanPeerSession | null = null;
     try {
-      const active = await pollLanSignal(async () => {
-        const read = await readLanSignalActiveSession(transport, {
-          pairing,
-          now: this.timers.now(),
-        });
-        if (read.status === "none" || read.status === "expired") return null;
-        if (read.status === "rejected") {
-          throw new Error(`LAN active session rejected: ${read.reason}`);
-        }
-        return read;
-      }, {
-        timeoutMs: remainingOfferMs(),
-        initialIntervalMs: LAN_ACQUIRE_POLL_MS,
-        maxIntervalMs: LAN_ACQUIRE_POLL_MS,
-        backoffMultiplier: 1,
-        now: () => this.timers.now(),
-        sleep: (ms) => this.timers.sleep(ms),
-      });
-      if (active === null || this.stopped) {
-        this.recordAcquireFailure("no-offer");
-        return null;
-      }
       const offer = await pollLanSignal(async () => {
         const read = await readLanSignalOffer(transport, {
           pairing,
-          session: active.session,
+          session: signalSession,
           now: this.timers.now(),
-          activeSession: active.session,
+          skipActivePointer: true,
         });
         if (read.status === "pending") return null;
         if (read.status === "closed") {
@@ -568,6 +623,10 @@ export class LanAutoConnectManager {
         this.recordAcquireFailure("offer-type");
         return null;
       }
+      this.log("offer-seen", "LAN offer seen", {
+        result: "ok",
+        elapsedMs: this.timers.now() - startedAt,
+      });
 
       pc = this.createPeerConnection();
       const channelReady = createChannelPromise();
@@ -590,22 +649,26 @@ export class LanAutoConnectManager {
       }
       const answerWritten = await writeLanSignalAnswer(transport, {
         pairing,
-        session: active.session,
+        session: signalSession,
         sdp,
         now: this.timers.now(),
-        activeSession: active.session,
+        skipActivePointer: true,
       });
       if (answerWritten.status !== "written") {
         this.recordAcquireFailure("answer-write");
         return null;
       }
       this.lastStep = "answer-written";
+      this.log("answer-written", "LAN answer written", {
+        result: "ok",
+        elapsedMs: this.timers.now() - startedAt,
+      });
       const candidateState = { applied: 0 };
       void this.pushCandidates(
-        transport, pairing, active.session, "joiner", candidates, sdp,
+        transport, pairing, signalSession, "joiner", candidates, sdp,
       );
       void this.pollPeerCandidates(
-        transport, pairing, active.session, pc, "host", candidateState,
+        transport, pairing, signalSession, pc, "host", candidateState,
       );
       const dc = await channelReady.wait(LAN_ACQUIRE_CHANNEL_WAIT_MS, this.timers);
       if (dc === null || this.stopped) {
@@ -618,6 +681,10 @@ export class LanAutoConnectManager {
         this.recordAcquireFailure("channel-open");
         return null;
       }
+      this.log("channel-open", "LAN data channel open", {
+        result: "ok",
+        elapsedMs: this.timers.now() - startedAt,
+      });
       session = new LanPeerSession(pc, dc);
       const source = this.wrapSource(
         createLanContentSource(session, (downloaded, total) => {
@@ -644,6 +711,9 @@ export class LanAutoConnectManager {
         this.recordAcquireFailure("inject");
         return null;
       }
+      // A live channel clears an older handshake-failure cooldown: the next
+      // file after a stall must be allowed to reconnect immediately.
+      this.lastAcquireFailureAt = null;
       this.lastStep = "acquirer-ready";
       this.reportTransferPhase("connected");
       this.log("acquirer-ready", "LAN auto connect ready", {
@@ -652,7 +722,7 @@ export class LanAutoConnectManager {
       });
       void closeLanSignalSession(transport, {
         pairing,
-        session: active.session,
+        session: signalSession,
         role: "joiner",
         status: "completed",
         now: this.timers.now(),
@@ -752,7 +822,7 @@ export class LanAutoConnectManager {
         this.lastRequestSeenAt = this.timers.now();
         this.lastStep = "request-seen";
         this.log("request-seen", "LAN presence request seen", { result: "ok" });
-        await this.hostOnce(transport, pairing);
+        await this.hostOnce(transport, pairing, read.record.nonce);
         return;
       }
       this.lastStep = `request-${read.reason}`;
@@ -790,6 +860,7 @@ export class LanAutoConnectManager {
   private async hostOnce(
     transport: LanSignalTransport,
     pairing: LanPairingRecord,
+    presenceNonce: string,
   ): Promise<void> {
     const startedAt = this.timers.now();
     // Pairing starts when this side begins publishing an offer; it ends when
@@ -808,10 +879,21 @@ export class LanAutoConnectManager {
       if (this.stopped) return;
       const sdp = pc.localDescription?.sdp ?? "";
       if (sdp.length === 0) throw new Error("empty LAN offer SDP");
+      // The presence nonce is the session id the acquirer is already polling.
+      // The active pointer is still written by publishLanSignalOffer for older
+      // joiners, but the new acquirer reads this session directly.
+      const signalSessionNow = this.timers.now();
+      const signalSession: LanSignalSession = {
+        sessionId: presenceNonce,
+        createdAt: signalSessionNow,
+        expiresAt: signalSessionNow + LAN_SIGNAL_TTL_MS,
+      };
       const published = await publishLanSignalOffer(transport, {
         pairing,
         sdp,
-        now: this.timers.now(),
+        session: signalSession,
+        now: signalSessionNow,
+        backgroundActivePointer: true,
       });
       if (this.stopped) return;
       if (published.status === "busy") {
@@ -823,6 +905,10 @@ export class LanAutoConnectManager {
         return;
       }
       this.lastStep = "offer-published";
+      this.log("offer-published", "LAN offer published", {
+        result: "ok",
+        elapsedMs: this.timers.now() - startedAt,
+      });
       const candidateState = { applied: 0 };
       void this.pushCandidates(
         transport, pairing, published.session, "host", candidates, sdp,
@@ -863,6 +949,10 @@ export class LanAutoConnectManager {
         return;
       }
       if (answer.record.type !== "answer") return;
+      this.log("answer-seen", "LAN answer seen", {
+        result: "ok",
+        elapsedMs: this.timers.now() - startedAt,
+      });
       await pc.setRemoteDescription({
         type: "answer",
         sdp: normalizeSdp(answer.record.payload.sdp),
@@ -886,7 +976,27 @@ export class LanAutoConnectManager {
         this.syncPhaseFromSessions();
       });
       session.serveRequests(
-        (serveRequest) => resolveLanServeFile(this.deps.serveGate, serveRequest),
+        async (serveRequest, context) => {
+          // The request arrival is the missing link when a receiver stalls:
+          // without it there is no way to tell "request never reached the
+          // sender" from "sender parked in the serve gate".
+          this.log("serve-start", "LAN serve start", {
+            result: "ok",
+            bytes: serveRequest.size,
+          });
+          const outcome = await resolveLanServeFile(
+            this.deps.serveGate,
+            serveRequest,
+            { ...context, uploadWaitMs: LAN_SERVE_UPLOAD_WAIT_MS + 10_000 },
+          );
+          if ("error" in outcome) {
+            this.log("serve-rejected", `LAN serve rejected: ${outcome.error}`, {
+              result: "fallback",
+              bytes: serveRequest.size,
+            });
+          }
+          return outcome;
+        },
         (sent, total) => {
           this.reportTransferProgress(sent, total);
         },
@@ -948,6 +1058,7 @@ export class LanAutoConnectManager {
     this.stopHostHeartbeat();
     host.session.close();
     this.lastStep = `host-closed:${reason}`;
+    this.log("host-closed", "LAN host session closed", { result: reason });
     this.syncPhaseFromSessions();
     if (!this.stopped) this.scheduleWatcher(LAN_WATCHER_ACTIVE_INTERVAL_MS);
   }
@@ -966,7 +1077,11 @@ export class LanAutoConnectManager {
       this.hostHeartbeat = null;
       if (this.stopped || this.hostSession !== record) return;
       const health = record.session.getHealth(LAN_TRANSFER_SILENCE_MS);
-      if (!health.healthy) {
+      // While this side is serving, a missing pong is not evidence of a dead
+      // peer: the receiver is processing a large payload and may answer late.
+      // The payload watchdog (15 s without progress) and the ack/drain bounds
+      // close a genuinely dead transfer, so the heartbeat must not race them.
+      if (!health.healthy && !record.session.isServing()) {
         this.closeHostSession("peer-silent");
         return;
       }
@@ -995,6 +1110,7 @@ export class LanAutoConnectManager {
     acquirer.session.close();
     this.deps.clearSource();
     this.lastStep = `acquirer-closed:${reason}`;
+    this.log("acquirer-closed", "LAN acquirer session closed", { result: reason });
     this.syncPhaseFromSessions();
   }
 
@@ -1205,35 +1321,86 @@ export class LanAutoConnectManager {
      * of waiting for SCTP's 30 s dead-connection timer. The caller then falls
      * back to the cloud within seconds; the session is torn down so the next
      * file re-acquires a fresh channel instead of reusing a half-dead one.
+     *
+     * The abort race matters even before the task starts: a per-file deadline
+     * can fire while this transfer is still queued behind a stalled one. The
+     * caller must get its rejection immediately, and the session must close so
+     * the stalled head of the chain is released.
      */
-    const guarded = <T>(task: () => Promise<T>): Promise<T> => run(async () => {
-      if (peer !== null) {
-        const health = peer.getHealth(LAN_TRANSFER_SILENCE_MS);
-        if (!health.healthy) {
-          this.closeAcquirerSession("peer-silent");
-          throw new Error("LAN peer stopped responding");
+    const guarded = <T>(
+      task: () => Promise<T>,
+      signal?: AbortSignal,
+    ): Promise<T> => {
+      const next = run(async () => {
+        if (signal?.aborted === true) {
+          this.closeAcquirerSession("aborted");
+          throw new Error("LAN request aborted");
         }
-        peer.ping();
-      }
-      return task();
-    });
+        if (peer !== null) {
+          const health = peer.getHealth(LAN_TRANSFER_SILENCE_MS);
+          if (!health.healthy) {
+            this.closeAcquirerSession("peer-silent");
+            throw new Error("LAN peer stopped responding");
+          }
+          peer.ping();
+        }
+        return task();
+      });
+      if (signal === undefined) return next;
+      return new Promise<T>((resolve, reject) => {
+        let settled = false;
+        const onAbort = (): void => {
+          if (settled) return;
+          settled = true;
+          this.closeAcquirerSession("aborted");
+          reject(new Error("LAN request aborted"));
+        };
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+        next.then(
+          (value) => {
+            if (settled) return;
+            settled = true;
+            signal.removeEventListener("abort", onAbort);
+            resolve(value);
+          },
+          (error: unknown) => {
+            if (settled) return;
+            settled = true;
+            signal.removeEventListener("abort", onAbort);
+            reject(error instanceof Error ? error : new Error(String(error)));
+          },
+        );
+      });
+    };
     return {
-      downloadFile: (hint, progress, signal) => guarded(() =>
-        source.downloadFile(hint, progress, signal)),
+      downloadFile: (hint, progress, signal) => guarded(
+        () => source.downloadFile(hint, progress, signal),
+        signal,
+      ),
       downloadFileToPath: (hint, localPath, adapter, progress, signal) =>
-        guarded(() => source.downloadFileToPath(
-          hint,
-          localPath,
-          adapter,
-          progress,
+        guarded(
+          () => source.downloadFileToPath(
+            hint,
+            localPath,
+            adapter,
+            progress,
+            signal,
+          ),
           signal,
-        )),
+        ),
       getRouteType: async (): Promise<LanRouteType> => {
         if (dc.readyState !== "open" && this.acquirerSession !== null) {
           this.closeAcquirerSession("channel-not-open");
         }
         return source.getRouteType?.() ?? "unknown";
       },
+      isHealthy: () => dc.readyState === "open"
+        && (peer === null
+          || peer.getHealth(LAN_TRANSFER_SILENCE_MS).healthy),
     };
   }
 

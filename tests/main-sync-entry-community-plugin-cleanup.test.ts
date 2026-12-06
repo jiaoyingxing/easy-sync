@@ -4,6 +4,7 @@
 // vi.mock 不能跨文件继承，故各主题文件各自保留同一份 mock 前置块。
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Notice } from "obsidian";
 import {
   createEmptyDeviceCommunityPluginParticipation,
   reduceDeviceCommunityPluginParticipation,
@@ -724,6 +725,7 @@ describe("main sync entry guards", () => {
 
   it("notices once per plugin when an upload downgrade is deferred (A1)", () => {
     const plugin = makePlugin();
+    Notice.created = [];
     const show = vi.fn();
     plugin.noticeCenter = {
       show,
@@ -740,17 +742,20 @@ describe("main sync entry guards", () => {
       ): void;
     }).maybeNoticeCommunityPluginUploadDowngrades(["calendar"]);
 
-    expect(show).toHaveBeenCalledTimes(1);
-    expect(show).toHaveBeenCalledWith(expect.objectContaining({
-      key: "plugin-upload-downgrade:calendar",
-    }));
+    expect(Notice.created.map((notice) => notice.message)).toEqual([
+      plugin.i18n.t("notice.communityPlugins.uploadDowngradeDeferred", {
+        plugin: "calendar",
+      }),
+    ]);
+    // 逐插件独立 Notice；不占单槽，避免与后续插件互相替换。
+    expect(show).not.toHaveBeenCalled();
     expect(saveLocalStorage).toHaveBeenCalledWith(
       "easy-sync-upload-downgrade-notice-v1",
       [expect.objectContaining({ pluginId: "calendar" })],
     );
 
     // Second identical round: no repeat notice, marker retained.
-    show.mockClear();
+    Notice.created = [];
     saveLocalStorage.mockClear();
     plugin.app.loadLocalStorage = vi.fn().mockReturnValue([
       { pluginId: "calendar", noticedAt: 123 },
@@ -761,8 +766,47 @@ describe("main sync entry guards", () => {
       ): void;
     }).maybeNoticeCommunityPluginUploadDowngrades(["calendar"]);
 
+    expect(Notice.created).toEqual([]);
     expect(show).not.toHaveBeenCalled();
     expect(saveLocalStorage).not.toHaveBeenCalled();
+  });
+
+  it("keeps one visible notice per plugin deferred in the same round", () => {
+    const plugin = makePlugin();
+    Notice.created = [];
+    const show = vi.fn();
+    plugin.noticeCenter = {
+      show,
+      clear: vi.fn(),
+      dispose: vi.fn(),
+    } as never;
+    plugin.app.loadLocalStorage = vi.fn().mockReturnValue(null);
+    const saveLocalStorage = vi.fn();
+    plugin.app.saveLocalStorage = saveLocalStorage as never;
+
+    (plugin as never as {
+      maybeNoticeCommunityPluginUploadDowngrades(
+        deferred: readonly string[] | undefined,
+      ): void;
+    }).maybeNoticeCommunityPluginUploadDowngrades(["calendar", "tasks"]);
+
+    expect(Notice.created.map((notice) => notice.message)).toEqual([
+      plugin.i18n.t("notice.communityPlugins.uploadDowngradeDeferred", {
+        plugin: "calendar",
+      }),
+      plugin.i18n.t("notice.communityPlugins.uploadDowngradeDeferred", {
+        plugin: "tasks",
+      }),
+    ]);
+    expect(show).not.toHaveBeenCalled();
+    expect(saveLocalStorage).toHaveBeenCalledWith(
+      "easy-sync-upload-downgrade-notice-v1",
+      [
+        expect.objectContaining({ pluginId: "calendar" }),
+        expect.objectContaining({ pluginId: "tasks" }),
+      ],
+    );
+    Notice.created = [];
   });
 
   it("retires the upload-downgrade marker once the deferral converges (A1)", () => {

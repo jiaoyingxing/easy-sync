@@ -48,6 +48,20 @@ describe("StateManager V2 production controller", () => {
     );
   });
 
+  it("keeps the underlying witness load error in the V2 load block detail", async () => {
+    const harness = makeHarness();
+    harness.files.set(paths.stateV2AuthorityWitnessFile, "{not-json");
+    const state = new StateManager(harness.plugin);
+
+    await state.load();
+
+    expect(state.v2StateLoadRecoveryBlock).toMatchObject({
+      reason: "authority-witness-unreadable",
+    });
+    expect(state.v2StateLoadRecoveryBlock?.detail)
+      .toContain("V2 authority witness is unreadable");
+  });
+
   it("backfills durable V2 authority memory and blocks V1 after the manifest is later deleted", async () => {
     const harness = makeHarness();
     const state = new StateManager(harness.plugin);
@@ -1214,6 +1228,143 @@ describe("folder recovery settle-as-observed (zero-write manual exit)", () => {
     expect(state.manualMutationResolutionAudit).toHaveLength(0);
   });
 
+});
+
+describe("self-sync bundle recovery settle-as-observed (zero-write exit)", () => {
+  const manifestPath = ".obsidian/plugins/easy-sync/manifest.json";
+
+  const receiptedManifestRecord = (): MutationLedgerEntryV1 => ({
+    intent: {
+      version: 1,
+      operationId: "stuck-self-sync-manifest",
+      planRevision: 1,
+      scope,
+      action: "upload",
+      path: manifestPath,
+      expectedLocal: { exists: true, hash: hashA, size: remoteA.size },
+      expectedRemote: {
+        exists: true,
+        driveId: "file-easy-sync-manifest",
+        eTag: "etag-before-upload",
+        size: remoteA.size,
+        sha256Hash: hashA,
+      },
+      createdAt: 1,
+    },
+    receipt: {
+      version: 1,
+      operationId: "stuck-self-sync-manifest",
+      completedAt: 2,
+      checkpoint: {
+        baseUpserts: [{
+          path: manifestPath,
+          hash: hashA,
+          size: remoteA.size,
+          eTag: "etag-uploaded",
+        }],
+        baseRemovals: [],
+        remoteUpserts: [{
+          path: manifestPath,
+          driveId: "file-easy-sync-manifest",
+          parentId: folder.driveId,
+          size: remoteA.size,
+          mtime: 3,
+          eTag: "etag-uploaded",
+          cTag: "ctag-etag-uploaded",
+          sha256Hash: hashA,
+        }],
+        remoteDeletes: [],
+        pendingConflictRemovals: [],
+        pendingDeleteRemovals: [],
+      },
+    },
+  });
+
+  it("retires exactly the receipted self-sync record, audits as-observed, and never touches the envelope", async () => {
+    const record = receiptedManifestRecord();
+    const harness = makeHarness({
+      pluginData: { "easy-sync-v2-mutation-ledger": [record] },
+    });
+    const state = new StateManager(harness.plugin);
+    await state.load();
+    const beforeEnvelope = state.getCommittedV2Envelope();
+    expect(state.mutationLedger).toHaveLength(1);
+
+    const settled = await state.settleSelfSyncBundleRecordAsObserved({
+      expectedRecord: structuredClone(record),
+    });
+
+    expect(settled).toBe(true);
+    expect(state.mutationLedger).toHaveLength(0);
+    expect(state.manualMutationResolutionAudit.at(-1)).toMatchObject({
+      version: 1,
+      sourceOperationId: "stuck-self-sync-manifest",
+      resolutionOperationId: "stuck-self-sync-manifest-auto-observed-settle",
+      path: manifestPath,
+      choice: "as-observed",
+      action: "upload",
+      externalMutation: false,
+    });
+    expect(state.getCommittedV2Envelope()).toEqual(beforeEnvelope);
+    expect(harness.pluginData["easy-sync-v2-mutation-ledger"]).toEqual([]);
+
+    const again = await state.settleSelfSyncBundleRecordAsObserved({
+      expectedRecord: structuredClone(record),
+    });
+    expect(again).toBe(false);
+    expect(state.manualMutationResolutionAudit).toHaveLength(1);
+  });
+
+  it("throws on a drifted record copy whose id still exists (CAS mismatch must be loud)", async () => {
+    const record = receiptedManifestRecord();
+    const harness = makeHarness({
+      pluginData: { "easy-sync-v2-mutation-ledger": [record] },
+    });
+    const state = new StateManager(harness.plugin);
+    await state.load();
+    const drifted = structuredClone(record);
+    (drifted.intent as { createdAt: number }).createdAt = 999;
+
+    await expect(state.settleSelfSyncBundleRecordAsObserved({
+      expectedRecord: drifted,
+    })).rejects.toThrow(/no longer matches/);
+    expect(state.mutationLedger).toHaveLength(1);
+    expect(state.manualMutationResolutionAudit).toHaveLength(0);
+  });
+
+  it("refuses a receipted record outside the self-sync bundle", async () => {
+    const record = receiptedManifestRecord();
+    const notePath = "Notes/a.md";
+    (record.intent as { path: string }).path = notePath;
+    record.receipt!.checkpoint.baseUpserts[0].path = notePath;
+    record.receipt!.checkpoint.remoteUpserts[0].path = notePath;
+    const harness = makeHarness({
+      pluginData: { "easy-sync-v2-mutation-ledger": [record] },
+    });
+    const state = new StateManager(harness.plugin);
+    await state.load();
+
+    await expect(state.settleSelfSyncBundleRecordAsObserved({
+      expectedRecord: record,
+    })).rejects.toThrow("not the EasySync bundle");
+    expect(state.mutationLedger).toHaveLength(1);
+    expect(state.manualMutationResolutionAudit).toHaveLength(0);
+  });
+
+  it("refuses an unreceipted self-sync record (the exit is receipted-only)", async () => {
+    const record = receiptedManifestRecord();
+    record.receipt = null;
+    const harness = makeHarness({
+      pluginData: { "easy-sync-v2-mutation-ledger": [record] },
+    });
+    const state = new StateManager(harness.plugin);
+    await state.load();
+
+    await expect(state.settleSelfSyncBundleRecordAsObserved({
+      expectedRecord: record,
+    })).rejects.toThrow("Only a receipted upload/download");
+    expect(state.mutationLedger).toHaveLength(1);
+  });
 });
 
   it("retires a persisted completed v2 migration hold instead of blocking the upgrade", async () => {

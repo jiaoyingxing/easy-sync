@@ -10,7 +10,7 @@ import {
   type SyncAnchorV2,
   type SyncStateEnvelopeV2,
 } from "./state-envelope-v2";
-import { identityPath } from "./recovery-anchor-v2";
+import { identityPath, refreshedFileAnchor } from "./recovery-anchor-v2";
 import { V2StateRefusalError } from "./v2-state-refusal";
 import {
   sameSyncScope,
@@ -222,12 +222,88 @@ export function acceptScopeExpansionFolderAnchorsV2(input: {
       confirmedAt: input.confirmedAt,
     };
   }
+  // 2026-12-04 实测定形：显式确认同路径身份后，旧文件夹连同它的远端 id 都已
+  // 消失；提交过文件/子文件夹锚点仍指着那些死 id。留着它们，普通规划会把
+  // 「云端删掉了这些文件」读成当前事实，于是向用户确认「删除本机文件」——与
+  // 确认弹窗承诺的「两边独有的文件都会保留」相反。这里按 2026-12-03.10 第 5
+  // 条重置这段历史：同路径、size 与强哈希都相同的文件改绑新云端身份；其余
+  // 死后代锚点退休，当前文件交回普通规划按本机独有/云端独有处理。只在显式
+  // 身份确认（allowRetiredAnchorSupersede）的取代支生效，范围扩张采纳不动。
+  let nextFileAnchors = { ...input.envelope.anchors.byAnchorId };
+  if (input.allowRetiredAnchorSupersede && supersededAnchorIds.size > 0) {
+    const localFileByPath = new Map(
+      input.localFiles.map((file) => [identityPath(file.path), file]),
+    );
+    const remoteFileByPath = new Map<
+      string,
+      { id: string; node: RemoteNodeV2 }
+    >();
+    for (const [id, path] of remotePaths) {
+      const node = input.envelope.remoteIndex.itemsById[id];
+      if (node?.kind !== "file") continue;
+      remoteFileByPath.set(identityPath(path), { id, node });
+    }
+    const claimedRemoteIds = new Set(
+      Object.values(nextFileAnchors)
+        .map((anchor) => anchor.remoteId)
+        .filter((remoteId): remoteId is string => remoteId !== undefined),
+    );
+    for (const anchorId of supersededAnchorIds) {
+      const root = input.envelope.folderAnchors.byAnchorId[anchorId];
+      if (!root) continue;
+      const rootKey = identityPath(root.lastPath);
+      const inside = (path: string): boolean => {
+        const key = identityPath(path);
+        return key === rootKey || key.startsWith(`${rootKey}/`);
+      };
+      for (const [id, anchor] of Object.entries(nextAnchors)) {
+        if (!inside(anchor.lastPath)) continue;
+        if (!isRetiredRemoteId(input.envelope, anchor.remoteId)) continue;
+        delete nextAnchors[id];
+      }
+      for (const [id, anchor] of Object.entries(nextFileAnchors)) {
+        if (!inside(anchor.lastPath)) continue;
+        const retired = anchor.remoteId === undefined
+          || isRetiredRemoteId(input.envelope, anchor.remoteId);
+        if (!retired) continue;
+        const local = localFileByPath.get(identityPath(anchor.lastPath));
+        const remote = remoteFileByPath.get(identityPath(anchor.lastPath));
+        const remoteHash = remote?.node.contentHash;
+        const remoteSize = remote?.node.size;
+        if (
+          local !== undefined
+          && remote !== undefined
+          && remoteHash !== undefined
+          && remoteSize !== undefined
+          && local.size === remoteSize
+          && local.hash.toLowerCase() === remoteHash.toLowerCase()
+          && !claimedRemoteIds.has(remote.id)
+        ) {
+          nextFileAnchors[id] = refreshedFileAnchor(
+            anchor,
+            remote.node,
+            anchor.lastPath,
+            remoteHash,
+            remoteSize,
+            input.confirmedAt,
+          );
+          claimedRemoteIds.add(remote.id);
+        } else {
+          delete nextFileAnchors[id];
+        }
+      }
+    }
+  }
   const envelope: SyncStateEnvelopeV2 = {
     ...input.envelope,
     meta: {
       ...input.envelope.meta,
       commitSeq: nextCommitSeq,
       committedAt: input.confirmedAt,
+    },
+    anchors: {
+      schemaVersion: 2,
+      byAnchorId: sortRecord(nextFileAnchors),
     },
     folderAnchors: {
       schemaVersion: 2,

@@ -6,6 +6,7 @@ import {
   EASY_SYNC_LEGACY_STORAGE_LAYOUT_VERSION,
   getEasySyncPaths,
   getEasySyncLegacyPaths,
+  getEasySyncInstalledManifestFile,
   isEasySyncSelfSyncFilePath,
 } from "../src/obsidian-compat";
 import {
@@ -50,6 +51,33 @@ describe("EasySync local storage layout registry", () => {
     expect(isEasySyncSelfSyncFilePath(".obsidian/plugins/easy-sync/state-v2.json")).toBe(false);
     expect(isEasySyncSelfSyncFilePath(".obsidian/plugins/easy-sync/state-v2/other.js")).toBe(false);
     expect(isEasySyncSelfSyncFilePath(".OBSIDIAN/PLUGINS/EASY-SYNC/MAIN.JS")).toBe(true);
+  });
+
+  it("reads the installed manifest from the host-reported directory", () => {
+    // The update reminder must see the on-disk copy of a manual install whose
+    // folder is not named after the manifest id (`EasySync` vs `easy-sync`).
+    expect(getEasySyncInstalledManifestFile(".obsidian")).toBe(
+      ".obsidian/plugins/easy-sync/manifest.json",
+    );
+    expect(
+      getEasySyncInstalledManifestFile(
+        ".obsidian",
+        "easy-sync",
+        " .obsidian/plugins/EasySync/ ",
+      ),
+    ).toBe(".obsidian/plugins/EasySync/manifest.json");
+    // Path separators from a host value never leak into the Vault path.
+    expect(
+      getEasySyncInstalledManifestFile(
+        ".obsidian/",
+        "easy-sync",
+        ".obsidian\\plugins\\EasySync",
+      ),
+    ).toBe(".obsidian/plugins/EasySync/manifest.json");
+    // Community bundles keep the id-derived folder when no host dir is given.
+    expect(getEasySyncInstalledManifestFile(".obsidian", "calendar")).toBe(
+      ".obsidian/plugins/calendar/manifest.json",
+    );
   });
 
   it("derives all instances from the same registry regardless of config dir or plugin id", () => {

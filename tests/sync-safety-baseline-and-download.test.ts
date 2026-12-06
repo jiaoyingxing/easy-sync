@@ -32,8 +32,8 @@ import type {
 } from "../src/sync/types";
 import { SyncExecutor } from "../src/sync/sync-executor";
 import type { SyncResult } from "../src/sync/sync-executor";
-import { OneDriveClient, ResponseByteBudgetError } from "../src/onedrive/client";
-import { OneDriveError, OneDriveErrorType, type DriveItem } from "../src/onedrive/types";
+import { OneDriveClient } from "../src/onedrive/client";
+import { OneDriveError, OneDriveErrorType, ResponseByteBudgetError, type DriveItem } from "../src/onedrive/types";
 import type { LocalScanner } from "../src/sync/local-scanner";
 import type { PendingIssue } from "../src/sync/types";
 import { generateFileDecisionPlanV2 } from "../src/sync/file-decision-planner-v2";
@@ -172,6 +172,13 @@ describe("Cloud baseline bootstrap and download write safety", () => {
           eTag: "bootstrap-etag",
           content: bootstrap,
         }),
+        readCloudBootstrapV2ById: vi.fn().mockResolvedValue({
+          id: "bootstrap-id",
+          eTag: "bootstrap-etag",
+          content: bootstrap,
+        }),
+        createCloudBootstrapV2: vi.fn(),
+        updateCloudBootstrapV2: vi.fn(),
         downloadBaseline,
         downloadFile,
         getDelta: vi.fn().mockResolvedValue({
@@ -695,6 +702,7 @@ describe("Cloud baseline bootstrap and download write safety", () => {
         downloadFile,
         downloadFileToPath,
         downloadFileToPathWithLan,
+        downloadFileWithLan: vi.fn(),
         shouldAttemptLan: vi.fn().mockReturnValue(true),
         getDelta: vi.fn().mockResolvedValue({
           value: [{
@@ -790,6 +798,7 @@ describe("Cloud baseline bootstrap and download write safety", () => {
         downloadFile,
         downloadFileToPath,
         downloadFileToPathWithLan,
+        downloadFileWithLan: vi.fn(),
         shouldAttemptLan: vi.fn().mockReturnValue(true),
         getDelta: vi.fn().mockResolvedValue({
           value: [{
@@ -880,6 +889,7 @@ describe("Cloud baseline bootstrap and download write safety", () => {
         downloadFile,
         downloadFileToPath,
         downloadFileToPathWithLan,
+        downloadFileWithLan: vi.fn(),
         shouldAttemptLan,
         getDelta: vi.fn().mockResolvedValue({
           value: [{
@@ -1206,6 +1216,7 @@ describe("Download integrity gate", () => {
       makeMockOneDrive({
         downloadFile: cloudDownload,
         downloadFileWithLan: lanDownload,
+        downloadFileToPathWithLan: vi.fn(),
         shouldAttemptLan: vi.fn().mockReturnValue(true),
       }),
       {
@@ -1261,6 +1272,7 @@ describe("Download integrity gate", () => {
       makeMockOneDrive({
         downloadFile: cloudDownload,
         downloadFileWithLan: lanDownload,
+        downloadFileToPathWithLan: vi.fn(),
         shouldAttemptLan,
       }),
       {

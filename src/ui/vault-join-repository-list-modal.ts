@@ -5,6 +5,11 @@
  * pre-loaded (the offer already ran the full detection), so there is no
  * loading state; clicking a row copies its name, with the same feedback
  * pattern as the login device-code modal (success / unavailable notices).
+ *
+ * The guide is two steps instead of one sentence (2026-12-01): the old single
+ * paragraph packed rename, case-sensitivity, no-re-upload and copy into one
+ * breath, and users could not tell what to do first. Mechanism explanations
+ * were dropped — the copy icon already shows how to copy.
  */
 import { setIcon, type App } from "obsidian";
 import { EasySyncModal } from "./easy-sync-modal";
@@ -12,7 +17,8 @@ import { NOTICE_PRIORITY, type EasySyncNoticeCenter } from "./notice-center";
 
 interface VaultJoinRepositoryListViews {
   title: string;
-  guide: string;
+  /** 两步行进说明：改名 → 重新同步。分点展示，不再合成一整句。 */
+  guideSteps: readonly string[];
   empty: string;
   rows: string[];
   copiedNotice: string;
@@ -38,15 +44,14 @@ export class VaultJoinRepositoryListModal extends EasySyncModal {
     contentEl.addClass("easy-sync-auth-method-modal");
     this.setTitle(this.views.title);
 
-    contentEl.createEl("p", {
-      text: this.views.guide,
-      cls: "setting-item-description",
+    const steps = contentEl.createEl("ul", {
+      cls: "easy-sync-vault-join-steps",
     });
+    for (const step of this.views.guideSteps) {
+      steps.createEl("li", { text: step });
+    }
     if (this.views.rows.length === 0) {
-      contentEl.createEl("p", {
-        text: this.views.empty,
-        cls: "setting-item-description",
-      });
+      contentEl.createEl("p", { text: this.views.empty });
       return;
     }
     const list = contentEl.createDiv({ cls: "easy-sync-vault-join-list" });

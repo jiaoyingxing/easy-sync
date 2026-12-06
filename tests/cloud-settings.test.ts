@@ -242,6 +242,16 @@ describe("C1 失败分类", () => {
     expect(classifyTestFailure(new WebDavProbeConfigError("plaintext")).kind).toBe("config");
     expect(classifyTestFailure(new Error("boom")).kind).toBe("unknown");
   });
+
+  it("远端满盘（507）单独折成 storageFull，不并进 service", () => {
+    // 2026-11-30：507 曾是 service，界面于是建议「重启网关或换服务」——
+    // 对满盘是错误方向。它必须是能给出「腾空间」建议的独立类别。
+    expect(classifyTestFailure(
+      new RemoteError(RemoteErrorType.InsufficientStorage, "HTTP 507", 507),
+    ).kind).toBe("storageFull");
+    // 未带类型、只有状态码的 507 走同一条分档（连接测试的两条入口共用）。
+    expect(classifyTestFailure({ status: 507 }).kind).toBe("storageFull");
+  });
 });
 
 describe("C1 连接测试（loopback fake WebDAV）", () => {
@@ -287,6 +297,25 @@ describe("C1 连接测试（loopback fake WebDAV）", () => {
 
     expect(result.ok).toBe(false);
     expect(result.failureKind).toBe("authRejected");
+  });
+
+  it("远端满盘时连接测试折成 storageFull，而不是 service", async () => {
+    // 连接测试会写根探针；满盘时这一步返回 507。用户必须看到「空间已满」，
+    // 而不是「服务器返回错误」——后者会把人引去重启网关。
+    fake = new FakeWebDavServer({ rootPath: "/dav", username: "alice", profiles: ["storage-full"] });
+    const { port } = await fake.start();
+    const transport = createLoopbackWebDavTransport({ port });
+
+    const result = await testWebDavConnection({
+      coordinates: { url: "https://webdav.test/dav", username: "alice", rootPrefix: "" },
+      password: "app-password",
+      transport,
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.failureKind).toBe("storageFull");
+    // 507 是确定答复：根探针写一次就该放弃，不做请求级重试。
+    expect(fake.requests.filter((entry) => entry.method === "PUT")).toHaveLength(1);
   });
 
   it("凭据为空时不发请求，直接 config", async () => {

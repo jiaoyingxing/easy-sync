@@ -1475,20 +1475,22 @@ describe("settings tab", () => {
 
   it("keeps sync exclusion copy device-local and non-destructive in both locales", () => {
     expect(zhCN["settings.syncScope.name"]).toBe("同步范围");
-    // 规则句（用户 2026-10-12 定稿）：两设备语义＋⚙ 引导；同一句也作同步视图
-    // 「范围管理」弹框（scope 视图）的 intro，弹框 intro 下方同样有带 ⚙ 的行。
+    // 规则句（用户 2026-10-12 定稿、2026-12-02 重定为「逐个选择」）：两设备语义
+    // ＋⚙ 引导；同一句也作同步视图「范围管理」弹框（scope 视图）的 intro，
+    // 弹框 intro 下方同样有带 ⚙ 的行。
     expect(zhCN["settings.syncScope.intro"]).toBe(
-      "设置仅对本设备生效，当其他设备也开启后，才会相互同步。点击下方 ⚙，可单独控制每个插件是否参与同步。",
+      "设置仅对本设备生效，当其他设备也开启后，才会相互同步。点击下方 ⚙，逐个选择让哪些插件参与同步。",
     );
     expect(en["settings.syncScope.intro"]).toBe(
-      "These settings apply to this device only; sync starts only once your other devices enable them too. Click the gear below to control whether each plugin takes part in sync.",
+      "These settings apply to this device only; sync starts only once your other devices enable them too. Click the gear below to choose, plugin by plugin, which ones take part in sync.",
     );
-    // 自动同步规则句（用户 2026-09-23 定稿）：0 值语义 + 被打断后的恢复动作。
+    // 自动同步规则句（用户 2026-09-23 定稿、2026-12-02 改为「因故暂停」并补主语）：
+    // 0 值语义 + 暂停后不会自行恢复。
     expect(zhCN["settings.autoSync.intro"]).toBe(
-      "拖到最左侧（归零）即关闭；自动同步若被特殊状态打断，须手动同步一次才继续。",
+      "滑条拖到最左端（数值归零）即关闭。自动同步因故暂停后不会自行恢复，需手动同步一次。",
     );
     expect(en["settings.autoSync.intro"]).toBe(
-      "Dragging a slider fully to the left (zero) turns it off. If auto sync is interrupted by a special state, it resumes only after one manual sync.",
+      "Drag a slider fully to the left (zero) to turn it off. If auto sync pauses, it does not resume on its own — one manual sync is needed.",
     );
     // 整包冲突行（用户 2026-09-23 定稿）：标题只用品牌名，原因句问「保留哪一份」。
     expect(zhCN["syncView.selfBundleReview.title"]).toBe("EasySync");
@@ -1508,11 +1510,15 @@ describe("settings tab", () => {
       /\.easy-sync-modal-intro\s*\{[^}]*flex:\s*0 0 auto/s,
     );
     expect(en["settings.syncScope.name"]).toBe("Sync scope");
+    // 2026-12-02 重定：同页还有「大型文件排除」，规则句须同时覆盖文件夹与大文件，
+    // 并写明两端都不删。
     expect(zhCN["settings.syncExclusion.intro"]).toBe(
-      "只影响此设备。所选文件夹及其内容不会上传或下载，现有文件不会因此被删除。",
+      "只对本设备生效。被排除的文件夹与大文件不参与同步，也不会从本机或云端删除。",
     );
     expect(zhCN["settings.syncExclusion.folders.name"]).toBe("不同步的文件夹");
-    expect(en["settings.syncExclusion.intro"]).toContain("will not be deleted");
+    expect(en["settings.syncExclusion.intro"]).toBe(
+      "Applies to this device only. Excluded folders and large files are not synced and are not deleted from this device or the cloud.",
+    );
   });
 
   it("keeps the plan alert single-purpose after the login notice is removed", () => {
@@ -1603,8 +1609,12 @@ describe("settings tab", () => {
   });
 
   it("keeps automatic handling copy directional and condition-accurate", () => {
+    // 2026-12-02 重定：先讲「开启＝预先授权，拿不准仍会停」，再保留原有时机句。
     expect(zhCN["settings.automaticHandling.intro"]).toBe(
-      "选项从下一次同步起生效，不会立即改动文件。",
+      "打开后符合条件的会直接处理，不再逐次确认；无法安全判断时仍会停下询问。选项从下一次同步起生效，不会立即改动文件。",
+    );
+    expect(en["settings.automaticHandling.intro"]).toBe(
+      "When on, matching cases are handled directly without asking each time; when the outcome cannot be judged safe, EasySync still stops and asks. Changes take effect from the next sync and do not modify files immediately.",
     );
     expect(zhCN["settings.automaticHandling.autoDeleteLocalFiles.name"]).toBe(
       "将云端删除同步到本机",

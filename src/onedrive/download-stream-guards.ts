@@ -284,16 +284,6 @@ export function createDownloadStallWatchdog(
   };
 }
 
-export function abortError(): Error {
-  const error = new Error("Aborted");
-  error.name = "AbortError";
-  return error;
-}
-
-export function isAbortError(error: unknown): boolean {
-  return error instanceof Error && error.name === "AbortError";
-}
-
 /** 刀 2 错误路由类型化：请求超时分类器从 client.ts 迁入（2026-11-01，路由
  *  面改判别码后只认类型化超时），与 requestErrorMessage 同域——超时包装与
  *  标记位路由的规则负责点集中在这里，client 与多流下载器共用。 */
@@ -324,38 +314,6 @@ export function rethrowUncancellableRequestTimeout(error: unknown): void {
 export function isUncancellableRequestTimeout(error: unknown): boolean {
   return error instanceof SyntheticRequestTimeoutError
     || (error instanceof OneDriveError && error.requestTimeoutMs !== null);
-}
-
-/** Throw when the signal is aborted. Without a message the caller gets the
- *  default `abortError()`; passing a message selects the DOMException shape
- *  used by the IndexedDB staging paths so their error text is preserved. */
-export function throwIfAborted(
-  signal: AbortSignal | null | undefined,
-  message?: string,
-): void {
-  if (!signal?.aborted) return;
-  throw message === undefined ? abortError() : new DOMException(message, "AbortError");
-}
-
-export function sleep(ms: number): Promise<void> {
-  return new Promise<void>((resolve) => compatSetTimeout(() => resolve(), ms));
-}
-
-export function sleepWithAbort(ms: number, signal: AbortSignal | null): Promise<void> {
-  if (!signal) return sleep(ms);
-  throwIfAborted(signal);
-  return new Promise<void>((resolve, reject) => {
-    const timer = compatSetTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    const onAbort = (): void => {
-      compatClearTimeout(timer);
-      signal.removeEventListener("abort", onAbort);
-      reject(abortError());
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
 }
 
 export function requestErrorMessage(rawError: unknown): string {

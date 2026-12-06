@@ -431,18 +431,19 @@ describe("busy wall clock (combined throughput, not per stream)", () => {
 
   it("keeps the busy clock wired from the executor transfer path into the plugin", () => {
     const executorSource = readFileSync("src/sync/sync-executor.ts", "utf8");
-    // The executor owns the only busy clock: it opens on the first byte of a
-    // transfer, closes when the last one settles, and books wall time (never
-    // the sum of the calls) into the run's per-direction metrics.
+    // The transfer metrics tracker owns the only busy clock: it opens on the
+    // first byte of a transfer, closes when the last one settles, and books
+    // wall time (never the sum of the calls) into the run's per-direction
+    // metrics. The executor keeps only the forwarding call surface.
     expect(executorSource).toContain("busyMs");
-    expect(executorSource).toContain("private beginTransferBusy(");
-    expect(executorSource).toContain("private endTransferBusy(");
-    expect(executorSource).toContain("private busyWallClockMs(");
+    const rateSource = readFileSync("src/sync/transfer-rate.ts", "utf8");
+    expect(rateSource).toContain("private beginTransferBusy(");
+    expect(rateSource).toContain("private endTransferBusy(");
+    expect(rateSource).toContain("private busyWallClockMs(");
     // No per-call sample channel: while calls overlap, folding each one at its
     // own bytes/wall quotes a single stream instead of the combined rate.
     expect(executorSource).not.toContain("onTransferCallSample");
     expect(executorSource).not.toContain("TransferCallSample");
-    const rateSource = readFileSync("src/sync/transfer-rate.ts", "utf8");
     expect(rateSource).not.toContain("addCallSample");
     const mainSource = readFileSync("src/main.ts", "utf8");
     expect(mainSource).not.toContain("addCallSample");

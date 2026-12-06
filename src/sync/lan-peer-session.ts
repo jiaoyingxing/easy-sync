@@ -10,8 +10,7 @@
  * manager's dynamic import so WebRTC and the session code stay out of the
  * startup closure; this module has no UI.
  */
-import { sha256Hex } from "../crypto";
-import { StreamingSha256 } from "../onedrive/client";
+import { sha256Hex, StreamingSha256 } from "../crypto";
 import type {
   LanContentHint,
   LanContentResult,
@@ -26,6 +25,27 @@ const LAN_SESSION_PROTOCOL = "easy-sync-lan-session-v1";
 const TRANSPORT_CHUNK_BYTES = 256 * 1024;
 const HIGH_WATER_BYTES = 4 * 1024 * 1024;
 const LOW_WATER_BYTES = 1024 * 1024;
+
+/**
+ * Bounds on one LAN transfer.
+ *
+ * A transport can stay "open" while no payload moves: the sender may be parked
+ * in its serve gate, or the receiver's file write may never settle. Without a
+ * bound the caller waits forever and the sync round looks frozen at 0 bytes
+ * (field report 2026-12-02 01:47: 163 s at 0 B, then a second stall at 2 MB).
+ * These windows are deliberately longer than the 2 s heartbeat so a slow but
+ * moving transfer is never killed; they only catch an absence of progress.
+ */
+export const LAN_REQUEST_FIRST_FRAME_MS = 15_000;
+export const LAN_REQUEST_PROGRESS_MS = 15_000;
+/** A sender that parks on its own upload may extend the first-frame wait. */
+const LAN_REQUEST_PENDING_MAX_MS = 60_000;
+/** Receiver finished its side but never answered the sender's `done`. */
+export const LAN_SERVE_ACK_WAIT_MS = 20_000;
+/** The sender may legitimately wait for its own upload before answering. */
+export const LAN_SERVE_HANDLER_WAIT_MS = 75_000;
+/** Backpressure wait between transport chunks. */
+const LAN_SEND_DRAIN_WAIT_MS = 15_000;
 
 /** One appendBinary partition on the mobile receiver. */
 export const LAN_PARTITION_BYTES = 1024 * 1024;
@@ -55,11 +75,18 @@ export interface LanServeResult {
 
 type LanServeHandler = (
   request: LanServeRequest,
+  context: { reportPending(retryAfterMs: number): void },
 ) => Promise<LanServeResult | { error: string }>;
 
 interface RequestFrame extends LanServeRequest {
   type: "request";
   protocol: string;
+}
+
+interface PendingFrame extends LanServeRequest {
+  type: "pending";
+  protocol: string;
+  retryAfterMs: number;
 }
 
 interface MetaFrame extends LanServeRequest {
@@ -106,6 +133,7 @@ interface PongFrame {
 
 type ControlFrame =
   | RequestFrame
+  | PendingFrame
   | MetaFrame
   | DoneFrame
   | ResultFrame
@@ -213,6 +241,10 @@ interface PendingBase {
   onProgress?: (downloaded: number, total: number) => void;
   received: number;
   attestedSha256: string | null;
+  /** Distinguishes "no first byte", "mid-stream silence" and "finishing". */
+  phase: "awaiting-meta" | "streaming" | "finishing";
+  /** Sender-declared extra first-frame wait while it finishes a local upload. */
+  retryAfterMs?: number;
   reject: (error: Error) => void;
 }
 
@@ -263,8 +295,14 @@ export class LanPeerSession {
   private lastPongAt: number | null = null;
   private lastPongNonce = 0;
   private pingNonce = 0;
+  /** Last time any frame arrived from the peer. The sender pings every
+   *  `LAN_HEARTBEAT_INTERVAL_MS`, so an idle but healthy channel keeps this
+   *  fresh on both sides; a silent peer stops updating it. */
+  private lastInboundAt: number;
   /** Last time bytes moved in either direction; counts as liveness. */
   private lastProgressAt: number | null = null;
+  /** One watchdog for the single in-flight receiver request. */
+  private pendingWatchdog: SessionTimer | null = null;
   private readonly handleMessageEvent = (event: MessageEvent): void => {
     this.handleMessage(event.data as unknown);
   };
@@ -277,6 +315,9 @@ export class LanPeerSession {
     private readonly dc: RTCDataChannel,
     private readonly now: () => number = () => Date.now(),
   ) {
+    // A freshly opened channel starts its grace window here: if the peer never
+    // produces a single frame, getHealth() must still eventually time out.
+    this.lastInboundAt = this.now();
     dc.binaryType = "arraybuffer";
     dc.bufferedAmountLowThreshold = LOW_WATER_BYTES;
     dc.addEventListener("message", this.handleMessageEvent);
@@ -292,27 +333,39 @@ export class LanPeerSession {
   /**
    * Whether this channel is still carrying the peer's traffic.
    *
-   * `silentMs` is the tolerance for "no pong AND no payload progress". A
-   * transfer in flight legitimately produces no pongs when the payload is
-   * flowing, so `lastProgressAt` counts as liveness too. Returns `false` only
-   * when the channel is closed or the peer has been silent past the tolerance.
+   * `silentMs` is the tolerance for "no inbound frame AND no payload progress".
+   * A transfer in flight legitimately produces no pongs when the payload is
+   * flowing, so `lastProgressAt` counts as liveness too. Inbound pings count
+   * as liveness: the sender pings every `LAN_HEARTBEAT_INTERVAL_MS`, which is
+   * exactly the evidence an idle receiver needs. Returns `false` when the
+   * channel is closed or the peer has been silent past the tolerance, including
+   * a channel that never produced a single frame.
    */
   getHealth(silentMs: number): {
     open: boolean;
-    silentMs: number | null;
+    silentMs: number;
     healthy: boolean;
   } {
     const open = !this.closed && this.dc.readyState === "open";
     const lastSign = Math.max(
+      this.lastInboundAt,
       this.lastPongAt ?? 0,
       this.lastProgressAt ?? 0,
     );
-    if (lastSign === 0) {
-      // Nothing to judge yet: a freshly opened channel is healthy.
-      return { open, silentMs: null, healthy: open };
-    }
     const silent = this.now() - lastSign;
     return { open, silentMs: silent, healthy: open && silent <= silentMs };
+  }
+
+  /**
+   * True while this side owns a serve (handler running or payload on the wire).
+   *
+   * The sender heartbeat uses this to stop treating a missing pong as a dead
+   * peer during a transfer: the receiver may be busy writing chunks and answer
+   * late. The payload watchdog and the ack/drain bounds still fail a transfer
+   * that genuinely stops moving.
+   */
+  isServing(): boolean {
+    return this.serveInProgress || this.activeServe !== null;
   }
 
   /**
@@ -367,6 +420,7 @@ export class LanPeerSession {
     this.pending?.reject(error);
     if (this.pending?.mode === "sink") this.pending.writer.abort(error);
     this.pending = null;
+    this.clearPendingWatchdog();
     this.activeServe?.reject(error);
     this.activeServe = null;
     this.queuedRequest = null;
@@ -438,6 +492,7 @@ export class LanPeerSession {
         received: 0,
         chunks: [],
         attestedSha256: null,
+        phase: "awaiting-meta",
         resolve: (result) => {
           signal?.removeEventListener("abort", onAbort);
           resolve(result);
@@ -454,7 +509,13 @@ export class LanPeerSession {
         eTag: hint.eTag,
         size: hint.size,
       };
-      this.dc.send(JSON.stringify(request));
+      try {
+        this.dc.send(JSON.stringify(request));
+      } catch (error) {
+        this.failPending(error instanceof Error ? error : new Error(String(error)));
+        return;
+      }
+      this.armPendingWatchdog();
     });
   }
 
@@ -492,6 +553,7 @@ export class LanPeerSession {
         received: 0,
         writer,
         attestedSha256: null,
+        phase: "awaiting-meta",
         resolve: (result) => {
           signal?.removeEventListener("abort", onAbort);
           resolve(result);
@@ -508,11 +570,25 @@ export class LanPeerSession {
         eTag: hint.eTag,
         size: hint.size,
       };
-      this.dc.send(JSON.stringify(request));
+      try {
+        this.dc.send(JSON.stringify(request));
+      } catch (error) {
+        const failure = error instanceof Error ? error : new Error(String(error));
+        writer.abort(failure);
+        this.pending = null;
+        this.clearPendingWatchdog();
+        reject(failure);
+        return;
+      }
+      this.armPendingWatchdog();
     });
   }
 
   private handleMessage(data: unknown): void {
+    // Any frame proves the peer is still there; payload frames count through
+    // lastProgressAt as well. This is the receiver's half of the 2 s ping/pong
+    // exchange that the sender's heartbeat already records.
+    this.lastInboundAt = this.now();
     if (typeof data === "string") {
       let frame: ControlFrame;
       try {
@@ -522,6 +598,8 @@ export class LanPeerSession {
       }
       if (frame.type === "request") {
         void this.handleRequest(frame);
+      } else if (frame.type === "pending") {
+        this.handlePending(frame);
       } else if (frame.type === "meta") {
         this.handleMeta(frame);
       } else if (frame.type === "done") {
@@ -578,11 +656,30 @@ export class LanPeerSession {
     // that window must queue instead of starting a second serve.
     this.serveInProgress = true;
     try {
-      const served = await handler({
-        path: frame.path,
-        eTag: frame.eTag,
-        size: frame.size,
-      });
+      const served = await withTimeout(
+        handler({
+          path: frame.path,
+          eTag: frame.eTag,
+          size: frame.size,
+        }, {
+          reportPending: (retryAfterMs: number) => {
+            this.sendControl({
+              type: "pending",
+              protocol: LAN_SESSION_PROTOCOL,
+              path: frame.path,
+              eTag: frame.eTag,
+              size: frame.size,
+              retryAfterMs: Math.max(
+                0,
+                Math.min(retryAfterMs, LAN_REQUEST_PENDING_MAX_MS),
+              ),
+            });
+          },
+        }),
+        LAN_SERVE_HANDLER_WAIT_MS,
+        "LAN sender handler timed out",
+      );
+      if (this.closed) return;
       if ("error" in served) {
         this.sendResult({ type: "result", ok: false, error: served.error });
         return;
@@ -620,7 +717,11 @@ export class LanPeerSession {
         sha256: served.sha256.toLowerCase(),
       };
       this.dc.send(JSON.stringify(done));
-      const acknowledged = await resultPromise;
+      const acknowledged = await withTimeout(
+        resultPromise,
+        LAN_SERVE_ACK_WAIT_MS,
+        "LAN receiver did not acknowledge the transfer",
+      );
       this.serveComplete?.({
         path: frame.path,
         size: acknowledged.size,
@@ -628,6 +729,9 @@ export class LanPeerSession {
         elapsedMs: Date.now() - transferStartedAt,
       });
     } catch (error) {
+      // A handler or ack timeout must release the single serve slot; otherwise
+      // the next file queues behind a request that will never finish.
+      this.activeServe = null;
       this.sendResult({
         type: "result",
         ok: false,
@@ -659,8 +763,28 @@ export class LanPeerSession {
     }
   }
 
-  private handleMeta(frame: MetaFrame): void {
+  /**
+   * The sender is parked on its own upload. Keep the request alive instead of
+   * treating silence as a dead channel; the watchdog is re-armed with the
+   * sender-declared window (bounded by `LAN_REQUEST_PENDING_MAX_MS`).
+   */
+  private handlePending(frame: PendingFrame): void {
     const pending = this.pending;
+    if (pending === null || pending.phase !== "awaiting-meta") return;
+    if (frame.protocol !== LAN_SESSION_PROTOCOL
+      || frame.path !== pending.hint.path
+      || frame.eTag !== pending.hint.eTag
+      || frame.size !== pending.hint.size) {
+      return;
+    }
+    pending.retryAfterMs = Math.max(
+      0,
+      Math.min(frame.retryAfterMs, LAN_REQUEST_PENDING_MAX_MS),
+    );
+    this.armPendingWatchdog();
+  }
+
+  private handleMeta(frame: MetaFrame): void {    const pending = this.pending;
     if (pending === null) return;
     if (frame.protocol !== LAN_SESSION_PROTOCOL
       || frame.path !== pending.hint.path
@@ -671,11 +795,13 @@ export class LanPeerSession {
       return;
     }
     pending.attestedSha256 = frame.sha256.toLowerCase();
+    pending.phase = "streaming";
+    this.armPendingWatchdog();
   }
 
   private handleChunk(data: ArrayBuffer): void {
     const pending = this.pending;
-    if (pending === null) return;
+    if (pending === null || pending.phase === "finishing") return;
     if (pending.received + data.byteLength > pending.hint.size) {
       this.failPending(new Error("LAN peer sent more bytes than requested"));
       return;
@@ -687,13 +813,19 @@ export class LanPeerSession {
     }
     pending.received += data.byteLength;
     this.lastProgressAt = this.now();
+    pending.phase = "streaming";
+    this.armPendingWatchdog();
     pending.onProgress?.(pending.received, pending.hint.size);
   }
 
   private async handleDone(frame: DoneFrame): Promise<void> {
     const pending = this.pending;
-    if (pending === null) return;
-    this.pending = null;
+    if (pending === null || pending.phase === "finishing") return;
+    // Stay on the pending slot while the sink flushes and the hash is checked:
+    // a file write that never settles is exactly the stall this watchdog is
+    // for. `handleChunk` ignores late payload once the phase is "finishing".
+    pending.phase = "finishing";
+    this.armPendingWatchdog();
     try {
       if (pending.attestedSha256 === null
         || frame.size !== pending.hint.size
@@ -706,12 +838,14 @@ export class LanPeerSession {
         if (hash !== pending.attestedSha256) {
           throw new Error("LAN sha256 mismatch");
         }
+        if (this.pending !== pending) return;
         this.sendResult({
           type: "result",
           ok: true,
           size: pending.received,
           sha256: hash,
         });
+        this.settlePending();
         pending.resolve({ bytes, sha256: hash });
         return;
       }
@@ -720,27 +854,34 @@ export class LanPeerSession {
         || result.hash !== pending.attestedSha256) {
         throw new Error("LAN sha256 mismatch");
       }
+      if (this.pending !== pending) return;
       this.sendResult({
         type: "result",
         ok: true,
         size: result.size,
         sha256: result.hash,
       });
+      this.settlePending();
       pending.resolve(result);
     } catch (error) {
-      if (pending.mode === "sink") pending.writer.abort(
-        error instanceof Error ? error : new Error(String(error)),
-      );
-      const message = error instanceof Error ? error.message : String(error);
-      this.sendResult({ type: "result", ok: false, error: message });
-      pending.reject(error instanceof Error ? error : new Error(message));
+      this.failPending(error instanceof Error ? error : new Error(String(error)));
     }
   }
 
   private handleResult(frame: ResultFrame): void {
     const active = this.activeServe;
+    if (active === null) {
+      // Receiver side: the sender refused the request (serve gate not ready,
+      // file still uploading, ...). Fail it now instead of waiting for the
+      // first-frame watchdog and misreporting a dead channel.
+      if (frame.ok === false && this.pending !== null) {
+        this.failPending(
+          new Error(frame.error ?? "LAN sender rejected the request"),
+        );
+      }
+      return;
+    }
     this.activeServe = null;
-    if (active === null) return;
     if (frame.ok) {
       active.resolve({
         size: frame.size ?? 0,
@@ -780,9 +921,70 @@ export class LanPeerSession {
   private failPending(error: Error): void {
     const pending = this.pending;
     this.pending = null;
+    this.clearPendingWatchdog();
     if (pending?.mode === "sink") pending.writer.abort(error);
     this.sendResult({ type: "result", ok: false, error: error.message });
     pending?.reject(error);
+  }
+
+  /** Clear the pending slot after a fully acknowledged transfer. */
+  private settlePending(): void {
+    this.pending = null;
+    this.clearPendingWatchdog();
+  }
+
+  /**
+   * Re-arm the receiver's progress bound.
+   *
+   * Heartbeat pings deliberately do not reset this: they prove the peer's JS
+   * is alive, not that the payload is moving. Only meta/payload/done frames
+   * count as progress, so a sender stuck in its serve gate or a receiver stuck
+   * in a file write both hit the deadline.
+   */
+  private armPendingWatchdog(): void {
+    this.clearPendingWatchdog();
+    const pending = this.pending;
+    if (pending === null) return;
+    const timeoutMs = pending.phase === "finishing"
+      ? LAN_SERVE_ACK_WAIT_MS
+      : pending.phase === "streaming"
+        ? LAN_REQUEST_PROGRESS_MS
+        : Math.max(
+          LAN_REQUEST_FIRST_FRAME_MS,
+          pending.retryAfterMs ?? 0,
+        );
+    this.pendingWatchdog = startSessionTimer(() => {
+      this.pendingWatchdog = null;
+      if (this.pending !== pending) return;
+      const message = pending.phase === "finishing"
+        ? "LAN transfer did not finish"
+        : pending.phase === "streaming"
+          ? "LAN transfer stalled"
+          : "LAN transfer produced no data";
+      this.abortPending(new Error(message));
+    }, timeoutMs);
+  }
+
+  private clearPendingWatchdog(): void {
+    if (this.pendingWatchdog === null) return;
+    stopSessionTimer(this.pendingWatchdog);
+    this.pendingWatchdog = null;
+  }
+
+  /**
+   * Fail the in-flight request and tear the channel down. A stalled payload
+   * means the session is no longer trustworthy for the next file; the caller
+   * falls back to the cloud and the next LAN file re-acquires.
+   */
+  private abortPending(error: Error): void {
+    const pending = this.pending;
+    if (pending === null) return;
+    this.pending = null;
+    this.clearPendingWatchdog();
+    if (pending.mode === "sink") pending.writer.abort(error);
+    this.sendResult({ type: "result", ok: false, error: error.message });
+    pending.reject(error);
+    this.close(error);
   }
 }
 
@@ -848,18 +1050,39 @@ async function waitForDrain(dc: RTCDataChannel): Promise<void> {
       if (settled) return;
       settled = true;
       dc.removeEventListener("bufferedamountlow", onLow);
-      window.clearTimeout(timer);
+      stopSessionTimer(timer);
       if (error) reject(error);
       else resolve();
     };
     const onLow = (): void => finish();
-    const timer = window.setTimeout(
+    const timer = startSessionTimer(
       () => finish(new Error("LAN data channel drain timeout")),
-      30000,
+      LAN_SEND_DRAIN_WAIT_MS,
     );
     dc.addEventListener("bufferedamountlow", onLow, { once: true });
     if (dc.bufferedAmount <= LOW_WATER_BYTES) finish();
   });
+}
+
+type SessionTimer = ReturnType<typeof setTimeout>;
+type SessionTimerHost = Pick<Window, "setTimeout" | "clearTimeout">;
+
+/**
+ * Timers follow the popout's window in production and the Node timer host in
+ * tests, where `window` does not exist. They are pure wall-clock bounds, never
+ * DOM work.
+ */
+const sessionTimerHost: SessionTimerHost = typeof window === "undefined"
+  ? globalThis
+  : window.activeWindow ?? window;
+
+function startSessionTimer(callback: () => void, timeoutMs: number): SessionTimer {
+  return sessionTimerHost.setTimeout(callback, timeoutMs) as unknown as SessionTimer;
+}
+
+function stopSessionTimer(handle: SessionTimer | null): void {
+  if (handle === null) return;
+  sessionTimerHost.clearTimeout(handle as unknown as number);
 }
 
 function concatChunks(chunks: ArrayBuffer[], totalBytes: number): ArrayBuffer {
@@ -870,4 +1093,34 @@ function concatChunks(chunks: ArrayBuffer[], totalBytes: number): ArrayBuffer {
     offset += chunk.byteLength;
   }
   return bytes.buffer;
+}
+
+/** Reject a promise that does not settle within `timeoutMs`. */
+function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  message: string,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = startSessionTimer(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(message));
+    }, timeoutMs);
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        stopSessionTimer(timer);
+        resolve(value);
+      },
+      (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        stopSessionTimer(timer);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      },
+    );
+  });
 }

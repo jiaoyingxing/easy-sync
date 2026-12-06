@@ -20,6 +20,7 @@ import { WEBDAV_CONTROL_DIRECTORY } from "./webdav-scope";
 import { isWeakETag } from "./webdav-probe";
 import {
   WebDavClient,
+  WebDavListingStaleError,
   WebDavPreconditionFailedError,
   WebDavTargetExistsError,
   type WebDavListResult,
@@ -144,6 +145,20 @@ export class WebDavSharedProtocolConflictError extends RemoteError {
  * 探针决定（条件创建、staged-MOVE、`If-Match`）。
  */
 export class WebDavSharedProtocolStore {
+  /**
+   * Content already proven for a given strong ETag, keyed by slot path.
+   *
+   * A fresh Depth-1 listing carries the current ETag; when it equals the ETag
+   * of a previously verified read, the bytes are the same by strong-ETag
+   * semantics and need no GET. Any mismatch falls through to a real read, so
+   * this only removes duplicate content reads inside a round (V2 create
+   * readback, post-create observation, next observation).
+   */
+  private readonly verifiedObjects = new Map<
+    string,
+    { eTag: string; content: string }
+  >();
+
   constructor(private readonly client: WebDavClient) {}
 
   /**
@@ -155,20 +170,28 @@ export class WebDavSharedProtocolStore {
   async readObjects(
     _expectedV3Slot?: { readonly id: string; readonly eTag: string },
   ): Promise<WebDavSharedSyncProtocolObjectsObservation> {
-    const directoryStat = await this.client.stat(WEBDAV_CONTROL_DIRECTORY);
-    if (directoryStat === null) return { v2: null, v3: null };
-    if (directoryStat.kind !== "collection") {
-      throw new WebDavSharedProtocolSlotError(
-        `WebDAV shared protocol path ${WEBDAV_CONTROL_DIRECTORY} is not a collection`,
-      );
-    }
-
+    // 列表本身就是「目录存在且是集合」的证明：缺失返回 404，非集合路径
+    // 会在列表阶段失败。先 stat 再 list 等于同一事实问两遍，2026-12-03
+    // 起只在列表失败时补一次 stat 以保留「不是集合」的诊断。
     let listing: WebDavListResult;
     try {
       listing = await this.client.list(WEBDAV_CONTROL_DIRECTORY);
     } catch (error) {
-      // 目录在 stat 之后消失：与「控制目录不存在」同义；其余失败原样上抛。
-      if (isNotFoundError(error)) return { v2: null, v3: null };
+      if (isNotFoundError(error)) {
+        this.verifiedObjects.clear();
+        return { v2: null, v3: null };
+      }
+      let directoryStat: WebDavResourceStat | null = null;
+      try {
+        directoryStat = await this.client.stat(WEBDAV_CONTROL_DIRECTORY);
+      } catch {
+        // 原始列表错误更有诊断价值；stat 只用于区分「路径不是集合」。
+      }
+      if (directoryStat !== null && directoryStat.kind !== "collection") {
+        throw new WebDavSharedProtocolSlotError(
+          `WebDAV shared protocol path ${WEBDAV_CONTROL_DIRECTORY} is not a collection`,
+        );
+      }
       throw error;
     }
     if (!listing.complete) {
@@ -178,16 +201,52 @@ export class WebDavSharedProtocolStore {
         listing.entryLimit,
       );
     }
+    if (listing.length === 0) {
+      // An empty listing is also what a Depth-1 PROPFIND on a *file* can
+      // return after the self entry is filtered. Pay one stat only in this
+      // rare shape so a non-collection control path still fails closed
+      // instead of being treated as an empty control directory.
+      let self: WebDavResourceStat | null = null;
+      try {
+        self = await this.client.stat(WEBDAV_CONTROL_DIRECTORY);
+      } catch {
+        // Keep the empty observation: the listing itself succeeded.
+      }
+      if (self !== null && self.kind !== "collection") {
+        throw new WebDavSharedProtocolSlotError(
+          `WebDAV shared protocol path ${WEBDAV_CONTROL_DIRECTORY} is not a collection`,
+        );
+      }
+    }
 
     const v2Entry = selectProtocolSlot(listing, WEBDAV_SHARED_PROTOCOL_V2_PATH);
     const v3Entry = selectProtocolSlot(listing, WEBDAV_SHARED_PROTOCOL_V3_PATH);
+    const readSlotOrCached = (
+      path: string,
+      entry: WebDavResourceStat,
+    ): Promise<WebDavSharedSyncProtocolControlObject | null> => {
+      const known = this.verifiedObjects.get(path);
+      if (
+        known !== undefined
+        && entry.eTag !== null
+        && !entry.weakETag
+        && entry.eTag === known.eTag
+      ) {
+        return Promise.resolve({
+          id: path,
+          eTag: entry.eTag,
+          content: known.content,
+        });
+      }
+      return this.readSlot(path, entry);
+    };
     const [v2, v3] = await Promise.all([
       v2Entry === null
         ? Promise.resolve(null)
-        : this.readSlot(WEBDAV_SHARED_PROTOCOL_V2_PATH),
+        : readSlotOrCached(WEBDAV_SHARED_PROTOCOL_V2_PATH, v2Entry),
       v3Entry === null
         ? Promise.resolve(null)
-        : this.readSlot(WEBDAV_SHARED_PROTOCOL_V3_PATH),
+        : readSlotOrCached(WEBDAV_SHARED_PROTOCOL_V3_PATH, v3Entry),
     ]);
     return { v2, v3 };
   }
@@ -232,9 +291,11 @@ export class WebDavSharedProtocolStore {
       throw error;
     }
     assertReadbackWithinLimit(id, result.stat);
+    const createdId = requireReadbackPath(id, result.stat);
+    const createdETag = requireStrongETag(id, result.stat);
     return {
-      id: requireReadbackPath(id, result.stat),
-      eTag: requireStrongETag(id, result.stat),
+      id: createdId,
+      eTag: createdETag,
     };
   }
 
@@ -267,27 +328,44 @@ export class WebDavSharedProtocolStore {
       throw error;
     }
     assertReadbackWithinLimit(id, result.stat);
+    const updatedId = requireReadbackPath(id, result.stat);
+    const updatedETag = requireStrongETag(id, result.stat);
     return {
-      id: requireReadbackPath(id, result.stat),
-      eTag: requireStrongETag(id, result.stat),
+      id: updatedId,
+      eTag: updatedETag,
     };
   }
 
   /** 读取单个槽位；404 → null，其余失败原样上抛（不伪装成空）。 */
   private async readSlot(
     id: string,
+    listed?: WebDavResourceStat,
   ): Promise<WebDavSharedSyncProtocolControlObject | null> {
-    const stat = await this.client.stat(id);
-    if (stat === null) return null;
-    assertFileStat(id, stat);
-    assertDeclaredSize(id, stat.size);
-
-    let read: Awaited<ReturnType<WebDavClient["readFile"]>>;
-    try {
-      read = await this.client.readFile(id, { stat });
-    } catch (error) {
-      if (isNotFoundError(error)) return null;
-      throw error;
+    let read: { bytes: Uint8Array; stat: WebDavResourceStat } | null = null;
+    if (listed !== undefined) {
+      assertFileStat(id, listed);
+      assertDeclaredSize(id, listed.size);
+      try {
+        read = await this.client.readFileFromListing(id, listed);
+      } catch (error) {
+        // 列表与 GET 之间被改写：退回一次独立 stat + GET，保留旧证据口径。
+        if (!(error instanceof WebDavListingStaleError)) {
+          if (isNotFoundError(error)) return null;
+          throw error;
+        }
+      }
+    }
+    if (read === null) {
+      try {
+        // GET carries the current strong ETag on most servers; only fall back
+        // to a separate stat when the response has none.
+        read = await this.client.readFileWithObservedETag(id);
+      } catch (error) {
+        if (isNotFoundError(error)) return null;
+        throw error;
+      }
+      assertFileStat(id, read.stat);
+      assertDeclaredSize(id, read.stat.size);
     }
     assertDeclaredSize(id, read.stat.size);
     if (read.bytes.byteLength > MAX_SHARED_PROTOCOL_BYTES) {
@@ -296,10 +374,13 @@ export class WebDavSharedProtocolStore {
         read.bytes.byteLength,
       );
     }
+    const content = decodeBytes(read.bytes);
+    const eTag = requireStrongETag(id, read.stat);
+    this.verifiedObjects.set(id, { eTag, content });
     return {
       id,
-      eTag: requireStrongETag(id, read.stat),
-      content: decodeBytes(read.bytes),
+      eTag,
+      content,
     };
   }
 }

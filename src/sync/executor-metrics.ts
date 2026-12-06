@@ -274,6 +274,10 @@ export interface ExecutionPhaseState {
   remoteDeletes: string[];
   baseUpserts: BaseFileEntry[];
   baseRemovals: string[];
+  /** Receipt refusals isolated after execution started: the ledger keeps
+   *  these records, their paths stay out of the shared checkpoint, and the
+   *  round may still complete. The next recovery pass owns their exit. */
+  isolatedNewRecoveryOperationIds: string[];
   metrics: ExecutionMetrics;
   uploadPolicy: UploadConcurrencyPolicy;
   downloadPolicy: DownloadConcurrencyPolicy;

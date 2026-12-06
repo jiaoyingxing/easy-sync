@@ -8,11 +8,11 @@ import {
   loadUpdateCheckState,
   parseManifestVersion,
   pickLatestStableVersion,
-  resolveNextUpdateCheckDelay,
+  resolveNextUpdateCheckDelay, resolveSkippedUpdateCheckDelay,
   saveUpdateCheckState,
   seedUpdateCheckStateFromLegacyPluginData,
   shouldShowUpdateReminder,
-  SNOOZE_DURATION_MS,
+  SNOOZE_DURATION_MS, UPDATE_CHECK_COLD_START_INTERVAL_MS,
   UPDATE_CHECK_INTERVAL_MS,
   UPDATE_CHECK_RETRY_INTERVAL_MS,
   type UpdateCheckStorage,
@@ -392,5 +392,47 @@ describe("update check device-local persistence", () => {
     expect(mainSource).not.toContain("update-last-known-latest");
     expect(mainSource).not.toContain("update-reminder-snooze");
     expect(mainSource).not.toContain("KEY_UPDATE_");
+  });
+});
+
+describe("cold start and skipped-round scheduling", () => {
+  it("lets a cold start check after one hour without shortening the 24h timer", () => {
+    const now = 10_000 * DAY;
+    // A cold start bypasses the daily window once the last success is an hour
+    // old, so a release published while the app was closed is found promptly.
+    expect(
+      isUpdateCheckDue(
+        now - UPDATE_CHECK_COLD_START_INTERVAL_MS + 60_000,
+        now,
+        UPDATE_CHECK_COLD_START_INTERVAL_MS,
+      ),
+    ).toBe(false);
+    expect(
+      isUpdateCheckDue(
+        now - UPDATE_CHECK_COLD_START_INTERVAL_MS - 1,
+        now,
+        UPDATE_CHECK_COLD_START_INTERVAL_MS,
+      ),
+    ).toBe(true);
+    // The in-session timer keeps the plain 24h cadence.
+    expect(isUpdateCheckDue(now - 2 * 60 * 60 * 1000, now)).toBe(false);
+  });
+
+  it("wakes a skipped round at the remaining throttle boundary", () => {
+    const now = 10_000 * DAY;
+    expect(
+      resolveSkippedUpdateCheckDelay(now - 23 * 60 * 60 * 1000, now),
+    ).toBe(60 * 60 * 1000);
+    // Never busy-loop when the boundary is already effectively now.
+    expect(
+      resolveSkippedUpdateCheckDelay(now - 25 * 60 * 60 * 1000, now),
+    ).toBe(60_000);
+    expect(
+      resolveSkippedUpdateCheckDelay(
+        now,
+        now,
+        UPDATE_CHECK_COLD_START_INTERVAL_MS,
+      ),
+    ).toBe(UPDATE_CHECK_COLD_START_INTERVAL_MS);
   });
 });

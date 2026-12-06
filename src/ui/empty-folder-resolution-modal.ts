@@ -6,6 +6,7 @@ import {
   EasySyncModal,
 } from "./easy-sync-modal";
 import { applyDestructivePrimaryButton } from "./destructive-button";
+import { createEasySyncDisclosure } from "./disclosure";
 import type {
   EmptyFolderResolutionSnapshotV1,
   FolderLocationResolutionSnapshotV1,
@@ -29,6 +30,11 @@ export class EmptyFolderResolutionModal extends EasySyncModal<EmptyFolderResolut
       | FolderLocationResolutionSnapshotV1
     >,
     private readonly t: I18nFn,
+    /** The delete option's consequence line, resolved by the caller from the
+     *  active provider and Obsidian's trash setting. This modal shows one
+     *  destructive button without a second gate, so the line must state where
+     *  the folder goes instead of repeating the safety checks. */
+    private readonly deleteDestination: string,
   ) {
     super(app);
   }
@@ -69,28 +75,33 @@ export class EmptyFolderResolutionModal extends EasySyncModal<EmptyFolderResolut
 
     new Setting(contentEl)
       .setName(this.t("syncView.emptyFolder.restoreTitle"))
-      .setDesc(this.t("syncView.emptyFolder.restoreDescription"))
+      .setDesc(this.t("delete.restoreFolderDescription"))
       .addButton((button) => button
         .setButtonText(this.t("syncView.emptyFolder.restore"))
         .setCta()
         .onClick(() => this.settle({ action: "restore" })));
 
-    contentEl.createEl("h3", {
-      text: this.t("syncView.emptyFolder.bindTitle"),
-    });
-    contentEl.createEl("p", {
-      text: this.t("syncView.emptyFolder.bindDescription"),
-      cls: "setting-item-description",
-    });
-    for (const candidatePath of this.snapshot.candidatePaths) {
-      new Setting(contentEl)
-        .setName(candidatePath)
-        .addButton((button) => button
-          .setButtonText(this.t("syncView.emptyFolder.bind"))
-          .onClick(() => this.settle({
-            action: "bind",
-            candidatePath,
-          })));
+    if (this.snapshot.candidatePaths.length > 0) {
+      const candidatePaths = this.snapshot.candidatePaths;
+      let selectedCandidate = candidatePaths[0];
+      const bindSetting = new Setting(contentEl)
+        .setName(this.t("syncView.emptyFolder.bindTitle"))
+        .setDesc(this.t("syncView.emptyFolder.bindDescription"));
+      bindSetting.addDropdown((dropdown) => {
+        for (const candidatePath of candidatePaths) {
+          dropdown.addOption(candidatePath, candidatePath);
+        }
+        dropdown.setValue(selectedCandidate);
+        dropdown.onChange((value) => {
+          selectedCandidate = value;
+        });
+      });
+      bindSetting.addButton((button) => button
+        .setButtonText(this.t("syncView.emptyFolder.bind"))
+        .onClick(() => this.settle({
+          action: "bind",
+          candidatePath: selectedCandidate,
+        })));
     }
 
     const deleteSetting = new Setting(contentEl)
@@ -98,7 +109,7 @@ export class EmptyFolderResolutionModal extends EasySyncModal<EmptyFolderResolut
         ? this.t("syncView.emptyFolder.delete")
         : this.t("syncView.emptyFolder.deleteUnavailable"))
       .setDesc(this.snapshot.remoteETag
-        ? this.t("syncView.emptyFolder.deleteDescription")
+        ? this.deleteDestination
         : this.t("syncView.emptyFolder.deleteUnavailableDescription"));
     if (this.snapshot.remoteETag) {
       // Deletes the cloud folder that other devices still see: solid tier.
@@ -148,31 +159,37 @@ export class EmptyFolderResolutionModal extends EasySyncModal<EmptyFolderResolut
   private renderSubtreeReview(contentEl: HTMLElement): void {
     if (!("members" in this.snapshot)) return;
     const snapshot = this.snapshot;
+    // 本机删掉的文件夹里只剩仅云端文件：这是用户删除文件夹时看不见的东西，
+    // 两个选项各自说清后果（一起删云端／下载回本机），不沿用「恢复/删除」的
+    // 通用措辞，避免把「删掉唯一副本」说成一次普通删除。
+    const released = "releasedPaths" in snapshot
+      ? snapshot.releasedPaths ?? []
+      : [];
+    const releasedMode = released.length > 0;
     this.setTitle(this.t("syncView.folderSubtree.title"));
-    contentEl.createEl("p", {
-      text: this.t("syncView.folderSubtree.description", {
-        path: snapshot.path,
-      }),
-      cls: "setting-item-description",
-    });
     const folders = snapshot.members.filter((member) => member.kind === "folder");
     const files = snapshot.members.filter((member) => member.kind === "file");
     contentEl.createEl("p", {
-      text: this.t("syncView.folderSubtree.summary", {
+      text: this.t("syncView.folderSubtree.description", {
+        path: snapshot.path,
         folders: folders.length,
         files: files.length,
       }),
       cls: "setting-item-description",
     });
-    const details = contentEl.createEl("details");
-    details.createEl("summary", { text: snapshot.path });
+    const details = createEasySyncDisclosure(
+      contentEl,
+      this.t("syncView.folderSubtree.summary"),
+    );
     const list = details.createEl("ul");
     for (const member of snapshot.members) {
       list.createEl("li", { text: member.path });
     }
     new Setting(contentEl)
-      .setName(this.t("syncView.folderSubtree.restoreTitle"))
-      .setDesc(this.t("syncView.folderSubtree.restoreDescription"))
+      .setName(this.t(releasedMode
+        ? "syncView.folderSubtree.releasedRestoreTitle"
+        : "syncView.folderSubtree.restoreTitle"))
+      .setDesc(this.t("delete.restoreFolderDescription"))
       .addButton((button) => button
         .setButtonText(this.t("syncView.folderSubtree.restore"))
         .setCta()
@@ -180,10 +197,12 @@ export class EmptyFolderResolutionModal extends EasySyncModal<EmptyFolderResolut
     const root = snapshot.members[0];
     const deleteSetting = new Setting(contentEl)
       .setName(root?.remoteETag
-        ? this.t("syncView.folderSubtree.deleteTitle")
+        ? this.t(releasedMode
+          ? "syncView.folderSubtree.releasedDeleteTitle"
+          : "syncView.folderSubtree.deleteTitle")
         : this.t("syncView.folderSubtree.deleteUnavailableTitle"))
       .setDesc(root?.remoteETag
-        ? this.t("syncView.folderSubtree.deleteDescription")
+        ? this.deleteDestination
         : this.t("syncView.folderSubtree.deleteUnavailableDescription"));
     if (root?.remoteETag) {
       // Deletes the cloud subtree that other devices still see: solid tier.

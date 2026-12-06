@@ -73,6 +73,8 @@ type EnsureSharedSyncProtocolResultV2 =
   | {
     status: "ready";
     source: "existing" | "created" | "create-race";
+    /** 读回并核对过字节的对象；创建后由调用方构造写后观察时复用。 */
+    object: SharedSyncProtocolObjectV2;
     protocol: SharedSyncProtocolV2;
     binding: SharedSyncProtocolBindingV2;
   }
@@ -484,6 +486,7 @@ function readyResult(
   return {
     status: "ready",
     source,
+    object: structuredClone(object),
     protocol: structuredClone(protocol),
     binding: {
       schemaVersion: 1,

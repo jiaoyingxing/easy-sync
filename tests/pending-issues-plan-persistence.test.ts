@@ -17,7 +17,7 @@ import {
  * 包括 F29 家族修复之后本该出现的那几条带出口的冲突行。
  *
  * 本文件钉住的性质：**规划产出的行不随共享状态提交同生共死**。这与项目已有的
- * `runStep5_12`「审阅闸门扣住本轮时也要让陈旧行退场」是同一原则的另一半。
+ * `runStep21PrunePlannerDerivedIssues`「审阅闸门扣住本轮时也要让陈旧行退场」是同一原则的另一半。
  */
 
 const scope: SyncScope = { ...TEST_SYNC_SCOPE, accountId: "account-id" };

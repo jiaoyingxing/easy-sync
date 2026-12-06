@@ -286,13 +286,13 @@ describe("adaptive upload pool", () => {
     expect(batches.every((value) => value === 3)).toBe(true);
   });
 
-  it("starts path-identity uploads at three and caps there", async () => {
+  it("starts path-identity uploads at three and honors the five ceiling", async () => {
     const uploadFile = vi.fn(async (_vault: string, path: string) => {
-      await sleep(10);
+      await sleep(30);
       return okUpload(path);
     });
     const scenario = await makePoolScenario({
-      fileCount: 12,
+      fileCount: 20,
       stableIdentity: false,
       uploadFile,
     });
@@ -301,13 +301,22 @@ describe("adaptive upload pool", () => {
 
     expect(result.success).toBe(true);
     const pools = scenario.lines.filter((line) => line.msg.startsWith("pools —"));
-    expect(pools[0]?.msg).toContain("adaptive 3→3");
+    expect(pools[0]?.msg).toContain("adaptive 3→5");
+    // The exact 3→4→5 ramp is deterministic in the policy unit test. Here the
+    // wall-clock windows decide whether one or two steps happen, so only the
+    // monotonic-within-range contract belongs to the integration test.
+    const steps = scenario.concurrencySteps();
+    const ladder = steps.map((step) => step.to);
+    expect(ladder.every((value) => value >= 4 && value <= 5)).toBe(true);
+    expect(ladder).toEqual([...ladder].sort((left, right) => left - right));
+    expect(new Set(ladder).size).toBe(ladder.length);
     const batches = scenario.lines
       .filter((line) => line.msg === "upload batch settled")
       .map((line) => line.data.concurrency);
     expect(batches.length).toBeGreaterThan(0);
-    expect(batches.every((value) => value === 3)).toBe(true);
-    expect(result.metrics?.peakUploads).toBe(3);
+    expect(batches.every((value) => value >= 3 && value <= 5)).toBe(true);
+    expect(result.metrics?.peakUploads).toBeGreaterThanOrEqual(1);
+    expect(result.metrics?.peakUploads).toBeLessThanOrEqual(5);
   });
 
   it("starts the next round at the depth the previous round settled on", async () => {

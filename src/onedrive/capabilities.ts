@@ -20,3 +20,20 @@ export const ONEDRIVE_CAPABILITIES: Readonly<ProviderCapabilities> = Object.free
   resumableUpload: true,
   maxSinglePutBytes: UPLOAD_SESSION_THRESHOLD_BYTES,
 });
+
+/**
+ * OneDrive 的静态能力面（刀 7.2）。
+ *
+ * 单点派生自 `ONEDRIVE_CAPABILITIES`，不读网络、token 或配置；`profile` getter
+ * 每次返回同一个冻结常量。`singlePutLimitBytes` 缺省＝可续传、没有规划上限
+ * （`maxSinglePutBytes` 是上传会话切路阈值，不是单次 PUT 硬上限）。
+ */
+export const ONEDRIVE_PROVIDER_PROFILE = Object.freeze({
+  identity: "stable-id" as const,
+  changeFeed: "cursor" as const,
+  conditionalDelete: ONEDRIVE_CAPABILITIES.conditionalDelete,
+  singlePutLimitBytes: undefined,
+  fileMove: "by-id" as const,
+  byteSignal: "incremental" as const,
+  capabilities: ONEDRIVE_CAPABILITIES,
+});

@@ -262,4 +262,101 @@ describe("OneDriveClient LAN provider seam (S5a)", () => {
     expect(acquire).toHaveBeenCalledOnce();
     expect(cloudSpy).not.toHaveBeenCalled();
   });
+
+  it("falls back only after a stalled LAN attempt exhausts its retry path", async () => {
+    vi.useFakeTimers();
+    try {
+      const client = new OneDriveClient(async () => "token");
+      const cloudSpy = vi.spyOn(client, "downloadFile")
+        .mockResolvedValue(bytes("cloud"));
+      let seenSignal: AbortSignal | undefined;
+      const source: LanContentSource = {
+        downloadFile: vi.fn((_hint, _progress, signal) => {
+          seenSignal = signal;
+          return new Promise(() => undefined);
+        }),
+        downloadFileToPath: vi.fn(async () => ({ size: 0, hash: "" })),
+        getRouteType: async () => "host",
+      };
+      client.setLanContentSource(source);
+      client.setLanAcceleration({ enabled: true, thresholdBytes: 0 });
+
+      const pending = client.downloadFileWithLan(
+        "vault",
+        "big.bin",
+        undefined,
+        undefined,
+        MIB,
+        undefined,
+        hint(),
+      );
+      // One full attempt (120 s base + 1 s for 1 MiB) expires; no provider is
+      // installed, so the retry path finds no source and the cloud follows.
+      await vi.advanceTimersByTimeAsync(130_000);
+      const result = await pending;
+
+      expect(new Uint8Array(result)).toEqual(new Uint8Array(bytes("cloud")));
+      expect(seenSignal?.aborted).toBe(true);
+      expect(cloudSpy).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reconnects and retries LAN before falling back to the cloud", async () => {
+    const lanBytes = bytes("lan payload");
+    const client = new OneDriveClient(async () => "token");
+    const cloudSpy = vi.spyOn(client, "downloadFile")
+      .mockResolvedValue(bytes("cloud"));
+    const first: LanContentSource = {
+      downloadFile: vi.fn(async () => {
+        throw new Error("LAN transfer stalled");
+      }),
+      downloadFileToPath: vi.fn(async () => ({ size: 0, hash: "" })),
+      getRouteType: async () => "host",
+    };
+    const second = sourceFor(lanBytes);
+    const acquire = vi.fn()
+      .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce(second);
+    client.setLanSourceProvider({ acquire, stop: vi.fn() });
+    client.setLanAcceleration({ enabled: true, thresholdBytes: 0 });
+
+    const result = await client.downloadFileWithLan(
+      "vault",
+      "big.bin",
+      undefined,
+      undefined,
+      lanBytes.byteLength,
+      undefined,
+      hint(lanBytes.byteLength),
+    );
+
+    expect(new Uint8Array(result)).toEqual(new Uint8Array(lanBytes));
+    expect(acquire).toHaveBeenCalledTimes(2);
+    expect(cloudSpy).not.toHaveBeenCalled();
+  });
+
+  it("drops a cached source whose channel is no longer healthy", async () => {
+    const client = new OneDriveClient(async () => "token");
+    const cloudSpy = vi.spyOn(client, "downloadFile")
+      .mockResolvedValue(bytes("cloud"));
+    const source = sourceFor(bytes("lan"));
+    client.setLanContentSource({ ...source, isHealthy: () => false });
+    client.setLanAcceleration({ enabled: true, thresholdBytes: 0 });
+
+    const result = await client.downloadFileWithLan(
+      "vault",
+      "big.bin",
+      undefined,
+      undefined,
+      MIB,
+      undefined,
+      hint(),
+    );
+
+    expect(new Uint8Array(result)).toEqual(new Uint8Array(bytes("cloud")));
+    expect(source.downloadFile).not.toHaveBeenCalled();
+    expect(cloudSpy).toHaveBeenCalledOnce();
+  });
 });

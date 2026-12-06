@@ -384,6 +384,7 @@ describe("buildSettingDefinitions", () => {
     const ruleRow = scopeItems[0];
     expect(ruleRow.visible?.()).toBe(true);
     let clickHandler: (() => void | Promise<void>) | null = null;
+    let acknowledgeButton: { cta: boolean } | null = null;
     const rowEl = {
       style: {} as Record<string, string>,
       classes: new Set<string>(),
@@ -402,12 +403,19 @@ describe("buildSettingDefinitions", () => {
       setDesc: () => setting,
       addButton: (cb: (b: unknown) => void) => {
         const btn = {
+          cta: false,
           setButtonText: () => btn,
+          // 「我知道了」用宿主实心档着色（2026-12-01 用户反馈按钮不显眼）。
+          setCta: () => {
+            btn.cta = true;
+            return btn;
+          },
           onClick: (handler: () => void | Promise<void>) => {
             clickHandler = handler;
             return btn;
           },
         };
+        acknowledgeButton = btn;
         cb(btn);
         return setting;
       },
@@ -415,6 +423,7 @@ describe("buildSettingDefinitions", () => {
     ruleRow.render!(setting as never);
     // 未收起：不得挂收起标记类（分割线随组内首行语义由宿主豁免）。
     expect(rowEl.classes.has("easy-sync-setting-rule-acknowledged")).toBe(false);
+    expect(acknowledgeButton!.cta).toBe(true);
     await clickHandler!();
     expect(plugin.acknowledgeSettingRule).toHaveBeenCalledWith("scopeExclusion");
     await vi.waitFor(() => expect(ruleRow.visible?.()).toBe(false));

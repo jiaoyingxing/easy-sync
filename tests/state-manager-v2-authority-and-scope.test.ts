@@ -273,6 +273,331 @@ describe("StateManager V2 production controller", () => {
     )).toBe(false);
   });
 
+  it("keeps config-directory text out of AncestorStoreV2", async () => {
+    const content = "{\"core\":true}\n";
+    const bytes = new TextEncoder().encode(content);
+    const hash = await sha256Hex(bytes);
+    const configFolderId = "folder-config";
+    const configFileId = "file-config";
+    const configPath = ".obsidian/core-plugins.json";
+    const eTag = "etag-config";
+    const committed = envelope();
+    committed.remoteIndex.itemsById[configFolderId] = {
+      id: configFolderId,
+      parentId: scope.filesRootId,
+      name: ".obsidian",
+      kind: "folder",
+    };
+    committed.remoteIndex.itemsById[configFileId] = {
+      id: configFileId,
+      parentId: configFolderId,
+      name: "core-plugins.json",
+      kind: "file",
+      size: bytes.byteLength,
+      mtime: 30,
+      eTag,
+      cTag: "ctag-config",
+      contentHash: hash,
+    };
+    committed.anchors.byAnchorId[`file:${configFileId}`] = {
+      anchorId: `file:${configFileId}`,
+      remoteId: configFileId,
+      lastPath: configPath,
+      contentHash: hash,
+      size: bytes.byteLength,
+      remoteETag: eTag,
+      confirmedAt: 2,
+      confirmedBy: "equal-read",
+    };
+    const harness = makeHarness({ committed });
+    const state = new StateManager(harness.plugin);
+    await state.load();
+
+    state.cacheBaseContent(configPath, content);
+    const ancestorHashes = await state.upsertBaseEntries([{
+      path: configPath,
+      hash,
+      size: bytes.byteLength,
+      eTag,
+    }]);
+
+    expect(ancestorHashes).toEqual({});
+    expect(harness.files.has(`${paths.ancestorsV2Dir}/${hash}.txt`)).toBe(false);
+    expect(
+      harness.readCommitted().anchors.byAnchorId[`file:${configFileId}`]
+        ?.ancestorHash,
+    ).toBeUndefined();
+    await expect(state.getBaseContent(configPath)).resolves.toBeUndefined();
+  });
+
+  it("backfills an anchor whose local bytes still match the committed version", async () => {
+    const content = "local baseline\n";
+    const bytes = new TextEncoder().encode(content);
+    const hash = await sha256Hex(bytes);
+    const backfillPath = "Notes/backfill.md";
+    const driveId = "file-backfill";
+    const eTag = "etag-backfill";
+    const committed = envelope();
+    delete committed.anchors.byAnchorId["file:file-a"];
+    delete committed.remoteIndex.itemsById[remoteA.driveId];
+    committed.remoteIndex.itemsById[driveId] = {
+      id: driveId,
+      parentId: folder.driveId,
+      name: "backfill.md",
+      kind: "file",
+      size: bytes.byteLength,
+      mtime: 40,
+      eTag,
+      cTag: "ctag-backfill",
+      contentHash: hash,
+    };
+    committed.anchors.byAnchorId[`file:${driveId}`] = {
+      anchorId: `file:${driveId}`,
+      remoteId: driveId,
+      lastPath: backfillPath,
+      contentHash: hash,
+      size: bytes.byteLength,
+      remoteETag: eTag,
+      confirmedAt: 3,
+      confirmedBy: "equal-read",
+    };
+    const harness = makeHarness({ committed });
+    harness.files.set(backfillPath, content);
+    const state = new StateManager(harness.plugin);
+    await state.load();
+
+    const outcome = await state.backfillVerifiedAncestors();
+
+    expect(outcome).toMatchObject({
+      candidates: 1,
+      verified: 1,
+      published: 1,
+      skippedReason: null,
+    });
+    expect(harness.files.get(`${paths.ancestorsV2Dir}/${hash}.txt`))
+      .toBe(content);
+    expect(
+      harness.readCommitted().anchors.byAnchorId[`file:${driveId}`]
+        ?.ancestorHash,
+    ).toBe(hash);
+    await expect(state.getBaseContent(backfillPath)).resolves.toBe(content);
+  });
+
+  it("backfills at most the requested number of ancestors per call", async () => {
+    const contents = new Map([
+      ["Notes/one.md", "one\n"],
+      ["Notes/two.md", "two\n"],
+    ]);
+    const hashes = new Map<string, string>();
+    const committed = envelope();
+    delete committed.anchors.byAnchorId["file:file-a"];
+    delete committed.remoteIndex.itemsById[remoteA.driveId];
+    let index = 0;
+    for (const [path, content] of contents) {
+      const bytes = new TextEncoder().encode(content);
+      const hash = await sha256Hex(bytes);
+      hashes.set(path, hash);
+      const driveId = `file-limit-${index}`;
+      const eTag = `etag-limit-${index}`;
+      committed.remoteIndex.itemsById[driveId] = {
+        id: driveId,
+        parentId: folder.driveId,
+        name: path.split("/").pop()!,
+        kind: "file",
+        size: bytes.byteLength,
+        mtime: 50 + index,
+        eTag,
+        cTag: `ctag-limit-${index}`,
+        contentHash: hash,
+      };
+      committed.anchors.byAnchorId[`file:${driveId}`] = {
+        anchorId: `file:${driveId}`,
+        remoteId: driveId,
+        lastPath: path,
+        contentHash: hash,
+        size: bytes.byteLength,
+        remoteETag: eTag,
+        confirmedAt: 4,
+        confirmedBy: "equal-read",
+      };
+      index += 1;
+    }
+    const harness = makeHarness({ committed });
+    for (const [path, content] of contents) harness.files.set(path, content);
+    const state = new StateManager(harness.plugin);
+    await state.load();
+
+    const first = await state.backfillVerifiedAncestors({ maxEntries: 1 });
+    expect(first).toMatchObject({ candidates: 2, verified: 1, published: 1 });
+    expect(harness.files.has(
+      `${paths.ancestorsV2Dir}/${hashes.get("Notes/one.md")!}.txt`,
+    )).toBe(true);
+    expect(harness.files.has(
+      `${paths.ancestorsV2Dir}/${hashes.get("Notes/two.md")!}.txt`,
+    )).toBe(false);
+
+    const second = await state.backfillVerifiedAncestors({ maxEntries: 1 });
+    expect(second).toMatchObject({ candidates: 1, verified: 1, published: 1 });
+    expect(harness.files.has(
+      `${paths.ancestorsV2Dir}/${hashes.get("Notes/two.md")!}.txt`,
+    )).toBe(true);
+  });
+
+  it("does not backfill when local bytes differ from the committed anchor", async () => {
+    const content = "local baseline\n";
+    const changed = "local baselinE\n";
+    const bytes = new TextEncoder().encode(content);
+    const hash = await sha256Hex(bytes);
+    const backfillPath = "Notes/changed.md";
+    const driveId = "file-changed";
+    const eTag = "etag-changed";
+    const committed = envelope();
+    delete committed.anchors.byAnchorId["file:file-a"];
+    delete committed.remoteIndex.itemsById[remoteA.driveId];
+    committed.remoteIndex.itemsById[driveId] = {
+      id: driveId,
+      parentId: folder.driveId,
+      name: "changed.md",
+      kind: "file",
+      size: bytes.byteLength,
+      mtime: 41,
+      eTag,
+      cTag: "ctag-changed",
+      contentHash: hash,
+    };
+    committed.anchors.byAnchorId[`file:${driveId}`] = {
+      anchorId: `file:${driveId}`,
+      remoteId: driveId,
+      lastPath: backfillPath,
+      contentHash: hash,
+      size: bytes.byteLength,
+      remoteETag: eTag,
+      confirmedAt: 3,
+      confirmedBy: "equal-read",
+    };
+    const harness = makeHarness({ committed });
+    harness.files.set(backfillPath, changed);
+    const state = new StateManager(harness.plugin);
+    await state.load();
+
+    const outcome = await state.backfillVerifiedAncestors();
+
+    expect(outcome).toMatchObject({
+      candidates: 1,
+      verified: 0,
+      published: 0,
+      skippedReason: null,
+    });
+    expect(harness.files.has(`${paths.ancestorsV2Dir}/${hash}.txt`)).toBe(false);
+    expect(
+      harness.readCommitted().anchors.byAnchorId[`file:${driveId}`]
+        ?.ancestorHash,
+    ).toBeUndefined();
+  });
+
+  it("never backfills config-directory anchors", async () => {
+    const content = "{\"core\":true}\n";
+    const bytes = new TextEncoder().encode(content);
+    const hash = await sha256Hex(bytes);
+    const configFolderId = "folder-config-backfill";
+    const configFileId = "file-config-backfill";
+    const configPath = ".obsidian/core-plugins.json";
+    const eTag = "etag-config-backfill";
+    const committed = envelope();
+    delete committed.anchors.byAnchorId["file:file-a"];
+    delete committed.remoteIndex.itemsById[remoteA.driveId];
+    committed.remoteIndex.itemsById[configFolderId] = {
+      id: configFolderId,
+      parentId: scope.filesRootId,
+      name: ".obsidian",
+      kind: "folder",
+    };
+    committed.remoteIndex.itemsById[configFileId] = {
+      id: configFileId,
+      parentId: configFolderId,
+      name: "core-plugins.json",
+      kind: "file",
+      size: bytes.byteLength,
+      mtime: 42,
+      eTag,
+      cTag: "ctag-config-backfill",
+      contentHash: hash,
+    };
+    committed.anchors.byAnchorId[`file:${configFileId}`] = {
+      anchorId: `file:${configFileId}`,
+      remoteId: configFileId,
+      lastPath: configPath,
+      contentHash: hash,
+      size: bytes.byteLength,
+      remoteETag: eTag,
+      confirmedAt: 3,
+      confirmedBy: "equal-read",
+    };
+    const harness = makeHarness({ committed });
+    harness.files.set(configPath, content);
+    const state = new StateManager(harness.plugin);
+    await state.load();
+
+    const outcome = await state.backfillVerifiedAncestors();
+
+    expect(outcome).toMatchObject({
+      candidates: 0,
+      verified: 0,
+      published: 0,
+      skippedReason: null,
+    });
+    expect(harness.files.has(`${paths.ancestorsV2Dir}/${hash}.txt`)).toBe(false);
+  });
+
+  it("moves a changed baseline into bounded local history", async () => {
+    const oldContent = "old baseline\n";
+    const oldBytes = new TextEncoder().encode(oldContent);
+    const oldHash = await sha256Hex(oldBytes);
+    const newContent = "new baseline\n";
+    const newBytes = new TextEncoder().encode(newContent);
+    const newHash = await sha256Hex(newBytes);
+    const newETag = "etag-history-new";
+    const oldConfirmedAt = Date.now() - 24 * 60 * 60 * 1000;
+    const committed = envelope();
+    const node = committed.remoteIndex.itemsById[remoteA.driveId]!;
+    if (node.kind !== "file") throw new Error("fixture remote must be a file");
+    node.contentHash = newHash;
+    node.size = newBytes.byteLength;
+    node.eTag = newETag;
+    node.cTag = "ctag-history-new";
+    const anchor = committed.anchors.byAnchorId["file:file-a"]!;
+    anchor.contentHash = oldHash;
+    anchor.size = oldBytes.byteLength;
+    anchor.remoteETag = "etag-history-old";
+    anchor.ancestorHash = oldHash;
+    anchor.confirmedAt = oldConfirmedAt;
+    const harness = makeHarness({ committed });
+    harness.files.set(`${paths.ancestorsV2Dir}/${oldHash}.txt`, oldContent);
+    const state = new StateManager(harness.plugin);
+    await state.load();
+
+    await state.upsertBaseEntries([{
+      path: remoteA.path,
+      hash: newHash,
+      size: newBytes.byteLength,
+      eTag: newETag,
+    }]);
+
+    const updated = harness.readCommitted().anchors.byAnchorId["file:file-a"]!;
+    expect(updated).toMatchObject({
+      contentHash: newHash,
+      previousAncestorHashes: [
+        { hash: oldHash, size: oldBytes.byteLength, at: oldConfirmedAt },
+      ],
+    });
+    expect(updated.ancestorHash).toBeUndefined();
+    expect(state.ancestorHistoryForPath(remoteA.path)).toEqual([
+      { hash: oldHash, size: oldBytes.byteLength, at: oldConfirmedAt },
+    ]);
+    await expect(state.getBaseContent(remoteA.path)).resolves.toBeUndefined();
+    await expect(state.getBaseContentByHash(oldHash)).resolves.toBe(oldContent);
+  });
+
   it("publishes one ancestor-manifest refresh for one eight-entry base batch", async () => {
     const committed = envelope();
     const entries: BaseFileEntry[] = [];
@@ -324,14 +649,16 @@ describe("StateManager V2 production controller", () => {
     const ancestorHashes = await state.upsertBaseEntries(entries);
 
     expect(Object.keys(ancestorHashes)).toHaveLength(entries.length);
-    // Old implementation rebuilt the whole manifest once per file (8 lists of
-    // the object directory); one checkpoint batch now rebuilds it once.
+    // The object directory is the only store; putText verifies each object
+    // directly and no derived inventory is listed or written.
     expect(harness.rawAdapter.list.mock.calls.filter(
       ([path]) => path === paths.ancestorsV2Dir,
-    )).toHaveLength(1);
-    expect(JSON.parse(
-      harness.files.get(paths.ancestorManifestV2File)!,
-    ).textHashes).toEqual(Object.values(ancestorHashes).sort());
+    )).toHaveLength(0);
+    for (const hash of Object.values(ancestorHashes)) {
+      expect(harness.files.has(`${paths.ancestorsV2Dir}/${hash}.txt`))
+        .toBe(true);
+    }
+    expect(harness.files.has(paths.ancestorManifestV2File)).toBe(false);
   });
 
   it("commits a proven remote scope recovery candidate and invalidates old decisions", async () => {

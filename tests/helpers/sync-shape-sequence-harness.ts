@@ -23,10 +23,15 @@ import { expect, vi } from "vitest";
 import { TFile, TFolder, type DataAdapter } from "obsidian";
 import type { DriveItem } from "../../src/onedrive/types";
 import type { OneDriveClient } from "../../src/onedrive/client";
-import { ONEDRIVE_CAPABILITIES } from "../../src/onedrive/capabilities";
+import {
+  ONEDRIVE_CAPABILITIES,
+  ONEDRIVE_PROVIDER_PROFILE,
+} from "../../src/onedrive/capabilities";
+import { applyProviderSurface } from "./provider-surface";
 import { isEasySyncInternalPath } from "../../src/sync/local-scanner";
 import type { LocalScanner } from "../../src/sync/local-scanner";
 import { SyncExecutor, type SyncResult } from "../../src/sync/sync-executor";
+import { installTestRound } from "./round-context";
 import type { StateManager } from "../../src/sync/state-manager";
 import type {
   BaseFileEntry,
@@ -494,7 +499,10 @@ export interface ShapeDevice {
   lastResult: SyncResult | null;
   /** 最近一轮（含本轮）引擎侧的简要诊断行（替换内调试窗口）。 */
   recentDiagnostics: Array<{ level: string; source: string; message: string }>;
-  runRound(options?: { recoveryOnly?: boolean }): Promise<SyncResult>;
+  runRound(options?: {
+    recoveryOnly?: boolean;
+    readOnlyPreview?: boolean;
+  }): Promise<SyncResult>;
   /** 本地内容面（路径 → 内容哈希）。 */
   localView(): Promise<Map<string, string>>;
   /** 已提交远端索引面（路径 → 内容哈希；目录单独列）。 */
@@ -515,6 +523,8 @@ export interface ShapeDevice {
     targetPath: string;
     operationId?: string;
   }): MutationLedgerEntryV1;
+  /** 注入一条上一轮留下的待处理行；用于验证计划前 state-only 退休。 */
+  seedPendingIssue(issue: PendingIssue): void;
   /** 本机文件是否存在（本地树直读）。 */
   hasLocalFile(path: string): boolean;
 }
@@ -527,6 +537,7 @@ export interface ShapeDevice {
 export async function addShapeDevice(
   world: ShapeWorld,
   name: string,
+  options: { round?: false } = {},
 ): Promise<ShapeDevice> {
   const facts = (world as unknown as { __facts: WorldFacts }).__facts;
 
@@ -1017,6 +1028,7 @@ export async function addShapeDevice(
 
   const client = {
     capabilities: ONEDRIVE_CAPABILITIES,
+    profile: ONEDRIVE_PROVIDER_PROFILE,
     downloadBaseline: vi.fn(async () => null),
     initVaultScope: vi.fn(async () => ({
       driveId: SHAPE_SCOPE.driveId,
@@ -1113,6 +1125,7 @@ export async function addShapeDevice(
       return { size: file.size, hash: file.hash };
     }),
   } as unknown as OneDriveClient;
+  applyProviderSurface(client, "onedrive");
 
   const diagnostics: Array<{ level: string; source: string; message: string }> = [];
   const diag = {
@@ -1128,6 +1141,7 @@ export async function addShapeDevice(
     isEnabled: vi.fn(() => false),
   };
   const executor = new SyncExecutor(client, scanner, state, name, undefined, undefined, diag as never, undefined, undefined, undefined, { show: vi.fn() } as never);
+  if (options.round !== false) installTestRound(executor);
 
   const device: ShapeDevice = {
     name,
@@ -1147,7 +1161,11 @@ export async function addShapeDevice(
         {},
         undefined,
         undefined,
-        options?.recoveryOnly ? { recoveryOnly: true } : undefined,
+        options?.recoveryOnly
+          ? { recoveryOnly: true }
+          : options?.readOnlyPreview
+            ? { readOnlyPreview: true }
+            : undefined,
       );
       device.lastResult = result;
       return result;
@@ -1250,6 +1268,9 @@ export async function addShapeDevice(
       };
       (state.mutationLedger as MutationLedgerEntryV1[]).push(receipt);
       return receipt;
+    },
+    seedPendingIssue(issue) {
+      pendingIssueStore.push({ ...issue });
     },
     hasLocalFile(path: string) {
       return localBytes.has(path);

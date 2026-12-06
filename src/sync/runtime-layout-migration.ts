@@ -100,6 +100,7 @@ export const EASY_SYNC_LAYOUT_DIRECT_MIGRATION_KEYS = [
   "ancestorManifestV2NextFile",
   "scanCacheFile",
   "remoteEnumCheckpointFile",
+  "remoteSnapshotCacheFile",
 ] as const satisfies ReadonlyArray<EasySyncSidecarKey>;
 
 /** Prefix entries that moved from the plugin root into the state tree. */
@@ -125,6 +126,7 @@ export const EASY_SYNC_LAYOUT_NESTED_PREFIX_MIGRATION_KEYS = [
 export const EASY_SYNC_LAYOUT_DISCARDABLE_SIDECAR_KEYS = [
   "scanCacheFile",
   "remoteEnumCheckpointFile",
+  "remoteSnapshotCacheFile",
   "stateV1BackupFile",
   "stateV2CorruptRecoveryFile",
   "stateV2CorruptRecoveryNextFile",
@@ -306,7 +308,7 @@ async function ensureDirectories(
   directories: readonly string[],
   existingRoot: string,
 ): Promise<boolean> {
-  const candidate = adapter as unknown as { mkdir?: (path: string) => Promise<void> };
+  const candidate = adapter as unknown as { mkdir?(path: string): Promise<void> };
   if (typeof candidate.mkdir !== "function") return false;
   const normalizedRoot = normalizeLayoutPath(existingRoot);
   const ordered = [...new Set(directories.map(normalizeLayoutPath))]

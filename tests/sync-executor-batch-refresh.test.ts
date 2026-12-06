@@ -13,7 +13,7 @@ import {
 describe("resolveBatchMetadataClient", () => {
   it("returns a client-bound refresh function when the $batch API exists", async () => {
     const seen: Array<{ self: unknown; ids: readonly string[]; reason: string | undefined }> = [];
-    const onedrive = {
+    const batchMetadata = {
       getDriveItemMetadataByIds(
         this: unknown,
         ids: readonly string[],
@@ -23,6 +23,7 @@ describe("resolveBatchMetadataClient", () => {
         return Promise.resolve(new Map([["id-1", { id: "id-1" }]]));
       },
     };
+    const onedrive = { batchMetadata };
     const refresh = resolveBatchMetadataClient(onedrive);
     expect(refresh).not.toBeNull();
 
@@ -31,13 +32,12 @@ describe("resolveBatchMetadataClient", () => {
     // The wrapped call must keep the client as `this` (same as the former
     // property-access invocation at every site).
     expect(seen).toEqual([
-      { self: onedrive, ids: ["id-1"], reason: "downloadUrlRefresh" },
+      { self: batchMetadata, ids: ["id-1"], reason: "downloadUrlRefresh" },
     ]);
   });
 
   it("returns null when the client lacks the batch metadata capability", () => {
     expect(resolveBatchMetadataClient({})).toBeNull();
-    expect(resolveBatchMetadataClient({ getDriveItemMetadataByIds: 42 })).toBeNull();
     expect(resolveBatchMetadataClient(undefined)).toBeNull();
   });
 });
@@ -87,9 +87,11 @@ describe("batch refresh sites share the two rules", () => {
 
   it("resolves the client through the shared probe at every refresh site", () => {
     const calls = source.match(/resolveBatchMetadataClient\(this\.provider\)/g) ?? [];
-    // 6 probe sites: the Step-3b prep and its version-verify pass share one
-    // probe (blk3/blk4 in the 2026-09-18 diff), the other five stand alone.
-    expect(calls.length).toBe(6);
+    // 7 probe sites: the Step-3b prep and its version-verify pass share one
+    // probe (blk3/blk4 in the 2026-09-18 diff), the other six stand alone
+    // (the descendant baseline reconstruction added its own probe for the URL
+    // lookahead and the batch verify in 2026-12-04).
+    expect(calls.length).toBe(7);
   });
 
   it("gates identity through the shared predicate instead of inline chains", () => {

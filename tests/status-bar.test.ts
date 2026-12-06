@@ -418,9 +418,10 @@ describe("the attention members the bar was missing", () => {
     await flushStatusBarFrame();
 
     // 复用设置页现役同一句（同一事实同一措辞）；点击仍是既有「打开同步侧栏」，
-    // 提示不新增信息职责。
+    // 提示不新增信息职责。2026-11-30 起该句先请用户确认云端空间——满盘是
+    // 自动暂停最常见的原因，旧句「请手动重试」在那种情形下必然再失败。
     expect(el.attrs["aria-label"]).toBe(
-      "上次同步未完成，自动同步已暂停，请手动重试。",
+      "上次同步未完成，自动同步已暂停。请先确认云端存储空间是否足够，再手动重试。",
     );
   });
 
@@ -1220,9 +1221,8 @@ describe("status repaint guards", () => {
     const empty = vi.spyOn(el, "empty");
     // Drive the coalesced paint directly: this test is about the signature
     // guard, not the rAF coalescing owned by `updateStatusBar`.
-    const paint = (plugin as never as {
-      doUpdateStatusBar: () => void;
-    }).doUpdateStatusBar.bind(plugin);
+    const paint = plugin.statusRibbonController.doUpdateStatusBar
+      .bind(plugin.statusRibbonController);
 
     paint();
     const firstSegment = segmentOf(el);

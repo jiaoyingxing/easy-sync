@@ -45,6 +45,10 @@ import { getConfigDir } from "../obsidian-compat";
 import { ConfirmModal, type I18nFn } from "./confirm-modal";
 import type { StatusIconLegendRow } from "./status-icon-legend";
 import { ConfigSyncModal, isPluginRowHiddenByCloudCleanup } from "./config-sync-modal";
+import {
+  formatDriveQuotaBytes,
+  type DriveQuotaSnapshot,
+} from "../onedrive/drive-quota";
 
 /** 每个页面宿主自持一份的钩子（声明式页面用；弹框不经过本模块）。 */
 export interface SettingsPageRowHost {
@@ -71,6 +75,65 @@ function descTextEl(setting: Setting): HTMLElement {
   return setting.descEl.querySelector<HTMLElement>(
     ":scope > .setting-item-description",
   ) ?? setting.descEl;
+}
+
+/**
+ * 登录页 OneDrive 账号行行名旁的只读容量 chip。
+ *
+ * 形态与「社区插件」两行一致（2026-12-01 用户复看后拍板）：chip 挂在
+ * `nameEl`，行名容器加 `easy-sync-settings-name-with-chip`（flex+gap 间距），
+ * chip 类复用 `.easy-sync-plugin-selection-chip`，文字沿用「同步：13/41」的
+ * 「标签：数值」形状。
+ *
+ * 只在账号行 render 时调用：宿主打开登录页才渲染该行，这就是「打开设置页
+ * 读取一次」的入口（`getSettingDefinitions()` 在加载时还会被搜索索引调用，
+ * 不能放在那里）。`setName` 会重写 nameEl（真机 1.13 实测：先挂的 chip 会被
+ * 冲掉），所以每次 render 先 setName 复位再挂 chip；异步返回时再核对账号与
+ * 节点存活。
+ *
+ * 未登录、初始化/验证中或账号尚未绑定时不显示也不请求——账号未绑定时读数
+ * 可能属于另一个账号。缓存与节流在 `DriveQuotaCache`，本函数不持有状态。
+ */
+export function applyAccountQuotaChip(
+  setting: Setting,
+  t: I18nFn,
+  plugin: EasySyncPlugin,
+): void {
+  setting.setName(t("settings.account.name"));
+  const auth = plugin.auth;
+  const accountId = auth?.authState.accountId ?? "";
+  if (
+    auth?.authState.isLoggedIn !== true
+    || (auth.isInitializing ?? false)
+    || (auth.isPending ?? false)
+    || !accountId
+  ) return;
+  setting.nameEl.addClass("easy-sync-settings-name-with-chip");
+  const renderChip = (snapshot: DriveQuotaSnapshot | null): void => {
+    if (!snapshot || snapshot.total <= 0) return;
+    let chip = setting.nameEl.querySelector<HTMLElement>(
+      ":scope > .easy-sync-plugin-selection-chip",
+    );
+    if (!chip) {
+      chip = setting.nameEl.createSpan("easy-sync-plugin-selection-chip");
+    }
+    chip.setText(
+      t("settings.account.storage.chip", {
+        used: formatDriveQuotaBytes(snapshot.used),
+        total: formatDriveQuotaBytes(snapshot.total),
+      }),
+    );
+  };
+  const cached = plugin.readDriveQuotaSnapshot();
+  if (cached) renderChip(cached);
+  void plugin.refreshDriveQuota().then((snapshot) => {
+    if (
+      !snapshot
+      || snapshot.accountId !== (plugin.auth?.authState.accountId ?? "")
+    ) return;
+    if (setting.nameEl.isConnected === false) return;
+    renderChip(snapshot);
+  });
 }
 
 /** 同步范围族写入失败的统一提示（与弹框 `showSyncPathSettingsError` 同口径）。 */

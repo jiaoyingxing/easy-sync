@@ -38,7 +38,7 @@ import {
   type RecoveryRestoreCloudV1,
   type RecoveryRestoreUnavailableReasonV1,
 } from "../sync/recovery-restore";
-import { computeDisplayDiff } from "./diff-engine";
+import { computeDisplayDiff } from "../diff-engine";
 import {
   MAX_FALLBACK_PREVIEW_LINES,
   MAX_TEXT_DIFF_BYTES_PER_SIDE,
@@ -154,6 +154,11 @@ export class RecoveryModal extends EasySyncModal {
   }
 
   onOpen(): void {
+    // This modal owns its own focus intent: on desktop it parks focus in the
+    // search box so the user can start typing immediately. Declaring that to
+    // the base class keeps the inherited "don't take focus on open" rule from
+    // pulling focus back onto the body underneath us.
+    this.keepBodyFocusOnOpen = false;
     this.contentEl.empty();
     this.contentEl.addClass("easy-sync-recovery-modal");
     this.autoSelectPending = !this.platformFacts.isMobile;
@@ -517,8 +522,9 @@ export class RecoveryModal extends EasySyncModal {
         text: entry.path,
       });
     }
-    // 来源介绍句（2026-10-20 定案）：每源一行"这是从哪拿回的"；删除记录的
-    // 文件夹行只在唯一钥匙场景出现，分句说明整树退回。
+    // 来源介绍句（2026-10-20 定案，2026-12-04 云端句并入 30 天保留口径）：
+    // 每源一行"这是从哪拿回的"；删除记录的文件夹行只在唯一钥匙场景出现，
+    // 分句说明整树退回。
     scroll.createDiv({
       cls: "easy-sync-recovery-note",
       text: this.t(
@@ -528,13 +534,6 @@ export class RecoveryModal extends EasySyncModal {
           : recoverySourceIntroKeyV1(entry.source),
       ),
     });
-    // 窗口诚实：云端版本的可拿回时限是微软口径，如实写一行小字。
-    if (entry.source === "cloud-version") {
-      scroll.createDiv({
-        cls: "easy-sync-recovery-note",
-        text: this.t("recovery.windowHint"),
-      });
-    }
 
     if (entry.availability === "unavailable") {
       this.renderMessage(

@@ -96,7 +96,10 @@ function buildModal(
     plugin,
     {
       title: t("vaultJoin.listTitle"),
-      guide: t("vaultJoin.listGuide"),
+      guideSteps: [
+        t("vaultJoin.listGuideStepRename"),
+        t("vaultJoin.listGuideStepSync"),
+      ],
       empty: t("vaultJoin.listEmpty"),
       rows,
       copiedNotice: t("vaultJoin.nameCopied"),
@@ -130,8 +133,12 @@ describe("VaultJoinRepositoryListModal", () => {
     expect(
       modal.contentEl.classList.contains("easy-sync-auth-method-modal"),
     ).toBe(true);
-    expect(children[0].classList.contains("setting-item-description")).toBe(true);
-    expect(children[0].textContent).toContain("点击名称可复制");
+    // 顶部说明改为有序步骤（2026-12-01）：改名 → 重新同步。
+    expect(children[0].classList.contains("easy-sync-vault-join-steps")).toBe(true);
+    const steps = children[0].children as unknown as RecordedEl[];
+    expect(steps).toHaveLength(2);
+    expect(steps[0].textContent).toBe("把本库改为以下任一名称。");
+    expect(steps[1].textContent).toBe("改名后重新同步，即可加入。");
 
     const rows = rowElements(modal);
     expect(rows).toHaveLength(2);
@@ -186,7 +193,10 @@ describe("VaultJoinRepositoryListModal", () => {
     const children = modal.contentEl.children as unknown as RecordedEl[];
 
     expect(children).toHaveLength(2);
-    expect(children[1].classList.contains("setting-item-description")).toBe(true);
+    // 空态正文与正常正文同为无类纯段落（继承宿主正文档），不再挂
+    // `setting-item-description`（那是 12px 灰字的"次要说明"语义）。
+    expect(children[1].className ?? "").toBe("");
+    expect(children[1].classList.contains("easy-sync-vault-join-list")).toBe(false);
     expect(children[1].textContent).toContain("作为新仓库同步");
     expect(children[1].classList.contains("easy-sync-vault-join-list")).toBe(false);
   });

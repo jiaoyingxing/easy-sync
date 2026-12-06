@@ -10,7 +10,7 @@ import type {
   DiffLine,
   DisplayDiffResult,
   DisplayDiffSummary,
-} from "./diff-engine";
+} from "../diff-engine";
 
 /** Text diff budget per side; beyond this a preview is shown instead. */
 export const MAX_TEXT_DIFF_BYTES_PER_SIDE = 8 * 1024 * 1024;

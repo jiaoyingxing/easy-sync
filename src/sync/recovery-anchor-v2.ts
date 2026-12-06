@@ -1,3 +1,4 @@
+import { advanceAncestorHistoryV2 } from "./ancestor-history-v2";
 import type {
   RemoteIndexProjectionV2,
   RemoteNodeV2,
@@ -30,7 +31,13 @@ export function refreshedFileAnchor(
   size: number,
   now: number,
 ): SyncAnchorV2 {
-  return {
+  const contentChanged = prior.contentHash !== contentHash;
+  const previousAncestorHashes = advanceAncestorHistoryV2(
+    prior,
+    contentHash,
+    now,
+  );
+  const next: SyncAnchorV2 = {
     ...structuredClone(prior),
     remoteId: remote.id,
     lastPath: path,
@@ -50,6 +57,15 @@ export function refreshedFileAnchor(
     confirmedAt: now,
     confirmedBy: "equal-read",
   };
+  if (previousAncestorHashes) {
+    next.previousAncestorHashes = previousAncestorHashes;
+  } else {
+    delete next.previousAncestorHashes;
+  }
+  // A changed content version cannot keep the old baseline reference; the
+  // round-tail backfill repopulates it from the verified local bytes.
+  if (contentChanged) delete next.ancestorHash;
+  return next;
 }
 
 export function exactNodeEquality(

@@ -36,8 +36,8 @@ import type {
 import { SyncExecutor } from "../src/sync/sync-executor";
 import type { SyncResult } from "../src/sync/sync-executor";
 import { AuthError, AuthErrorType } from "../src/auth/types";
-import { OneDriveClient, ResponseByteBudgetError } from "../src/onedrive/client";
-import { OneDriveError, OneDriveErrorType, type DriveItem } from "../src/onedrive/types";
+import { OneDriveClient } from "../src/onedrive/client";
+import { OneDriveError, OneDriveErrorType, ResponseByteBudgetError, type DriveItem } from "../src/onedrive/types";
 import { RemoteError, RemoteErrorType } from "../src/remote/errors";
 import type { LocalScanner } from "../src/sync/local-scanner";
 import type { PendingIssue } from "../src/sync/types";
@@ -98,11 +98,14 @@ describe("M17 circuit breaker retry semantics", () => {
     mode: "manual" | "auto",
     pendingActionType = SyncActionType.Download,
     issueOverrides: Partial<{
-      issueCode: "transfer-network" | "transfer-remote-moving";
+      issueCode: "transfer-network" | "transfer-remote-moving" | undefined;
       updatedAt: number;
       localHash: string;
       remoteETag: string;
       consecutiveFailures: number;
+      /** Rendered reason pre-seeded on the previous round's row (2026-11-30
+       *  breaker-cause cases). */
+      reason: string;
     }> = {},
     scanSkippedLarge: string[] = [],
   ) {
@@ -279,6 +282,62 @@ describe("M17 circuit breaker retry semantics", () => {
     expect(result.planningDeferredErrors).toBeUndefined();
   });
 
+  it("keeps the real failure cause on a breaker-deferred row", async () => {
+    // 2026-11-30: the breaker sentence replaced the whole reason, so from the
+    // third failure on the row no longer said WHY it failed ("cloud storage is
+    // full" disappeared). The cause must ride along instead of being wiped.
+    const { executor, mockState } = makeBreakerExecutor("auto", SyncActionType.Upload, {
+      issueCode: undefined,
+      updatedAt: 1,
+      reason: "云端存储空间不足",
+      consecutiveFailures: 3,
+    });
+    const reconcileCalls: PendingIssue[][] = [];
+    mockState.reconcilePendingIssues = vi.fn(async (issues: PendingIssue[]) => {
+      reconcileCalls.push(issues);
+    });
+
+    const result = await executor.run("auto", {});
+
+    expect(result.errors).toBe(1);
+    const row = reconcileCalls.at(-1)?.find((issue) => issue.path === "stuck.m4a");
+    expect(row).toBeDefined();
+    // This fixture runs without an i18n instance, so `t()` returns the key:
+    // asserting the structured fields is what proves the cause was carried
+    // (they are absent on the old implementation, which wiped the cause).
+    // The rendered sentence is pinned separately in webdav-failure-copy.
+    expect(row?.breakerCause).toBe("云端存储空间不足");
+    expect(row?.reason).toBe("reason.circuitBreaker.withCause");
+    // The breaker's own promise stays: it is still a deferral, not a stuck item.
+    expect(row?.breakerDeferral).toBe(true);
+  });
+
+  it("does not carry a previous breaker sentence forward as the cause", async () => {
+    // Real production shape: after one breaker round the persisted row IS a
+    // RetryLater row whose reason is already the breaker sentence. Feeding it
+    // back would nest ("failed several times: failed several times"), so the
+    // carry-over must skip it and fall back to the single-cause sentence.
+    const { executor, mockState } = makeBreakerExecutor("auto", SyncActionType.RetryLater, {
+      issueCode: undefined,
+      updatedAt: 1,
+      reason: "这个文件已连续多轮同步失败，本轮自动同步暂时跳过；手动同步会立即重试",
+      consecutiveFailures: 4,
+    });
+    const reconcileCalls: PendingIssue[][] = [];
+    mockState.reconcilePendingIssues = vi.fn(async (issues: PendingIssue[]) => {
+      reconcileCalls.push(issues);
+    });
+
+    await executor.run("auto", {});
+
+    const row = reconcileCalls.at(-1)?.find((issue) => issue.path === "stuck.m4a");
+    expect(row).toBeDefined();
+    expect(row?.breakerCause).toBeUndefined();
+    // Falls back to the existing single-cause sentence, byte-for-byte.
+    expect(row?.reason).toBe("reason.circuitBreaker");
+    expect(row?.breakerDeferral).toBe(true);
+  });
+
   it("manual sync never defers a network-failure file through the breaker", async () => {
     const { executor, downloadFile } = makeBreakerExecutor("manual", SyncActionType.Upload, {
       issueCode: "transfer-network",
@@ -288,8 +347,7 @@ describe("M17 circuit breaker retry semantics", () => {
 
     const result = await executor.run("manual", {});
 
-    expect(result.downloaded).toBe(1);
-    expect(result.errors).toBe(0);
+    expect(result.downloaded).toBe(1);    expect(result.errors).toBe(0);
     expect(downloadFile).toHaveBeenCalledTimes(1);
   });
 

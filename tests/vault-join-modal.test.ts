@@ -92,18 +92,20 @@ function buildModal(): {
 }
 
 describe("VaultJoinOfferModal", () => {
-  it("keeps the auth-method house container class, the count-only body and two option rows", () => {
-    const { modal, t } = buildModal();
+  it("keeps the auth-method house container class, the highlighted rule and two option rows", () => {
+    const { modal } = buildModal();
 
     expect(
       modal.contentEl.classList.contains("easy-sync-auth-method-modal"),
     ).toBe(true);
     const children = modal.contentEl.children as unknown as RecordedEl[];
     expect(children).toHaveLength(3);
-    expect(children[0].classList.contains("setting-item-description")).toBe(true);
-    expect(children[0].textContent).toBe(
-      t("vaultJoin.offerBody", { count: 11 }),
-    );
+    // 正文段落是无类纯段落（继承宿主正文档，与 ConfirmModal 一致）；
+    // 高亮 span 的标记由 list-modal 侧的同族断言与实机截图覆盖——本桩只记录
+    // contentEl 的直接子节点，段落内部结构不在观测面内。
+    // 早期版本挂 `setting-item-description`（12px 灰字），实机截图里读起来像
+    // 细则，2026-12-02 已纠正，这里钉住"不再挂那个类"。
+    expect(children[0].className ?? "").toBe("");
     expect(children[1].classList.contains("easy-sync-auth-method-option")).toBe(true);
     expect(children[2].classList.contains("easy-sync-auth-method-option")).toBe(true);
     // R1: the layout ends at the two options — no bottom note row any more.

@@ -10,7 +10,7 @@
  */
 
 import { requestUrl, type DataAdapter, type RequestUrlResponse } from "obsidian";
-import { sha256Hex } from "../crypto";
+import { sha256Hex, StreamingSha256 } from "../crypto";
 import type { LanContentHint, LanContentSource, LanSourceProvider } from "../sync/lan-content-source";
 import {
   normalizeLanRouteType,
@@ -29,8 +29,12 @@ import {
   describeError,
   getEasySyncPaths,
   hostPlatformFacts,
+  isAbortError,
   isRecord,
+  isUnrequestedAbortError,
   isStringRecord,
+  sleepWithAbort,
+  throwIfAborted,
   type HostPlatformFacts,
 } from "../obsidian-compat";
 import {
@@ -39,6 +43,7 @@ import {
   type DeltaPageCallback,
   type RemotelySaveRepositoryLocation,
   type RemoteVaultScope,
+  type RemoteVaultScopeIdentityFailureReason,
   type UploadResult,
   OneDriveError,
   OneDriveErrorType,
@@ -48,9 +53,13 @@ import {
   RemoteVaultScopeIdentityError,
   SharedSyncProtocolObservationError,
   SyntheticRequestTimeoutError,
+  ResponseByteBudgetError,
+  isResponseByteBudgetError,
+  type ResponseByteBudgetKind,
   GRAPH_BASE_URL,
   APP_FOLDER_PATHS,
   type DriveItemVersion,
+  type DriveQuotaInfo,
 } from "./types";
 import {
   firstMissingUploadRange,
@@ -60,8 +69,14 @@ import {
   uploadSessionChunkTimeoutMs,
   type UploadMissingRange,
 } from "./upload-session-policy";
-import { ONEDRIVE_CAPABILITIES } from "./capabilities";
+import { ONEDRIVE_CAPABILITIES, ONEDRIVE_PROVIDER_PROFILE } from "./capabilities";
 import type { ProviderCapabilities } from "../sync/provider-capabilities";
+import type {
+  ProviderBatchMetadataGroup,
+  ProviderBootstrapGroup,
+  ProviderLanTransferGroup,
+  ProviderProtocolWritesGroup,
+} from "../sync/sync-provider";
 import {
   fingerprintCdnDownloadFailure,
   isPreSignedContentHost,
@@ -71,13 +86,10 @@ import {
   createDownloadStallWatchdog,
   createSlowConnectionGate,
   createSlowLinkEvidence,
-  isAbortError,
   isRequestTimeoutError,
   isUncancellableRequestTimeout,
   requestErrorMessage,
   rethrowUncancellableRequestTimeout,
-  sleepWithAbort,
-  throwIfAborted,
   type DownloadStallWatchdog,
   type SlowConnectionGate,
 } from "./download-stream-guards";
@@ -116,12 +128,66 @@ export interface SharedSyncProtocolBindingProvenObject {
   content: null;
 }
 
+/** On-demand cloud thumbnail for conflict detail. The bytes are the provider's
+ *  rendered preview (usually JPEG), never the original file. */
+interface DriveItemThumbnail {
+  bytes: ArrayBuffer;
+  contentType: string;
+}
+
 interface SharedSyncProtocolObjectsObservation {
   v2: SharedSyncProtocolControlObject | null;
   v3:
     | SharedSyncProtocolControlObject
     | SharedSyncProtocolBindingProvenObject
     | null;
+}
+
+/**
+ * Outer bound on one LAN download attempt. The session watchdogs catch a
+ * stalled payload; this catches a caller parked behind a stalled slot. On
+ * expiry the attempt aborts, the caller **reconnects and retries LAN**; the
+ * cloud is only used after these retries are exhausted. The window is generous
+ * because the sender may legitimately park on its own upload first.
+ */
+const LAN_ATTEMPT_BASE_TIMEOUT_MS = 120_000;
+const LAN_ATTEMPT_MAX_TIMEOUT_MS = 300_000;
+/** Total LAN attempts per file before the cloud becomes the fallback. */
+const LAN_TRANSFER_RETRY_ATTEMPTS = 2;
+/** Let a just-settled upload commit its base receipt before the retry. */
+const LAN_TRANSFER_RETRY_DELAY_MS = 500;
+
+/**
+ * Failures that mean "this channel died", not "this file can never be served".
+ * They are worth one reconnect because the sender may simply have been busy or
+ * the transport may have half-closed while both ends still reported `open`.
+ */
+const LAN_RETRYABLE_FAILURE_MARKERS = [
+  "LAN transfer produced no data",
+  "LAN transfer stalled",
+  "LAN transfer did not finish",
+  "LAN receiver did not acknowledge",
+  "LAN sender handler timed out",
+  "LAN peer stopped responding",
+  "LAN data channel drain timeout",
+  "LAN session is closed",
+  "a LAN transfer is already in flight",
+  "LAN attempt timed out",
+  // Serve-gate "not ready" reasons are transient while this device is still
+  // committing the upload/receipt; the retry runs after that window.
+  "sync state is not ready",
+  "file has no synced base entry",
+  "size does not match the base receipt",
+  "cloud version does not match the base receipt",
+  "cloud version changed",
+  "local file is not available",
+  "local file changed since the last sync",
+  "local file changed while it was read",
+] as const;
+
+function isRetryableLanFailure(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return LAN_RETRYABLE_FAILURE_MARKERS.some((marker) => message.includes(marker));
 }
 
 const REQUEST_TIMEOUT_MS = 15_000;
@@ -200,6 +266,12 @@ const MAX_REMOTE_FILE_BYTES = 2 * 1024 * 1024 * 1024;
 const MAX_LEGACY_BASELINE_BYTES = 64 * 1024 * 1024;
 const MAX_CLOUD_BOOTSTRAP_BYTES = 64 * 1024 * 1024;
 const MAX_SHARED_PROTOCOL_BYTES = 1024 * 1024;
+/** A conflict-detail thumbnail is presentation only: both the metadata answer
+ *  and the image bytes stay small, and a missing/oversized answer must fall
+ *  back to the existing notice instead of becoming a download. */
+const MAX_THUMBNAIL_METADATA_BYTES = 64 * 1024;
+const MAX_THUMBNAIL_BYTES = 1024 * 1024;
+const THUMBNAIL_TIMEOUT_MS = 15_000;
 const ONEDRIVE_PERSONAL_DRIVE_ID_PATTERN = /^[0-9a-f]{16}$/i;
 
 /** Cross-round memory of the multi-range tier (2026-11-19). A completed round
@@ -219,40 +291,6 @@ function isSameGraphDriveId(actual: string, expected: string): boolean {
   return ONEDRIVE_PERSONAL_DRIVE_ID_PATTERN.test(actual)
     && ONEDRIVE_PERSONAL_DRIVE_ID_PATTERN.test(expected)
     && actual.toLowerCase() === expected.toLowerCase();
-}
-
-/** Which side of the byte budget was exceeded. "declared" is a standing fact
- *  (the metadata itself is already over the hard cap — the item can never be
- *  transferred, so it must stay a hard failure). "observed" means the response
- *  body came back larger than the declared size: the remote was rewritten
- *  between the metadata read and the body read (content race), which the
- *  download layer defers instead of failing the round.
- *  "declared-over-expected" (2026-10-16) is the same physical race caught one
- *  step earlier: the response header declares more than the size the metadata
- *  promised for this very item. It only applies where the budget came from that
- *  item's own metadata size; a budget that fell back to the class hard cap, the
- *  plugin control-plane budgets and the legacy baseline keep "declared". */
-type ResponseByteBudgetKind =
-  | "declared"
-  | "declared-over-expected"
-  | "observed";
-
-export class ResponseByteBudgetError extends OneDriveError {
-  readonly kind: ResponseByteBudgetKind;
-
-  constructor(
-    label: string,
-    maxBytes: number,
-    observedBytes: number,
-    kind: ResponseByteBudgetKind,
-  ) {
-    super(
-      OneDriveErrorType.Unknown,
-      `${label} exceeds safe download size (${observedBytes} > ${maxBytes})`,
-    );
-    this.name = "ResponseByteBudgetError";
-    this.kind = kind;
-  }
 }
 
 interface RequestOptions {
@@ -302,7 +340,12 @@ type OneDriveAttemptStatusCategory =
   | "network"
   | "unknown";
 
-import type { OneDriveMetadataReason } from "../sync/provider-types";
+import type {
+  OneDriveMetadataReason,
+  RemoteItem,
+  RemoteItemVersion,
+  RemoteMetadataReason,
+} from "../sync/provider-types";
 export type { OneDriveMetadataReason };
 
 interface OneDriveMetadataReasonRunMetrics {
@@ -389,12 +432,31 @@ export class OneDriveClient {
   private initializedVaults = new Set<string>();
   private storageVaultNames = new Map<string, string>();
   private vaultScopes = new Map<string, RemoteVaultScope>();
+  /**
+   * 已确认的「本机库名 → 云端目录名」绑定，按 vaultFolderId 存。
+   *
+   * 与上面三个缓存字段的关键区别：**它不在 `invalidateVaultScope` 的清理
+   * 范围内**。同步每轮 Step 1.5 都会先 invalidate 再按 ID 回读，而回读的
+   * 名字门只认「本机当前名」。用户改过库名之后，那道门必然失败——所以
+   * 「改名后继续用原目录」这个已确认结论必须存在一个不被每轮清掉的地方，
+   * 否则等于什么都没做（2026-12-01 review 用探针证明过这一点）。
+   *
+   * 只由 `resolveCommittedScopeAfterRename` 在 `free` 分支写入；reset 时由
+   * `forgetRenameBinding` 显式清除。
+   */
+  private renameBindings = new Map<string, string>();
   private abortSignal: AbortSignal | null = null;
   /** Experimental LAN source owned by the automatic manager: in-memory only,
    *  never persisted or sent to Graph. */
   private lanContentSource: LanContentSource | null = null;
   /** S5a automatic connection provider; `null` while the setting is off. */
   private lanSourceProvider: LanSourceProvider | null = null;
+  /**
+   * Paths whose own upload is still running. A LAN serve for the same path
+   * waits here instead of reading a base/eTag the upload has not committed
+   * yet, or sending the receiver to the cloud.
+   */
+  private readonly inFlightUploads = new Map<string, Set<Promise<void>>>();
   /** S4 runtime gate. Product default on (2026-11-24); main.ts pushes the
    *  persisted value before any sync, and no source/provider means no attempt
    *  regardless of this flag. */
@@ -465,6 +527,55 @@ export class OneDriveClient {
   /** 静态能力声明；getter 不占实例字段，也不读取 token / 网络 / 配置。 */
   get capabilities(): ProviderCapabilities {
     return ONEDRIVE_CAPABILITIES;
+  }
+
+  /** 刀 7.2：静态能力面，单点派生自冻结的 `ONEDRIVE_CAPABILITIES`。 */
+  get profile() { return ONEDRIVE_PROVIDER_PROFILE; }
+
+  /** 刀 7.4a：cloud bootstrap V2 可选组。 */
+  get bootstrap(): ProviderBootstrapGroup {
+    return {
+      readCloudBootstrapV2: (vaultName) => this.readCloudBootstrapV2(vaultName),
+      readCloudBootstrapV2ById: (id) => this.readCloudBootstrapV2ById(id),
+      createCloudBootstrapV2: (vaultName, content) =>
+        this.createCloudBootstrapV2(vaultName, content),
+      updateCloudBootstrapV2: (id, eTag, content) =>
+        this.updateCloudBootstrapV2(id, eTag, content),
+    };
+  }
+
+  /** 刀 7.4a：共享协议 V2/V3 写面可选组。 */
+  get protocolWrites(): ProviderProtocolWritesGroup {
+    return {
+      readSharedSyncProtocolV2ById: (id) =>
+        this.readSharedSyncProtocolV2ById(id),
+      createSharedSyncProtocolV2: (vaultName, content) =>
+        this.createSharedSyncProtocolV2(vaultName, content),
+      overwriteSharedSyncProtocolV2: (id, eTag, content) =>
+        this.overwriteSharedSyncProtocolV2(id, eTag, content),
+      readSharedSyncProtocolV3ById: (id) =>
+        this.readSharedSyncProtocolV3ById(id),
+      createSharedSyncProtocolV3: (vaultName, content) =>
+        this.createSharedSyncProtocolV3(vaultName, content),
+      reuseVerifiedCreateObservation: false,
+    };
+  }
+
+  /** 刀 7.4a：$batch 元数据刷新可选组（OneDrive 有，WebDAV 无）。 */
+  get batchMetadata(): ProviderBatchMetadataGroup {
+    return {
+      getDriveItemMetadataByIds: (driveItemIds, metadataReason, options) =>
+        this.getDriveItemMetadataByIds(driveItemIds, metadataReason, options),
+    };
+  }
+
+  /** 刀 7.4a：LAN 优先传输可选组。 */
+  get lanTransfer(): ProviderLanTransferGroup {
+    return {
+      shouldAttempt: (fileSize) => this.shouldAttemptLan(fileSize),
+      downloadWithLan: this.downloadFileWithLan.bind(this),
+      downloadToPathWithLan: this.downloadFileToPathWithLan.bind(this),
+    };
   }
 
   setAbortSignal(signal: AbortSignal | null): void {
@@ -564,7 +675,16 @@ export class OneDriveClient {
   private async resolveLanSource(
     hint: LanContentHint,
   ): Promise<LanContentSource | null> {
-    if (this.lanContentSource !== null) return this.lanContentSource;
+    if (this.lanContentSource !== null) {
+      // A cached source outlives its channel (the peer closed, Wi-Fi changed).
+      // Handing it to a new file would spend the whole LAN window on a dead
+      // path; drop it and let the provider acquire a fresh one.
+      if (this.lanContentSource.isHealthy?.() === false) {
+        this.lanContentSource = null;
+      } else {
+        return this.lanContentSource;
+      }
+    }
     const provider = this.lanSourceProvider;
     if (provider === null) return null;
     try {
@@ -600,6 +720,53 @@ export class OneDriveClient {
       });
       return null;
     }
+  }
+
+  /**
+   * Run one LAN download under a last-resort deadline.
+   *
+   * The session watchdog catches a stalled payload; this catches every other
+   * wait (a transfer queued behind a stalled one, a source that never settles).
+   * On expiry the attempt's controller aborts, which closes the session and
+   * rejects the queued task; the caller then reconnects and retries LAN, not
+   * the cloud.
+   */
+  private async runLanAttempt<T>(
+    filePath: string,
+    fileSize: number,
+    run: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    const timeoutMs = this.lanAttemptTimeoutMs(fileSize);
+    const controller = new AbortController();
+    const outer = this.abortSignal;
+    const forwardAbort = (): void => controller.abort();
+    if (outer?.aborted === true) controller.abort();
+    else outer?.addEventListener("abort", forwardAbort, { once: true });
+    let timer: ReturnType<typeof compatSetTimeout> | null = null;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = compatSetTimeout(() => {
+        controller.abort();
+        reject(new Error(
+          `LAN attempt timed out: ${filePath} (${timeoutMs} ms)`,
+        ));
+      }, timeoutMs);
+    });
+    try {
+      return await Promise.race([run(controller.signal), deadline]);
+    } finally {
+      compatClearTimeout(timer);
+      outer?.removeEventListener("abort", forwardAbort);
+    }
+  }
+
+  private lanAttemptTimeoutMs(fileSize: number): number {
+    const size = Number.isFinite(fileSize) && fileSize > 0 ? fileSize : 0;
+    // One MiB/s is a deliberately slow LAN; anything faster finishes earlier.
+    const transferMs = Math.ceil(size / (1024 * 1024)) * 1_000;
+    return Math.min(
+      LAN_ATTEMPT_MAX_TIMEOUT_MS,
+      LAN_ATTEMPT_BASE_TIMEOUT_MS + transferMs,
+    );
   }
 
   private recordLanAttempt(snapshot: {
@@ -843,6 +1010,36 @@ export class OneDriveClient {
     }
   }
 
+  /** Read the default drive's storage quota for the settings login page.
+   *
+   *  One request, no retry: this is a passive display read whose caller (the
+   *  login-page chip) caches by account and retries on the next page open.
+   *  A readable quota is display-only — it never authorizes a write
+   *  (`D2026-07-17.07`). Returns null when Graph omits `quota` or the
+   *  total is unusable; transport and auth errors propagate to the caller. */
+  async getDriveQuota(): Promise<DriveQuotaInfo | null> {
+    const response = await this.request(
+      "GET",
+      "/me/drive?$select=quota",
+      undefined,
+      undefined,
+      { maxAttempts: 1, suppressMetrics: true },
+    );
+    const body = isRecord(response.json) ? response.json : {};
+    const quota = isRecord(body.quota) ? body.quota : null;
+    if (!quota) return null;
+    const total = readGraphByteCount(quota.total);
+    if (total === null || total <= 0) return null;
+    const used = readGraphByteCount(quota.used);
+    const remaining = readGraphByteCount(quota.remaining);
+    return {
+      used: used ?? Math.max(0, total - (remaining ?? 0)),
+      total,
+      remaining: remaining ?? Math.max(0, total - (used ?? 0)),
+      state: typeof quota.state === "string" ? quota.state : "unknown",
+    };
+  }
+
   /** Cross-check a /me/drive 404 with /me/drives. Diagnostic only: the
    *  default-drive failure still stops this round, but the report can now
    *  distinguish "no drive" from "drive exists under another alias" and
@@ -1033,10 +1230,10 @@ export class OneDriveClient {
 
   /** Read any file/folder item by vault-relative path without conflating a
    *  folder with a missing file. */
-  async getDriveItemMetadata(
+  async getRemoteItemMetadata(
     vaultName: string,
     itemPath: string,
-  ): Promise<DriveItem | null> {
+  ): Promise<RemoteItem | null> {
     try {
       const apiPath = APP_FOLDER_PATHS.filePath(
         this.getStorageVaultName(vaultName),
@@ -1049,13 +1246,21 @@ export class OneDriveClient {
         undefined,
         { metadataReason: "other", expectedNotFound: true },
       );
-      return response.json as DriveItem;
+      return response.json as RemoteItem;
     } catch (error) {
       if (error instanceof OneDriveError && error.type === OneDriveErrorType.NotFound) {
         return null;
       }
       throw error;
     }
+  }
+
+  /** @deprecated 使用 `getRemoteItemMetadata`；本名保留委托一个版本。 */
+  async getDriveItemMetadata(
+    vaultName: string,
+    itemPath: string,
+  ): Promise<DriveItem | null> {
+    return await this.getRemoteItemMetadata(vaultName, itemPath);
   }
 
   /** Read a committed parent identity immediately before a create-only write. */
@@ -1080,15 +1285,70 @@ export class OneDriveClient {
     }
   }
 
+  /** Read one thumbnail for a conflict-detail preview. This is an explicit
+   *  on-demand read after the user opens the detail modal: it never participates
+   *  in delta, upload, download, or any sync round. The endpoint may answer an
+   *  empty list (ZIP/unknown), and pre-signed thumbnail URLs sometimes answer a
+   *  non-image problem document (audio): both are a normal "no preview". */
+  async getDriveItemThumbnail(
+    driveItemId: string,
+  ): Promise<DriveItemThumbnail | null> {
+    try {
+      const response = await this.request(
+        "GET",
+        `/me/drive/items/${encodeURIComponent(driveItemId)}/thumbnails?$select=large`,
+        undefined,
+        undefined,
+        {
+          metadataReason: "other",
+          expectedNotFound: true,
+          maxAttempts: 1,
+          perRequestTimeoutMs: THUMBNAIL_TIMEOUT_MS,
+          maxResponseBytes: MAX_THUMBNAIL_METADATA_BYTES,
+          responseLabel: "Drive item thumbnail metadata",
+          suppressMetrics: true,
+        },
+      );
+      const thumbnailUrl = firstThumbnailUrl(response.json);
+      if (!thumbnailUrl) return null;
+
+      const image = await withTimeout(
+        requestUrl({ url: thumbnailUrl, method: "GET", throw: false }),
+        THUMBNAIL_TIMEOUT_MS,
+      );
+      if (image.status < 200 || image.status >= 300) return null;
+      const declared = responseHeaderValue(image, "Content-Type").toLowerCase();
+      const contentType = declared.startsWith("image/")
+        ? declared
+        : detectImageContentType(image.arrayBuffer);
+      if (!contentType) return null;
+      if (image.arrayBuffer.byteLength > MAX_THUMBNAIL_BYTES) return null;
+      return { bytes: image.arrayBuffer, contentType };
+    } catch (error) {
+      // Thumbnail absence is an expected state, not a modal failure. Keep a
+      // diagnostic breadcrumb without surfacing an error line to the user.
+      const kind = error instanceof OneDriveError
+        ? error.type
+        : error instanceof Error
+          ? error.name
+          : typeof error;
+      this.diag?.log(
+        "onedrive",
+        `conflict thumbnail unavailable: item=${driveItemId}, kind=${kind}`,
+      );
+      return null;
+    }
+  }
+
   /** Read the retained version history of one driveItem — read-only forensic
    *  surface used only to enrich blocked-recovery evidence. Version creation
    *  and retention are service/configuration dependent (a write may create no
    *  version at all), so an empty list is a valid answer, never an error;
    *  `lastModifiedBy` reaches account/application level only, not the device. */
-  async listDriveItemVersionsById(
+  async listRemoteItemVersionsById(
     driveItemId: string,
-    metadataReason: OneDriveMetadataReason = "other",
-  ): Promise<DriveItemVersion[]> {
+    metadataReason: RemoteMetadataReason = "other",
+  ): Promise<RemoteItemVersion[]> {
     try {
       const response = await this.request(
         "GET",
@@ -1099,13 +1359,21 @@ export class OneDriveClient {
       );
       const body: unknown = response.json;
       if (!isRecord(body) || !Array.isArray(body.value)) return [];
-      return body.value as DriveItemVersion[];
+      return body.value as RemoteItemVersion[];
     } catch (error) {
       if (error instanceof OneDriveError && error.type === OneDriveErrorType.NotFound) {
         return [];
       }
       throw error;
     }
+  }
+
+  /** @deprecated 使用 `listRemoteItemVersionsById`；本名保留委托一个版本。 */
+  async listDriveItemVersionsById(
+    driveItemId: string,
+    metadataReason: OneDriveMetadataReason = "other",
+  ): Promise<DriveItemVersion[]> {
+    return await this.listRemoteItemVersionsById(driveItemId, metadataReason);
   }
 
   /**
@@ -1145,8 +1413,8 @@ export class OneDriveClient {
           timeoutMs,
         );
       } catch (error) {
-        // 用户取消不得被当成"链接失效"再打一次端点。
-        if (isAbortError(error) || this.abortSignal?.aborted) throw error;
+        // 用户取消不得被当成"链接失效"再打一次端点；宿主掐断的 AbortError 不是取消。
+        if (this.abortSignal?.aborted) throw error;
         // 预授权链接失效（过期／被撤）不得当成"没有内容"：退回版本内容端点。
         this.diag?.warn(
           "onedrive",
@@ -1244,7 +1512,7 @@ export class OneDriveClient {
    * （不吞分类、不循环重试）。原路径已被占用时的服务端行为已于 2026-10-28 探针
    * 变体 B 实测：占位文件被自动改名让位（`probe(1).md`；日志 `20261028-150741`）。
    */
-  async restoreDeletedDriveItemById(driveItemId: string): Promise<void> {
+  async restoreDeletedRemoteItemById(driveItemId: string): Promise<void> {
     const response = await this.request(
       "POST",
       `/me/drive/items/${encodeURIComponent(driveItemId)}/restore`,
@@ -1254,6 +1522,11 @@ export class OneDriveClient {
     );
     if (response.status >= 200 && response.status < 300) return;
     throw this.classifyError(response);
+  }
+
+  /** @deprecated 使用 `restoreDeletedRemoteItemById`；本名保留委托一个版本。 */
+  async restoreDeletedDriveItemById(driveItemId: string): Promise<void> {
+    return await this.restoreDeletedRemoteItemById(driveItemId);
   }
 
   /** Read up to 20 independent driveItem identities per Graph JSON batch.
@@ -1296,7 +1569,7 @@ export class OneDriveClient {
           { metadataReason },
         );
       } catch (error) {
-        if (isAbortError(error) || this.abortSignal?.aborted) throw error;
+        if (this.abortSignal?.aborted) throw error; // 宿主掐断的 AbortError 按批次失败降级
         if (isFatalMetadataBatchReadError(error)) throw error;
         this.diag?.warn(
           "onedrive",
@@ -1424,7 +1697,7 @@ export class OneDriveClient {
           resolved,
         );
       } catch (error) {
-        if (isAbortError(error) || this.abortSignal?.aborted) throw error;
+        if (this.abortSignal?.aborted) throw error; // 宿主掐断的 AbortError 按批次失败降级
         if (isFatalMetadataBatchReadError(error)) throw error;
         this.diag?.warn(
           "onedrive",
@@ -1535,7 +1808,7 @@ export class OneDriveClient {
       }
       resolved.set(
         path,
-        await this.getDriveItemMetadata(vaultName, path),
+        await this.getRemoteItemMetadata(vaultName, path),
       );
     }
   }
@@ -1718,7 +1991,16 @@ export class OneDriveClient {
     ]);
     const vaultFolder = vaultResponse.json as DriveItem;
     const filesFolder = filesResponse.json as DriveItem;
+    // 名字门接受三种"本机名"：当前库名、它的编码形式，以及**用户改名前
+    // 已确认过的绑定**（`renameBindings`，按 vaultFolderId 记）。第三种是
+    // 「改名后继续用原目录」的唯一通路：那一轮的名字回读必然对不上本机当前
+    // 名，若不放行，已确认的跟随结论每轮都会被这里推翻（2026-12-01 review）。
     const allowedVaultNames = new Set([vaultName, encodeURIComponent(vaultName)]);
+    const boundCloudName = this.renameBindings.get(vaultName);
+    if (boundCloudName) {
+      allowedVaultNames.add(boundCloudName);
+      allowedVaultNames.add(encodeURIComponent(boundCloudName));
+    }
     if (
       vaultFolder.id !== scope.vaultFolderId
       || !vaultFolder.folder
@@ -1749,10 +2031,125 @@ export class OneDriveClient {
     return { ...scope };
   }
 
+  /**
+   * 本机库名改了之后，判断能不能直接沿用已提交的云端目录（2026-12-01）。
+   *
+   * 背景：全部路径拼接都走 `getStorageVaultName()`，而它只认「本机名 == 云端
+   * 目录名」。用户把库改名之后，`restoreVaultScopeByIdentity` 的名字门必然
+   * 失败（`vault-folder-invalid`），同步随即停在恢复挂起，用户没有任何可执行
+   * 出口——照提示只会走到「重新创建目录」，在新名字下另起空线。
+   *
+   * 这个处境真实可达的唯一路径是在文件资源管理器里改库文件夹名后重开
+   * Obsidian（库名取自文件夹名，而同步状态存在与库名无关的 localStorage 键
+   * 上）；在 Obsidian 内部改名会被宿主拒绝，从库列表改名则变成另一个没有状态
+   * 的新库。
+   *
+   * 这里补的是一条**只读判定**，不改既有名字门：按已提交 ID 回读目录，再确认
+   * 本机当前名字下有没有别的仓库占位。
+   * - `free`：名字没被占 ⇒ 纯改名。调用方把绑定写进 `renameBindings` 继续，
+   *   全程无界面。
+   * - `occupied`：名字已被另一条同步线占着 ⇒ 绝不自动跟随。接管另一个 scope
+   *   要换掉已提交 envelope 并退役全部锚点，属独立的高风险改动，本方法不提供。
+   * - `unreachable`：ID 回读失败或身份不符 ⇒ 保持原有 fail-closed 路径。
+   *
+   * 本方法只读云端、只写内存绑定（`free` 分支），不写任何云端对象、不改文件名、
+   * 不碰仓库名。
+   */
+  async resolveCommittedScopeAfterRename(
+    vaultName: string,
+    scope: RemoteVaultScope,
+  ): Promise<
+    | { kind: "free"; cloudName: string }
+    | { kind: "occupied"; cloudName: string; occupiedVaultFolderId: string }
+    | { kind: "unreachable"; reason: RemoteVaultScopeIdentityFailureReason }
+  > {
+    if (!scope.driveId || !scope.vaultFolderId || !scope.filesRootId) {
+      return { kind: "unreachable", reason: "scope-incomplete" };
+    }
+    let vaultFolder: DriveItem;
+    let filesFolder: DriveItem;
+    try {
+      const [vaultResponse, filesResponse] = await Promise.all([
+        this.request(
+          "GET",
+          `/me/drive/items/${encodeURIComponent(scope.vaultFolderId)}`,
+        ),
+        this.request(
+          "GET",
+          `/me/drive/items/${encodeURIComponent(scope.filesRootId)}`,
+        ),
+      ]);
+      vaultFolder = vaultResponse.json as DriveItem;
+      filesFolder = filesResponse.json as DriveItem;
+    } catch {
+      // 读不到就按原有失败路径处理：这里只做"能不能沿用"的判断，不替恢复链
+      // 吞掉真实故障。
+      return { kind: "unreachable", reason: "vault-folder-invalid" };
+    }
+    if (
+      vaultFolder.id !== scope.vaultFolderId
+      || !vaultFolder.folder
+      || !vaultFolder.name
+    ) {
+      return { kind: "unreachable", reason: "vault-folder-invalid" };
+    }
+    if (
+      filesFolder.id !== scope.filesRootId
+      || !filesFolder.folder
+      || filesFolder.name !== "files"
+      || filesFolder.parentReference?.id !== scope.vaultFolderId
+    ) {
+      return { kind: "unreachable", reason: "files-root-invalid" };
+    }
+    const cloudName = vaultFolder.name;
+    // 本机名字与云端真名逐字节相同：名字门本来就放行，没有"改名"要处理。
+    if (cloudName === vaultName || cloudName === encodeURIComponent(vaultName)) {
+      this.storageVaultNames.set(vaultName, cloudName);
+      return { kind: "free", cloudName };
+    }
+
+    // 本机当前名字下有没有别的目录在占位。404＝没人用；读到别的 id＝被占。
+    let occupyingId: string | null = null;
+    try {
+      const response = await this.request(
+        "GET",
+        APP_FOLDER_PATHS.vaultDir(encodeURIComponent(vaultName)),
+      );
+      const occupying = response.json as DriveItem;
+      occupyingId = occupying.folder && occupying.id ? occupying.id : null;
+    } catch (error) {
+      if (!(error instanceof OneDriveError && error.type === OneDriveErrorType.NotFound)) {
+        // 探测本身失败时不猜：交给原有 fail-closed 路径。
+        return { kind: "unreachable", reason: "vault-folder-invalid" };
+      }
+    }
+    if (occupyingId && occupyingId !== scope.vaultFolderId) {
+      return {
+        kind: "occupied",
+        cloudName,
+        occupiedVaultFolderId: occupyingId,
+      };
+    }
+
+    // 本机名下要么没有目录，要么恰好就是已提交的这个（云端被改名的情况）。
+    // 两处都要写：storageVaultNames 是本轮路径缓存（每轮会清），
+    // renameBindings 是跨轮的已确认结论（名字门要认它）。
+    this.storageVaultNames.set(vaultName, cloudName);
+    this.renameBindings.set(vaultName, cloudName);
+    return { kind: "free", cloudName };
+  }
+
+  /** Drop the per-round path caches. `renameBindings` deliberately survives:
+   *  it records a user-confirmed identity decision, not a path lookup result. */
   invalidateVaultScope(vaultName: string): void {
     this.initializedVaults.delete(vaultName);
     this.storageVaultNames.delete(vaultName);
     this.vaultScopes.delete(vaultName);
+  }
+
+  /** Forget one confirmed rename binding (called from the reset path). */
+  forgetRenameBinding(vaultName: string): void {
+    this.renameBindings.delete(vaultName);
   }
 
   isDeltaLinkForVault(vaultName: string, deltaLink: string): boolean {
@@ -1973,6 +2370,51 @@ export class OneDriveClient {
     eTag?: string,
     driveItemId?: string,
   ): Promise<UploadResult> {
+    const settle = this.beginPathUpload(filePath);
+    try {
+      return await this.uploadFileInternal(
+        vaultName,
+        filePath,
+        content,
+        onProgress,
+        eTag,
+        driveItemId,
+      );
+    } finally {
+      settle();
+    }
+  }
+
+  /** True while this client is uploading the exact vault path. */
+  whenPathUploadSettles(filePath: string): Promise<void> | null {
+    const pending = this.inFlightUploads.get(filePath);
+    if (pending === undefined || pending.size === 0) return null;
+    return Promise.all([...pending]).then(() => undefined);
+  }
+
+  private beginPathUpload(filePath: string): () => void {
+    let resolve!: () => void;
+    const promise = new Promise<void>((done) => {
+      resolve = done;
+    });
+    const pending = this.inFlightUploads.get(filePath) ?? new Set<Promise<void>>();
+    pending.add(promise);
+    this.inFlightUploads.set(filePath, pending);
+    return () => {
+      pending.delete(promise);
+      if (pending.size === 0) this.inFlightUploads.delete(filePath);
+      resolve();
+    };
+  }
+
+  private async uploadFileInternal(
+    vaultName: string,
+    filePath: string,
+    content: ArrayBuffer,
+    onProgress?: UploadProgressCallback,
+    eTag?: string,
+    driveItemId?: string,
+  ): Promise<UploadResult> {
     throwIfAborted(this.abortSignal);
     onProgress?.(0, content.byteLength);
     const targetPath = driveItemId
@@ -2097,7 +2539,7 @@ export class OneDriveClient {
           timeoutMs,
         );
       } catch (rawError) {
-        if (isAbortError(rawError)) throw rawError;
+        if (isAbortError(rawError) && this.abortSignal?.aborted) throw rawError; // 宿主掐断按传输失败恢复
         const error = rawError instanceof OneDriveError
           ? rawError
           : this.toRequestError(rawError, uploadUrl, false, undefined, "PUT");
@@ -2192,8 +2634,8 @@ export class OneDriveClient {
         rawAttemptStatus(fetchError, this.abortSignal),
         fetchStartedAt,
       );
-      if (isAbortError(fetchError)) throw fetchError;
-      if (!isFetchUnavailableError(fetchError)) {
+      if (isAbortError(fetchError) && this.abortSignal?.aborted) throw fetchError;
+      if (!isUnrequestedAbortError(fetchError, this.abortSignal) && !isFetchUnavailableError(fetchError)) {
         const classified = classifyUploadSessionUrlError(this.toRequestError(fetchError, uploadUrl, false, undefined, "PUT"));
         if (isRequestTimeoutError(fetchError)) {
           throw stampDownloadTier(
@@ -2273,7 +2715,7 @@ export class OneDriveClient {
       try {
         return await this.getUploadSessionRange(uploadUrl, totalBytes);
       } catch (rawError) {
-        if (isAbortError(rawError)) throw rawError;
+        if (isAbortError(rawError) && this.abortSignal?.aborted) throw rawError; // 宿主掐断按传输失败恢复
         const error = rawError instanceof OneDriveError
           ? rawError
           : this.toRequestError(rawError, uploadUrl, false, undefined, "PUT");
@@ -2329,8 +2771,8 @@ export class OneDriveClient {
         rawAttemptStatus(fetchError, method === "GET" ? this.abortSignal : null),
         fetchStartedAt,
       );
-      if (isAbortError(fetchError)) throw fetchError;
-      if (!isFetchUnavailableError(fetchError)) {
+      if (isAbortError(fetchError) && this.abortSignal?.aborted) throw fetchError;
+      if (!isUnrequestedAbortError(fetchError, this.abortSignal) && !isFetchUnavailableError(fetchError)) {
         throw classifyUploadSessionUrlError(this.toRequestError(fetchError, uploadUrl, false, undefined, "PUT"));
       }
     }
@@ -2476,14 +2918,13 @@ export class OneDriveClient {
             0,
             transferredBytesFromError(error),
           );
-          // Same cancel priority as the multi-range recovery: a transport
-          // AbortError with connection markers belongs to the fallback ladder,
-          // not to user cancellation.
-          if (isRangeCancel(error, this.abortSignal)) throw error;
+          // 宿主掐断的 AbortError（手机切后台）不是取消；改走 requestUrl。
+          const hostAborted = isUnrequestedAbortError(error, this.abortSignal);
+          if (!hostAborted && isRangeCancel(error, this.abortSignal)) throw error;
           if (isResponseByteBudgetError(error)) throw error;
-          let err = error;
+          let err = hostAborted ? this.toRequestError(error, url, false, undefined, "GET") : error;
           if (
-            err instanceof TypeError
+            hostAborted || err instanceof TypeError
             || (err as { status?: number }).status === 0
           ) {
             observedAttempt++;
@@ -2510,7 +2951,7 @@ export class OneDriveClient {
                 fallbackStartedAt,
               );
               if (isResponseByteBudgetError(fallbackErr)) throw fallbackErr;
-              err = fallbackErr;
+              err = isUnrequestedAbortError(fallbackErr, this.abortSignal) ? this.toRequestError(fallbackErr, url, false, undefined, "GET") : fallbackErr;
             }
           }
           if (isUncancellableRequestTimeout(err)) {
@@ -2931,18 +3372,21 @@ export class OneDriveClient {
     } else {
       // S5a: the first eligible file of a session may need to acquire the
       // channel; later files reuse the installed source with no handshake.
-      const source = await this.resolveLanSource(lanHint);
-      if (source !== null) {
+      // A stalled/broken attempt reconnects and retries LAN; the cloud is the
+      // last resort, not the first response to "the sender is busy".
+      let source = await this.resolveLanSource(lanHint);
+      for (let attempt = 0; source !== null; attempt += 1) {
+        const active = source;
         const startedAt = Date.now();
         try {
-          const result = await source.downloadFile(
-            lanHint,
-            onProgress,
-            this.abortSignal ?? undefined,
+          const result = await this.runLanAttempt(
+            filePath,
+            lanHint.size,
+            (signal) => active.downloadFile(lanHint, onProgress, signal),
           );
           const actual = await sha256Hex(result.bytes);
           const elapsedMs = Date.now() - startedAt;
-          const route = await this.readLanRoute(source);
+          const route = await this.readLanRoute(active);
           if (result.bytes.byteLength === lanHint.size
             && actual === result.sha256.toLowerCase()
             && (lanHint.expectedSha256 === undefined
@@ -2980,17 +3424,34 @@ export class OneDriveClient {
             });
             this.diag?.log("execute", `LAN content rejected; falling back: ${filePath}`);
           }
+          // A completed but unusable payload is not a stall; resending it would
+          // only move the same bytes again.
+          break;
         } catch (error) {
+          const retryable = this.abortSignal?.aborted !== true
+            && attempt + 1 < LAN_TRANSFER_RETRY_ATTEMPTS
+            && isRetryableLanFailure(error);
+          const route = await this.readLanRoute(active);
           this.recordLanAttempt({
             outcome: "fallback",
             reason: "source-error",
-            route: await this.readLanRoute(source),
+            route,
             bytes: 0,
             elapsedMs: Date.now() - startedAt,
           });
-          this.diag?.log("execute", `LAN content failed; falling back: ${filePath}`, {
-            error: describeError(error),
+          this.diag?.log(
+            "execute",
+            retryable
+              ? `LAN content failed; reconnecting LAN: ${filePath}`
+              : `LAN content failed; falling back: ${filePath}`,
+            { error: describeError(error) },
+          );
+          if (!retryable) break;
+          this.lanContentSource = null;
+          await new Promise<void>((resolve) => {
+            compatSetTimeout(resolve, LAN_TRANSFER_RETRY_DELAY_MS);
           });
+          source = await this.resolveLanSource(lanHint);
         }
       }
     }
@@ -3030,20 +3491,26 @@ export class OneDriveClient {
         elapsedMs: 0,
       });
     } else {
-      // S5a: same acquisition seam as the buffered lane.
-      const source = await this.resolveLanSource(lanHint);
-      if (source !== null) {
+      // S5a: same acquisition seam as the buffered lane. A stall reconnects
+      // and retries LAN before the cloud is considered.
+      let source = await this.resolveLanSource(lanHint);
+      for (let attempt = 0; source !== null; attempt += 1) {
+        const active = source;
         const startedAt = Date.now();
         try {
-          const result = await source.downloadFileToPath(
-            lanHint,
-            localPath,
-            adapter,
-            onProgress,
-            this.abortSignal ?? undefined,
+          const result = await this.runLanAttempt(
+            filePath,
+            lanHint.size,
+            (signal) => active.downloadFileToPath(
+              lanHint,
+              localPath,
+              adapter,
+              onProgress,
+              signal,
+            ),
           );
           const elapsedMs = Date.now() - startedAt;
-          const route = await this.readLanRoute(source);
+          const route = await this.readLanRoute(active);
           if (result.size === lanHint.size
             && result.hash.length > 0
             && (lanHint.expectedSha256 === undefined
@@ -3081,18 +3548,33 @@ export class OneDriveClient {
             });
             this.diag?.log("execute", `LAN content rejected; falling back: ${filePath}`);
           }
+          break;
         } catch (error) {
           await adapter.remove(localPath).catch(() => undefined);
+          const retryable = this.abortSignal?.aborted !== true
+            && attempt + 1 < LAN_TRANSFER_RETRY_ATTEMPTS
+            && isRetryableLanFailure(error);
+          const route = await this.readLanRoute(active);
           this.recordLanAttempt({
             outcome: "fallback",
             reason: "source-error",
-            route: await this.readLanRoute(source),
+            route,
             bytes: 0,
             elapsedMs: Date.now() - startedAt,
           });
-          this.diag?.log("execute", `LAN content failed; falling back: ${filePath}`, {
-            error: describeError(error),
+          this.diag?.log(
+            "execute",
+            retryable
+              ? `LAN content failed; reconnecting LAN: ${filePath}`
+              : `LAN content failed; falling back: ${filePath}`,
+            { error: describeError(error) },
+          );
+          if (!retryable) break;
+          this.lanContentSource = null;
+          await new Promise<void>((resolve) => {
+            compatSetTimeout(resolve, LAN_TRANSFER_RETRY_DELAY_MS);
           });
+          source = await this.resolveLanSource(lanHint);
         }
       }
     }
@@ -3341,6 +3823,8 @@ export class OneDriveClient {
     let url: string | null =
       "/me/drive/special/approot:/vaults:/children?$top=200&$select=id,name,folder";
     let pages = 0;
+    /** 404 只重试一次：多试无益，但一次足以排除瞬时抖动。 */
+    let attempts = 0;
     while (url) {
       if (pages >= EASYSYNC_VAULTS_MAX_PAGES) {
         throw new Error("EasySync repository detection exceeded its page budget");
@@ -3353,8 +3837,24 @@ export class OneDriveClient {
           error instanceof OneDriveError
           && error.type === OneDriveErrorType.NotFound
         ) {
-          // No vaults/ directory at all — confirmed absence, not a failure.
-          return { kind: "none" };
+          // 404 不等于"云端一个仓库都没有"（2026-12-01 现场纠正）。
+          // 这个函数从来不先确保 App Folder 存在，所以 404 同时覆盖两种
+          // 完全不同的处境：真的还没有 vaults/（新账号），以及"这次没读到"。
+          // 现场报告里同一秒出现 423（目录存在、只是被锁）与 404，就是后者：
+          // 判成 none 之后首同步直接静默建出一个空仓库，两台设备从此各同步
+          // 各的，用户全程没有任何提示。
+          //
+          // 因此这里不再当"确认无"，而是重试一次；仍失败就报 unknown，由调用
+          // 方决定怎么对用户说，绝不静默进入新建分支。
+          if (attempts++ === 0) {
+            this.diag?.warn(
+              "onedrive",
+              "vaults listing returned 404; retrying before treating the cloud as empty",
+              { mutations: 0 },
+            );
+            continue;
+          }
+          return { kind: "unknown", reason: "vaults-listing-not-found" };
         }
         throw error;
       }
@@ -4588,7 +5088,7 @@ export class OneDriveClient {
         0,
         transferredBytesFromError(fetchErr),
       );
-      if (isAbortError(fetchErr)) throw fetchErr;
+      if (isAbortError(fetchErr) && !isUnrequestedAbortError(fetchErr, this.abortSignal)) throw fetchErr;
       if (isResponseByteBudgetError(fetchErr)) throw fetchErr;
       // Slow-connection aborts are retryable upstream (fresh connection via
       // the waterfall); falling back to requestUrl would silently continue
@@ -4660,7 +5160,7 @@ export class OneDriveClient {
         0,
         transferredBytesFromError(fetchErr),
       );
-      if (isAbortError(fetchErr)) throw fetchErr;
+      if (isAbortError(fetchErr) && !isUnrequestedAbortError(fetchErr, this.abortSignal)) throw fetchErr;
       if (isResponseByteBudgetError(fetchErr)) throw fetchErr;
       // Slow-connection aborts are retryable upstream (fresh connection via
       // the waterfall); falling back to requestUrl would silently continue
@@ -5222,10 +5722,6 @@ function assertByteBudget(
   }
 }
 
-export function isResponseByteBudgetError(error: unknown): error is ResponseByteBudgetError {
-  return error instanceof ResponseByteBudgetError;
-}
-
 function requestAttemptStatus(
   error: OneDriveError,
   signal: AbortSignal | null,
@@ -5535,7 +6031,10 @@ function hasEasySyncControlSlot(children: readonly DriveItem[]): boolean {
 export type EasySyncRepositoryDetection =
   | { kind: "none" }
   | { kind: "same-name" }
-  | { kind: "others"; repositories: string[] };
+  | { kind: "others"; repositories: string[] }
+  /** 读不到云端仓库清单（如 vaults/ 列举反复 404）。**不等于云端为空**：
+   *  调用方必须把它当作"未知"处理，不能据此进入新建分支（2026-12-01）。 */
+  | { kind: "unknown"; reason: string };
 /** Filename shapes produced by rclone-crypt-style name encryption (research
  *  doc §124): a long unrecognisable token with no extension. */
 const REMOTELY_SAVE_CIPHER_NAME_PATTERN = /^[A-Za-z0-9_-]{16,}$/;
@@ -5586,6 +6085,13 @@ export function classifyRemotelySaveVaultChildren(
 
 const REMOTELY_SAVE_COPY_TIMEOUT_MS = 180_000;
 const REMOTELY_SAVE_COPY_POLL_INTERVAL_MS = 3_000;
+
+/** A non-negative finite byte count from a Graph JSON field, or null. */
+function readGraphByteCount(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? value
+    : null;
+}
 
 /** Resolve the only routes that may receive a Microsoft Graph bearer token. */
 function resolveAuthenticatedGraphUrl(apiPath: string): string {
@@ -5844,226 +6350,70 @@ function exactArrayBuffer(chunk: Uint8Array): ArrayBuffer {
   return chunk.slice().buffer;
 }
 
-/**
- * Split a byte count's bit length into the two big-endian 32-bit words the
- * SHA-256 padding stores (high word first). Exported for the boundary test:
- * a stream of 2^32 bits (512 MiB) is the first size where the low word alone
- * stops being enough.
- */
-export function sha256BitLengthWords(totalBytes: number): [number, number] {
-  const totalBitLength = totalBytes * 8;
-  return [Math.floor(totalBitLength / 0x1_0000_0000), totalBitLength >>> 0];
+function firstThumbnailUrl(body: unknown): string | null {
+  if (!isRecord(body) || !Array.isArray(body.value)) return null;
+  for (const entry of body.value) {
+    if (!isRecord(entry)) continue;
+    const large = entry.large;
+    if (!isRecord(large)) continue;
+    const url = large.url;
+    if (typeof url === "string" && url.length > 0) return url;
+  }
+  return null;
 }
 
-/**
- * Incremental SHA-256 over a byte stream.
- *
- * Why a hand-written hasher exists at all: mobile downloads write bytes to disk
- * as they arrive (`.part` streaming) and the LAN receiver streams into 1 MiB
- * partitions, so the digest must be computed while the payload flows. WebCrypto
- * can only digest a complete buffer, which for a 100 MB file would mean a
- * second full copy in memory — exactly what the mobile path must avoid.
- *
- * Throughput is a functional requirement, not vanity: both callers hash the
- * same bytes their transfer is blocked on, so this loop's speed is a floor
- * under the achieved transfer rate. The pre-2026-11-21 shape measured
- * 41.9 MiB/s on a 94.7 MiB file (2.2 s of hashing per file per side); the shape
- * below measures 81.2 MiB/s (1.94x, 1.14 s) on the same file.
- * The shape is chosen for that:
- *   - one 16-word rolling schedule reused across blocks: a fresh 64-word array
- *     per 64-byte block cost 4x more, dominated by allocation;
- *   - the first 16 rounds read the message words and compress in the same pass,
- *     so each scheduled word is written once instead of load-then-reread;
- *   - rotation is inlined as shift expressions rather than a helper call, which
- *     keeps the hot loop monomorphic.
- *
- * Correctness is pinned byte-for-byte against WebCrypto across block, padding
- * and chunking boundaries in `tests/onedrive-streaming-sha256.test.ts`.
- * `digestHex` finalizes the state (single-shot), which is how both callers use it.
- */
-export class StreamingSha256 {
-  /** Typed array, not a plain array: the hot loop indexes this 64 times per
-   *  block, and a plain array of numeric literals pays a per-read element-kind
-   *  check. Measured inside the full shape change (1.94x overall). */
-  private static readonly K = new Int32Array([
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5,
-    0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
-    0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
-    0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-    0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
-    0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3,
-    0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5,
-    0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
-    0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-  ]);
-
-  private h0 = 0x6a09e667;
-  private h1 = 0xbb67ae85;
-  private h2 = 0x3c6ef372;
-  private h3 = 0xa54ff53a;
-  private h4 = 0x510e527f;
-  private h5 = 0x9b05688c;
-  private h6 = 0x1f83d9ab;
-  private h7 = 0x5be0cd19;
-  private pending = new Uint8Array(64);
-  private pendingLength = 0;
-  private totalBytes = 0;
-  /** One rolling message schedule for the whole stream; index `t & 15`. */
-  private readonly schedule = new Int32Array(16);
-
-  update(chunk: Uint8Array): void {
-    let offset = 0;
-    this.totalBytes += chunk.length;
-    if (this.pendingLength > 0) {
-      const take = Math.min(64 - this.pendingLength, chunk.length);
-      this.pending.set(chunk.subarray(0, take), this.pendingLength);
-      this.pendingLength += take;
-      offset += take;
-      if (this.pendingLength === 64) {
-        this.processBlock(this.pending, 0);
-        this.pendingLength = 0;
-      }
-    }
-    while (offset + 64 <= chunk.length) {
-      this.processBlock(chunk, offset);
-      offset += 64;
-    }
-    if (offset < chunk.length) {
-      this.pending.set(chunk.subarray(offset), 0);
-      this.pendingLength = chunk.length - offset;
+/** Read one response header from either the host's Headers instance or the
+ *  plain object used by test doubles. */
+function responseHeaderValue(
+  response: RequestUrlResponse,
+  name: string,
+): string {
+  const headers: unknown = response.headers;
+  if (!headers) return "";
+  const getter = (headers as { get?: unknown }).get;
+  if (typeof getter === "function") {
+    const value = (getter as (name: string) => string | null).call(headers, name);
+    return typeof value === "string" ? value : "";
+  }
+  if (isRecord(headers)) {
+    const wanted = name.toLowerCase();
+    for (const [key, value] of Object.entries(headers)) {
+      if (key.toLowerCase() === wanted && typeof value === "string") return value;
     }
   }
+  return "";
+}
 
-  digestHex(): string {
-    const finalBlock = new Uint8Array(128);
-    if (this.pendingLength > 0) {
-      finalBlock.set(this.pending.subarray(0, this.pendingLength), 0);
-    }
-    finalBlock[this.pendingLength] = 0x80;
-    const needsTwoBlocks = this.pendingLength >= 56;
-    const lengthOffset = needsTwoBlocks ? 120 : 56;
-    // SHA-256 pads with the message length in bits as one 64-bit big-endian
-    // value. Writing only the low word silently hashes the wrong length for
-    // streams of 2^32 bits (512 MiB) and larger.
-    const [hi, lo] = sha256BitLengthWords(this.totalBytes);
-    finalBlock[lengthOffset] = (hi >>> 24) & 0xff;
-    finalBlock[lengthOffset + 1] = (hi >>> 16) & 0xff;
-    finalBlock[lengthOffset + 2] = (hi >>> 8) & 0xff;
-    finalBlock[lengthOffset + 3] = hi & 0xff;
-    finalBlock[lengthOffset + 4] = (lo >>> 24) & 0xff;
-    finalBlock[lengthOffset + 5] = (lo >>> 16) & 0xff;
-    finalBlock[lengthOffset + 6] = (lo >>> 8) & 0xff;
-    finalBlock[lengthOffset + 7] = lo & 0xff;
-    this.processBlock(finalBlock, 0);
-    if (needsTwoBlocks) {
-      this.processBlock(finalBlock, 64);
-    }
-    const bytes = new Uint8Array(32);
-    const words = [this.h0, this.h1, this.h2, this.h3, this.h4, this.h5, this.h6, this.h7];
-    for (let i = 0; i < 8; i++) {
-      bytes[i * 4] = (words[i] >>> 24) & 0xff;
-      bytes[i * 4 + 1] = (words[i] >>> 16) & 0xff;
-      bytes[i * 4 + 2] = (words[i] >>> 8) & 0xff;
-      bytes[i * 4 + 3] = words[i] & 0xff;
-    }
-    let hex = "";
-    for (let i = 0; i < bytes.length; i++) {
-      hex += bytes[i].toString(16).padStart(2, "0");
-    }
-    return hex;
+/** Some mobile stacks omit the thumbnail Content-Type; sniff the four common
+ *  preview formats instead of showing a broken image. */
+function detectImageContentType(bytes: ArrayBuffer): string {
+  const head = new Uint8Array(bytes, 0, Math.min(bytes.byteLength, 16));
+  if (head.length >= 3 && head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) {
+    return "image/jpeg";
   }
-
-  private processBlock(block: Uint8Array, offset: number): void {
-    const w = this.schedule;
-    const k = StreamingSha256.K;
-    let a = this.h0;
-    let b = this.h1;
-    let c = this.h2;
-    let d = this.h3;
-    let e = this.h4;
-    let f = this.h5;
-    let g = this.h6;
-    let h = this.h7;
-
-    // Rounds 0–15 read the block straight into the schedule and compress it in
-    // the same pass; keeping the two loops identical in the hot path was slower
-    // because every word was written and then re-read from the array.
-    for (let t = 0; t < 16; t += 1) {
-      const i = offset + t * 4;
-      const word = ((block[i] << 24)
-        | (block[i + 1] << 16)
-        | (block[i + 2] << 8)
-        | block[i + 3]) | 0;
-      w[t] = word;
-      const s1 = ((e >>> 6) | (e << 26))
-        ^ ((e >>> 11) | (e << 21))
-        ^ ((e >>> 25) | (e << 7));
-      const ch = (e & f) ^ (~e & g);
-      const temp1 = (h + s1 + ch + k[t] + word) | 0;
-      const s0 = ((a >>> 2) | (a << 30))
-        ^ ((a >>> 13) | (a << 19))
-        ^ ((a >>> 22) | (a << 10));
-      const maj = (a & b) ^ (a & c) ^ (b & c);
-      const temp2 = (s0 + maj) | 0;
-      h = g;
-      g = f;
-      f = e;
-      e = (d + temp1) | 0;
-      d = c;
-      c = b;
-      b = a;
-      a = (temp1 + temp2) | 0;
-    }
-
-    // Rounds 16–63 reuse the 16 slots: `t & 15` is the word leaving the
-    // window, so the schedule needs no 64-word array and no zero fill.
-    for (let t = 16; t < 64; t += 1) {
-      const w15 = w[(t - 15) & 15];
-      const w2 = w[(t - 2) & 15];
-      const s0 = ((w15 >>> 7) | (w15 << 25))
-        ^ ((w15 >>> 18) | (w15 << 14))
-        ^ (w15 >>> 3);
-      const s1 = ((w2 >>> 17) | (w2 << 15))
-        ^ ((w2 >>> 19) | (w2 << 13))
-        ^ (w2 >>> 10);
-      const word = (w[t & 15] + s0 + w[(t - 7) & 15] + s1) | 0;
-      w[t & 15] = word;
-      const rs1 = ((e >>> 6) | (e << 26))
-        ^ ((e >>> 11) | (e << 21))
-        ^ ((e >>> 25) | (e << 7));
-      const ch = (e & f) ^ (~e & g);
-      const temp1 = (h + rs1 + ch + k[t] + word) | 0;
-      const rs0 = ((a >>> 2) | (a << 30))
-        ^ ((a >>> 13) | (a << 19))
-        ^ ((a >>> 22) | (a << 10));
-      const maj = (a & b) ^ (a & c) ^ (b & c);
-      const temp2 = (rs0 + maj) | 0;
-      h = g;
-      g = f;
-      f = e;
-      e = (d + temp1) | 0;
-      d = c;
-      c = b;
-      b = a;
-      a = (temp1 + temp2) | 0;
-    }
-
-    this.h0 = (this.h0 + a) | 0;
-    this.h1 = (this.h1 + b) | 0;
-    this.h2 = (this.h2 + c) | 0;
-    this.h3 = (this.h3 + d) | 0;
-    this.h4 = (this.h4 + e) | 0;
-    this.h5 = (this.h5 + f) | 0;
-    this.h6 = (this.h6 + g) | 0;
-    this.h7 = (this.h7 + h) | 0;
+  if (
+    head.length >= 8
+    && head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4e && head[3] === 0x47
+  ) {
+    return "image/png";
   }
+  if (
+    head.length >= 6
+    && head[0] === 0x47 && head[1] === 0x49 && head[2] === 0x46
+  ) {
+    return "image/gif";
+  }
+  if (
+    head.length >= 12
+    && head[0] === 0x52 && head[1] === 0x49 && head[2] === 0x46 && head[3] === 0x46
+    && head[8] === 0x57 && head[9] === 0x45 && head[10] === 0x42 && head[11] === 0x50
+  ) {
+    return "image/webp";
+  }
+  if (head.length >= 2 && head[0] === 0x42 && head[1] === 0x4d) {
+    return "image/bmp";
+  }
+  return "";
 }
 
 function responseToText(

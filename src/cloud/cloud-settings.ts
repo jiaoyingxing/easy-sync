@@ -32,7 +32,11 @@ type CloudConnectionStatus =
   | "connected"
   | "failed";
 
-/** 失败类别：只用于选择用户可见的一句话，不记录服务端原文。 */
+/** 失败类别：只用于选择用户可见的一句话，不记录服务端原文。
+ *
+ *  `storageFull` 是「远端空间已满」（HTTP 507）的独立档（2026-11-30）：它曾
+ *  落在 `service` 里，界面于是给出「重启网关或换一个 WebDAV 服务」——对满盘
+ *  是错误方向。507 是确定的服务端答复，与「服务器出故障」不是同一类事实。 */
 export type CloudConnectionFailureKind =
   | "authRejected"
   | "forbidden"
@@ -40,6 +44,7 @@ export type CloudConnectionFailureKind =
   | "network"
   | "tls"
   | "rateLimited"
+  | "storageFull"
   | "service"
   | "config"
   | "unknown";
@@ -96,6 +101,7 @@ const CLOUD_FAILURE_KIND_KEYS: Readonly<
   network: "network",
   tls: "tls",
   rateLimited: "rateLimited",
+  storageFull: "storageFull",
   service: "service",
   config: "config",
   unknown: "unknown",

@@ -94,6 +94,11 @@ export class LocalReplacementTruncatedError extends Error {
  * 覆盖会自己盖章、丢掉传入的 mtime（`vault.modify` 与 `writeBinary` 均如此），
  * 而 `.md` 正是库内绝大多数文件，所以移动端不做这件事，保持宿主默认行为。
  *
+ * 例外（2026-12-02）：取回已释放文件时允许传 `allowMobile`。释放功能只开放
+ * 非笔记文件（`.md` 一律拒绝），上面「手机给 `.md` 自己盖章」的理由在这里不
+ * 成立；而这一条写入要靠释放前本机时间把文件放回列表原位置，手机同样需要。
+ * 宿主若仍忽略该值，行为退回「按写入时刻盖章」，不会比原来更差。
+ *
  * 只接受可信时刻：不早于 1970-01-02 的有限值。缺时间、负值、非有限值，以及
  * 历史状态里当占位符用的极小值（`mtime: 0`／`1`）一律不还原——把一个占位数字
  * 写进用户文件的时间，比不还原更糟。
@@ -102,11 +107,20 @@ export class LocalReplacementTruncatedError extends Error {
  */
 const EARLIEST_PLAUSIBLE_MTIME = Date.UTC(1970, 0, 2);
 
+export interface RestoreMtimeOptions {
+  /**
+   * 手机端也允许还原。只给「取回已释放文件」这条路径用：那里的文件必然不是
+   * `.md`，且还原的是同一份内容释放前的本机时间（见上方例外说明）。
+   */
+  allowMobile?: boolean;
+}
+
 export function restorableLocalMtime(
   remoteMtime: number | undefined,
   platform: HostPlatformFacts,
+  options?: RestoreMtimeOptions,
 ): number | undefined {
-  if (!platform.isDesktopApp) return undefined;
+  if (!platform.isDesktopApp && options?.allowMobile !== true) return undefined;
   if (remoteMtime === undefined || !Number.isFinite(remoteMtime)) {
     return undefined;
   }

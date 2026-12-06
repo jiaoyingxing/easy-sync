@@ -47,6 +47,7 @@ export interface LocaleStrings {
   // ---- Cloud switch confirmation (typed gate) ----
   "cloudSwitch.gate.title": string;
   "cloudSwitch.gate.message": string;
+  "cloudSwitch.gate.webdavWarning": string;
   "cloudSwitch.gate.inputLabel": string;
   "cloudSwitch.gate.confirm": string;
 
@@ -68,6 +69,7 @@ export interface LocaleStrings {
 
   // ---- Settings ----
   "settings.account.name": string;
+  "settings.account.storage.chip": string;
   "settings.account.desc.loggedIn": string;
   "settings.account.desc.loggedInInactive": string;
   "settings.account.switchTo": string;
@@ -156,6 +158,7 @@ export interface LocaleStrings {
   "settings.cloudTest.failed.network": string;
   "settings.cloudTest.failed.tls": string;
   "settings.cloudTest.failed.rateLimited": string;
+  "settings.cloudTest.failed.storageFull": string;
   "settings.cloudTest.failed.service": string;
   "settings.cloudTest.failed.config": string;
   "settings.cloudTest.failed.unknown": string;
@@ -165,6 +168,7 @@ export interface LocaleStrings {
   "settings.cloudTest.action.network": string;
   "settings.cloudTest.action.tls": string;
   "settings.cloudTest.action.rateLimited": string;
+  "settings.cloudTest.action.storageFull": string;
   "settings.cloudTest.action.service": string;
   "settings.cloudTest.action.config": string;
   "settings.cloudTest.action.unknown": string;
@@ -390,7 +394,8 @@ export interface LocaleStrings {
   "syncView.progress": string;
   "syncView.conflict.keepLocal": string;
   "syncView.conflict.keepRemote": string;
-  "syncView.conflict.skip": string;
+  "syncView.conflict.keepBoth": string;
+  "syncView.conflict.cloudCopyLabel": string;
   "syncView.conflict.defaultReason": string;
   "syncView.conflict.batchNote": string;
   "syncView.conflict.batchExcludedNote": string;
@@ -425,23 +430,37 @@ export interface LocaleStrings {
   "syncView.delete.confirmAll": string;
   "syncView.delete.confirmAllTitle": string;
   "syncView.delete.confirmAllMessage": string;
-  "syncView.delete.confirmAllWarning": string;
+  "syncView.delete.confirmAction": string;
   "syncView.delete.reject": string;
   "syncView.delete.reason": string;
+  "delete.subject.file": string;
+  "delete.subject.folder": string;
+  "delete.subject.localFiles": string;
+  "delete.subject.cloudFile": string;
+  "delete.subject.cloudFolder": string;
+  "delete.destination.local.systemTrash": string;
+  "delete.destination.local.obsidianTrash": string;
+  "delete.destination.local.permanent": string;
+  "delete.destination.cloud.oneDrive": string;
+  "delete.destination.cloud.webDav": string;
+  "delete.destination.cloud.oneDriveFolder": string;
+  "delete.destination.cloud.webDavFolder": string;
+  "delete.restoreFolderDescription": string;
   "syncView.folderSubtree.review": string;
   "syncView.folderSubtree.title": string;
   "syncView.folderSubtree.description": string;
   "syncView.folderSubtree.affectedFolders": string;
   "syncView.folderSubtree.summary": string;
   "syncView.folderSubtree.restoreTitle": string;
-  "syncView.folderSubtree.restoreDescription": string;
   "syncView.folderSubtree.restore": string;
   "syncView.folderSubtree.deleteTitle": string;
-  "syncView.folderSubtree.deleteDescription": string;
   "syncView.folderSubtree.delete": string;
   "syncView.folderSubtree.deleteUnavailableTitle": string;
   "syncView.folderSubtree.deleteUnavailableDescription": string;
+  "syncView.folderSubtree.releasedRestoreTitle": string;
+  "syncView.folderSubtree.releasedDeleteTitle": string;
   "syncView.folderLocation.resolve": string;
+  "syncView.cloudOnly.recordScopeMismatchTitle": string;
   "syncView.folderLocation.title": string;
   "syncView.folderLocation.description": string;
   "syncView.folderLocation.localTitle": string;
@@ -452,27 +471,27 @@ export interface LocaleStrings {
   "syncView.emptyFolder.description": string;
   "syncView.emptyFolder.restoreTitle": string;
   "syncView.emptyFolder.restore": string;
-  "syncView.emptyFolder.restoreDescription": string;
   "syncView.emptyFolder.bindTitle": string;
   "syncView.emptyFolder.bindDescription": string;
   "syncView.emptyFolder.bind": string;
   "syncView.emptyFolder.delete": string;
-  "syncView.emptyFolder.deleteDescription": string;
   "syncView.emptyFolder.deleteUnavailable": string;
   "syncView.emptyFolder.deleteUnavailableDescription": string;
   "syncView.emptyFolder.deleteConfirm": string;
   "syncView.sharedFolderIdentity.resolve": string;
   "syncView.sharedFolderIdentity.confirmTitle": string;
   "syncView.sharedFolderIdentity.confirmIntro": string;
-  "syncView.sharedFolderIdentity.confirmSummary": string;
-  "syncView.sharedFolderIdentity.confirmSameName": string;
+  "syncView.sharedFolderIdentity.confirmSameContent": string;
+  "syncView.sharedFolderIdentity.confirmNeedsReview": string;
   "syncView.sharedFolderIdentity.confirmUnique": string;
-  "syncView.sharedFolderIdentity.confirmSynced": string;
+  "syncView.sharedFolderIdentity.confirmTransfer": string;
+  "syncView.sharedFolderIdentity.confirmReleased": string;
   "syncView.sharedFolderIdentity.confirmLocalEmpty": string;
   "syncView.sharedFolderIdentity.confirmRemoteEmpty": string;
-  "syncView.sharedFolderIdentity.confirmOutro": string;
+  "syncView.sharedFolderIdentity.confirmOutcome": string;
   "syncView.sharedFolderIdentity.confirm": string;
   "syncView.staleIdentity.resolve": string;
+  "syncView.staleIdentity.resolveKeepBoth": string;
   "syncView.scopeCrossing.restore": string;
   "syncView.scopeCrossing.restoreTitle": string;
   "syncView.scopeCrossing.restoreMessage": string;
@@ -486,6 +505,10 @@ export interface LocaleStrings {
   "syncView.scopeCrossing.promptMessageFile": string;
   "syncView.scopeCrossing.promptBatch": string;
   "syncView.staleIdentity.confirmTitle": string;
+  "syncView.staleIdentity.keepBothTitle": string;
+  "syncView.staleIdentity.keepBothMessage": string;
+  "syncView.staleIdentity.keepBothOutcome": string;
+  "syncView.staleIdentity.keepBothConfirm": string;
   "syncView.staleIdentity.fileMessage": string;
   "syncView.staleIdentity.folderMessage": string;
   "syncView.staleIdentity.confirm": string;
@@ -513,9 +536,6 @@ export interface LocaleStrings {
   "syncView.mutationResolution.deleteConfirmTitleRemote": string;
   "syncView.mutationResolution.deleteConfirm": string;
   "syncView.mutationResolution.deleteConfirmMessage": string;
-  "syncView.mutationResolution.deleteConfirmMessageLocal": string;
-  "syncView.mutationResolution.deleteConfirmMessageRemote": string;
-  "syncView.mutationResolution.deleteConfirmWarning": string;
   "syncView.mutationResolution.deleteConfirmStepUploadLocal": string;
   "syncView.mutationResolution.deleteConfirmStepDeleteCloud": string;
   "syncView.mutationResolution.deleteConfirmStepDownloadCloud": string;
@@ -616,6 +636,7 @@ export interface LocaleStrings {
   "result.v2ScopeRecoveryProtocolBlocked": string;
   "result.v2ScopeRecoveryEvidenceUnavailable": string;
   "result.v2ScopeRecoveryVerificationInterrupted": string;
+  "result.descendantBaselineInterrupted": string;
   "result.v2ScopeRecoveryChanged": string;
   "result.remoteReadUnavailable": string;
   "reason.remoteScopeRecreate": string;
@@ -654,6 +675,7 @@ export interface LocaleStrings {
   "notice.scopeCrossing.restored": string;
   "notice.scopeCrossing.confirmed": string;
   "notice.staleIdentity.retired": string;
+  "notice.staleIdentity.keptBoth": string;
   "notice.staleIdentity.failed": string;
   "notice.emptyFolder.restored": string;
   "notice.emptyFolder.bound": string;
@@ -730,6 +752,7 @@ export interface LocaleStrings {
   "reason.folder.local-inspection-failed": string;
   "reason.folder.delete-wait-remote": string;
   "reason.circuitBreaker": string;
+  "reason.circuitBreaker.withCause": string;
   "reason.circuitBreaker.network": string;
   "reason.circuitBreaker.remoteMoving": string;
   "reason.delete.folderNotEmpty": string;
@@ -745,6 +768,77 @@ export interface LocaleStrings {
   "reason.identityReplacement.ambiguous": string;
   "reason.identityReplacement.verificationPending": string;
   "reason.oneWay.folderRetained": string;
+  "reason.cloudOnly.recordsOtherCloud": string;
+  "reason.cloudOnly.folderHasReleasedFiles": string;
+  "cloudOnly.menu.release": string;
+  "cloudOnly.notice.released": string;
+  "cloudOnly.notice.releaseFailed": string;
+  "cloudOnly.notice.notEligible": string;
+  "cloudOnly.notice.downloadConfirm": string;
+  "cloudOnly.command.download": string;
+  "cloudOnly.command.downloadAll": string;
+  "cloudOnly.notice.downloaded": string;
+  "cloudOnly.notice.downloadedAll": string;
+  "cloudOnly.notice.recordsRebuilt": string;
+  "cloudOnly.notice.downloadFailed": string;
+  "cloudOnly.notice.downloadFailedWithReason": string;
+  "cloudOnly.notice.downloadCancelled": string;
+  "cloudOnly.notice.deleted": string;
+  "cloudOnly.notice.deleteFailed": string;
+  "cloudOnly.notice.deleteFailedWithReason": string;
+  "cloudOnly.notice.deleteRefusedLocal": string;
+  "cloudOnly.notice.deleteChanged": string;
+  "cloudOnly.notice.deleteCancelled": string;
+  "cloudOnly.notice.cloudMissing": string;
+  "cloudOnly.notice.stillInCloud": string;
+  "cloudOnly.notice.recordRemoved": string;
+  "cloudOnly.status.released": string;
+  "cloudOnly.status.downloading": string;
+  "cloudOnly.status.missing": string;
+  "cloudOnly.detail.title": string;
+  "cloudOnly.detail.path": string;
+  "cloudOnly.detail.size": string;
+  "cloudOnly.detail.remoteTime": string;
+  "cloudOnly.detail.references": string;
+  "cloudOnly.detail.referencesUnknown": string;
+  "cloudOnly.detail.status": string;
+  "cloudOnly.detail.statusCloudOnly": string;
+  "cloudOnly.detail.statusCloudMissing": string;
+  "cloudOnly.detail.missingHint": string;
+  "cloudOnly.detail.removeRecord": string;
+  "cloudOnly.detail.provider": string;
+  "cloudOnly.detail.download": string;
+  "cloudOnly.detail.cancel": string;
+  "cloudOnly.menu.download": string;
+  "cloudOnly.menu.downloading": string;
+  "cloudOnly.menu.showDetails": string;
+  "cloudOnly.menu.copyPath": string;
+  "cloudOnly.menu.delete": string;
+  "cloudOnly.menu.removeRecord": string;
+  "cloudOnly.confirm.release.title": string;
+  "cloudOnly.confirm.release.message": string;
+  "cloudOnly.confirm.release.confirm": string;
+  "cloudOnly.confirm.release.referenced": string;
+  "cloudOnly.confirm.delete.title": string;
+  "cloudOnly.confirm.delete.message": string;
+  "cloudOnly.confirm.delete.confirm": string;
+  "cloudOnly.confirm.delete.referenced": string;
+  "cloudOnly.confirm.removeRecord.title": string;
+  "cloudOnly.confirm.removeRecord.message": string;
+  "cloudOnly.confirm.removeRecord.confirm": string;
+  "cloudOnly.menu.releaseBlocked": string;
+  "cloudOnly.blocked.tooSmall": string;
+  "cloudOnly.blocked.note": string;
+  "cloudOnly.blocked.reserved": string;
+  "cloudOnly.blocked.noBaseline": string;
+  "cloudOnly.blocked.localChanged": string;
+  "cloudOnly.blocked.remoteChanged": string;
+  "cloudOnly.blocked.openNow": string;
+  "cloudOnly.blocked.pendingWork": string;
+  "cloudOnly.blocked.alreadyReleased": string;
+  "cloudOnly.blocked.recordsUnreadable": string;
+  "cloudOnly.blocked.webdav": string;
+  "cloudOnly.blocked.generic": string;
 
   // ---- Auth Errors ----
   "auth.error.clientNotConfigured": string;
@@ -763,6 +857,9 @@ export interface LocaleStrings {
   // ---- Conflict/Delete Feedback Notices ----
   "notice.conflict.keptLocal": string;
   "notice.conflict.keptRemote": string;
+  "notice.conflict.keptBoth": string;
+  "notice.conflict.keptBothUnresolved": string;
+  "notice.conflict.keepBothFailed": string;
   "notice.conflict.failed": string;
   "notice.v2MigrationRequired": string;
   "notice.conflict.downloadFailed": string;
@@ -787,6 +884,8 @@ export interface LocaleStrings {
   // ---- Conflict Detail Modal ----
   "conflictDetail.title": string;
   "conflictDetail.path": string;
+  "conflictDetail.time": string;
+  "conflictDetail.size": string;
   "conflictDetail.modifiedTime": string;
   "conflictDetail.fileSize": string;
   "conflictDetail.localLabel": string;
@@ -794,6 +893,10 @@ export interface LocaleStrings {
   "conflictDetail.file": string;
   "conflictDetail.newer": string;
   "conflictDetail.larger": string;
+  "conflictDetail.keepConsequence": string;
+  "conflictDetail.keepBothConfirmTitle": string;
+  "conflictDetail.keepBothConfirmMessage": string;
+  "conflictDetail.keepBothConfirmAction": string;
   "conflictDetail.localPreview": string;
   "conflictDetail.diffTitle": string;
   "conflictDetail.diffAdded": string;
@@ -837,6 +940,8 @@ export interface LocaleStrings {
   "syncView.fileStatus.notSynced": string;
   "syncView.fileStatus.skip": string;
   "syncView.fileStatus.deferred": string;
+  "syncView.fileStatus.notRechecked": string;
+  "syncView.pendingIssue.notRecheckedThisRound": string;
   "syncView.fileStatus.error": string;
   "syncAction.group.remotePreparation": string;
   "syncAction.group.upload": string;
@@ -890,7 +995,6 @@ export interface LocaleStrings {
   "syncAction.retryLater.active": string;
   "syncAction.authExpired.label": string;
   "syncAction.authExpired.active": string;
-  "syncAction.summary.folderChanges": string;
   "syncAction.summary.fileMoves": string;
   "syncAction.summary.foldersCreated": string;
   "syncAction.summary.foldersMoved": string;
@@ -917,6 +1021,7 @@ export interface LocaleStrings {
   "syncView.progress.remoteScopeRecoveryFailureTitle": string;
   "syncView.progress.remoteScopeRecoveryFailureSummary": string;
   "syncView.cancelSync": string;
+  "syncView.cancelDownload": string;
   "syncView.cancelling": string;
   "syncView.failure.contentUnavailable": string;
   "syncView.failure.network": string;
@@ -1090,9 +1195,10 @@ export interface LocaleStrings {
   // ---- Confirm Modal ----
   "confirm.cancel": string;
   "confirm.confirm": string;
+  "confirm.defer": string;
   "syncPlan.migrationSummary": string;
   "syncPlan.cloudJoinSummary": string;
-  "syncPlan.firstSyncSummary": string;
+  "syncPlan.adjustScope": string;
   "syncPlan.rsAdoptionSummary": string;
   "rsMigration.offerTitle": string;
   "rsMigration.offerBody": string;
@@ -1127,8 +1233,18 @@ export interface LocaleStrings {
   "vaultJoin.offerJoinDesc": string;
   "vaultJoin.offerFreshTitle": string;
   "vaultJoin.offerFreshDesc": string;
+  "vaultJoin.createGateTitle": string;
+  "vaultJoin.createGateMessage": string;
+  "vaultJoin.createGateInput": string;
+  "vaultJoin.createGatePhrase": string;
+  "vaultJoin.createGateConfirm": string;
   "vaultJoin.listTitle": string;
-  "vaultJoin.listGuide": string;
+  "vaultJoin.listGuideStepRename": string;
+  "vaultJoin.listGuideStepSync": string;
+  "vaultJoin.detectUnknownTitle": string;
+  "vaultJoin.detectUnknownMessage": string;
+  "vaultJoin.detectUnknownRetry": string;
+  "vaultJoin.detectUnknownLater": string;
   "vaultJoin.listEmpty": string;
   "vaultJoin.nameCopied": string;
   "vaultJoin.copyUnavailable": string;
@@ -1234,7 +1350,6 @@ export interface LocaleStrings {
   "recovery.noComparableVersion": string;
   "recovery.diffTooLarge": string;
   "recovery.diffIdentical": string;
-  "recovery.windowHint": string;
 }
 
 /** Language tag to locale mapping */

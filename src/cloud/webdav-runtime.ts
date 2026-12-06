@@ -33,7 +33,7 @@ import {
   isWebDavLedgerRebuildPending,
   mayTrustWebDavLedger,
   type WebDavLedgerRebuildMarkerV1,
-} from "./webdav-ledger-trust";
+} from "../sync/webdav-ledger-trust";
 
 /** 需要用户显式确认才能继续（接管已有同步根，或确认远端已有内容）。 */
 export class WebDavRuntimeNeedsConfirmationError extends Error {
@@ -56,6 +56,7 @@ export class WebDavRuntimeError extends Error {
       | "ledger-unrebuildable"
       | "capability-missing"
       | "rate-limited"
+      | "storage-full"
       | "unknown",
     detail: string,
   ) {
@@ -233,9 +234,7 @@ export function createWebDavRuntime(options: WebDavRuntimeOptions): WebDavRuntim
       }
     }
     // 把本机确认结论交给 provider：它才是「跨设备改名识别」这一能力的读取口。
-    if (typeof bootstrapped.provider.setIdentityLedgerTrust === "function") {
-      bootstrapped.provider.setIdentityLedgerTrust(ledgerTrusted);
-    }
+    bootstrapped.provider.identityLedger.setIdentityLedgerTrust(ledgerTrusted);
     const connection: WebDavRuntimeConnection = {
       provider: bootstrapped.provider,
       client: bootstrapped.client,
@@ -293,9 +292,7 @@ export function createWebDavRuntime(options: WebDavRuntimeOptions): WebDavRuntim
       } else {
         cached = updated;
       }
-      if (typeof connection.provider.setIdentityLedgerTrust === "function") {
-        connection.provider.setIdentityLedgerTrust(true);
-      }
+      connection.provider.identityLedger.setIdentityLedgerTrust(true);
       return true;
     },
 
@@ -321,6 +318,14 @@ function toRuntimeError(error: unknown): Error {
     && error.type === RemoteErrorType.RateLimited
   ) {
     return new WebDavRuntimeError("rate-limited", error.message);
+  }
+  // 引导要写根探针／标记；远端满盘时这些写入返回 507（确定答复，不重试）。
+  // 与「服务器出故障」分开：用户要做的是腾空间，不是重启网关或重试。
+  if (
+    error instanceof RemoteError
+    && error.type === RemoteErrorType.InsufficientStorage
+  ) {
+    return new WebDavRuntimeError("storage-full", error.message);
   }
   if (error instanceof WebDavSyncBootstrapRefusedError) {
     const action = error.marker?.action ?? null;

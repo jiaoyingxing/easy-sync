@@ -248,6 +248,30 @@ describe("V2 folder anchors and pure planner", () => {
     })]);
   });
 
+  it("hands a two-way no-descendant shadow pair to the shared-folder review", () => {
+    // 2026-12-03.10: in two-way sync a live same-path shadow folder is the
+    // shared-folder question even when the dead lineage has no descendant file
+    // anchor. Leaving it to delete-local would remove a local folder that may
+    // hold the only copy of its content.
+    const report = planFolderStateV2({
+      envelope: envelope({
+        folders: [{ id: "inbox-new", name: "Inbox" }],
+        folderAnchors: [folderAnchor("inbox-old", "Inbox")],
+      }),
+      localFiles: [],
+      localFolders: localFolders("Inbox"),
+      localFolderScanComplete: true,
+      allowSamePathSharedFolderReview: true,
+    });
+
+    expect(report.items).toEqual([expect.objectContaining({
+      type: "conflict",
+      path: "Inbox",
+      reason: "unanchored-shared-folder",
+      remoteId: "inbox-new",
+    })]);
+  });
+
   it("still mirrors a remote folder deletion when the same path stays empty", () => {
     const report = planFolderStateV2({
       envelope: envelope({
@@ -1034,6 +1058,89 @@ describe("V2 folder anchors and pure planner", () => {
       ],
     });
     expect(fromChild).toEqual(fromRoot);
+  });
+
+  it("reviews a locally deleted folder whose remaining cloud content is released files", () => {
+    // 本机删除整个文件夹、云端只剩已释放文件：规划器给的是 delete-remote，
+    // 不是 missing-local 冲突。发布记录在场时同一份成员投影仍要能复核。
+    const current = envelope({
+      folders: [{ id: "attachments", name: "Attachments" }],
+      files: [{
+        id: "photo",
+        name: "photo.pdf",
+        parentId: "attachments",
+        hash: "b".repeat(64),
+        size: 42,
+      }],
+      folderAnchors: [folderAnchor("attachments", "Attachments")],
+    });
+    const facts = {
+      envelope: current,
+      localFiles: [] as LocalFileEntry[],
+      localFolders: [] as LocalFolderEntry[],
+      localFolderScanComplete: true,
+    };
+
+    const reviewed = buildFolderSubtreeReviewSnapshotV1("Attachments", {
+      ...facts,
+      releasedPaths: ["Attachments/photo.pdf"],
+    });
+    expect(reviewed).toMatchObject({
+      path: "Attachments",
+      issuePaths: ["Attachments"],
+      releasedPaths: ["Attachments/photo.pdf"],
+      members: [
+        { path: "Attachments", kind: "folder", remoteId: "attachments" },
+        {
+          path: "Attachments/photo.pdf",
+          kind: "file",
+          remoteId: "photo",
+        },
+      ],
+    });
+
+    // 没有发布记录时同一个 delete-remote 形状不进入复核：普通删除链自己处理。
+    expect(buildFolderSubtreeReviewSnapshotV1("Attachments", facts))
+      .toBeNull();
+    // 记录在文件夹之外也不算这个文件夹的理由。
+    expect(buildFolderSubtreeReviewSnapshotV1("Attachments", {
+      ...facts,
+      releasedPaths: ["Elsewhere/photo.pdf"],
+    })).toBeNull();
+  });
+
+  it("restores a released-files folder review through the ordinary anchor retirement", () => {
+    const current = envelope({
+      folders: [{ id: "attachments", name: "Attachments" }],
+      files: [{
+        id: "photo",
+        name: "photo.pdf",
+        parentId: "attachments",
+        hash: "b".repeat(64),
+        size: 42,
+      }],
+      folderAnchors: [folderAnchor("attachments", "Attachments")],
+      fileAnchors: [fileAnchor("photo", "Attachments/photo.pdf", "b".repeat(64), 42)],
+    });
+    const reviewed = buildFolderSubtreeReviewSnapshotV1("Attachments", {
+      envelope: current,
+      localFiles: [],
+      localFolders: [],
+      localFolderScanComplete: true,
+      releasedPaths: ["Attachments/photo.pdf"],
+    });
+    expect(reviewed).not.toBeNull();
+
+    const accepted = acceptReviewedFolderSubtreeRestoreV2(
+      current,
+      reviewed!,
+      Date.now(),
+    );
+    expect(accepted).toMatchObject({
+      status: "accepted",
+      retiredFileAnchors: 1,
+      retiredFolderAnchors: 1,
+    });
   });
 
   it("retires only the reviewed subtree anchors so ordinary planning restores cloud truth", () => {
@@ -2115,11 +2222,15 @@ describe("shared folder identity review outcome", () => {
       localFolders: 1,
       remoteFiles: 3,
       remoteFolders: 1,
-      sameNameFiles: 2,
-      sameSizeFiles: 1,
-      localOnlyFiles: 1,
-      remoteOnlyFiles: 1,
-      previouslySyncedFiles: 1,
+      merge: {
+        sameContentFiles: 1,
+        needsReviewFiles: 1,
+        localOnlyFiles: 1,
+        remoteOnlyFiles: 1,
+        transferFiles: 2,
+        transferBytes: 20,
+        releasedRemoteOnlyFiles: 0,
+      },
     });
   });
 
@@ -2159,11 +2270,45 @@ describe("shared folder identity review outcome", () => {
       localFolders: 0,
       remoteFiles: 2,
       remoteFolders: 0,
-      sameNameFiles: 2,
-      sameSizeFiles: 1,
+      merge: {
+        sameContentFiles: 1,
+        needsReviewFiles: 1,
+        localOnlyFiles: 0,
+        remoteOnlyFiles: 0,
+        transferFiles: 0,
+        transferBytes: 0,
+        releasedRemoteOnlyFiles: 0,
+      },
+    });
+  });
+
+  it("keeps released remote-only files out of the transfer workload", () => {
+    const current = envelope({
+      folders: [{ id: "notes", name: "Notes" }],
+      files: [
+        { id: "file-a", name: "a.md", parentId: "notes" },
+        { id: "file-cloud", name: "cloud.pdf", parentId: "notes" },
+      ],
+      folderAnchors: [],
+    });
+
+    const outcome = buildSharedFolderIdentityResolutionSnapshotV1("Notes", {
+      envelope: current,
+      localFiles: [localFile("Notes/a.md")],
+      localFolders: localFolders("Notes"),
+      localFolderScanComplete: true,
+      isReleasedRemoteFile: (entry) => entry.path === "Notes/cloud.pdf",
+    });
+
+    expect(outcome.status).toBe("ready");
+    if (outcome.status !== "ready") return;
+    expect(outcome.snapshot.summary.merge).toMatchObject({
+      sameContentFiles: 1,
       localOnlyFiles: 0,
       remoteOnlyFiles: 0,
-      previouslySyncedFiles: 1,
+      transferFiles: 0,
+      transferBytes: 0,
+      releasedRemoteOnlyFiles: 1,
     });
   });
 
@@ -2244,6 +2389,23 @@ describe("V2 derived folder mappings", () => {
         driveId: "clippings",
         parentId: scope.filesRootId,
       }),
+    ]);
+  });
+
+  it("derives a same-path pair whose files are identical", () => {
+    const input = envelope({
+      folders: [{ id: "clippings", name: "Clippings" }],
+      files: [{ id: "clip-a", name: "a.md", parentId: "clippings" }],
+      folderAnchors: [],
+    });
+
+    expect(deriveMissingFolderMappingCandidatesV2({
+      envelope: input,
+      localFiles: [localFile("Clippings/a.md", hashA)],
+      localFolders: localFolders("Clippings"),
+      localFolderScanComplete: true,
+    })).toEqual([
+      expect.objectContaining({ path: "Clippings", driveId: "clippings" }),
     ]);
   });
 

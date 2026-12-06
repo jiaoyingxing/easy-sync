@@ -3,8 +3,8 @@
  *
  * Opens when the user clicks "查看详情" on a conflict item.
  * Shows:
- *  1. Metadata comparison table (local vs remote: mtime, size)
- *  2. Local file content preview
+ *  1. Metadata comparison table (local vs remote: time, size)
+ *  2. On-demand cloud thumbnail for binary conflicts (no original download)
  *  3. Line-by-line diff (when remote content is downloadable)
  *  4. Action buttons: [Keep Local] [Keep Remote] [Skip]
  *
@@ -13,9 +13,17 @@
  */
 
 import type EasySyncPlugin from "../main";
+import { getConfigDir, getEasySyncPaths } from "../obsidian-compat";
 import type { SyncPlanItem } from "../sync/types";
+import { isExcludedFromConflictCopyPath } from "../sync/sync-direction";
 import { compareContentBuffers } from "../sync/content-equality";
-import { computeDisplayDiff } from "./diff-engine";
+import {
+  binaryPreviewKind,
+  isBinaryLikePath,
+  renderConflictPreview,
+} from "./conflict-binary-preview";
+import type { ConflictThumbnail } from "./conflict-binary-preview";
+import { computeDisplayDiff } from "../diff-engine";
 import {
   MAX_FALLBACK_PREVIEW_LINES,
   MAX_TEXT_DIFF_BYTES_PER_SIDE,
@@ -24,6 +32,7 @@ import {
   sameVisibleText,
 } from "./diff-view-renderer";
 import {
+  canOfferConflictKeepBoth,
   conflictHasMissingLocalSide,
   shouldAutoLoadRemoteComparison,
   summarizeConflictDetail,
@@ -33,11 +42,14 @@ import {
   FileComparisonModal,
   formatFileSize,
 } from "./file-comparison-modal";
+import { ConfirmModal } from "./confirm-modal";
 
-/**
- * Keep both line-number columns only as wide as the largest number in this diff.
- * Re-exported from the shared renderer for callers/tests that import it here.
- */
+/** Above this size the keep-both action asks before downloading the cloud
+ *  original; below it the explicit click is the confirmation. */
+const KEEP_BOTH_CONFIRM_BYTES = 8 * 1024 * 1024;
+
+// Keep both line-number columns only as wide as the largest number in this diff.
+// Re-exported from the shared renderer for callers/tests that import it here.
 export { getDiffLineNumberWidth } from "./diff-view-renderer";
 
 /**
@@ -50,6 +62,10 @@ type ConflictDetailStageOutcome =
 
 export class ConflictDetailModal extends FileComparisonModal {
   private onResolved: (() => void) | undefined;
+  /** Remote preview copies under the plugin runtime dir; removed on close. */
+  private readonly previewTempFiles = new Set<string>();
+  /** A slow comparison can finish after the user closed the modal. */
+  private previewClosed = false;
 
   constructor(
     private readonly plugin: EasySyncPlugin,
@@ -68,11 +84,21 @@ export class ConflictDetailModal extends FileComparisonModal {
   /** One detail modal at a time: same path rejected, another path replaces. */
   override open(): void {
     if (!this.takeOverSingleInstance(this.item.path, { replace: true })) return;
+    this.previewClosed = false;
     super.open();
   }
 
   override onClose(): void {
     this.releaseSingleInstance();
+    this.previewClosed = true;
+    const adapter = this.plugin.app.vault.adapter;
+    for (const path of this.previewTempFiles) {
+      void adapter.remove(path).catch(() => {
+        // A native app may still hold the file on Windows; the next preview
+        // prunes leftovers under the same runtime directory.
+      });
+    }
+    this.previewTempFiles.clear();
   }
 
   protected async renderComparison(): Promise<void> {
@@ -91,7 +117,8 @@ export class ConflictDetailModal extends FileComparisonModal {
     // ---- Current comparison summary ----
     const reasonEl = body.createDiv("easy-sync-detail-reason");
     const setSummary = (evidence: ConflictDetailSummaryEvidence) => {
-      reasonEl.setText(summarizeConflictDetail(evidence, this.item.reason, t));
+      const summary = summarizeConflictDetail(evidence, this.item.reason, t);
+      reasonEl.setText(`${summary} ${t("conflictDetail.keepConsequence")}`);
     };
     const setComparisonUnavailableOrReason = () => {
       setSummary(this.item.local && this.item.remote
@@ -140,6 +167,90 @@ export class ConflictDetailModal extends FileComparisonModal {
   }
 
   /**
+   * A file is treated as non-document when the local scanner says so. A
+   * remote-only conflict has no local fact; fall back to the extension so an
+   * image still gets its preview instead of the text path.
+   */
+  private isBinaryLike(isBinary: boolean | undefined): boolean {
+    return isBinary === true
+      || (isBinary === undefined && isBinaryLikePath(this.item.path));
+  }
+
+  /**
+   * Binary conflicts never download the remote original for comparison. The
+   * only remote request is the provider's rendered thumbnail, made after the
+   * user opens this modal; a missing thumbnail falls back to the existing
+   * notice (or the free local image when one exists).
+   */
+  private async renderBinaryComparison(args: {
+    t: (key: string, params?: Record<string, string | number>) => string;
+    body: HTMLElement;
+    loadingEl: HTMLElement;
+    localSideMissing: boolean;
+  }): Promise<void> {
+    const { t, body, loadingEl, localSideMissing } = args;
+    const remote = this.item.remote;
+    const kind = binaryPreviewKind(this.item.path);
+    let thumbnail: ConflictThumbnail | undefined;
+    if (remote && this.plugin.activeCloudReadiness().provider === "onedrive") {
+      loadingEl.setText(t("conflictDetail.fetchingRemote"));
+      const candidate = await this.plugin.onedrive
+        ?.getDriveItemThumbnail(remote.driveId);
+      if (candidate) thumbnail = candidate;
+    }
+    loadingEl.remove();
+    if (this.previewClosed) return;
+    const previewed = await this.renderConflictPreviewContent({
+      t,
+      body,
+      localSideMissing,
+      localImage: kind === "image",
+      thumbnail,
+    });
+    if (!previewed && !this.previewClosed) {
+      body.createDiv("easy-sync-binary-notice").setText(
+        t("conflictDetail.binaryFile"),
+      );
+    }
+  }
+
+  /** Render the approved preview shape and track temp thumbnail files. */
+  private async renderConflictPreviewContent(args: {
+    t: (key: string, params?: Record<string, string | number>) => string;
+    body: HTMLElement;
+    localSideMissing: boolean;
+    localImage: boolean;
+    thumbnail?: ConflictThumbnail;
+  }): Promise<boolean> {
+    const { tmpDir } = getEasySyncPaths(
+      this.plugin.app.vault,
+      this.plugin.manifest.id,
+    );
+    const result = await renderConflictPreview(args.body, {
+      app: this.plugin.app,
+      t: args.t,
+      tmpDir,
+      path: this.item.path,
+      localExists: !args.localSideMissing,
+      localImage: args.localImage,
+      thumbnail: args.thumbnail,
+      onWarn: (message, error) => this.plugin.diag.warn(
+        "execute",
+        `Conflict detail ${message}`,
+        { path: this.item.path, errorKind: getErrorKind(error) },
+      ),
+    });
+    if (this.previewClosed) {
+      for (const path of result.tempFiles) {
+        void this.plugin.app.vault.adapter.remove(path).catch(() => {});
+      }
+      return result.previewed;
+    }
+    for (const path of result.tempFiles) this.previewTempFiles.add(path);
+    return result.previewed;
+  }
+
+  /**
    * Read the local bytes, then render either the remote comparison or the
    * local-only evidence. Returns "settled" when the failure path already
    * rendered the action footer, so the caller must not render it again.
@@ -162,12 +273,26 @@ export class ConflictDetailModal extends FileComparisonModal {
       setSummary,
       setComparisonUnavailableOrReason,
     } = args;
+    const binaryLike = this.isBinaryLike(isBinary);
+    const localSideMissing = conflictHasMissingLocalSide(this.item);
+
+    // Binary conflicts never fetch the remote original. Their only content
+    // evidence is the provider thumbnail, fetched after this modal opened.
+    if (binaryLike) {
+      setSummary({ kind: "reason" });
+      await this.renderBinaryComparison({
+        t,
+        body,
+        loadingEl,
+        localSideMissing,
+      });
+      return { kind: "continue" };
+    }
 
     // Read local file content. A remote-only conflict (local deleted, remote
     // modified) has no local bytes by definition: an empty local side is the
     // honest comparison, and aborting here would hide the remote content the
     // user opened this modal to see.
-    const localSideMissing = conflictHasMissingLocalSide(this.item);
     let localRaw: ArrayBuffer;
     if (localSideMissing) {
       localRaw = new ArrayBuffer(0);
@@ -208,7 +333,6 @@ export class ConflictDetailModal extends FileComparisonModal {
           localRaw,
           localContent,
           localSideMissing,
-          isBinary,
           remote: this.item.remote,
           setSummary,
           setComparisonUnavailableOrReason,
@@ -230,7 +354,6 @@ export class ConflictDetailModal extends FileComparisonModal {
           localRaw,
           localContent,
           localSideMissing,
-          isBinary,
           remote: this.item.remote,
           setSummary,
         });
@@ -262,12 +385,6 @@ export class ConflictDetailModal extends FileComparisonModal {
           this.renderTextPreview(body, localContent, t);
         }
       }
-    } else if (isBinary) {
-      setSummary({ kind: "reason" });
-      loadingEl.remove();
-      body.createDiv("easy-sync-binary-notice").setText(
-        t("conflictDetail.binaryFile"),
-      );
     } else {
       // No remote info — show local content only
       setSummary({ kind: "reason" });
@@ -308,7 +425,6 @@ export class ConflictDetailModal extends FileComparisonModal {
     localContent: string | null;
     /** The local side is known absent (remote-only conflict), not unreadable. */
     localSideMissing?: boolean;
-    isBinary: boolean | undefined;
     remote: NonNullable<SyncPlanItem["remote"]>;
     setSummary: (evidence: ConflictDetailSummaryEvidence) => void;
   }): Promise<ConflictDetailStageOutcome> {
@@ -321,7 +437,6 @@ export class ConflictDetailModal extends FileComparisonModal {
       localRaw,
       localContent,
       localSideMissing,
-      isBinary,
       remote,
       setSummary,
     } = args;
@@ -360,13 +475,7 @@ export class ConflictDetailModal extends FileComparisonModal {
       return { kind: "settled" };
     }
 
-    if (isBinary) {
-      setSummary({ kind: "content-different" });
-      diffHeaderEl.remove();
-      body.createDiv("easy-sync-binary-notice").setText(
-        t("conflictDetail.binaryFile"),
-      );
-    } else if (
+    if (
       localRaw.byteLength > MAX_TEXT_DIFF_BYTES_PER_SIDE ||
       remoteRaw.byteLength > MAX_TEXT_DIFF_BYTES_PER_SIDE
     ) {
@@ -428,7 +537,6 @@ export class ConflictDetailModal extends FileComparisonModal {
     localContent: string | null;
     /** The local side is known absent (remote-only conflict), not unreadable. */
     localSideMissing?: boolean;
-    isBinary: boolean | undefined;
     remote: NonNullable<SyncPlanItem["remote"]>;
     setSummary: (evidence: ConflictDetailSummaryEvidence) => void;
     setComparisonUnavailableOrReason: () => void;
@@ -441,7 +549,6 @@ export class ConflictDetailModal extends FileComparisonModal {
       localRaw,
       localContent,
       localSideMissing,
-      isBinary,
       remote,
       setSummary,
       setComparisonUnavailableOrReason,
@@ -483,7 +590,6 @@ export class ConflictDetailModal extends FileComparisonModal {
             localRaw,
             localContent,
             localSideMissing,
-            isBinary,
             remote,
             setSummary,
           });
@@ -514,55 +620,46 @@ export class ConflictDetailModal extends FileComparisonModal {
     });
   }
 
-  /** Render the metadata comparison table */
+  /** Render the metadata comparison table. Time is context only: the remote
+   *  value is the cloud record time, so this view never marks a "newer" side. */
   private renderMetadata(
     t: (key: string, params?: Record<string, string | number>) => string,
   ): void {
-    const localTime = this.item.local?.mtime
-      ? new Date(this.item.local.mtime)
+    const localMtime = this.item.local?.mtime;
+    const remoteMtime = this.item.remote?.mtime;
+    const localTime = localMtime !== undefined
+      && Number.isFinite(localMtime)
+      && localMtime > 0
+      ? new Date(localMtime)
       : null;
-    const remoteTime = this.item.remote?.mtime
-      ? new Date(this.item.remote.mtime)
+    const remoteTime = remoteMtime !== undefined
+      && Number.isFinite(remoteMtime)
+      && remoteMtime > 0
+      ? new Date(remoteMtime)
       : null;
-    const localIsNewer =
-      localTime && remoteTime && localTime > remoteTime;
-    const remoteIsNewer =
-      localTime && remoteTime && remoteTime > localTime;
+    const localTimeText = localTime
+      ? this.formatTimestamp(localTime.getTime())
+      : null;
+    const remoteTimeText = remoteTime
+      ? this.formatTimestamp(remoteTime.getTime())
+      : null;
     const localSize = this.item.local?.size;
     const remoteSize = this.item.remote?.size;
-    const localLarger =
-      localSize != null && remoteSize != null && localSize > remoteSize;
-    const remoteLarger =
-      localSize != null && remoteSize != null && remoteSize > localSize;
+    const localSizeText = localSize != null ? formatFileSize(localSize) : null;
+    const remoteSizeText = remoteSize != null ? formatFileSize(remoteSize) : null;
     this.renderComparisonTable(
       t("conflictDetail.localLabel"),
       t("conflictDetail.remoteLabel"),
       [
         {
-          label: t("conflictDetail.modifiedTime"),
-          local: localTime
-            ? this.formatTimestamp(localTime.getTime())
-              + (localIsNewer ? ` ${t("conflictDetail.newer")}` : "")
-            : "—",
-          remote: remoteTime
-            ? this.formatTimestamp(remoteTime.getTime())
-              + (remoteIsNewer ? ` ${t("conflictDetail.newer")}` : "")
-            : "—",
-          localHighlighted: Boolean(localIsNewer),
-          remoteHighlighted: Boolean(remoteIsNewer),
+          label: t("conflictDetail.time"),
+          local: localTimeText ?? "—",
+          remote: remoteTimeText ?? "—",
         },
         {
-          label: t("conflictDetail.fileSize"),
-          local: localSize != null
-            ? formatFileSize(localSize)
-              + (localLarger ? ` ${t("conflictDetail.larger")}` : "")
-            : "—",
-          remote: remoteSize != null
-            ? formatFileSize(remoteSize)
-              + (remoteLarger ? ` ${t("conflictDetail.larger")}` : "")
-            : "—",
-          localHighlighted: localLarger,
-          remoteHighlighted: remoteLarger,
+          label: t("conflictDetail.size"),
+          local: localSizeText ?? "—",
+          remote: remoteSizeText ?? "—",
         },
       ],
     );
@@ -585,15 +682,57 @@ export class ConflictDetailModal extends FileComparisonModal {
     pre.createEl("code", { text: lines.slice(0, shown).join("\n") });
   }
 
-  /** Render the bottom action buttons. DOM order: the skip exit first
-   *  (secondary), the two keep-side choices last — on phones the host's
-   *  column-reverse then shows the keep actions on top. */
+  /** Render the bottom action buttons. DOM order: the safe alternative first
+   *  (defer, or keep-both when both sides exist), then the two keep-side
+   *  choices; phones keep the same row order with equal-width buttons instead
+   *  of the host's stacked column. */
   private renderActionButtons(
     t: (key: string, params?: Record<string, string | number>) => string,
   ): void {
-    this.renderFileComparisonActions([
-      {
-        label: t("syncView.conflict.skip"),
+    const offerKeepBoth = canOfferConflictKeepBoth({
+      hasLocal: Boolean(this.item.local),
+      hasRemote: Boolean(this.item.remote),
+      twoWay: this.plugin.syncDirection === "two-way",
+      excludedPath: isExcludedFromConflictCopyPath(
+        this.item.path,
+        getConfigDir(this.plugin.app.vault),
+        this.plugin.manifest.id,
+      ),
+      oneDrive: this.plugin.activeCloudReadiness().provider === "onedrive",
+    });
+    const alternativeAction = offerKeepBoth
+      ? {
+        label: t("syncView.conflict.keepBoth"),
+        onClick: () => {
+          void (async () => {
+            const remoteSize = this.item.remote?.size;
+            if (
+              remoteSize != null
+              && Number.isFinite(remoteSize)
+              && remoteSize > KEEP_BOTH_CONFIRM_BYTES
+            ) {
+              const confirmed = await new ConfirmModal(
+                this.plugin.app,
+                t("conflictDetail.keepBothConfirmTitle"),
+                t("conflictDetail.keepBothConfirmAction"),
+                t("confirm.cancel"),
+                t,
+                {
+                  message: t("conflictDetail.keepBothConfirmMessage", {
+                    size: formatFileSize(remoteSize),
+                  }),
+                },
+              ).awaitConfirm();
+              if (!confirmed) return;
+            }
+            this.close();
+            await this.plugin.resolveConflictKeepBoth(this.item.path);
+            this.onResolved?.();
+          })();
+        },
+      }
+      : {
+        label: t("confirm.defer"),
         onClick: () => {
           this.close();
           void (async () => {
@@ -601,7 +740,9 @@ export class ConflictDetailModal extends FileComparisonModal {
             this.onResolved?.();
           })();
         },
-      },
+      };
+    this.renderFileComparisonActions([
+      alternativeAction,
       {
         label: t("syncView.conflict.keepLocal"),
         className: "easy-sync-detail-action-local",

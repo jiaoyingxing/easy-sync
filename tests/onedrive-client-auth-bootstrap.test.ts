@@ -497,6 +497,187 @@ describe("OneDriveClient vault initialization", () => {
     });
   });
 
+  it("follows a vault rename when the new name does not collide with another repository", async () => {
+    // 2026-12-01：改名不重置。本机名下没有别的仓库时，直接沿用已提交目录。
+    vi.spyOn(obsidian, "requestUrl").mockImplementation(async (options) => {
+      const url = options.url;
+      if (url.endsWith("/me/drive/items/vault-folder-id")) {
+        return {
+          status: 200,
+          headers: {},
+          json: {
+            id: "vault-folder-id",
+            // 云端目录仍叫旧名，本机已改成新名。
+            name: "旧名字",
+            folder: {},
+            parentReference: { driveId: "drive-id", id: "vaults-root-id" },
+          },
+        };
+      }
+      if (url.endsWith("/me/drive/items/files-root-id")) {
+        return {
+          status: 200,
+          headers: {},
+          json: {
+            id: "files-root-id",
+            name: "files",
+            folder: {},
+            parentReference: { driveId: "drive-id", id: "vault-folder-id" },
+          },
+        };
+      }
+      // 本机新名字在云端不存在 → 无人占位。
+      throw Object.assign(new Error("not found"), { status: 404 });
+    });
+    const client = new OneDriveClient(async () => "token");
+
+    const outcome = await client.resolveCommittedScopeAfterRename("新名字", {
+      driveId: "drive-id",
+      vaultFolderId: "vault-folder-id",
+      filesRootId: "files-root-id",
+    });
+    expect(outcome).toEqual({ kind: "free", cloudName: "旧名字" });
+  });
+
+  it("keeps a confirmed rename binding across the per-round cache reset", async () => {
+    // 2026-12-01 review 抓到的真实缺陷：`resolveCommittedScopeAfterRename` 只写
+    // 每轮会被清掉的路径缓存，而 Step 1.5 每轮先 invalidate 再按 ID 回读，
+    // 名字门只认「本机当前名」——于是"改名跟随"在下一轮就被自己推翻，等于
+    // 没做。修复＝已确认绑定存在不被清理的 `renameBindings`，名字门认它。
+    const requestSpy = vi.spyOn(obsidian, "requestUrl").mockImplementation(async (options) => {
+      const url = options.url;
+      if (url.endsWith("/me/drive/items/vault-folder-id")) {
+        return { status: 200, headers: {}, json: {
+          id: "vault-folder-id", name: "旧名字", folder: {},
+          parentReference: { driveId: "drive-id", id: "vaults-root-id" } } };
+      }
+      if (url.endsWith("/me/drive/items/files-root-id")) {
+        return { status: 200, headers: {}, json: {
+          id: "files-root-id", name: "files", folder: {},
+          parentReference: { driveId: "drive-id", id: "vault-folder-id" } } };
+      }
+      return { status: 200, headers: {}, json: { id: "uploaded-id", eTag: "etag-uploaded" } };
+    });
+    const client = new OneDriveClient(async () => "token");
+    const scope = {
+      driveId: "drive-id",
+      vaultFolderId: "vault-folder-id",
+      filesRootId: "files-root-id",
+    };
+
+    await expect(client.resolveCommittedScopeAfterRename("新名字", scope))
+      .resolves.toEqual({ kind: "free", cloudName: "旧名字" });
+
+    // 每轮同步都会先清缓存，再按 ID 回读。
+    client.invalidateVaultScope("新名字");
+    await expect(client.restoreVaultScopeByIdentity("新名字", scope))
+      .resolves.toEqual(scope);
+
+    // 之后的路径拼接必须用云端真名，而不是本机新名。
+    requestSpy.mockClear();
+    await client.uploadFile("新名字", "probe.md", new ArrayBuffer(1));
+    expect(String(requestSpy.mock.calls[0]?.[0].url))
+      .toContain(`/vaults/${encodeURIComponent("旧名字")}/files/probe.md:/content`);
+  });
+
+  it("drops the confirmed rename binding when the user resets", async () => {
+    vi.spyOn(obsidian, "requestUrl").mockImplementation(async (options) => {
+      const url = options.url;
+      if (url.endsWith("/me/drive/items/vault-folder-id")) {
+        return { status: 200, headers: {}, json: {
+          id: "vault-folder-id", name: "旧名字", folder: {},
+          parentReference: { driveId: "drive-id", id: "vaults-root-id" } } };
+      }
+      if (url.endsWith("/me/drive/items/files-root-id")) {
+        return { status: 200, headers: {}, json: {
+          id: "files-root-id", name: "files", folder: {},
+          parentReference: { driveId: "drive-id", id: "vault-folder-id" } } };
+      }
+      throw Object.assign(new Error("not found"), { status: 404 });
+    });
+    const client = new OneDriveClient(async () => "token");
+    const scope = {
+      driveId: "drive-id",
+      vaultFolderId: "vault-folder-id",
+      filesRootId: "files-root-id",
+    };
+    await client.resolveCommittedScopeAfterRename("新名字", scope);
+
+    // reset 路径：先忘绑定，再清缓存；此后名字门恢复 fail-closed。
+    client.forgetRenameBinding("新名字");
+    client.invalidateVaultScope("新名字");
+    await expect(client.restoreVaultScopeByIdentity("新名字", scope))
+      .rejects.toMatchObject({ reason: "vault-folder-invalid" });
+  });
+
+  it("refuses to follow a rename that collides with another live repository", async () => {
+    // 名字已被另一条线占住：绝不能自动跟随，否则会把内容推给别人。
+    vi.spyOn(obsidian, "requestUrl").mockImplementation(async (options) => {
+      const url = options.url;
+      if (url.endsWith("/me/drive/items/vault-folder-id")) {
+        return {
+          status: 200,
+          headers: {},
+          json: {
+            id: "vault-folder-id",
+            name: "旧名字",
+            folder: {},
+            parentReference: { driveId: "drive-id", id: "vaults-root-id" },
+          },
+        };
+      }
+      if (url.endsWith("/me/drive/items/files-root-id")) {
+        return {
+          status: 200,
+          headers: {},
+          json: {
+            id: "files-root-id",
+            name: "files",
+            folder: {},
+            parentReference: { driveId: "drive-id", id: "vault-folder-id" },
+          },
+        };
+      }
+      // 本机新名字下已经有一个不同的目录。
+      return {
+        status: 200,
+        headers: {},
+        json: {
+          id: "other-vault-folder",
+          name: "新名字",
+          folder: {},
+          parentReference: { driveId: "drive-id", id: "vaults-root-id" },
+        },
+      };
+    });
+    const client = new OneDriveClient(async () => "token");
+
+    const outcome = await client.resolveCommittedScopeAfterRename("新名字", {
+      driveId: "drive-id",
+      vaultFolderId: "vault-folder-id",
+      filesRootId: "files-root-id",
+    });
+    expect(outcome).toEqual({
+      kind: "occupied",
+      cloudName: "旧名字",
+      occupiedVaultFolderId: "other-vault-folder",
+    });
+  });
+
+  it("keeps the existing fail-closed result when the committed tree cannot be read", async () => {
+    vi.spyOn(obsidian, "requestUrl").mockImplementation(async () => {
+      throw Object.assign(new Error("boom"), { status: 500 });
+    });
+    const client = new OneDriveClient(async () => "token");
+
+    const outcome = await client.resolveCommittedScopeAfterRename("新名字", {
+      driveId: "drive-id",
+      vaultFolderId: "vault-folder-id",
+      filesRootId: "files-root-id",
+    });
+    expect(outcome.kind).toBe("unreachable");
+  });
+
   it("classifies reachable committed metadata that no longer represents the files root", async () => {
     vi.spyOn(obsidian, "requestUrl").mockImplementation(async (options) => {
       if (options.url.endsWith("/me/drive/items/vault-folder-id")) {
@@ -867,6 +1048,8 @@ describe("OneDriveClient vault initialization", () => {
 
     await client.initVaultScope(vaultName);
     await expect(client.getDriveItemMetadata(vaultName, "missing.md"))
+      .resolves.toBeNull();
+    await expect(client.getRemoteItemMetadata(vaultName, "missing.md"))
       .resolves.toBeNull();
     await client.uploadFile(vaultName, "probe.md", new ArrayBuffer(1));
 

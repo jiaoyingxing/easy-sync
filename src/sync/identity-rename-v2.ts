@@ -105,6 +105,15 @@ interface IdentityRenamePlanOptionsV2 {
     remoteId: string;
     path: string;
   }>;
+  /**
+   * Identities whose bytes are deliberately not on this device (the user
+   * released them to free space). Their local absence is intended, so neither a
+   * remote move nor a relocation claimed from content pairing may be planned
+   * for them. The remote identity is the stable key; the path covers
+   * path-identity providers and records whose id could not be resolved.
+   */
+  cloudOnlyRemoteIds?: readonly string[];
+  cloudOnlyPaths?: readonly string[];
 }
 
 /** Plan only identity-proven moves. Execution still requires local/remote CAS. */
@@ -128,19 +137,28 @@ export function planIdentityRenamesFromStateV2(
   const pathByRemoteId = state.remotePathById;
   const remoteIdByPath = new Map([...pathByRemoteId].map(([id, path]) => [normalizeIdentityPath(path), id]));
   const localByPath = new Map(localEntries.map((entry) => [normalizeIdentityPath(entry.path), entry]));
+  const cloudOnlyRemoteIdSet = new Set(options.cloudOnlyRemoteIds ?? []);
+  const cloudOnlyPathSet = new Set(
+    (options.cloudOnlyPaths ?? []).map((path) => normalizeIdentityPath(path)),
+  );
   const occupiedAnchoredLocalPaths = new Set(
     state.fileAnchors
       .filter((anchor) => anchor.remoteId)
+      .filter((anchor) => !cloudOnlyRemoteIdSet.has(anchor.remoteId!))
       .map((anchor) => normalizeIdentityPath(anchor.lastPath))
       .filter((path) => localByPath.has(path)),
   );
   const unanchoredLocalByContent = new Map<string, LocalFileEntry[]>();
   for (const entry of localEntries) {
-    if (occupiedAnchoredLocalPaths.has(normalizeIdentityPath(entry.path))) continue;
-    const key = localContentKey(entry.hash, entry.size);
-    const matches = unanchoredLocalByContent.get(key) ?? [];
+    const key = normalizeIdentityPath(entry.path);
+    if (occupiedAnchoredLocalPaths.has(key)) continue;
+    // A local file at a path this device released means the release no longer
+    // holds; it is not free evidence for claiming another identity's move.
+    if (cloudOnlyPathSet.has(key)) continue;
+    const contentKey = localContentKey(entry.hash, entry.size);
+    const matches = unanchoredLocalByContent.get(contentKey) ?? [];
     matches.push(entry);
-    unanchoredLocalByContent.set(key, matches);
+    unanchoredLocalByContent.set(contentKey, matches);
   }
   const committedFolderIdByPath = new Map<string, string>();
   const committedPathByFolderId = new Map<string, string>();
@@ -201,6 +219,13 @@ export function planIdentityRenamesFromStateV2(
 
   const actions: IdentityRenameActionV2[] = [];
   for (const anchor of state.fileAnchors) {
+    // A released identity keeps its anchor but has no local bytes on purpose;
+    // every rename/reconcile exit below would read that absence as evidence.
+    if (
+      anchor.remoteId
+        ? cloudOnlyRemoteIdSet.has(anchor.remoteId)
+        : cloudOnlyPathSet.has(normalizeIdentityPath(anchor.lastPath))
+    ) continue;
     planIdentityRenameForAnchorV2({
       anchor,
       remoteIdentityMove: anchor.remoteId

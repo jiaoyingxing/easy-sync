@@ -270,6 +270,9 @@ function isEasySyncInternalPathForPaths(
     || pathKey === keys.baseContentFile
     || pathKey === keys.deletionLedgerFile
     || pathKey === `${keys.deletionLedgerFile}.next`
+    || pathKey === keys.cloudOnlyRecordsFile
+    || pathKey === `${keys.cloudOnlyRecordsFile}.next`
+    || pathKey === `${keys.cloudOnlyRecordsFile}.previous`
     || pathKey === keys.ancestorManifestV2File
     || pathKey === keys.ancestorManifestV2NextFile
     || pathKey === keys.ancestorsV2Dir

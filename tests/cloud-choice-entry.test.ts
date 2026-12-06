@@ -12,6 +12,9 @@ import {
   handleSidebarAuthEntry,
   type SidebarAuthEntryHost,
 } from "../src/ui/auth-entry-flow";
+import { I18n } from "../src/i18n";
+
+const t = new I18n("zh-cn");
 
 const cloudChoiceState = vi.hoisted(() => ({
   shown: 0,
@@ -122,6 +125,15 @@ describe("侧栏登录入口：先问同步方式", () => {
     // 关掉＝什么都不做（不登录、不开配置）。
     expect(methodModalState.shown).toBe(0);
     expect(openWebDavConfig).not.toHaveBeenCalled();
+  });
+
+  // 2026-12-01 用户拍板稿：OneDrive 行只说「登录」，WebDAV 行名带「试验性」，
+  // 小字换成「测试功能，遇到问题请联系作者」——不提「自己的网盘」，
+  // 因为 OneDrive 也是用户自己的账号，那样写有歧义。
+  it("两行文案逐字是 2026-12-01 拍板稿", () => {
+    expect(t.t("cloudChoice.onedrive.desc")).toBe("使用微软账号登录");
+    expect(t.t("cloudChoice.webdav.name")).toBe("WebDAV（试验性）");
+    expect(t.t("cloudChoice.webdav.desc")).toBe("测试功能，遇到问题请联系作者");
   });
 
   it("选 OneDrive：再进现役的两选项弹窗，一步不少一步不多", async () => {

@@ -10,8 +10,9 @@ import type {
   ManualMutationResolutionSnapshotV1,
 } from "../sync/types";
 import { ConfirmModal, type I18nFn } from "./confirm-modal";
+import { createEasySyncDisclosure } from "./disclosure";
 import { EasySyncModal } from "./easy-sync-modal";
-import { computeDisplayDiff } from "./diff-engine";
+import { computeDisplayDiff } from "../diff-engine";
 import {
   resolveOrdinaryResolutionActions,
 } from "./mutation-recovery-presentation";
@@ -52,13 +53,37 @@ function fileFactText(
   language: UserTimeLanguage,
 ): string {
   if (!fact?.exists) return t("syncView.mutationResolution.missing");
-  const size = formatFileSize(fact.size ?? 0);
-  return fact.mtime !== undefined
-    ? t("syncView.mutationResolution.presentWithTime", {
-        size,
-        time: formatUserDateTimeFull(fact.mtime, language),
-      })
-    : t("syncView.mutationResolution.present", { size });
+  const size = fact.size !== undefined ? formatFileSize(fact.size) : "—";
+  if (
+    fact.mtime !== undefined
+    && Number.isFinite(fact.mtime)
+    && fact.mtime > 0
+  ) {
+    return t("syncView.mutationResolution.presentWithTime", {
+      size,
+      time: formatUserDateTimeFull(fact.mtime, language),
+    });
+  }
+  return t("syncView.mutationResolution.present", { size });
+}
+
+function factIsNewer(
+  fact: Readonly<
+    ManualMutationResolutionLocalFactV1 | ManualMutationResolutionRemoteFactV1
+  > | undefined,
+  other: Readonly<
+    ManualMutationResolutionLocalFactV1 | ManualMutationResolutionRemoteFactV1
+  > | undefined,
+): boolean {
+  return fact?.exists === true
+    && other?.exists === true
+    && fact.mtime !== undefined
+    && other.mtime !== undefined
+    && Number.isFinite(fact.mtime)
+    && Number.isFinite(other.mtime)
+    && fact.mtime > 0
+    && other.mtime > 0
+    && fact.mtime > other.mtime;
 }
 
 function bundleReasonText(
@@ -90,10 +115,14 @@ function bundleLocalText(
   language: UserTimeLanguage,
 ): string {
   if (!fact?.exists) return t("syncView.mutationResolution.missing");
-  if (file?.localMtime !== undefined) {
+  if (
+    file?.localMtime !== undefined
+    && Number.isFinite(file.localMtime)
+    && file.localMtime > 0
+  ) {
     return formatUserDateTimeFull(file.localMtime, language);
   }
-  return formatFileSize(fact.size ?? 0);
+  return fact.size !== undefined ? formatFileSize(fact.size) : "—";
 }
 
 /** Remote side value shown in the bundle overview. */
@@ -104,10 +133,14 @@ function bundleRemoteText(
   language: UserTimeLanguage,
 ): string {
   if (!fact?.exists) return t("syncView.mutationResolution.missing");
-  if (file?.remoteMtime !== undefined) {
+  if (
+    file?.remoteMtime !== undefined
+    && Number.isFinite(file.remoteMtime)
+    && file.remoteMtime > 0
+  ) {
     return formatUserDateTimeFull(file.remoteMtime, language);
   }
-  return formatFileSize(fact.size ?? 0);
+  return fact.size !== undefined ? formatFileSize(fact.size) : "—";
 }
 
 /** One side's declared manifest identity as it reads inside a sentence:
@@ -236,12 +269,11 @@ export class MutationRecoveryResolutionModal extends FileComparisonModal<ManualM
         this.t("syncView.mutationResolution.remoteTitle"),
         this.buildComparisonRows(),
       ).addClass("easy-sync-comparison-path-table");
-      const details = body.createEl("details", {
-        cls: "easy-sync-comparison-evidence",
-      });
-      details.createEl("summary", {
-        text: this.t("syncView.mutationResolution.technicalDetails"),
-      });
+      const details = createEasySyncDisclosure(
+        body,
+        this.t("syncView.mutationResolution.technicalDetails"),
+        "easy-sync-comparison-evidence",
+      );
       const detailList = details.createEl("ul");
       detailList.createEl("li", {
         text: this.t("syncView.mutationResolution.previousAction", {
@@ -317,7 +349,7 @@ export class MutationRecoveryResolutionModal extends FileComparisonModal<ManualM
     }
     this.renderFileComparisonActions([
       {
-        label: this.t("confirm.cancel"),
+        label: this.t("confirm.defer"),
         onClick: () => this.settle(null),
       },
       ...ordinaryActions,
@@ -391,7 +423,7 @@ export class MutationRecoveryResolutionModal extends FileComparisonModal<ManualM
     const executableChoices = bundle.executableChoices ?? [];
     this.renderFileComparisonActions([
       {
-        label: this.t("confirm.cancel"),
+        label: this.t("confirm.defer"),
         onClick: () => this.settle(null),
       },
       {
@@ -607,19 +639,20 @@ export class MutationRecoveryResolutionModal extends FileComparisonModal<ManualM
       ...snapshot.local.map((fact) => fact.path),
       ...snapshot.remote.map((fact) => fact.path),
     ]);
-    return [...paths].map((path) => ({
-      label: path,
-      local: fileFactText(
-        snapshot.local.find((fact) => fact.path === path),
-        this.t,
-        this.language,
-      ),
-      remote: fileFactText(
-        snapshot.remote.find((fact) => fact.path === path),
-        this.t,
-        this.language,
-      ),
-    }));
+    const newerSuffix = this.t("conflictDetail.newer");
+    return [...paths].map((path) => {
+      const local = snapshot.local.find((fact) => fact.path === path);
+      const remote = snapshot.remote.find((fact) => fact.path === path);
+      return {
+        label: path,
+        local: `${fileFactText(local, this.t, this.language)}${
+          factIsNewer(local, remote) ? ` ${newerSuffix}` : ""
+        }`,
+        remote: `${fileFactText(remote, this.t, this.language)}${
+          factIsNewer(remote, local) ? ` ${newerSuffix}` : ""
+        }`,
+      };
+    });
   }
 
   /**
@@ -855,7 +888,7 @@ class BundleFileDiffModal extends EasySyncModal {
   }
 
   private formatMtime(mtime: number | undefined): string {
-    return mtime !== undefined
+    return mtime !== undefined && Number.isFinite(mtime) && mtime > 0
       ? formatUserDateTimeFull(mtime, this.language)
       : "—";
   }

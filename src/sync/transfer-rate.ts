@@ -19,7 +19,15 @@
  *   direction that burned transfer time without moving a byte still reads as
  *   `zero` (attempted, nothing came through) — that is a fault fact, not a
  *   speed estimate.
+ * - The live overlay (`TransferMetricsTracker`) owns per-transfer busy spans
+ *   and whole-body windows, and reads the current run ledger through an
+ *   injected live accessor — it never captures a round's metrics object.
  */
+
+import type {
+  ExecutionMetrics,
+  InFlightTransfer,
+} from "./executor-metrics";
 
 export interface TransferRateFactsV1 {
   uploadBytes?: number;
@@ -303,7 +311,7 @@ export class TransferRateSampler {
   }
 
   /**
-   * 整包传输（`SyncProvider.transferByteSignal = "whole-body"`，如 WebDAV）
+   * 整包传输（`SyncProvider.profile.byteSignal = "whole-body"`，如 WebDAV）
    * 的活体样本：累计字节只在新包落地时增加，忙碌时长由
    * {@link WholeBodyRateWindow} 给成「达到样本门槛的传输在飞墙钟并集」。
    * 读数直接取 累计字节/累计忙碌 —— 它本身就是本轮 payload 传输至今的
@@ -535,4 +543,264 @@ export class WholeBodyRateWindow {
       download: read(this.directions.download),
     };
   }
+}
+
+/**
+ * 活体传输度量：在飞传输的字节覆盖、逐方向忙碌墙钟与整包窗口。
+ *
+ * 只读轮次账本（构造注入的活访问函数），不写执行器状态；每个传输各自
+ * 捕获开始时的账本对象，跨轮存活的传输不会记到下一轮。
+ */
+export class TransferMetricsTracker {
+  /** Transfers currently moving bytes, one handle per transport call.
+   *  Handles enter at the first nonzero byte event and always leave via the
+   *  trackTransfer finally, so a settled transfer never lingers here. */
+  private inFlightTransfers = new Set<InFlightTransfer>();
+
+  /** 整包提供方（`profile.byteSignal = "whole-body"`）的活体读数窗口，
+   *  按运行账本对象归属：跨轮存活的传输只记到它开始时那一轮。只有达标
+   *  传输（声明大小 ≥ 256 KiB）入账，忙碌取这些传输在飞墙钟并集。 */
+  private wholeBodyRateWindows = new WeakMap<ExecutionMetrics, WholeBodyRateWindow>();
+
+  /** Byte-moving depth per direction plus the open busy-span start (0 = idle).
+   *  The attribution to a run is the metrics object captured when the transfer
+   *  started, so a transfer outliving its run cannot bill the next one. */
+  private transferInFlightByDirection: Record<"upload" | "download", number> = {
+    upload: 0,
+    download: 0,
+  };
+  private transferBusySince: Record<"upload" | "download", number> = {
+    upload: 0,
+    download: 0,
+  };
+
+  constructor(
+    /** 当前轮次账本的活读取口；不存在时度量为空。 */
+    private readonly currentMetrics: () => ExecutionMetrics | null,
+    /** 提供方静态能力面的活读取口（整包 / 逐 tick）。 */
+    private readonly provider: () => {
+      readonly profile?: { readonly byteSignal?: string };
+    },
+  ) {}
+
+  /** Cumulative per-direction byte/time totals of the run in flight,
+   *  composed with the byte-level overlay of transfers still in flight so
+   *  the sampler's Δbytes/Δms is true throughput while a single file is
+   *  still transferring. `ms` is the direction's **busy wall clock**
+   *  (`busyMs`): it advances only while at least one transfer of that
+   *  direction is moving bytes — never the sum of the concurrent calls'
+   *  durations, which would divide the reading by the pool depth. Idle gaps,
+   *  planning, queueing and verification time fold into neither term. */
+  getActiveTransferMetrics(now: number = Date.now()): TransferRateTickSnapshot | null {
+    const metrics = this.currentMetrics();
+    if (!metrics) return null;
+    let uploadInFlightBytes = 0;
+    let downloadInFlightBytes = 0;
+    for (const transfer of this.inFlightTransfers) {
+      if (transfer.startedAt === 0) continue;
+      if (transfer.direction === "upload") {
+        uploadInFlightBytes += transfer.bytesSoFar;
+      } else {
+        downloadInFlightBytes += transfer.bytesSoFar;
+      }
+    }
+    return {
+      upload: {
+        bytes: metrics.fileTransfers.upload.logicalBytes + uploadInFlightBytes,
+        ms: this.busyWallClockMs("upload", metrics, now),
+      },
+      download: {
+        bytes: metrics.fileTransfers.download.logicalBytes + downloadInFlightBytes,
+        ms: this.busyWallClockMs("download", metrics, now),
+      },
+    };
+  }
+
+  /** One direction's busy wall clock: settled busy spans plus the span still
+   *  open, if a transfer is moving bytes right now. */
+  private busyWallClockMs(
+    direction: "upload" | "download",
+    metrics: ExecutionMetrics,
+    now: number,
+  ): number {
+    const settledMs = metrics.fileTransfers[direction].busyMs;
+    const openSince = this.transferBusySince[direction];
+    return openSince > 0
+      ? settledMs + Math.max(0, now - openSince)
+      : settledMs;
+  }
+
+  /** A transfer signalled transfer start — any progress callback of the call,
+   *  including a pre-dispatch (0, size): the first one opens the busy span,
+   *  later ones only raise the in-flight depth. Whole-body transports report
+   *  their bytes only after the call settles, so waiting for downloaded>0
+   *  here would open the span after the payload already moved. */
+  private beginTransferBusy(
+    direction: "upload" | "download",
+    metrics: ExecutionMetrics | null,
+  ): void {
+    if (!metrics) return;
+    if (this.transferInFlightByDirection[direction]++ === 0) {
+      this.transferBusySince[direction] = Date.now();
+    }
+  }
+
+  /** A byte-moving transfer settled: the last one closes the busy span and
+   *  books its wall time into that direction's ledger. Concurrent spans
+   *  overlap, so the ledger holds wall clock — not the sum of the calls. */
+  private endTransferBusy(
+    direction: "upload" | "download",
+    metrics: ExecutionMetrics | null,
+  ): void {
+    if (!metrics) return;
+    const depth = this.transferInFlightByDirection[direction];
+    if (depth <= 0) return;
+    if (depth > 1) {
+      this.transferInFlightByDirection[direction] = depth - 1;
+      return;
+    }
+    this.transferInFlightByDirection[direction] = 0;
+    const openSince = this.transferBusySince[direction];
+    this.transferBusySince[direction] = 0;
+    if (openSince > 0) {
+      metrics.fileTransfers[direction].busyMs += Math.max(0, Date.now() - openSince);
+    }
+  }
+
+  /** Byte-level overlay for the connection-speed sampler: wrap a transport
+   *  progress callback so bytes moved by the transfer in flight are visible
+   *  to getActiveTransferMetrics before the file-level ledger accrues. The
+   *  handle leaves the set when the transport call settles, and the ledger
+   *  takes the bytes over at completion — the composed total never counts
+   *  them twice. */
+  async trackTransfer<T>(
+    direction: "upload" | "download",
+    onProgress: ((downloaded: number, total: number) => void) | undefined,
+    transfer: (report: (downloaded: number, total: number) => void) => Promise<T>,
+  ): Promise<T> {
+    const runMetrics = this.currentMetrics();
+    const wholeBodyWindow = this.providerReportsWholeBodyTransfers()
+      ? this.wholeBodyRateWindowFor(runMetrics)
+      : null;
+    let wholeBodyCounted = false;
+    let wholeBodySucceeded = false;
+    const handle: InFlightTransfer = {
+      direction,
+      bytesSoFar: 0,
+      startedAt: 0,
+    };
+    this.inFlightTransfers.add(handle);
+    try {
+      const result = await transfer((downloaded, total) => {
+        // The busy span opens on the call's FIRST progress callback, including
+        // a pre-dispatch (0, size) signal — whole-body transports (simple PUT
+        // ≤4 MiB, the requestUrl whole-buffer fallback) move every byte before
+        // their only downloaded>0 report; opening on bytes alone books ~0 ms
+        // of busy time for the whole payload and the sampler folds MB-per-ms
+        // samples (真机 2026-10-28: 2694.5 MB/s on opening). A call that never
+        // fires a callback still owns no busy time.
+        if (handle.startedAt === 0) {
+          handle.startedAt = Date.now();
+          this.beginTransferBusy(direction, runMetrics);
+          if (wholeBodyWindow !== null) {
+            wholeBodyCounted = wholeBodyWindow.beginTransfer(
+              direction,
+              total,
+              handle.startedAt,
+            );
+          }
+        }
+        if (downloaded !== handle.bytesSoFar) handle.bytesSoFar = downloaded;
+        onProgress?.(downloaded, total);
+      });
+      wholeBodySucceeded = true;
+      return result;
+    } catch (error) {
+      // A3 (2026-10-26): stamp the bytes this call already moved onto the
+      // failure, so the diagnostic report can say "died after 1.2MB of 3.4MB"
+      // instead of only naming the error. One place covers every wrapped
+      // transfer (upload, download, streamed download to a temp file).
+      // Evidence only — the same error instance is rethrown unchanged, so
+      // every classification and retry decision downstream is untouched.
+      attachTransferredBytes(error, handle.bytesSoFar);
+      throw error;
+    } finally {
+      this.inFlightTransfers.delete(handle);
+      // A call owns busy time once it has fired any progress callback (its
+      // span opened); a call that failed before signalling anything never
+      // opened one. A signalled call that still settles byte-less books its
+      // burn as byte-less busy time — the sampler's zero fact, not a rate.
+      if (handle.startedAt > 0) this.endTransferBusy(direction, runMetrics);
+      // 整包窗口必须收口（在飞快照不能永久挂着），但只有成功包把字节
+      // 计入样本：失败包记 0 字节，免得把半包算成吞吐。
+      if (wholeBodyWindow !== null && wholeBodyCounted) {
+        wholeBodyWindow.endTransfer(
+          direction,
+          true,
+          wholeBodySucceeded ? handle.bytesSoFar : 0,
+          Date.now(),
+        );
+      }
+    }
+  }
+
+  /**
+   * 提供方的字节进度形状是否为整包（`profile.byteSignal = "whole-body"`，
+   * WebDAV）：字节只在落地时上报，活体测速必须改读累计口径。OneDrive 与
+   * 旧 mock 没有 profile，返回 false，逐 tick 差分行为不变。
+   */
+  providerReportsWholeBodyTransfers(): boolean {
+    return this.provider().profile?.byteSignal === "whole-body";
+  }
+
+  /** 本轮整包传输的累计读数事实（字节在落地时入账，忙碌取在飞并集）。 */
+  getWholeBodyTransferFacts(
+    now: number = Date.now(),
+  ): Record<"upload" | "download", { bytes: number; ms: number }> {
+    const metrics = this.currentMetrics();
+    const window = metrics
+      ? this.wholeBodyRateWindows.get(metrics)
+      : undefined;
+    return window?.snapshot(now)
+      ?? {
+        upload: { bytes: 0, ms: 0 },
+        download: { bytes: 0, ms: 0 },
+      };
+  }
+
+  /** 当前运行账本的整包窗口；没有活跃轮次时返回 null。 */
+  private wholeBodyRateWindowFor(
+    metrics: ExecutionMetrics | null,
+  ): WholeBodyRateWindow | null {
+    if (metrics === null) return null;
+    let window = this.wholeBodyRateWindows.get(metrics);
+    if (window === undefined) {
+      window = new WholeBodyRateWindow();
+      this.wholeBodyRateWindows.set(metrics, window);
+    }
+    return window;
+  }
+}
+
+/**
+ * A3 (2026-10-26): attach the bytes a transfer already moved to its failure.
+ *
+ * Same contract as the OneDrive client's own `withTransferredBytes`: a zero
+ * count adds nothing (there is no evidence to record), an already-stamped
+ * larger count wins (the deepest layer knows best), and a non-extensible error
+ * keeps its identity. Evidence only — the error instance is never replaced and
+ * no caller reads the property back to decide anything.
+ */
+function attachTransferredBytes(error: unknown, transferredBytes: number): void {
+  if (!(transferredBytes > 0)) return;
+  if ((typeof error !== "object" || error === null) && typeof error !== "function") {
+    return;
+  }
+  try {
+    const target = error as { transferredBytes?: number };
+    target.transferredBytes = Math.max(
+      typeof target.transferredBytes === "number" ? target.transferredBytes : 0,
+      transferredBytes,
+    );
+  } catch { /* Preserve the original error even when it is not extensible. */ }
 }

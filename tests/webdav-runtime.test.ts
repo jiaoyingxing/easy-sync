@@ -298,6 +298,24 @@ describe("WebDavRuntime", () => {
     }, { profiles: ["blocked-temporarily"] });
   });
 
+  it("surfaces 507 Insufficient Storage as storage-full, not unknown", async () => {
+    // 引导要写根探针与标记；远端满盘时这些写入返回 507。此前它落进
+    // `unknown`，界面写「原因未知…导出诊断报告」——明明知道是满了。
+    await withFake(async ({ transport }) => {
+      const runtime = createWebDavRuntime({
+        coordinates: { ...COORDINATES },
+        readPassword: async () => "app-password",
+        transport,
+        vaultName: "TestVault",
+        localStatePresent: () => false,
+      });
+      await expect(runtime.connect()).rejects.toMatchObject({
+        name: "WebDavRuntimeError",
+        reason: "storage-full",
+      });
+    }, { profiles: ["storage-full"] });
+  });
+
   it("asks for confirmation when the root already holds content", async () => {
     await withFake(async ({ transport }) => {
       const runtime = createWebDavRuntime({

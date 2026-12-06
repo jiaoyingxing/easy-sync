@@ -3,6 +3,7 @@ import type { DriveItem } from "../src/onedrive/types";
 import {
   applyConvergedFolderAnchorSpellingV2,
   deriveConvergedFolderAnchorSpellingsV2,
+  deriveSameDestinationFolderAnchorRebindsV2,
 } from "../src/sync/folder-anchor-spelling-convergence";
 import { planFolderStateV2 } from "../src/sync/folder-state-v2";
 import { planIdentityRenamesV2 } from "../src/sync/identity-rename-v2";
@@ -531,5 +532,147 @@ describe("folder spelling convergence round", () => {
       isolated: true,
     });
     expect(harness.state.mutationLedger).toHaveLength(1);
+  }, 120_000);
+});
+
+describe("same-destination folder anchor convergence (non-case)", () => {
+  const sameDestinationInput = (
+    state: SyncStateEnvelopeV2,
+    patches: Partial<Parameters<typeof deriveSameDestinationFolderAnchorRebindsV2>[0]> = {},
+  ) => ({
+    envelope: state,
+    localFiles: [localFile("Docs/a.md")],
+    localFolders: localFolders("Docs"),
+    localFolderScanComplete: true,
+    ...patches,
+  });
+
+  it("derives the stale root when both sides already use the same new path", () => {
+    const state = envelope({ remoteFolderName: "Docs", anchorPath: "doc" });
+    const derived = deriveSameDestinationFolderAnchorRebindsV2(
+      sameDestinationInput(state),
+    );
+
+    expect(derived).toEqual([{
+      anchorId: "folder:folder-notes",
+      remoteId: "folder-notes",
+      fromPath: "doc",
+      toPath: "Docs",
+    }]);
+
+    const applied = applyConvergedFolderAnchorSpellingV2(state, derived[0], 2);
+    expect(applied.status).toBe("accepted");
+    if (applied.status !== "accepted") return;
+    expect(Object.values(
+      applied.envelope.folderAnchors!.byAnchorId,
+    ).map((anchor) => anchor.lastPath)).toEqual(["Docs"]);
+    expect(Object.values(
+      applied.envelope.anchors.byAnchorId,
+    ).map((anchor) => anchor.lastPath)).toEqual(["Docs/a.md"]);
+  });
+
+  it("stays inert when the local destination content changed", () => {
+    const state = envelope({ remoteFolderName: "Docs", anchorPath: "doc" });
+    const changed = {
+      ...localFile("Docs/a.md"),
+      hash: "b".repeat(64),
+    };
+
+    expect(deriveSameDestinationFolderAnchorRebindsV2(
+      sameDestinationInput(state, { localFiles: [changed] }),
+    )).toEqual([]);
+  });
+
+  it("stays inert when the anchored descendant is missing locally", () => {
+    const state = envelope({ remoteFolderName: "Docs", anchorPath: "doc" });
+
+    expect(deriveSameDestinationFolderAnchorRebindsV2(
+      sameDestinationInput(state, { localFiles: [] }),
+    )).toEqual([]);
+  });
+
+  it("stays inert when the parent identity changed (real move, not rename)", () => {
+    const state = envelope({ remoteFolderName: "Docs", anchorPath: "doc" });
+    const anchor = state.folderAnchors!.byAnchorId["folder:folder-notes"];
+    state.folderAnchors!.byAnchorId["folder:folder-notes"] = {
+      ...anchor,
+      parentRemoteId: "other-parent",
+    };
+
+    expect(deriveSameDestinationFolderAnchorRebindsV2(
+      sameDestinationInput(state),
+    )).toEqual([]);
+  });
+
+  it("stays inert when the target path is occupied by another anchor", () => {
+    const state = envelope({ remoteFolderName: "Docs", anchorPath: "doc" });
+    state.folderAnchors!.byAnchorId["folder:other"] = folderAnchor(
+      "other",
+      "Docs",
+    );
+
+    expect(deriveSameDestinationFolderAnchorRebindsV2(
+      sameDestinationInput(state),
+    )).toEqual([]);
+  });
+
+  it("stays inert when the anchored remote identity is gone", () => {
+    const state = envelope({ remoteFolderName: "Docs", anchorPath: "doc" });
+    const anchor = state.folderAnchors!.byAnchorId["folder:folder-notes"];
+    state.folderAnchors!.byAnchorId["folder:folder-notes"] = {
+      ...anchor,
+      remoteId: "folder-old",
+    };
+
+    expect(deriveSameDestinationFolderAnchorRebindsV2(
+      sameDestinationInput(state),
+    )).toEqual([]);
+  });
+});
+
+describe("same-destination folder rename round (OneDrive)", () => {
+  it("both sides rename to the same non-case path and stay zero", async () => {
+    const harness = makeHarness();
+    await harness.state.load();
+    await harness.executor.run("manual", {}, false, undefined, {
+      activateV2State: true,
+    });
+    harness.localFolderPaths.delete("Notes");
+    harness.localFolderPaths.add("Archive");
+    harness.localEntryState[0].path = "Archive/a.md";
+    harness.remoteItemState.find((item) => item.id === "folder-notes")!.name =
+      "Archive";
+
+    const round = await harness.executor.run("manual");
+
+    expect(round).toMatchObject({
+      success: true,
+      uploaded: 0,
+      downloaded: 0,
+      foldersMoved: 0,
+      deferred: 0,
+      conflicts: 0,
+      errors: 0,
+    });
+    expect(harness.state.pendingIssues).toEqual([]);
+    expect(harness.state.mutationLedger).toEqual([]);
+    expect(Object.values(
+      harness.state.getCommittedV2Envelope()!.folderAnchors!.byAnchorId,
+    ).map((anchor) => anchor.lastPath)).toEqual(["Archive"]);
+    expect(Object.values(
+      harness.state.getCommittedV2Envelope()!.anchors.byAnchorId,
+    ).map((anchor) => anchor.lastPath)).toEqual(["Archive/a.md"]);
+
+    const stable = await harness.executor.run("manual");
+    expect(stable).toMatchObject({
+      success: true,
+      uploaded: 0,
+      downloaded: 0,
+      foldersMoved: 0,
+      deferred: 0,
+      conflicts: 0,
+      errors: 0,
+    });
+    expect(harness.state.pendingIssues).toEqual([]);
   }, 120_000);
 });

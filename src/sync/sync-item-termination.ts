@@ -34,11 +34,14 @@
  * a live external dependency never concludes and keeps its retry entry.
  */
 
+import type { DiagnosticLogger } from "./diagnostic-logger";
 import {
   buildSyncRoundFingerprint,
   canonicalize,
+  observeSyncRoundEnd,
   stableHash64,
   type SyncIdleObservationInput,
+  type SyncIdleObservationState,
 } from "./sync-idle-observation";
 import type { PendingIssue } from "./state-manager";
 import { SyncActionType } from "./types";
@@ -113,7 +116,12 @@ type SyncItemTerminationDiag = (
 
 /** Reason-key prefix of the engine's own bounded breaker back-off rows
  *  (`reason.circuitBreaker*`). These rows are the environment's wait, not a
- *  stuck object, so they keep their retry entry. */
+ *  stuck object, so they keep their retry entry.
+ *
+ *  Kept as a fallback for callers that pass the raw plan-reason key (plan
+ *  layers, tests). The production path persists a **rendered** sentence, so it
+ *  relies on the structured `breakerDeferral` flag in
+ *  {@link resolvePendingIssueDisposition} rather than this prefix. */
 const BREAKER_DEFERRAL_REASON_PREFIX = "reason.circuitBreaker";
 
 /** Skip actions are by-design terminal rows, not blocked items. */
@@ -148,10 +156,14 @@ export function mutationRecoveryItemKey(operationId: string): string {
  *  renderer's chip branches). `null` = no renderable exit. */
 export type PendingIssueExitKind =
   | "stale-identity"
+  /** target-occupied is the active-forget shape with a keep-both outcome. */
+  | "stale-identity-keep-both"
   | "shared-folder-identity"
   | "empty-folder-review"
   | "folder-location"
-  | "scope-crossing";
+  | "scope-crossing"
+  /** 本机删掉的文件夹里只剩「仅云端」文件：出口是「删云端／取回」二选一。 */
+  | "released-files-folder";
 
 const STALE_IDENTITY_ISSUE_CODES: ReadonlySet<string> = new Set([
   "identity-replacement-ambiguous",
@@ -186,6 +198,12 @@ export function pendingIssueExitKind(
   if (issueCode === "folder-location-choice") {
     return "folder-location";
   }
+  if (issueCode === "released-files-in-folder") {
+    return "released-files-folder";
+  }
+  if (issueCode === "target-occupied") {
+    return "stale-identity-keep-both";
+  }
   if (issueCode !== undefined && STALE_IDENTITY_ISSUE_CODES.has(issueCode)) {
     return "stale-identity";
   }
@@ -203,6 +221,10 @@ export function resolvePendingIssueDisposition(input: {
   issueCode: PendingIssue["issueCode"];
   actionType: PendingIssue["actionType"];
   reason?: string;
+  /** Structured breaker-deferral flag (2026-11-30). The production row stores
+   *  a rendered `reason`, so the prefix test below cannot see a breaker row;
+   *  this flag is what keeps such rows retryable there. */
+  breakerDeferral?: boolean;
   hasRenderableExit: boolean;
 }): SyncBlockedItemDisposition {
   if (BY_DESIGN_SKIP_ACTION_TYPES.has(input.actionType)) {
@@ -233,7 +255,16 @@ export function resolvePendingIssueDisposition(input: {
   ) {
     return "retryable-external";
   }
-  if (input.reason?.startsWith(BREAKER_DEFERRAL_REASON_PREFIX) === true) {
+  // The device-level「仅云端」记录说明 waits for the user to switch back to the
+  // cloud that owns the records. There is no in-app exit, but this build is
+  // not at fault either; a two-round "cannot finish" diagnosis would misdirect.
+  if (input.issueCode === "cloud-only-records-unreadable") {
+    return "retryable-external";
+  }
+  if (
+    input.breakerDeferral === true
+    || input.reason?.startsWith(BREAKER_DEFERRAL_REASON_PREFIX) === true
+  ) {
     return "retryable-external";
   }
   if (input.issueCode === "scope-crossing") {
@@ -419,6 +450,113 @@ export class SyncItemTerminationTracker {
       rows.set(mutationRecoveryItemKey(entry.intent.operationId), entry);
     }
     return rows;
+  }
+}
+
+/**
+ * 执行器轮末的两条观察薄编排：S1 空转观测与 S4 逐项终止判定。
+ *
+ * 本类自带两份实例内存（轮指纹比较态与逐项追踪器），与执行器同生命周期、
+ * 不持久化；只调用观察函数与注入的事实装配回调，不碰数据动作。诊断关闭时
+ * S1 清空比较态并直接返回，S4 仍运行（侧栏消费）。
+ */
+export class SyncRoundObservation<TResult> {
+  /** S1 observation blade comparison state (2026-10-16 §六 S1, user decision
+   *  2026-10-17): previous round's fact fingerprint + idle streak, held in
+   *  memory for the instance lifetime and deliberately not persisted — a
+   *  reload restarts the streak, so a verdict always takes two freshly
+   *  observed consecutive rounds. Diagnostic-only; never read by any sync
+   *  decision. */
+  private syncIdleObservation: SyncIdleObservationState = {
+    previousFingerprint: null,
+    streak: 0,
+  };
+
+  /** S4 termination-criterion blade (2026-10-16 §五 D3／§六 S4, user decision
+   *  2026-10-17): per-blocked-item fact fingerprints + consecutive-identical
+   *  streak, held in memory and never persisted (a reload restarts the
+   *  streak). Presentation state only: it classifies and remembers, performs
+   *  no data action and no sync decision reads it back — the sidebar consumes
+   *  {@link getSyncItemTerminationSnapshot} to replace a doomed re-check with
+   *  one terminal ending. */
+  private readonly syncItemTermination = new SyncItemTerminationTracker();
+
+  constructor(
+    /** 本轮事实装配（执行器侧读只读状态）；只在轮末调用一次。 */
+    private readonly buildRoundInput: (result: TResult) => SyncIdleObservationInput,
+    /** 本轮阻断项清单（执行器侧读实时出口资格）；只在轮末调用一次。 */
+    private readonly collectBlockedItems: (
+      result: TResult,
+    ) => readonly SyncBlockedItemRoundFact[],
+    private readonly diag?: DiagnosticLogger,
+  ) {}
+
+  /**
+   * S1 observation blade (docs 2026-10-16 §六 S1; user decision 2026-10-17):
+   * after every completed round, emit a fact fingerprint + blocked-item
+   * classification counts and a consecutive-identical-round "idle spin"
+   * verdict — diagnostic-logger only, computed once at round end over
+   * round-existing facts (never inside a per-file loop), strictly read-only,
+   * zero control-flow influence and no new user-visible surface.
+   *
+   * Guarded by the `execute` category so diagnostics-off vaults pay nothing;
+   * a disabled round also clears the comparison state so a resumed streak
+   * can never span an unobserved round. Failures are swallowed: the
+   * observation must never propagate into the round result.
+   */
+  recordSyncIdleObservation(result: TResult): void {
+    if (this.diag?.isEnabled?.("execute") !== true) {
+      this.syncIdleObservation = { previousFingerprint: null, streak: 0 };
+      return;
+    }
+    try {
+      observeSyncRoundEnd(
+        this.syncIdleObservation,
+        this.buildRoundInput(result),
+        (message, data) =>
+          this.diag!.log("execute", message, data, { urgent: true }),
+      );
+    } catch {
+      // Observation output is not allowed to alter anything else.
+    }
+  }
+
+  /**
+   * S4 termination-criterion blade (docs 2026-10-16 §五 D3／§六 S4, user
+   * decision 2026-10-17): after every completed round, answer per blocked
+   * item whether it is spinning (identical facts across two consecutive
+   * observed rounds and no explicit external dependency) and remember the
+   * ending it reached — one user decision when a real manual exit exists, an
+   * explicit non-retryable diagnosis when none does.
+   *
+   * Presentation state only: zero data actions, zero control-flow influence
+   * (the round result is not read back by anything here beyond the facts it
+   * already carries), no new persistence (instance memory), and failures are
+   * swallowed so the blade can never alter a round. Unlike the S1 diagnostic
+   * blade this runs with diagnostics disabled too — the sidebar consumes it.
+   */
+  recordSyncItemTermination(result: TResult): void {
+    try {
+      this.syncItemTermination.observe(
+        {
+          ...this.buildRoundInput(result),
+          items: this.collectBlockedItems(result),
+        },
+        (message, data) =>
+          this.diag?.log("execute", message, data, { urgent: true }),
+      );
+    } catch {
+      // Presentation state is not allowed to alter anything else.
+    }
+  }
+
+  /**
+   * S4 verdicts for the presentation layer (read-only snapshot). The sidebar
+   * reads this to replace a doomed re-check entry with the single ending an
+   * item actually has; nothing in the sync engine consumes it.
+   */
+  getSyncItemTerminationSnapshot(): readonly SyncItemTerminationVerdict[] {
+    return this.syncItemTermination.snapshot();
   }
 }
 

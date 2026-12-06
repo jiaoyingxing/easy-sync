@@ -43,8 +43,12 @@ export function uniqueLiveFolder(prefix: string): string {
 }
 
 /** 生产 `WebDavClient` 用的 fetch transport；与既有 live 探针同形。 */
-export function createLiveWebDavTransport(): WebDavTransport {
+export function createLiveWebDavTransport(options: {
+  /** 可选逐请求追踪（毫秒/方法/路径/状态）；只用于 live 诊断。 */
+  readonly trace?: (line: string) => void;
+} = {}): WebDavTransport {
   return async (request) => {
+    const started = Date.now();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), request.deadlineMs);
     try {
@@ -60,8 +64,14 @@ export function createLiveWebDavTransport(): WebDavTransport {
       response.headers.forEach((value, name) => {
         headers[name.toLowerCase()] = value;
       });
+      options.trace?.(
+        `${Date.now() - started}ms ${request.method} depth=${request.headers.Depth ?? request.headers.depth ?? "-"} ${new URL(request.url).pathname} ${response.status}`,
+      );
       return { status: response.status, headers, body };
     } catch {
+      options.trace?.(
+        `${Date.now() - started}ms ${request.method} ${new URL(request.url).pathname} transport-error`,
+      );
       return { status: 0, headers: {}, body: new ArrayBuffer(0) };
     } finally {
       clearTimeout(timer);

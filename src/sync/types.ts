@@ -101,18 +101,6 @@ export type SyncProviderKind = "onedrive" | "s3" | "webdav";
 const SYNC_PROVIDER_KINDS: readonly string[] = ["onedrive", "s3", "webdav"];
 
 /**
- * Path-identity providers have no stable per-file id in the protocol surface we
- * use: a rename performed by another client looks exactly like a deletion plus a
- * new file. One-way sync must not auto-follow cloud deletions for them
- * (2026-11-28); the planner keeps confirmation rows instead.
- */
-export function isPathIdentityProviderKind(
-  kind: SyncProviderKind | undefined,
-): boolean {
-  return kind === "webdav" || kind === "s3";
-}
-
-/**
  * Complete identity boundary for every reusable sync artifact.
  *
  * S0（设计 §2.1）以**加性可选字段**补全 `providerKind + endpoint + account +

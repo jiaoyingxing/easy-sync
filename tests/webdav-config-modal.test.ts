@@ -72,8 +72,8 @@ function trackButtons(): void {
   ): ButtonComponent {
     if (!buttonInstances.includes(this)) {
       buttonInstances.push(this);
-      const el = this.buttonEl as unknown as { __click?: () => void };
-      el.__click = () => handler();
+      const el = this.buttonEl as unknown as { __click?: () => unknown };
+      el.__click = () => handler(); // return value feeds the host's mod-loading
     }
     return originalOnClick.call(this, handler);
   } as never;

@@ -6,7 +6,7 @@ import {
   type IDBPDatabase,
 } from "idb";
 import { sha256Hex } from "../crypto";
-import { throwIfAborted } from "../onedrive/download-stream-guards";
+import { throwIfAborted } from "../obsidian-compat";
 import { isIndexedDbVaultInstanceId } from "./indexeddb-vault-namespace";
 import type { RemoteNodeV2 } from "./remote-index-v2";
 import {
@@ -632,7 +632,6 @@ export class StateV2IndexedDbActiveStore {
       timings,
     );
     this.currentEnvelope = next;
-    this.pendingWitnessCommit = null;
     return {
       alreadyCommitted: false,
       commitSeq: next.meta.commitSeq,
@@ -646,6 +645,12 @@ export class StateV2IndexedDbActiveStore {
         + folderAnchors.deletes.length
         + 1,
     };
+  }
+
+  /** Await any queued commit-witness append. Recovery reads and shutdown
+   *  call this before relying on the recovery journal. */
+  async settleRecoveryWitness(): Promise<void> {
+    await this.recovery.settleCommitWitnesses();
   }
 
   /**

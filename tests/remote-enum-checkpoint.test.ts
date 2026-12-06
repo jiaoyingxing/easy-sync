@@ -3,6 +3,7 @@ import {
   SyncExecutor,
   describeRemoteEnumScopeFingerprint,
 } from "../src/sync/sync-executor";
+import { installTestRound } from "./helpers/round-context";
 import type { StateManager } from "../src/sync/state-manager";
 import type { LocalScanner } from "../src/sync/local-scanner";
 import type { OneDriveClient } from "../src/onedrive/client";
@@ -69,7 +70,7 @@ function makeHarness(getDeltaImpl: (...args: never[]) => unknown) {
     getDelta: vi.fn(getDeltaImpl),
     fullScan,
   });
-  const executor = new SyncExecutor(
+  const executor = installTestRound(new SyncExecutor(
     onedrive as unknown as OneDriveClient,
     {
       vault: {
@@ -91,7 +92,7 @@ function makeHarness(getDeltaImpl: (...args: never[]) => unknown) {
     } as unknown as LocalScanner,
     state,
     "testVault",
-  );
+  ));
   return { executor, state, checkpointStore, fullScan };
 }
 

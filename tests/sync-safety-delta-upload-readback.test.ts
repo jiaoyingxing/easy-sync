@@ -26,8 +26,8 @@ import type {
 } from "../src/sync/types";
 import { SyncExecutor } from "../src/sync/sync-executor";
 import type { SyncResult } from "../src/sync/sync-executor";
-import { OneDriveClient, ResponseByteBudgetError } from "../src/onedrive/client";
-import { OneDriveError, OneDriveErrorType, type DriveItem } from "../src/onedrive/types";
+import { OneDriveClient } from "../src/onedrive/client";
+import { OneDriveError, OneDriveErrorType, ResponseByteBudgetError, type DriveItem } from "../src/onedrive/types";
 import type { LocalScanner } from "../src/sync/local-scanner";
 import type { PendingIssue } from "../src/sync/types";
 import { generateFileDecisionPlanV2 } from "../src/sync/file-decision-planner-v2";

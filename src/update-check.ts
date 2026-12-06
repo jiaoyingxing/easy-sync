@@ -28,6 +28,11 @@ const UPDATE_CHECK_TIMEOUT_MS = 15_000;
 /** Throttle between real network checks (per device, persisted by main). */
 export const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
+/** A cold start may check again once the last success is at least this old, so
+ *  a release published while the app was closed does not wait for the full
+ *  daily window. The in-session timer keeps the regular 24h cadence. */
+export const UPDATE_CHECK_COLD_START_INTERVAL_MS = 60 * 60 * 1000;
+
 /** A failed round retries after one hour; success keeps the 24h throttle. */
 export const UPDATE_CHECK_RETRY_INTERVAL_MS = 60 * 60 * 1000;
 
@@ -72,9 +77,21 @@ export function pickLatestStableVersion(
 export function isUpdateCheckDue(
   lastCheckAt: number | null | undefined,
   now: number,
+  intervalMs = UPDATE_CHECK_INTERVAL_MS,
 ): boolean {
   if (lastCheckAt === null || lastCheckAt === undefined) return true;
-  return now - lastCheckAt >= UPDATE_CHECK_INTERVAL_MS;
+  return now - lastCheckAt >= intervalMs;
+}
+
+/** Next wake-up for a round the throttle skipped: the actual remaining
+ *  interval, never the full period counted from "now" (which would push the
+ *  next check later every time a render or a startup lands early). */
+export function resolveSkippedUpdateCheckDelay(
+  lastCheckAt: number,
+  now: number,
+  intervalMs = UPDATE_CHECK_INTERVAL_MS,
+): number {
+  return Math.max(60_000, lastCheckAt + intervalMs - now);
 }
 
 /**

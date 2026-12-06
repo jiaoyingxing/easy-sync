@@ -10,6 +10,13 @@ describe("WebDAV failure copy (2026-11-29)", () => {
       .toBe("请检查用户名和密码；如果用的是应用密码，确认它仍然有效。");
     expect(zhCN["settings.cloudTest.action.rateLimited"])
       .toBe("请等几分钟再试，不要连续点保存。");
+    // 2026-11-30：满盘是独立一档，下一步必须是「腾空间」，不能是重启网关。
+    // 短原因与同步终态的 `syncView.failure.storageFull` 用同一个规范词
+    // 「云端存储空间不足」——同一个 507 事实不得出现两种说法。
+    expect(zhCN["settings.cloudTest.failed.storageFull"]).toBe("云端存储空间不足");
+    expect(zhCN["settings.cloudTest.action.storageFull"])
+      .toBe("请先清理或扩大云端存储空间再试；空间不足时重试不会成功。");
+    expect(en["settings.cloudTest.failed.storageFull"]).toBe("Cloud storage is full");
     expect(zhCN["settings.cloudTest.action.unknown"])
       .toBe("请先重试；持续出现时导出诊断报告。");
     expect(en["settings.cloudTest.failed.rateLimited"])
@@ -42,6 +49,7 @@ describe("WebDAV failure copy (2026-11-29)", () => {
       "network",
       "tls",
       "rateLimited",
+      "storageFull",
       "service",
       "config",
       "unknown",

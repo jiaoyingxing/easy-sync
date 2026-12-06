@@ -248,12 +248,13 @@ describe("shared V2 sync protocol", () => {
   it("creates one immutable generation and verifies the exact content by ID", async () => {
     const harness = transportWith(null);
 
-    await expect(ensureObservedV2(harness.transport, {
+    const result = await ensureObservedV2(harness.transport, {
       scope,
       acknowledgeMigrationRisk: true,
       now: 100,
       createMigrationGeneration: () => generationA,
-    })).resolves.toEqual({
+    });
+    expect(result).toMatchObject({
       status: "ready",
       source: "created",
       protocol: protocol(),
@@ -266,6 +267,12 @@ describe("shared V2 sync protocol", () => {
         recordETag: "created-protocol-etag",
       },
     });
+    if (result.status !== "ready") throw new Error("expected a ready result");
+    expect(result.object).toMatchObject({
+      id: "created-protocol-id",
+      eTag: "created-protocol-etag",
+    });
+    expect(JSON.parse(result.object.content)).toEqual(protocol());
     expect(harness.spies.createOnly).toHaveBeenCalledTimes(1);
     expect(harness.spies.readById).toHaveBeenCalledWith(
       "created-protocol-id",

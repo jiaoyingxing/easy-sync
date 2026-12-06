@@ -16,6 +16,7 @@ import {
   vi,
 } from "vitest";
 import { SyncExecutor } from "../src/sync/sync-executor";
+import { installTestRound } from "./helpers/round-context";
 import type { SyncResult } from "../src/sync/sync-executor";
 import { sha256Hex } from "../src/crypto";
 import type { LocalScanner } from "../src/sync/local-scanner";
@@ -153,7 +154,7 @@ const makeFolderRecordRound = (args: {
     eTag: "uploaded-etag",
     parentReference: { id: TEST_SYNC_SCOPE.filesRootId },
   }));
-  const executor = new SyncExecutor(
+  const executor = installTestRound(new SyncExecutor(
     makeMockOneDrive({
       uploadFile,
       // The folder-by-path inspection (used by the unreceipted classification)
@@ -191,7 +192,7 @@ const makeFolderRecordRound = (args: {
     } as unknown as LocalScanner,
     state,
     "testVault",
-  );
+  ));
   // The receipt is what matched both sides (the F29 branch); the refusal comes
   // from the committed state, and the zero-write settlement is unavailable, so
   // isolation is the only remaining record-level disposal.
@@ -287,7 +288,7 @@ const recoverWithRecords = (args: {
     sha256Hash: "ff".repeat(32),
   });
   const warnings: Array<{ message: string; payload: Record<string, unknown> }> = [];
-  const executor = new SyncExecutor(
+  const executor = installTestRound(new SyncExecutor(
     makeMockOneDrive({ getFileMetadata }),
     Object.assign(emptyScanner(), {
       inspectFile: vi.fn().mockResolvedValue({
@@ -313,7 +314,7 @@ const recoverWithRecords = (args: {
       },
       error: vi.fn(),
     },
-  );
+  ));
   (executor as unknown as { activeSyncScope: SyncScope })
     .activeSyncScope = ACTIVE_SCOPE;
   const run = async (): Promise<MutationRecoveryRunSummary> => {

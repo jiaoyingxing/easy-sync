@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { computeDiff, computeDisplayDiff } from "../src/ui/diff-engine";
+import { computeDiff, computeDisplayDiff } from "../src/diff-engine";
 
 describe("computeDiff", () => {
   it("marks identical files as all equal", () => {

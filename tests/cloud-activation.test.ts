@@ -106,7 +106,7 @@ function makeHarness(options: {
 type Internals = {
   switchActiveCloud(provider: "onedrive" | "webdav"): Promise<boolean>;
   handleOneDriveActivationProgress(): void;
-  pendingOneDriveActivation: boolean;
+  shouldConfirmCloudActivation(): Promise<boolean>;
 };
 
 function internals(plugin: EasySyncPlugin): Internals {
@@ -188,8 +188,19 @@ describe("F3-c 激活：切换活动云端", () => {
 });
 
 describe("F3-c WebDAV 方向的入口确认", () => {
-  it("点 WebDAV「登录」（OneDrive 正在用）：先确认；取消则什么都不发生", async () => {
+  /** 账本里「同步过一次」的证据：`hasCompletedSyncState` 认 `lastSyncTime`。 */
+  function withSyncedState(harness: Harness, lastSyncTime: number): void {
+    (harness.plugin as unknown as { state: unknown }).state = {
+      lastSyncTime,
+      baseSnapshot: [],
+      consumeCommunityPluginEnablementRetiredThisLoad: () => false,
+      load: async () => undefined,
+    };
+  }
+
+  it("点 WebDAV「登录」（OneDrive 已同步过）：先确认；取消则什么都不发生", async () => {
     const harness = makeHarness({ provider: "onedrive" });
+    withSyncedState(harness, 1_700_000_000_000);
     const confirm = vi
       .spyOn(harness.plugin, "confirmCloudActivation")
       .mockResolvedValue(false);
@@ -198,24 +209,87 @@ describe("F3-c WebDAV 方向的入口确认", () => {
     await harness.plugin.openWebDavConfig();
 
     expect(confirm).toHaveBeenCalledTimes(1);
+    // 切向 WebDAV 的确认要多说一句「还在测试阶段」（2026-12-01）。
+    expect(confirm).toHaveBeenCalledWith({ toWebDav: true });
     // 确认被取消：不建运行时、不写盘、活动云端不动（连表单都不打开）。
     expect(saveData).not.toHaveBeenCalled();
     expect(harness.plugin.cloudSettings.provider).toBe("onedrive");
   });
+
+  // 2026-12-01 用户实测：全新用户第一次就选 WebDAV，也被弹了「切换同步方式」。
+  // 他从没同步过，默认 provider 只是出厂值，不存在「切换」。
+  //
+  // 这里直接钉判据本身，不跑 `openWebDavConfig`：确认放行后它会打开配置
+  // 弹窗并 await 用户操作，单测里没人点，只能等超时。
+  it("判据：从没同步过（第一次选云端）＝不用确认", async () => {
+    const harness = makeHarness({ provider: "onedrive" });
+    withSyncedState(harness, 0);
+
+    await expect(
+      internals(harness.plugin).shouldConfirmCloudActivation(),
+    ).resolves.toBe(false);
+  });
+
+  it("判据：同步过一次＝需要确认", async () => {
+    const harness = makeHarness({ provider: "onedrive" });
+    withSyncedState(harness, 1_700_000_000_000);
+
+    await expect(
+      internals(harness.plugin).shouldConfirmCloudActivation(),
+    ).resolves.toBe(true);
+  });
+
+  it("账本读不出来：按「没同步过」处理，宁可不弹确认", async () => {
+    const harness = makeHarness({ provider: "onedrive" });
+    vi.spyOn(harness.plugin, "ensureStateLoaded").mockRejectedValue(
+      new Error("state load failed"),
+    );
+
+    await expect(
+      internals(harness.plugin).shouldConfirmCloudActivation(),
+    ).resolves.toBe(false);
+  });
 });
 
-describe("F3-c 登录 OneDrive 的方向", () => {  it("确认后的意图在登录成功那一刻兑换成切换", async () => {
+describe("F3-c 登录 OneDrive 的方向", () => {
+  function setAuth(
+    plugin: EasySyncPlugin,
+    auth: {
+      isLoggedIn: boolean;
+      isPending?: boolean;
+      isSessionPending?: boolean;
+    },
+  ): void {
+    Object.defineProperty(plugin, "auth", {
+      value: {
+        isInitializing: false,
+        isPending: auth.isPending ?? false,
+        isSessionPending: auth.isSessionPending ?? false,
+        authState: { isLoggedIn: auth.isLoggedIn },
+      },
+      configurable: true,
+    });
+  }
+
+  async function armOneDriveActivation(plugin: EasySyncPlugin): Promise<void> {
+    vi.spyOn(
+      plugin.cloudActivationController,
+      "confirmCloudActivation",
+    ).mockResolvedValue(true);
+    await expect(plugin.confirmOneDriveActivation()).resolves.toBe(true);
+  }
+
+  it("确认后的意图在登录成功那一刻兑换成切换", async () => {
     const harness = makeHarness({
       provider: "webdav",
       auth: { isLoggedIn: true },
     });
-    internals(harness.plugin).pendingOneDriveActivation = true;
+    await armOneDriveActivation(harness.plugin);
 
     internals(harness.plugin).handleOneDriveActivationProgress();
     await flush();
 
     expect(harness.plugin.cloudSettings.provider).toBe("onedrive");
-    expect(internals(harness.plugin).pendingOneDriveActivation).toBe(false);
     expect(harness.plugin.activationFirstManualPending).toBe(true);
   });
 
@@ -224,13 +298,17 @@ describe("F3-c 登录 OneDrive 的方向", () => {  it("确认后的意图在登
       provider: "webdav",
       auth: { isLoggedIn: false, isPending: false },
     });
-    internals(harness.plugin).pendingOneDriveActivation = true;
+    await armOneDriveActivation(harness.plugin);
 
     internals(harness.plugin).handleOneDriveActivationProgress();
     await flush();
-
     expect(harness.plugin.cloudSettings.provider).toBe("webdav");
-    expect(internals(harness.plugin).pendingOneDriveActivation).toBe(false);
+
+    // 意图已清：即使登录随后成功，也不该再替用户切换。
+    setAuth(harness.plugin, { isLoggedIn: true });
+    internals(harness.plugin).handleOneDriveActivationProgress();
+    await flush();
+    expect(harness.plugin.cloudSettings.provider).toBe("webdav");
   });
 
   it("等待中的设备码登录不清掉意图（等它成功）", async () => {
@@ -238,12 +316,15 @@ describe("F3-c 登录 OneDrive 的方向", () => {  it("确认后的意图在登
       provider: "webdav",
       auth: { isLoggedIn: false, isPending: true },
     });
-    internals(harness.plugin).pendingOneDriveActivation = true;
+    await armOneDriveActivation(harness.plugin);
 
     internals(harness.plugin).handleOneDriveActivationProgress();
     await flush();
-
-    expect(internals(harness.plugin).pendingOneDriveActivation).toBe(true);
     expect(harness.plugin.cloudSettings.provider).toBe("webdav");
+
+    setAuth(harness.plugin, { isLoggedIn: true });
+    internals(harness.plugin).handleOneDriveActivationProgress();
+    await flush();
+    expect(harness.plugin.cloudSettings.provider).toBe("onedrive");
   });
 });

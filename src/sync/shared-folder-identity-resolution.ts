@@ -1,5 +1,9 @@
 import { canonicalPlannerStateFromEnvelopeV2 } from "./canonical-planner-state-v2";
 import type { CanonicalPlannerStateV2 } from "./canonical-planner-state-v2";
+import {
+  buildFolderMergeProfileV2,
+  type FolderMergeRemoteEntryV2,
+} from "./folder-merge-profile";
 import { planFolderStateV2 } from "./folder-state-v2";
 import { identityPath } from "./recovery-anchor-v2";
 import type { RemoteNodeV2 } from "./remote-index-v2";
@@ -23,14 +27,23 @@ interface SharedFolderIdentitySummaryV1 {
   localFolders: number;
   remoteFiles: number;
   remoteFolders: number;
-  /** Relative file paths present on both sides. */
-  sameNameFiles: number;
-  /** Among `sameNameFiles`: both sizes known and equal. */
-  sameSizeFiles: number;
-  localOnlyFiles: number;
-  remoteOnlyFiles: number;
-  /** File anchors under the target path, i.e. files that were synced before. */
-  previouslySyncedFiles: number;
+  /** Facts the confirmation dialog shows to explain why it asks. */
+  merge: {
+    /** Same relative path, same size, both strong hashes equal. */
+    sameContentFiles: number;
+    /** Same path but different content, type mismatch, or no strong hash. */
+    needsReviewFiles: number;
+    /** Files that exist only locally. */
+    localOnlyFiles: number;
+    /** Files that exist only in the cloud and are not released. */
+    remoteOnlyFiles: number;
+    /** One-sided files that would be uploaded or downloaded. */
+    transferFiles: number;
+    /** Bytes represented by `transferFiles` only. */
+    transferBytes: number;
+    /** Remote-only files intentionally kept cloud-only. */
+    releasedRemoteOnlyFiles: number;
+  };
 }
 
 export interface SharedFolderIdentityResolutionSnapshotV1 {
@@ -65,6 +78,13 @@ interface SharedFolderIdentityResolutionFactsV1 {
   includeFilePath?: (path: string) => boolean;
   includeFolderPath?: (path: string) => boolean;
   preserveFolderPath?: (path: string) => boolean;
+  /** The same review gate the production planner used to produce the row.
+   *  A no-descendant same-path pair is only a shared-folder question when the
+   *  live plan had this flag on; re-planning without it turns the row into an
+   *  ordinary mirror-delete and the entry can never open. */
+  allowSamePathSharedFolderReview?: boolean;
+  /** A remote-only file this device intentionally keeps cloud-only. */
+  isReleasedRemoteFile?: (entry: FolderMergeRemoteEntryV2) => boolean;
 }
 
 /**
@@ -90,6 +110,8 @@ export function buildSharedFolderIdentityResolutionSnapshotV1(
     includeFilePath: facts.includeFilePath,
     includeFolderPath: facts.includeFolderPath,
     preserveFolderPath: facts.preserveFolderPath,
+    allowSamePathSharedFolderReview:
+      facts.allowSamePathSharedFolderReview === true,
   });
   if (plan.status !== "planned") return { status: "unavailable" };
 
@@ -165,9 +187,9 @@ export function buildSharedFolderIdentityResolutionSnapshotV1(
 
 /**
  * Count the facts that let the user judge whether the same-name pair is one
- * folder: how much each side holds, how many names match with equal size, and
- * what only one side has. Sizes (not hashes) are deliberately the only content
- * fact shown: equal size is a hint the user can check, never an identity proof.
+ * folder. The merge profile owns the content comparison (strong hash equality,
+ * missing evidence as a review item, one-sided transfers and released files) so
+ * the dialog and the planner cannot drift apart.
  */
 function summarizeIdentityFacts(
   path: string,
@@ -185,36 +207,14 @@ function summarizeIdentityFacts(
     localFilesByRelativePath.set(relativeChildPath(file.path, root), file);
   }
   const remoteFilesByRelativePath = new Map<string, RemoteNodeV2>();
+  const remoteEntries: FolderMergeRemoteEntryV2[] = [];
   for (const node of state.remoteNodes) {
     if (node.kind !== "file") continue;
     const remotePath = state.remotePathById.get(node.id);
-    if (
-      !remotePath
-      || !isDescendantPath(remotePath, root)
-      || !includeFile(remotePath)
-    ) continue;
+    if (!remotePath) continue;
+    remoteEntries.push({ id: node.id, path: remotePath, node });
+    if (!isDescendantPath(remotePath, root) || !includeFile(remotePath)) continue;
     remoteFilesByRelativePath.set(relativeChildPath(remotePath, root), node);
-  }
-
-  let sameNameFiles = 0;
-  let sameSizeFiles = 0;
-  for (const [relativePath, local] of localFilesByRelativePath) {
-    const remote = remoteFilesByRelativePath.get(relativePath);
-    if (!remote) continue;
-    sameNameFiles++;
-    if (
-      typeof local.size === "number"
-      && typeof remote.size === "number"
-      && local.size === remote.size
-    ) sameSizeFiles++;
-  }
-  let localOnlyFiles = 0;
-  for (const relativePath of localFilesByRelativePath.keys()) {
-    if (!remoteFilesByRelativePath.has(relativePath)) localOnlyFiles++;
-  }
-  let remoteOnlyFiles = 0;
-  for (const relativePath of remoteFilesByRelativePath.keys()) {
-    if (!localFilesByRelativePath.has(relativePath)) remoteOnlyFiles++;
   }
 
   let localFolders = 0;
@@ -232,21 +232,37 @@ function summarizeIdentityFacts(
     remoteFolders++;
   }
 
-  let previouslySyncedFiles = 0;
-  for (const anchor of state.fileAnchors) {
-    if (isDescendantPath(anchor.lastPath, root)) previouslySyncedFiles++;
-  }
+  const profile = buildFolderMergeProfileV2({
+    localRootPath: root,
+    remoteRootPath: root,
+    localFiles: facts.localFiles,
+    localFolders: facts.localFolders,
+    remoteEntries,
+    ...(facts.includeFilePath
+      ? { includeFilePath: facts.includeFilePath }
+      : {}),
+    ...(facts.includeFolderPath
+      ? { includeFolderPath: facts.includeFolderPath }
+      : {}),
+    ...(facts.isReleasedRemoteFile
+      ? { isReleasedRemoteFile: facts.isReleasedRemoteFile }
+      : {}),
+  });
 
   return {
     localFiles: localFilesByRelativePath.size,
     localFolders,
     remoteFiles: remoteFilesByRelativePath.size,
     remoteFolders,
-    sameNameFiles,
-    sameSizeFiles,
-    localOnlyFiles,
-    remoteOnlyFiles,
-    previouslySyncedFiles,
+    merge: {
+      sameContentFiles: profile.identicalFiles.length,
+      needsReviewFiles: profile.conflicts,
+      localOnlyFiles: profile.localOnlyFiles,
+      remoteOnlyFiles: profile.remoteOnlyFiles,
+      transferFiles: profile.transferFiles,
+      transferBytes: profile.oneSidedBytes,
+      releasedRemoteOnlyFiles: profile.releasedRemoteOnlyFiles,
+    },
   };
 }
 

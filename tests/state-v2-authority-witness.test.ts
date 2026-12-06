@@ -113,6 +113,24 @@ describe("StateV2AuthorityWitnessStore", () => {
     expect(harness.rawAdapter.rename).not.toHaveBeenCalled();
   });
 
+  it("keeps loading when a disposable staged witness cannot be deleted", async () => {
+    const harness = makeHarness();
+    const active = await harness.store.publishActive(manifest, 20);
+    harness.files.set(
+      paths.stateV2AuthorityWitnessNextFile,
+      harness.files.get(paths.stateV2AuthorityWitnessFile)!,
+    );
+    harness.rawAdapter.remove.mockRejectedValueOnce(
+      new Error("Unable to delete file"),
+    );
+
+    await expect(harness.store.load()).resolves.toMatchObject({
+      revision: active.revision,
+    });
+    expect(harness.files.has(paths.stateV2AuthorityWitnessNextFile)).toBe(true);
+    expect(harness.rawAdapter.rename).not.toHaveBeenCalled();
+  });
+
   it("publishes on an older host after installing structuredClone compatibility", async () => {
     const harness = makeHarness();
     vi.stubGlobal("structuredClone", undefined);

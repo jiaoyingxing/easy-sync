@@ -11,7 +11,7 @@
 // 问题行**提前到规划步落库；冲突行与删除确认行仍在轮末落库。
 //
 // 本文件钉住的性质：**决策行随计划走、不随提交走**——它们在全部审阅闸门放行之后、
-// 执行之前落库（`runStep7_6PrunePendingDecisions`：先退场陈旧行，随即落本计划
+// 执行之前落库（`runStep26PrunePendingDecisions`：先退场陈旧行，随即落本计划
 // 派生的行），因此执行内 fail-closed 重抛或轮末闸门都不再把它们整批抹掉；轮末的
 // `upsertPendingConflicts`／`upsertPendingDeletes` 仍是唯一 owner（同一计划项、
 // 同一「计划项→行」映射、按路径 upsert 幂等，两处产出逐字段同形）。
@@ -19,6 +19,9 @@ import { describe, expect, it, vi } from "vitest";
 import { SyncActionType } from "../src/sync/types";
 import type { SyncPlan, SyncPlanItem, SyncScope } from "../src/sync/types";
 import { SyncExecutor } from "../src/sync/sync-executor";
+import { installTestRound } from "./helpers/round-context";
+import { SyncRoundContext } from "../src/sync/sync-round-context";
+import { createAutomaticHandlingMetrics } from "../src/sync/executor-metrics";
 import type { SyncResult } from "../src/sync/sync-executor";
 import { sha256Hex } from "../src/crypto";
 import type { LocalScanner } from "../src/sync/local-scanner";
@@ -253,7 +256,7 @@ async function makeRound(options: { refuseInRoundCommits?: boolean } = {}) {
     eTag: "uploaded-etag",
     parentReference: { id: TEST_SYNC_SCOPE.filesRootId },
   }));
-  const executor = new SyncExecutor(
+  const executor = installTestRound(new SyncExecutor(
     makeMockOneDrive({
       uploadFile,
       getDriveItemMetadata: vi.fn().mockResolvedValue(null),
@@ -290,7 +293,7 @@ async function makeRound(options: { refuseInRoundCommits?: boolean } = {}) {
     } as unknown as LocalScanner,
     state,
     "testVault",
-  );
+  ));
   const seams = executor as unknown as {
     verifyMutationReceipt: unknown;
     tryAutoSettleFolderMutationRecovery: unknown;
@@ -344,7 +347,7 @@ const makeCallLevelExecutor = (
     reconcilePendingIssues: vi.fn(async () => undefined),
     prunePendingIssues: vi.fn(async () => undefined),
   };
-  const executor = new SyncExecutor(
+  const executor = installTestRound(new SyncExecutor(
     makeMockOneDrive({}),
     emptyScanner(),
     {
@@ -358,7 +361,7 @@ const makeCallLevelExecutor = (
       ...hooks,
     } as never,
     "testVault",
-  );
+  ));
   return { executor, conflicts, deletes, hooks };
 };
 
@@ -375,40 +378,52 @@ const bindCurrentToken = (executor: SyncExecutor, item: SyncPlanItem): void => {
 const pruneStep = (
   executor: SyncExecutor,
   items: SyncPlanItem[],
-): Promise<{ terminated: SyncResult } | { terminated: null }> =>
-  (executor as unknown as {
-    runStep7_6PrunePendingDecisions(args: {
-      result: SyncResult;
-      operationEpoch: number;
-      plan: SyncPlan;
-      protectedMutationRecoveryRecords: readonly unknown[];
-    }): Promise<{ terminated: SyncResult } | { terminated: null }>;
-  }).runStep7_6PrunePendingDecisions({
-    result: {
-      success: true,
-      uploaded: 0,
-      downloaded: 0,
-      deleted: 0,
-      conflicts: 0,
-      deferred: 0,
-      skippedLarge: 0,
-      skippedIgnored: 0,
-      skippedInvalidName: 0,
-      errors: 0,
-      authExpired: false,
-      message: "",
-    } as SyncResult,
-    operationEpoch: (executor as unknown as {
-      lifecycle: { capture(): number };
-    }).lifecycle.capture(),
-    plan: {
-      items,
-      lastTotalFiles: items.length,
-      confirmed: true,
-      scope: ACTIVE_SCOPE,
+): Promise<{ terminated: SyncResult } | { terminated: null }> => {
+  const result = {
+    success: true,
+    uploaded: 0,
+    downloaded: 0,
+    deleted: 0,
+    conflicts: 0,
+    deferred: 0,
+    skippedLarge: 0,
+    skippedIgnored: 0,
+    skippedInvalidName: 0,
+    errors: 0,
+    authExpired: false,
+    message: "",
+  } as SyncResult;
+  const operationEpoch = (executor as unknown as {
+    lifecycle: { capture(): number };
+  }).lifecycle.capture();
+  const round = new SyncRoundContext(
+    { kind: "sync", origin: "manual" },
+    {
+      result,
+      operationEpoch,
+      automaticHandlingPolicy: {
+        autoDeleteLocalFiles: false,
+        mergeNonOverlappingText: true,
+      },
+      automaticHandlingMetrics: createAutomaticHandlingMetrics({
+        autoDeleteLocalFiles: false,
+        mergeNonOverlappingText: true,
+      }),
+      collectNetworkMetrics: false,
     },
-    protectedMutationRecoveryRecords: [],
-  });
+  );
+  round.planning.plan = {
+    items,
+    lastTotalFiles: items.length,
+    confirmed: true,
+    scope: ACTIVE_SCOPE,
+  };
+  return (executor as unknown as {
+    runStep26PrunePendingDecisions(args: {
+      round: SyncRoundContext;
+    }): Promise<{ terminated: SyncResult } | { terminated: null }>;
+  }).runStep26PrunePendingDecisions({ round });
+};
 
 const conflictItem: SyncPlanItem = {
   type: SyncActionType.Conflict,

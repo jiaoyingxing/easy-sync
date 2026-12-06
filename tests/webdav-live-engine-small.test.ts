@@ -7,6 +7,7 @@ import {
   createLiveWebDavTransport,
   liveBasePath,
   liveRaw,
+  liveSleep,
   readLiveWebDavConfig,
   requestCountDelta,
 } from "./helpers/live-webdav";
@@ -107,14 +108,25 @@ describe.skipIf(config === null)("live WebDAV small engine (quota-limited server
       harness = await createWebDavColdStartHarness({
         server: new FakeWebDavServer({ rootPath: "/" }),
         port: 1,
-        transport: createLiveWebDavTransport(),
+        transport: createLiveWebDavTransport({
+          trace: process.env.EASYSYNC_LIVE_REQUEST_TRACE === "1"
+            ? (line) => console.error("LIVE_REQUEST", line)
+            : undefined,
+        }),
         endpoint,
         username: config.username,
         password: config.password,
         vaultName: `live-small-${suffix}`,
         localFiles,
         diag: {
-          log: () => undefined,
+          log: (...args: unknown[]) => {
+            if (process.env.EASYSYNC_LIVE_DIAG === "1") {
+              const message = typeof args[1] === "string" ? args[1] : "";
+              if (/upload|phase summary|webdav|request|round/i.test(message)) {
+                console.error("LIVE_DIAG", ...args);
+              }
+            }
+          },
           warn: () => undefined,
           error: (...args: unknown[]) => {
             console.error("LIVE_SMALL_ENGINE_DIAG", ...args);
@@ -133,8 +145,16 @@ describe.skipIf(config === null)("live WebDAV small engine (quota-limited server
         const afterReview = harness.client.requestCountsByMethod;
 
         const confirmStarted = Date.now();
+        const confirmCallStart = harness.providerCalls.length;
         const confirmed = await harness.confirmRound(authorization ?? undefined);
         const confirmMs = Date.now() - confirmStarted;
+        if (process.env.EASYSYNC_LIVE_REQUEST_TRACE === "1") {
+          const calls: Record<string, number> = {};
+          for (const call of harness.providerCalls.slice(confirmCallStart)) {
+            calls[call.method] = (calls[call.method] ?? 0) + 1;
+          }
+          console.error("LIVE_CONFIRM_CALLS", JSON.stringify(calls));
+        }
         expect(confirmed).toMatchObject({
           success: true,
           errors: 0,
@@ -164,10 +184,83 @@ describe.skipIf(config === null)("live WebDAV small engine (quota-limited server
         await harness.executor.settleBackgroundTasks();
         const afterSecond = harness.client.requestCountsByMethod;
 
+        // One-file edit: the manifest token is still fresh, so the round
+        // reads the token once, updates the file with If-Match, and reads the
+        // new ETag back. No BFS and no protocol re-read should appear.
+        const editedPath = "note-0000.md";
+        const editedText = `# note 0 edited ${suffix}\n`;
+        harness.files.set(editedPath, editedText);
+        const editedEntry = harness.localEntryState.find(
+          (entry) => entry.path === editedPath,
+        );
+        expect(editedEntry).toBeDefined();
+        editedEntry!.size = new TextEncoder().encode(editedText).byteLength;
+        editedEntry!.mtime += 1;
+        editedEntry!.hash = "";
+        const thirdStarted = Date.now();
+        const third = await harness.runRound("manual");
+        const thirdMs = Date.now() - thirdStarted;
+        expect(third).toMatchObject({
+          success: true,
+          errors: 0,
+          uploaded: 1,
+          downloaded: 0,
+          deleted: 0,
+        });
+        const afterThird = harness.client.requestCountsByMethod;
+        await harness.executor.settleBackgroundTasks();
+
+        if (process.env.EASYSYNC_LIVE_WAIT_WINDOW === "1") {
+          const cache = await harness.state.getWebDavRemoteSnapshotCache();
+          if (!cache) throw new Error("missing remote snapshot cache");
+          const windowPath = `${folderPath}/note-0001.md`;
+          const externalText = `# note 1 external ${suffix}\n`;
+          const externalPut = await liveRaw(
+            config,
+            "PUT",
+            windowPath,
+            new TextEncoder().encode(externalText),
+          );
+          expect([201, 204]).toContain(externalPut.status);
+
+          const insideStart = harness.client.requestCountsByMethod;
+          const inside = await harness.runRound("manual");
+          expect(inside).toMatchObject({
+            success: true,
+            uploaded: 0,
+            downloaded: 0,
+          });
+          const afterInside = harness.client.requestCountsByMethod;
+
+          const waitMs = Math.max(
+            0,
+            cache.lastFullScanAt + 5 * 60 * 1000 + 2_000 - Date.now(),
+          );
+          if (waitMs > 0) await liveSleep(waitMs);
+
+          const expiredStart = harness.client.requestCountsByMethod;
+          const expired = await harness.runRound("manual");
+          expect(expired).toMatchObject({
+            success: true,
+            uploaded: 0,
+            downloaded: 1,
+          });
+          const afterExpired = harness.client.requestCountsByMethod;
+          summary.window = {
+            waitMs,
+            insideDownloaded: inside.downloaded,
+            insideRequests: requestCountDelta(insideStart, afterInside),
+            expiredDownloaded: expired.downloaded,
+            expiredRequests: requestCountDelta(expiredStart, afterExpired),
+          };
+          expect(harness.files.get("note-0001.md")).toBe(externalText);
+        }
+
         summary.seeded = count;
         summary.reviewMs = reviewMs;
         summary.confirmMs = confirmMs;
         summary.secondMs = secondMs;
+        summary.thirdMs = thirdMs;
         summary.listing = {
           length: listing.length,
           complete: listing.complete,
@@ -179,6 +272,7 @@ describe.skipIf(config === null)("live WebDAV small engine (quota-limited server
           confirm: requestCountDelta(afterReview, afterConfirm),
           listing: requestCountDelta(afterConfirm, afterListing),
           second: requestCountDelta(afterListing, afterSecond),
+          third: requestCountDelta(afterSecond, afterThird),
         };
         console.log(`LIVE_SMALL_ENGINE_RESULT ${JSON.stringify(summary)}`);
       } finally {

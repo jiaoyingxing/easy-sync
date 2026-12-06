@@ -79,6 +79,7 @@ import {
 } from "./helpers/sync-shape-sequence-harness";
 import type { ShapeDevice, ShapeWorld } from "./helpers/sync-shape-sequence-harness";
 import type { SyncResult } from "../src/sync/sync-executor";
+import { SyncActionType } from "../src/sync/types";
 
 const textHash = (content: string): string =>
   sha256Sync(new TextEncoder().encode(content).buffer);
@@ -489,4 +490,47 @@ describe("S5 shape sequence test bench (dual-device)", () => {
     // 双设备拉锯收敛：B 对齐云端新路径后全队三面一致、账本皆空。
     await settleFleet(world, [a, b], { maxSweeps: 2 });
   });
+
+  it("three-ends-gone clean facts: the plan-pre pass retires the row before Step 5.12", async () => {
+    // 计划前死行退休（Slice 5）：完整事实证明整条 lineage 三端都不存在时，
+    // 在规划之前就把死行/死锚点退休。这里用 readOnlyPreview 让轮次停在
+    // Step 5.10（只读预览），Step 5.12 永远不会运行——行与锚点仍然消失，
+    // 证明是计划前 pass 而不是末端 prune 做的。Step 5.12 的旧回归钉仍在
+    // 没有该方法的部分桩上有效（执行器 typeof 守卫会跳过计划前 pass）。
+    const world = createShapeWorld({
+      files: { "doc/note.md": "doc-content" },
+      folders: ["doc"],
+    });
+    const { a } = await addConvergedPair(world);
+
+    a.seedPendingIssue({
+      path: "doc",
+      actionType: SyncActionType.FolderDeferred,
+      issueCode: "target-occupied",
+      reason: "reason.folder.target-occupied",
+      updatedAt: 1,
+    });
+    expect(a.pendingIssues()).toHaveLength(1);
+
+    // 用户把文件夹在两端都删掉：本机删除 + 云端第三方删除。
+    await a.deleteLocalFolder("doc");
+    world.deleteRemoteFolder("doc");
+
+    const round = await a.runRound({ readOnlyPreview: true });
+    expect(round.errors).toBe(0);
+    expect(round.deferred).toBe(0);
+    // Step 5.10 已经终止本轮，所以行与锚点只能由计划前 pass 退休。
+    expect(a.pendingIssues()).toHaveLength(0);
+    expect(
+      Object.keys(a.state.getCommittedV2Envelope()!.folderAnchors!.byAnchorId),
+    ).toEqual([]);
+    expect(
+      Object.keys(a.state.getCommittedV2Envelope()!.anchors.byAnchorId),
+    ).toEqual([]);
+    expect(a.recentDiagnostics).toContainEqual(expect.objectContaining({
+      message: expect.stringContaining("dead folder lineage retired"),
+    }));
+    expect(a.ledger()).toHaveLength(0);
+  });
+
 });

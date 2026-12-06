@@ -2,7 +2,7 @@
  * WebDAV provider（W2a 合同面）。
  *
  * 把已落地的 `WebDavClient`（PROPFIND 元数据、条件更新、安全新建、MOVE 拒绝
- * 覆盖）与安全的控制面路径判定映射到引擎的 `SyncProvider` 34 方法合同面。
+ * 覆盖）与安全的控制面路径判定映射到引擎的 `SyncProvider` 43 方法合同面。
  * 本切片只交 provider 与测试，不接 `src/main.ts`／`src/sync`／引擎，也不做
  * 设置 UI；身份账本与引擎接线属于 W2b。
  *
@@ -26,13 +26,26 @@
  */
 import type { DataAdapter } from "obsidian";
 import type { ProviderCapabilities } from "../../sync/provider-capabilities";
-import type { SyncProvider } from "../../sync/sync-provider";
+import type {
+  ProviderBootstrapGroup,
+  ProviderDiagnosticsGroup,
+  ProviderFastPathGroup,
+  ProviderIdentityLedgerGroup,
+  ProviderLanTransferGroup,
+  ProviderProfile,
+  ProviderProtocolWritesGroup,
+  ProviderResumableDownloadGroup,
+  SyncProvider,
+} from "../../sync/sync-provider";
 import type {
   DeltaPageCallback,
   DeltaResponse,
   DriveItem,
   DriveItemVersion,
   OneDriveMetadataReason,
+  RemoteItem,
+  RemoteItemVersion,
+  RemoteMetadataReason,
   RemoteVaultScope,
   UploadResult,
 } from "../../sync/provider-types";
@@ -87,6 +100,17 @@ import {
   moveIdentity,
   saveIdentityLedger,
 } from "./webdav-identity-ledger";
+import {
+  MAX_WEBDAV_REMOTE_MANIFEST_BYTES,
+  WEBDAV_REMOTE_MANIFEST_PATH,
+  WebDavRemoteManifestEtagError,
+  WebDavRemoteManifestTooLargeError,
+} from "./webdav-remote-manifest";
+import type {
+  CachedIdentityLedgerObservation,
+  RemoteSnapshotManifestReadResult,
+  RemoteSnapshotManifestWriteExpected,
+} from "../../sync/remote-snapshot-cache";
 
 /** 根条目的合成 ID；顶层条目的父 ID 也用同一个哨兵。 */
 const WEBDAV_ROOT_ID = "/";
@@ -127,15 +151,51 @@ interface WebDavEnumerationSession {
   readonly next: readonly string[];
 }
 
+/** The token carries the remaining BFS queue, so every page repeats the same
+ *  folder-path prefix. Store that prefix once and keep only suffixes in the
+ *  arrays; old tokens without `fp`/`np` still decode as full ids. */
+function commonPathPrefix(values: readonly string[]): string {
+  if (values.length < 2) return "";
+  let prefix = values[0] ?? "";
+  for (let index = 1; index < values.length && prefix.length > 0; index += 1) {
+    const value = values[index] ?? "";
+    let shared = 0;
+    while (
+      shared < prefix.length
+      && shared < value.length
+      && prefix[shared] === value[shared]
+    ) shared += 1;
+    prefix = prefix.slice(0, shared);
+  }
+  return prefix;
+}
+
+function encodeCompressedIds(values: readonly string[]): {
+  readonly prefix?: string;
+  readonly values: string[];
+} {
+  const prefix = commonPathPrefix(values);
+  // A short prefix cannot pay for the extra field; keep the plain array.
+  if (prefix.length < 4) return { values: [...values] };
+  return {
+    prefix,
+    values: values.map((value) => value.slice(prefix.length)),
+  };
+}
+
 function encodeWebDavEnumerationToken(
   rootPath: string,
   session: WebDavEnumerationSession,
 ): string {
+  const frontier = encodeCompressedIds(session.frontier);
+  const next = encodeCompressedIds(session.next);
   return `${WEBDAV_ENUMERATION_TOKEN_PREFIX}${encodeURIComponent(
     JSON.stringify({
       root: rootPath,
-      frontier: session.frontier,
-      next: session.next,
+      frontier: frontier.values,
+      next: next.values,
+      ...(frontier.prefix === undefined ? {} : { fp: frontier.prefix }),
+      ...(next.prefix === undefined ? {} : { np: next.prefix }),
     }),
   )}`;
 }
@@ -153,12 +213,25 @@ function decodeWebDavEnumerationToken(
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return null;
     }
-    const record = parsed as { root?: unknown; frontier?: unknown; next?: unknown };
+    const record = parsed as {
+      root?: unknown;
+      frontier?: unknown;
+      next?: unknown;
+      fp?: unknown;
+      np?: unknown;
+    };
     if (record.root !== rootPath) return null;
     if (!Array.isArray(record.frontier) || !Array.isArray(record.next)) return null;
     if (!record.frontier.every((entry) => typeof entry === "string")) return null;
     if (!record.next.every((entry) => typeof entry === "string")) return null;
-    return { frontier: record.frontier, next: record.next };
+    if (record.fp !== undefined && typeof record.fp !== "string") return null;
+    if (record.np !== undefined && typeof record.np !== "string") return null;
+    const frontierPrefix = record.fp ?? "";
+    const nextPrefix = record.np ?? "";
+    return {
+      frontier: record.frontier.map((entry) => frontierPrefix + entry),
+      next: record.next.map((entry) => nextPrefix + entry),
+    };
   } catch {
     return null;
   }
@@ -319,6 +392,10 @@ export class WebDavProvider implements SyncProvider {
   private abortSignal: AbortSignal | null = null;
   /** 本机是否已确认当前账本内容；构造期 fail-closed 为 false（W2b-2）。 */
   private identityLedgerTrusted = false;
+  /** Manifest fast-path identity observation for this round; set by the executor. */
+  private fastPathIdentityObservation: CachedIdentityLedgerObservation | null = null;
+  /** Last real identity observation, used by the off-path manifest publication. */
+  private lastIdentityObservation: CachedIdentityLedgerObservation | null = null;
   /**
    * Collections this provider already ensured during the current run.
    *
@@ -361,6 +438,104 @@ export class WebDavProvider implements SyncProvider {
     const capabilities = this.client.capabilities;
     if (!capabilities) throw new WebDavProviderNotInitializedError();
     return capabilities;
+  }
+
+  /**
+   * 刀 7.2：静态能力面，从动态 `capabilities` getter 现算。
+   *
+   * `conditionalDelete` 与 `singlePutLimitBytes` 直接读探针结果，每次访问都
+   * 重新求值；不得缓存——客户端可能在能力探针失败后重试，缓存会把一次失败
+   * 固化成整轮的错误策略。
+   */
+  get profile(): ProviderProfile {
+    const capabilities = this.capabilities;
+    return {
+      identity: "path",
+      changeFeed: "full-scan",
+      conditionalDelete: capabilities.conditionalDelete,
+      singlePutLimitBytes: capabilities.maxSinglePutBytes,
+      fileMove: "by-path",
+      byteSignal: "whole-body",
+      capabilities,
+    };
+  }
+
+  /** 刀 7.3：WebDAV manifest 快路径可选组；OneDrive 不挂。 */
+  get fastPath(): ProviderFastPathGroup {
+    return {
+      readRemoteSnapshotManifest: (vaultName, ifNoneMatch) =>
+        this.readRemoteSnapshotManifest(vaultName, ifNoneMatch),
+      writeRemoteSnapshotManifest: (vaultName, content, expected) =>
+        this.writeRemoteSnapshotManifest(vaultName, content, expected),
+      applyIdentityObservation: (observation) =>
+        this.applyRemoteSnapshotFastPathIdentityObservation(observation),
+      lastIdentityObservation: () => this.getLastIdentityLedgerObservation(),
+      scanFolders: (vaultName, folderPaths) =>
+        this.scanWebDavFolders(vaultName, folderPaths),
+    };
+  }
+
+  /** 刀 7.3：身份账本可选组；`identityLedgerConfirmed` 每次现取。 */
+  get identityLedger(): ProviderIdentityLedgerGroup {
+    return {
+      readVerifiedIdentityLedger: () => this.readVerifiedIdentityLedger(),
+      identityLedgerConfirmed: this.identityLedgerConfirmed,
+      setIdentityLedgerTrust: (trusted) => this.setIdentityLedgerTrust(trusted),
+      readIdentityLedgerForTrust: () => this.readIdentityLedgerForTrust(),
+    };
+  }
+
+  /** 刀 7.3：WebDAV 请求／列表／重试诊断与能力快照。 */
+  get diagnostics(): ProviderDiagnosticsGroup {
+    return {
+      roundStats: () => this.webDavRoundStats(),
+      capabilities: this.capabilities,
+    };
+  }
+
+  /** 刀 7.4a：cloud bootstrap V2 可选组。 */
+  get bootstrap(): ProviderBootstrapGroup {
+    return {
+      readCloudBootstrapV2: (vaultName) => this.readCloudBootstrapV2(vaultName),
+      readCloudBootstrapV2ById: (id) => this.readCloudBootstrapV2ById(id),
+      createCloudBootstrapV2: (vaultName, content) =>
+        this.createCloudBootstrapV2(vaultName, content),
+      updateCloudBootstrapV2: (id, eTag, content) =>
+        this.updateCloudBootstrapV2(id, eTag, content),
+    };
+  }
+
+  /** 刀 7.4a：共享协议 V2/V3 写面可选组。 */
+  get protocolWrites(): ProviderProtocolWritesGroup {
+    return {
+      readSharedSyncProtocolV2ById: (id) =>
+        this.readSharedSyncProtocolV2ById(id),
+      createSharedSyncProtocolV2: (vaultName, content) =>
+        this.createSharedSyncProtocolV2(vaultName, content),
+      overwriteSharedSyncProtocolV2: (id, eTag, content) =>
+        this.overwriteSharedSyncProtocolV2(id, eTag, content),
+      readSharedSyncProtocolV3ById: (id) =>
+        this.readSharedSyncProtocolV3ById(id),
+      createSharedSyncProtocolV3: (vaultName, content) =>
+        this.createSharedSyncProtocolV3(vaultName, content),
+      reuseVerifiedCreateObservation: true,
+    };
+  }
+
+  /** 刀 7.4a：桌面大文件续传可选组（仅 WebDAV）。 */
+  get resumableDownload(): ProviderResumableDownloadGroup {
+    return {
+      downloadToPath: (...args) => this.downloadFileResumableToPath(...args),
+    };
+  }
+
+  /** 刀 7.4a：LAN 优先传输可选组。 */
+  get lanTransfer(): ProviderLanTransferGroup {
+    return {
+      shouldAttempt: (fileSize) => this.shouldAttemptLan(fileSize),
+      downloadWithLan: this.downloadFileWithLan.bind(this),
+      downloadToPathWithLan: this.downloadFileToPathWithLan.bind(this),
+    };
   }
 
   // ---- 运行度量与中断 ----
@@ -473,11 +648,19 @@ export class WebDavProvider implements SyncProvider {
 
   // ---- 元数据读 ----
 
-  async getDriveItemMetadata(
+  async getRemoteItemMetadata(
     _vaultName: string,
     itemPath: string,
-  ): Promise<DriveItem | null> {
+  ): Promise<RemoteItem | null> {
     return await this.metadataAt(itemPath);
+  }
+
+  /** @deprecated 使用 `getRemoteItemMetadata`；本名保留委托一个版本。 */
+  async getDriveItemMetadata(
+    vaultName: string,
+    itemPath: string,
+  ): Promise<DriveItem | null> {
+    return await this.getRemoteItemMetadata(vaultName, itemPath);
   }
 
   async getDriveItemMetadataById(
@@ -487,18 +670,31 @@ export class WebDavProvider implements SyncProvider {
     return await this.metadataAt(driveItemId);
   }
 
-  async listDriveItemVersionsById(
+  async listRemoteItemVersionsById(
     _driveItemId: string,
-    _metadataReason?: OneDriveMetadataReason,
-  ): Promise<DriveItemVersion[]> {
+    _metadataReason?: RemoteMetadataReason,
+  ): Promise<RemoteItemVersion[]> {
     return [];
   }
 
-  async restoreDeletedDriveItemById(driveItemId: string): Promise<void> {
+  /** @deprecated 使用 `listRemoteItemVersionsById`；本名保留委托一个版本。 */
+  async listDriveItemVersionsById(
+    driveItemId: string,
+    metadataReason?: OneDriveMetadataReason,
+  ): Promise<DriveItemVersion[]> {
+    return await this.listRemoteItemVersionsById(driveItemId, metadataReason);
+  }
+
+  async restoreDeletedRemoteItemById(driveItemId: string): Promise<void> {
     throw new WebDavCapabilityMissingError(
       "restoreDeletedDriveItemById",
       driveItemId,
     );
+  }
+
+  /** @deprecated 使用 `restoreDeletedRemoteItemById`；本名保留委托一个版本。 */
+  async restoreDeletedDriveItemById(driveItemId: string): Promise<void> {
+    return await this.restoreDeletedRemoteItemById(driveItemId);
   }
 
   async getFileMetadataByPaths(
@@ -792,6 +988,7 @@ export class WebDavProvider implements SyncProvider {
       // high-latency backend's per-file cost.
       if (isMissingParentUploadError(error)) {
         this.ensuredCollectionIds.clear();
+        this.client.invalidateEnsuredCollections();
       }
       throw error;
     }
@@ -1599,10 +1796,29 @@ export class WebDavProvider implements SyncProvider {
    */
   async readVerifiedIdentityLedger(): Promise<Record<string, string> | null> {
     if (!this.identityLedgerTrusted) return null;
+    if (this.fastPathIdentityObservation !== null) {
+      return this.fastPathIdentityObservation.state === "verified"
+        && this.fastPathIdentityObservation.entries !== null
+        ? { ...this.fastPathIdentityObservation.entries }
+        : null;
+    }
     const loaded = await loadIdentityLedger(this.client);
+    this.lastIdentityObservation = identityObservationOf(loaded);
     return loaded.state === "verified" && loaded.ledger
       ? { ...loaded.ledger.entries }
       : null;
+  }
+
+  /** Install/clear the manifest fast-path identity observation for this round. */
+  applyRemoteSnapshotFastPathIdentityObservation(
+    observation: CachedIdentityLedgerObservation | null,
+  ): void {
+    this.fastPathIdentityObservation = observation;
+  }
+
+  /** Last real identity observation for the off-path manifest publication. */
+  getLastIdentityLedgerObservation(): CachedIdentityLedgerObservation | null {
+    return this.lastIdentityObservation;
   }
 
   /**
@@ -1630,13 +1846,6 @@ export class WebDavProvider implements SyncProvider {
   readonly usesPathIdentity = true;
 
   /**
-   * 单次 GET/PUT 整包收发：字节回调只有派发前的 `(0, size)` 与落地后的
-   * `(size, size)`，`requestUrl` 没有中途块进度。活体测速因此走整包累计
-   * 口径（`WholeBodyRateWindow`），不能按 tick 差分（2026-11-29）。
-   */
-  readonly transferByteSignal = "whole-body" as const;
-
-  /**
    * Ledger facts for the local trust decision (W2b-2).
    *
    * Unlike `readVerifiedIdentityLedger`, this ignores the current trust state on
@@ -1650,15 +1859,13 @@ export class WebDavProvider implements SyncProvider {
     readonly entries: Record<string, string> | null;
     readonly eTag: string | null;
   }> {
+    if (this.fastPathIdentityObservation !== null) {
+      return { ...this.fastPathIdentityObservation };
+    }
     const loaded = await loadIdentityLedger(this.client);
-    return {
-      state: loaded.state,
-      canUpdate: loaded.canUpdate,
-      entries: loaded.state === "verified" && loaded.ledger
-        ? { ...loaded.ledger.entries }
-        : null,
-      eTag: loaded.eTag,
-    };
+    const observation = identityObservationOf(loaded);
+    this.lastIdentityObservation = observation;
+    return observation;
   }
 
   async downloadBaseline(_vaultName: string): Promise<string | null> {
@@ -1730,6 +1937,86 @@ export class WebDavProvider implements SyncProvider {
       { contentType: "application/json" },
     );
     return { id: targetId, eTag: result.stat.eTag ?? "" };
+  }
+
+  // ---- 远端快照 manifest（可选合同面） ----
+
+  /**
+   * 条件读取 `.easy-sync/remote-manifest-v1.json`。
+   *
+   * 带 `ifNoneMatch` 时只发一次 GET；304 表示文件本身未变，由执行器决定
+   * 是否复用上一轮已提交的远端快照。不带时先 stat 再读，供首次建立令牌。
+   * 任何缺失/弱 ETag/超限都返回可回退的结果或抛错，不伪装成“远端为空”。
+   */
+  async readRemoteSnapshotManifest(
+    _vaultName: string,
+    ifNoneMatch?: string,
+  ): Promise<RemoteSnapshotManifestReadResult> {
+    if (ifNoneMatch !== undefined && ifNoneMatch.trim().length > 0) {
+      const read = await this.client.readFileConditional(
+        WEBDAV_REMOTE_MANIFEST_PATH,
+        ifNoneMatch,
+      );
+      if (read.status === "not-modified") return { status: "not-modified" };
+      if (read.status === "missing") return { status: "missing" };
+      if (read.bytes.byteLength > MAX_WEBDAV_REMOTE_MANIFEST_BYTES) {
+        throw new WebDavRemoteManifestTooLargeError(read.bytes.byteLength);
+      }
+      return {
+        status: "ok",
+        content: decodeBytes(read.bytes),
+        eTag: read.eTag,
+        lastModified: read.lastModified,
+      };
+    }
+
+    const stat = await this.client.stat(WEBDAV_REMOTE_MANIFEST_PATH);
+    if (stat === null || stat.kind !== "file") return { status: "missing" };
+    if (stat.size !== null && stat.size > MAX_WEBDAV_REMOTE_MANIFEST_BYTES) {
+      throw new WebDavRemoteManifestTooLargeError(stat.size);
+    }
+    const read = await this.client.readFile(WEBDAV_REMOTE_MANIFEST_PATH, { stat });
+    return {
+      status: "ok",
+      content: decodeBytes(read.bytes),
+      eTag: stat.eTag,
+      lastModified: stat.lastModified,
+    };
+  }
+
+  /**
+   * 条件创建/更新 manifest。创建沿用 `createFile` 的安全策略（条件 PUT 或
+   * staged-MOVE）；更新必须带强 ETag。弱/缺失 ETag 一律拒绝。
+   */
+  async writeRemoteSnapshotManifest(
+    _vaultName: string,
+    content: string,
+    expected: RemoteSnapshotManifestWriteExpected,
+  ): Promise<{ eTag: string }> {
+    const bytes = new TextEncoder().encode(content);
+    if (bytes.byteLength > MAX_WEBDAV_REMOTE_MANIFEST_BYTES) {
+      throw new WebDavRemoteManifestTooLargeError(bytes.byteLength);
+    }
+    await this.client.ensureCollection(WEBDAV_CONTROL_DIRECTORY);
+
+    const result = expected.kind === "update"
+      ? await this.client.updateFile(
+          WEBDAV_REMOTE_MANIFEST_PATH,
+          bytes,
+          expected.eTag,
+          { contentType: "application/json" },
+        )
+      : await this.client.createFile(
+          WEBDAV_REMOTE_MANIFEST_PATH,
+          bytes,
+          { contentType: "application/json" },
+        );
+    const eTag = result.stat.eTag;
+    if (eTag === null || eTag.length === 0) {
+      throw new WebDavRemoteManifestEtagError("missing");
+    }
+    if (isWeakETag(eTag)) throw new WebDavRemoteManifestEtagError("weak");
+    return { eTag };
   }
 
   // ---- 共享同步协议画像（W2b2b1） ----
@@ -1828,6 +2115,34 @@ export class WebDavProvider implements SyncProvider {
    */
   async fullScan(_vaultName: string): Promise<DriveItem[]> {
     return await this.enumerateAllFolders(null);
+  }
+
+  /**
+   * Depth-1 scan of a known folder subset, used by the manifest folder diff.
+   *
+   * A 404 on a non-root folder means it was deleted after the manifest was
+   * published; return no children so the caller drops the cached subtree.
+   * Root 404 keeps `WebDavRootMissingError` and fails the round closed.
+   * The control plane stays excluded exactly as in `fullScan`.
+   */
+  async scanWebDavFolders(
+    _vaultName: string,
+    folderPaths: readonly string[],
+  ): Promise<DriveItem[]> {
+    const ids = [...new Set(folderPaths.map((path) => relativeId(path)))];
+    const listings = await mapWithConcurrency(
+      ids,
+      WEBDAV_LIST_CONCURRENCY,
+      async (id) => {
+        try {
+          return await this.listFolder(id);
+        } catch (error) {
+          if (id !== WEBDAV_ROOT_ID && isNotFoundError(error)) return [];
+          throw error;
+        }
+      },
+    );
+    return listings.flat();
   }
 
   /**
@@ -2020,6 +2335,8 @@ export class WebDavProvider implements SyncProvider {
       if (id === null) return;
       if (idForPath(loaded.ledger, toId) === id) return;
       const next = moveIdentity(loaded.ledger, id, toId);
+      this.fastPathIdentityObservation = null;
+      this.lastIdentityObservation = null;
       await saveIdentityLedger(this.client, next, {
         kind: "update",
         eTag: loaded.eTag,
@@ -2304,6 +2621,19 @@ function decodeBytes(bytes: Uint8Array): string {
 function isNotFoundError(error: unknown): boolean {
   return error instanceof RemoteError
     && (error.type === RemoteErrorType.NotFound || error.statusCode === 404);
+}
+
+function identityObservationOf(
+  loaded: Awaited<ReturnType<typeof loadIdentityLedger>>,
+): CachedIdentityLedgerObservation {
+  return {
+    state: loaded.state,
+    canUpdate: loaded.canUpdate,
+    entries: loaded.state === "verified" && loaded.ledger
+      ? { ...loaded.ledger.entries }
+      : null,
+    eTag: loaded.eTag,
+  };
 }
 
 /**

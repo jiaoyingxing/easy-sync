@@ -11,6 +11,7 @@ const vaultJoinAwaitAction = vi.hoisted(() => vi.fn());
 const vaultJoinArgs = vi.hoisted(() => [] as unknown[][]);
 const vaultJoinListAwaitAction = vi.hoisted(() => vi.fn());
 const vaultJoinListArgs = vi.hoisted(() => [] as unknown[][]);
+const createGateAwaitDecision = vi.hoisted(() => vi.fn());
 const rsOfferAwaitAction = vi.hoisted(() => vi.fn());
 const rsOfferArgs = vi.hoisted(() => [] as unknown[][]);
 const rsFailureAwaitAction = vi.hoisted(() => vi.fn());
@@ -92,6 +93,15 @@ vi.mock("../src/ui/vault-join-offer-modal", () => ({
       vaultJoinArgs.push(args);
     }
   },
+}));
+
+// 「作为新仓库同步」的逐字门槛：本轮新增，必须显式 mock，否则真实弹框会
+// 打开并悬住 await，导致测试超时。
+vi.mock("../src/ui/typed-gate-modal", () => ({
+  TypedGateModal: class {
+    awaitDecision = createGateAwaitDecision;
+  },
+  typedGateViews: () => ({}),
 }));
 
 vi.mock("../src/ui/vault-join-repository-list-modal", () => ({
@@ -195,6 +205,7 @@ describe("maybeOfferExistingVaultJoin", () => {
   afterEach(() => {
     vaultJoinAwaitAction.mockReset();
     vaultJoinArgs.length = 0;
+    createGateAwaitDecision.mockReset();
     vaultJoinListAwaitAction.mockReset();
     vaultJoinListArgs.length = 0;
     vi.restoreAllMocks();
@@ -227,22 +238,40 @@ describe("maybeOfferExistingVaultJoin", () => {
     expect(vaultJoinArgs).toHaveLength(1);
     const views = vaultJoinArgs[0]?.[1] as Record<string, unknown>;
     expect(views.title).toBe("vaultJoin.offerTitle");
+    expect(views.titleParams).toMatchObject({ vault: "Notes" });
     expect(views.body).toBe("vaultJoin.offerBody");
     expect(views.join).toMatchObject({ title: "vaultJoin.offerJoinTitle" });
     expect(views.fresh).toMatchObject({ title: "vaultJoin.offerFreshTitle" });
   });
 
-  it("names only the repository count in the offer body", async () => {
+  it("names this vault in the title and asks for the typed gate before a fresh sync", async () => {
     const { plugin, t } = makePlugin();
     attachDetection(plugin, ["工作库", "生活库"]);
     vaultJoinAwaitAction.mockResolvedValue({ action: "fresh-sync" });
+    createGateAwaitDecision.mockResolvedValue(true);
 
     await expect(callOffer(plugin)).resolves.toBe("continue");
-    expect(t).toHaveBeenCalledWith("vaultJoin.offerBody", { count: 2 });
-    expect(t).not.toHaveBeenCalledWith(
-      "vaultJoin.offerBody",
-      expect.objectContaining({ vaults: expect.anything() }),
-    );
+    // 标题带本机库名（2026-12-01：说真相，不说"检测到已有仓库"）。
+    expect(t).toHaveBeenCalledWith("vaultJoin.offerTitle", { vault: "奇奇怪怪" });
+    // 正文不再吃数量参数。
+    expect(t).toHaveBeenCalledWith("vaultJoin.offerBody");
+    expect(t).not.toHaveBeenCalledWith("vaultJoin.offerBody", expect.anything());
+    // 新建必须先过逐字门槛。
+    expect(createGateAwaitDecision).toHaveBeenCalledOnce();
+  });
+
+  it("stays on the offer when the typed gate is cancelled", async () => {
+    const { plugin } = makePlugin();
+    attachDetection(plugin, ["工作库"]);
+    vaultJoinAwaitAction
+      .mockResolvedValueOnce({ action: "fresh-sync" })
+      .mockResolvedValueOnce({ action: "dismiss" });
+    createGateAwaitDecision.mockResolvedValue(false);
+
+    // 取消门槛＝回到选择页，不进入同步；第二次是 dismiss。
+    await expect(callOffer(plugin)).resolves.toBe("abort");
+    expect(createGateAwaitDecision).toHaveBeenCalledOnce();
+    expect(vaultJoinArgs).toHaveLength(2);
   });
 
   it("opens the repository list on join, then returns to the offer until a decision", async () => {
@@ -252,6 +281,7 @@ describe("maybeOfferExistingVaultJoin", () => {
       .mockResolvedValueOnce({ action: "join" })
       .mockResolvedValueOnce({ action: "fresh-sync" });
     vaultJoinListAwaitAction.mockResolvedValue(undefined);
+    createGateAwaitDecision.mockResolvedValue(true);
 
     await expect(callOffer(plugin)).resolves.toBe("continue");
 
@@ -260,6 +290,10 @@ describe("maybeOfferExistingVaultJoin", () => {
     const listViews = vaultJoinListArgs[0]?.[1] as Record<string, unknown>;
     expect(listViews.title).toBe("vaultJoin.listTitle");
     expect(listViews.rows).toEqual(["工作库", "生活库"]);
+    expect(listViews.guideSteps).toEqual([
+      "vaultJoin.listGuideStepRename",
+      "vaultJoin.listGuideStepSync",
+    ]);
     expect(listViews.copiedNotice).toBe("vaultJoin.nameCopied");
   });
 
@@ -381,7 +415,7 @@ function attachFirstSyncHarness(plugin: EasySyncPlugin) {
   const panel = vi.spyOn(plugin, "activateSyncView").mockResolvedValue(undefined);
   const dispatch = vi.spyOn(plugin as never, "dispatchSyncRun")
     .mockResolvedValue(undefined);
-  const migrate = vi.spyOn(plugin as never, "maybeRunRsMigrationOffer");
+  const migrate = vi.spyOn(plugin.rsMigrationController, "maybeRunOffer");
   const join = vi.spyOn(plugin as never, "maybeOfferExistingVaultJoin");
   return { dispatch, migrate, join, panel };
 }
@@ -424,6 +458,110 @@ describe("startFirstSync join-offer wiring", () => {
     await plugin.startFirstSync();
 
     expect(harness.dispatch).not.toHaveBeenCalled();
+  });
+
+  it("does not replay entry inquiries when recalculating a pending review", async () => {
+    // 2026-12-02 现场：改设置触发的计划重算不应让同一仓库再选一次
+    // 「新建/加入」或重放 RS 迁移询问——入口问题在生成这份计划时已经问过。
+    const { plugin } = makePlugin();
+    const harness = attachFirstSyncHarness(plugin);
+    (plugin.state as unknown as {
+      clearPlanReview: () => Promise<boolean>;
+    }).clearPlanReview = vi.fn().mockResolvedValue(true);
+
+    await plugin.rebuildPlanReview();
+
+    expect(harness.migrate).not.toHaveBeenCalled();
+    expect(harness.join).not.toHaveBeenCalled();
+    expect(harness.dispatch).toHaveBeenCalledOnce();
+  });
+
+  it("does not replay entry inquiries after a first-sync plan was shown", async () => {
+    // 本会话已经生成过首同步计划：入口问题已答，后续手动入口不再重问。
+    const { plugin } = makePlugin();
+    const harness = attachFirstSyncHarness(plugin);
+    (plugin.state as unknown as { boundAccountId: string }).boundAccountId =
+      "account";
+    (plugin as unknown as { firstSyncEntryAnswered: unknown })
+      .firstSyncEntryAnswered = {
+        vaultName: "奇奇怪怪",
+        accountId: "account",
+      };
+
+    await plugin.startFirstSync();
+
+    expect(harness.migrate).not.toHaveBeenCalled();
+    expect(harness.join).not.toHaveBeenCalled();
+    expect(harness.dispatch).toHaveBeenCalledOnce();
+  });
+
+  it("does not replay entry inquiries in an automatic first sync after a plan was shown", async () => {
+    // 自动轮同样按会话记忆让路：同一份首同步计划已生成过，不再重放询问。
+    const { plugin } = makePlugin();
+    const harness = attachFirstSyncHarness(plugin);
+    plugin.autoSyncPaused = false;
+    plugin.activationFirstManualPending = false;
+    plugin.syncInterval = 3;
+    plugin.auth = { authState: { isLoggedIn: true } } as never;
+    (plugin.state as unknown as { boundAccountId: string }).boundAccountId =
+      "account";
+    (plugin as unknown as { firstSyncEntryAnswered: unknown })
+      .firstSyncEntryAnswered = {
+        vaultName: "奇奇怪怪",
+        accountId: "account",
+      };
+    vi.spyOn(plugin as never, "checkAccountBinding").mockResolvedValue(true);
+
+    const handled = await (plugin as unknown as {
+      runAutomaticSync(trigger: string): Promise<boolean>;
+    }).runAutomaticSync("interval");
+
+    expect(handled).toBe(true);
+    expect(harness.migrate).not.toHaveBeenCalled();
+    expect(harness.join).not.toHaveBeenCalled();
+    expect(harness.dispatch).toHaveBeenCalledOnce();
+  });
+
+  it("remembers answered entry inquiries for later manual entries", async () => {
+    const { plugin } = makePlugin();
+    const harness = attachFirstSyncHarness(plugin);
+    (plugin.state as unknown as { boundAccountId: string }).boundAccountId =
+      "account";
+    harness.migrate.mockResolvedValue("fresh");
+    harness.join.mockResolvedValue("continue");
+
+    await plugin.startFirstSync();
+    await plugin.startFirstSync();
+
+    expect(harness.migrate).toHaveBeenCalledOnce();
+    expect(harness.join).toHaveBeenCalledOnce();
+    expect(harness.dispatch).toHaveBeenCalledTimes(2);
+  });
+
+  it("remembers answered entry inquiries for later automatic entries", async () => {
+    const { plugin } = makePlugin();
+    const harness = attachFirstSyncHarness(plugin);
+    plugin.autoSyncPaused = false;
+    plugin.activationFirstManualPending = false;
+    plugin.syncInterval = 3;
+    plugin.auth = { authState: { isLoggedIn: true } } as never;
+    (plugin.state as unknown as { boundAccountId: string }).boundAccountId =
+      "account";
+    vi.spyOn(plugin as never, "checkAccountBinding").mockResolvedValue(true);
+    harness.migrate.mockResolvedValue("fresh");
+    harness.join.mockResolvedValue("continue");
+
+    const run = () =>
+      (plugin as unknown as {
+        runAutomaticSync(trigger: string): Promise<boolean>;
+      }).runAutomaticSync("interval");
+
+    await run();
+    await run();
+
+    expect(harness.migrate).toHaveBeenCalledOnce();
+    expect(harness.join).toHaveBeenCalledOnce();
+    expect(harness.dispatch).toHaveBeenCalledTimes(2);
   });
 
   it("opens the sync panel before the repository detections", async () => {
@@ -583,9 +721,7 @@ describe("Remotely Save detection failure visibility (2026-10-10 R2)", () => {
   }
 
   function callRsOffer(plugin: EasySyncPlugin): Promise<string> {
-    return (plugin as never as {
-      maybeRunRsMigrationOffer(): Promise<string>;
-    }).maybeRunRsMigrationOffer();
+    return plugin.rsMigrationController.maybeRunOffer();
   }
 
   it("tells the user why nothing happened instead of ending the round silently", async () => {
@@ -676,9 +812,7 @@ describe("Remotely Save destination pre-check (2026-11-17 P2)", () => {
   }
 
   function callRsOffer(plugin: EasySyncPlugin): Promise<string> {
-    return (plugin as never as {
-      maybeRunRsMigrationOffer(): Promise<string>;
-    }).maybeRunRsMigrationOffer();
+    return plugin.rsMigrationController.maybeRunOffer();
   }
 
   it("refuses the migration choice when the destination already has content", async () => {

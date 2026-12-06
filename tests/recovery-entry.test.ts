@@ -136,10 +136,14 @@ describe("recovery entry registration", () => {
     const { plugin, commands } = makePlugin();
     registerRecoveryUi(plugin);
 
-    expect(commands.map((command) => command.id)).toEqual(["open-recovery"]);
-    expect(commands[0].name).toBe(plugin.i18n.t("recovery.command"));
+    // The recovery section also registers the cloud-only download commands;
+    // this test only owns the recovery entry, so it asserts presence rather
+    // than "the only command" (2026-11-30).
+    const recovery = commands.find((command) => command.id === "open-recovery");
+    expect(recovery).toBeDefined();
+    expect(recovery!.name).toBe(plugin.i18n.t("recovery.command"));
 
-    commands[0].callback();
+    recovery!.callback();
     expect(modalCalls).toHaveLength(1);
     expect(modalCalls[0].opened).toBe(true);
     // 不带路径＝总列表（"不知道文件在哪"场景）。

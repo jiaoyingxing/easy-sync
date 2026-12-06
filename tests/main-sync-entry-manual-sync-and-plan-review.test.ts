@@ -468,8 +468,10 @@ describe("main sync entry guards", () => {
 
   it("coalesces status bar refreshes into one frame", async () => {
     const plugin = makePlugin();
-    const doUpdate = vi.spyOn(plugin as never, "doUpdateStatusBar")
-      .mockImplementation(() => undefined);
+    const doUpdate = vi.spyOn(
+      plugin.statusRibbonController as never,
+      "doUpdateStatusBar",
+    ).mockImplementation(() => undefined);
 
     plugin.updateStatusBar();
     plugin.updateStatusBar();
@@ -1533,6 +1535,59 @@ describe("main sync entry guards", () => {
     expect(saveSyncSettings).toHaveBeenCalledOnce();
     expect(startAutoSync).not.toHaveBeenCalled();
     expect(finishSyncNotice).toHaveBeenCalledOnce();
+  });
+
+  it("pauses automatic sync for a non-isolated state-unavailable recovery block", async () => {
+    const plugin = new EasySyncPlugin();
+    plugin.autoSyncPaused = false;
+    plugin.diag = { warn: vi.fn() } as never;
+    plugin.state = {
+      planReviewActive: false,
+      syncHistory: [],
+      mutationLedger: [{
+        intent: { operationId: "pending", path: "notes/a.md" },
+        receipt: null,
+      }],
+    } as never;
+    plugin.i18n = { t: (key: string) => key } as never;
+    const clearSyncLifecycleNotice = vi.spyOn(plugin as never, "clearSyncLifecycleNotice")
+      .mockImplementation(() => undefined);
+    vi.spyOn(plugin as never, "recordSyncHistory").mockResolvedValue(undefined);
+    const saveSyncSettings = vi.spyOn(plugin, "saveSyncSettings")
+      .mockResolvedValue(undefined);
+    const stopAutoSync = vi.spyOn(plugin, "stopAutoSync")
+      .mockImplementation(() => undefined);
+    vi.spyOn(plugin as never, "showMutationRecoveryBlockedNotice")
+      .mockImplementation(() => undefined);
+    vi.spyOn(plugin as never, "clearRibbonSuccess")
+      .mockImplementation(() => undefined);
+    vi.spyOn(plugin as never, "updateStatusBar")
+      .mockImplementation(() => undefined);
+
+    await (plugin as never as {
+      handleSyncResult: (result: SyncResult, mode: "auto") => Promise<void>;
+    }).handleSyncResult({
+      ...okResult(),
+      success: false,
+      errors: 1,
+      mutationRecovery: {
+        state: "blocked",
+        total: 1,
+        settled: 0,
+        remaining: 1,
+        retryAfterSeconds: null,
+        blockReason: "state-unavailable",
+        blockedOperationId: "pending",
+      },
+    }, "auto");
+
+    expect(clearSyncLifecycleNotice).toHaveBeenCalledOnce();
+    expect(plugin.autoSyncPaused).toBe(true);
+    expect(stopAutoSync).toHaveBeenCalledOnce();
+    expect(saveSyncSettings).toHaveBeenCalledOnce();
+    expect((plugin as never as {
+      mutationRecoveryBlockReason: string | null;
+    }).mutationRecoveryBlockReason).toBe("state-unavailable");
   });
 
   it("reports an active automatic pause instead of a network wait, and keeps the network form when nothing is paused", () => {
@@ -3248,7 +3303,7 @@ describe("main sync entry guards", () => {
     expect(setPlanReviewBundle).not.toHaveBeenCalled();
   });
 
-  it("recalculates a migration review through the default V2 entry", async () => {
+  it("recalculates a migration review without replaying entry inquiries", async () => {
     const plugin = makePlugin();
     const clearPlanReview = vi.fn().mockResolvedValue(true);
     plugin.state = {
@@ -3271,7 +3326,7 @@ describe("main sync entry guards", () => {
     await plugin.rebuildPlanReview();
 
     expect(clearPlanReview).toHaveBeenCalledOnce();
-    expect(startFirstSync).toHaveBeenCalledWith();
+    expect(startFirstSync).toHaveBeenCalledWith({}, { skipInquiry: true });
   });
 
   it("routes a UI conflict decision through state load and the current account gate", async () => {
@@ -3521,10 +3576,11 @@ describe("main sync entry guards", () => {
 
   it("shows the lock holder on the status bar while the lock is held without a run", () => {
     const plugin = makePlugin();
+    const controller = plugin.statusRibbonController;
     const render = vi.fn();
-    (plugin as never as { renderStatusBarItem: unknown }).renderStatusBarItem =
+    (controller as never as { renderStatusBarItem: unknown }).renderStatusBarItem =
       render;
-    (plugin as never as { updateRibbon: unknown }).updateRibbon = vi.fn();
+    (controller as never as { updateRibbon: unknown }).updateRibbon = vi.fn();
     vi.spyOn(plugin as never, "getMutationRecoveryDisplayState")
       .mockReturnValue(null);
     plugin.auth = {
@@ -3547,7 +3603,7 @@ describe("main sync entry guards", () => {
     plugin.statusBarEl = { empty: () => undefined } as never;
     (plugin as never as { opLock: string | null }).opLock = "reset";
 
-    (plugin as never as { doUpdateStatusBar: () => void }).doUpdateStatusBar();
+    controller.doUpdateStatusBar();
 
     expect(render).toHaveBeenCalledOnce();
     const call = render.mock.calls[0];

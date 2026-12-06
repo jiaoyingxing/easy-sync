@@ -1,7 +1,7 @@
 import {
   structuredCloneImplementation,
 } from "./structured-clone-compat";
-import { apiVersion, EventRef, Menu, Notice, Plugin, requestUrl, setIcon, setTooltip, TFile, TFolder, WorkspaceLeaf } from "obsidian";
+import { addIcon, apiVersion, EventRef, getIconIds, Menu, Notice, Plugin, requestUrl, TFile, TFolder, WorkspaceLeaf } from "obsidian";
 
 import {
   fetchLatestStableVersion,
@@ -11,10 +11,12 @@ import {
   loadUpdateCheckState,
   parseManifestVersion,
   resolveNextUpdateCheckDelay,
+  resolveSkippedUpdateCheckDelay,
   saveUpdateCheckState,
   seedUpdateCheckStateFromLegacyPluginData,
   shouldShowUpdateReminder,
   SNOOZE_DURATION_MS,
+  UPDATE_CHECK_COLD_START_INTERVAL_MS,
   UPDATE_CHECK_INTERVAL_MS,
   type UpdateCheckStorage,
   type UpdateReminderSnooze,
@@ -35,30 +37,30 @@ import { createAuthBrowserLauncher } from "./auth/auth-browser";
 import {
   compatClearInterval,
   compatClearTimeout,
-  compatCancelAnimationFrame,
-  compatRequestAnimationFrame,
   compatSetInterval,
   compatSetTimeout,
   describeError,
-  type AnimationFrameHandle,
   getConfigDir,
+  getEasySyncInstalledManifestFile,
   getEasySyncPaths,
   hostPlatformFacts,
   IntervalHandle,
+  isEasySyncSelfSyncFilePath,
   isRecord,
   TimeoutHandle,
   type HostPlatformFacts,
 } from "./obsidian-compat";
 import { OneDriveClient } from "./onedrive/client";
 import type { EasySyncRepositoryDetection } from "./onedrive/client";
+import { DriveQuotaCache, type DriveQuotaSnapshot } from "./onedrive/drive-quota";
 import { OneDriveDriveUnavailableError } from "./onedrive/types";
-import type { DriveItem } from "./onedrive/types";
 import {
   createFolderSyncScopeSnapshotV1,
   isEasySyncInternalPath,
   LocalScanner,
   normalizeExcludedFolders,
 } from "./sync/local-scanner";
+import { resolveCloudOnlyReleaseIconId } from "./sync/cloud-only-eviction";
 import {
   ConservativeResetBlockedError,
   StateManager,
@@ -97,7 +99,7 @@ import type {
   FolderLocationResolutionSnapshotV1,
   FolderSubtreeReviewSnapshotV1,
 } from "./sync/empty-folder-resolution";
-import type { ManualResolutionEntrySnapshot } from "./sync/manual-resolution-entry";
+import { manualResolutionExitAllowedFor, type ManualResolutionEntrySnapshot } from "./sync/manual-resolution-entry";
 import type {
   SharedFolderIdentityResolutionSnapshotV1,
 } from "./sync/shared-folder-identity-resolution";
@@ -134,13 +136,13 @@ import {
   SYNC_VIEW_TYPE,
 } from "./ui/sync-view";
 import {
-  RIBBON_STATUS_ICONS,
-  resolveRibbonStatus,
-  resolveRibbonStatusLabel,
   type RibbonOwnStatus,
-  type StatusBarStatusGroup,
 } from "./ui/ribbon-status";
 import { ConfirmModal, SyncPlanAlertModal } from "./ui/confirm-modal";
+import { CloudOnlyController } from "./ui/cloud-only-controller";
+import { WebDavConnectionController } from "./ui/webdav-connection-controller";
+import { StatusRibbonController } from "./ui/status-ribbon-controller";
+import { CloudActivationController } from "./ui/cloud-activation-controller";
 import { RsMigrationOfferModal } from "./ui/rs-migration-offer-modal";
 import { RsMigrationFailureModal } from "./ui/rs-migration-failure-modal";
 import { VaultJoinOfferModal } from "./ui/vault-join-offer-modal";
@@ -149,23 +151,15 @@ import { VaultCloudClientWarningModal } from "./ui/vault-cloud-client-warning-mo
 import {
   EMPTY_CLOUD_SETTINGS,
   readCloudSettings,
-  validateWebDavCoordinates,
   writeCloudSettings,
-  type CloudConnectionFailureKind,
   type CloudSettingsV1,
-  type WebDavCloudConnectionV1,
 } from "./cloud/cloud-settings";
 import {
   cloudBookDirectory,
-  webDavBookIdFromCoordinates,
   liftCloudBookView,
   pushCloudBookView,
   resolveActiveCloudBookId,
 } from "./cloud/cloud-book";
-import {
-  probeRsMigrationDestination,
-  runRsMigrationTransaction,
-} from "./sync/rs-migration-transaction";
 import { ScopeCrossingPromptModal } from "./ui/scope-crossing-prompt-modal";
 import { RecoveryModal } from "./ui/recovery-modal";
 import { formatUserClockTime } from "./ui/user-time-format";
@@ -189,25 +183,24 @@ import {
 import {
   DEFAULT_LAN_ACCELERATION_ENABLED,
   DEFAULT_LAN_ACCELERATION_THRESHOLD_MB,
-  lanAccelerationThresholdBytes,
   normalizeLanAccelerationThresholdMb,
 } from "./sync/lan-acceleration";
 import { LanDiagnostics } from "./sync/lan-diagnostics";
-import type {
-  LanContentSource,
-  LanSourceProvider,
-} from "./sync/lan-content-source";
-import type { WebDavProvider } from "./providers/webdav/webdav-provider";
+import {
+  LanRuntimeController,
+  type LanSignalTransportFactories,
+} from "./sync/lan-runtime-controller";
+import {
+  RsMigrationController,
+  type RsAdoptionMarker,
+  type RsMigrationNoticeKind,
+} from "./sync/rs-migration-controller";
 import {
   formatLanDiagnosticsSection,
   formatLanLogSection,
   isLanDiagnosticLogEntry,
   LAN_DIAGNOSTIC_LOG_LIMIT,
 } from "./sync/diagnostic-lan-evidence";
-import type { LanServeGateDeps } from "./sync/lan-serve-gate";
-import type {
-  LanAutoConnectManager as LanAutoConnectManagerType,
-} from "./sync/lan-auto-connect";
 import {
   sameCanonicalPlanIdentityV2,
   sameSyncScope,
@@ -217,17 +210,10 @@ import { I18n } from "./i18n/index";
 import { OperationLifecycle } from "./sync/operation-lifecycle";
 import { EasySyncNoticeCenter, NOTICE_PRIORITY, type EasySyncNotificationPopupsLevel } from "./ui/notice-center";
 import {
-  createSyncProgressNoticeMessage,
-  formatSyncProgressNoticeLabel,
-  resolveSyncProgressNoticePresentation,
-  resolveSyncNoticeOutcome,
+  SYNC_RESULT_NOTICE_DURATION_MS,
   shouldSuppressSyncNoticeForVisibleSidebar,
-  type SyncNoticeOutcomeKind,
 } from "./ui/sync-notice";
-import {
-  resolveSyncActivityRevealDelay,
-  SyncActivityRevealer,
-} from "./ui/sync-status-presentation";
+import { SyncPanelController } from "./ui/sync-panel-controller";
 import {
   formatSyncResultMessage,
   isSyncResultFullyComplete,
@@ -252,7 +238,6 @@ import {
 } from "./sync/mutation-recovery-scheduler";
 import {
   formatMutationRecoveryHistory,
-  manualResolutionExitAllowedFor,
   mutationRecoveryStatusDetail,
   mutationRecoveryStatusLabel,
   type MutationRecoveryDisplayState,
@@ -295,10 +280,7 @@ import {
   TransferRateSampler,
   type TransferRateReading,
 } from "./sync/transfer-rate";
-import {
-  LanTransferActivity,
-  type LanTransferIndicator,
-} from "./sync/lan-transfer-activity";
+import type { LanTransferIndicator } from "./sync/lan-transfer-activity";
 import {
   DEFAULT_AUTOMATIC_HANDLING_POLICY,
   readAutomaticHandlingPolicy,
@@ -411,67 +393,6 @@ import {
   readStartupTimingObservations,
 } from "./startup-timing-observation";
 
-/**
- * WebDAV 配置面的按需加载入口。
- *
- * 四个模块合计约 160 KB 源码（`webdav-client`／`webdav-probe`／配置弹窗／控制器），
- * 只有用户真的点「配置」才需要。默认启动面因此保持与 C1 前一致，启动预算门
- * 不必为未接线的能力提额。
- */
-async function loadWebDavConfigModules() {
-  const [controller, secrets, modal, probe] = await Promise.all([
-    import("./cloud/cloud-connection-controller"),
-    import("./cloud/cloud-secrets"),
-    import("./ui/webdav-config-modal"),
-    import("./providers/webdav/webdav-probe"),
-  ]);
-  return {
-    createCloudConnectionController: controller.createCloudConnectionController,
-    createCloudSecrets: secrets.createCloudSecrets,
-    WebDavConfigModal: modal.WebDavConfigModal,
-    createRequestUrlWebDavTransport: probe.createRequestUrlWebDavTransport,
-  };
-}
-
-type WebDavConfigModules = Awaited<ReturnType<typeof loadWebDavConfigModules>>;
-type CloudSubmitFailure =
-  import("./cloud/cloud-connection-controller").CloudSubmitFailure;
-type CloudDraft = import("./cloud/cloud-connection-controller").CloudDraft;
-type WebDavConfigProgressReporter =
-  import("./ui/webdav-config-modal").WebDavConfigProgressReporter;
-
-/** 连接失败文案所需的 i18n 接口（避免 main 依赖具体 `I18n` 类）。 */
-type WebDavFailureI18n = {
-  t: (key: string, params?: Record<string, string | number>) => string;
-};
-
-/**
- * 连接弹窗与运行时提示的失败句：短原因 + 一句下一步。
- * 设置页那一行仍只取 `settings.cloudTest.failed.*` 的短原因，不拼动作。
- */
-function webDavFailureMessage(
-  i18n: WebDavFailureI18n,
-  kind: CloudConnectionFailureKind,
-): string {
-  const reason = i18n.t(`settings.cloudTest.failed.${kind}`);
-  const action = i18n.t(`settings.cloudTest.action.${kind}`);
-  return `${i18n.t("settings.webdav.connection.desc.failed", { reason })}。${action}`;
-}
-
-/**
- * WebDAV 连接测试失败的一句用户可见原因。
- *
- * 失败类别来自持久化的 `lastTest.failureKind`；放在模块级是为了避开设置面
- * i18n 门的「插值实参必须是字面量键」判据（门只校验 `t("key", { ... })`
- * 里的键名，不追进嵌套调用的返回值）。
- */
-function webDavTestFailureMessage(
-  i18n: WebDavFailureI18n,
-  connection: WebDavCloudConnectionV1 | null,
-): string {
-  return webDavFailureMessage(i18n, connection?.lastTest?.failureKind ?? "unknown");
-}
-
 /** Android-only body class: the host 1.15 mobile shell flattens host button
  *  tokens (see styles.css). Desktop / iOS never get this class. */
 const EASY_SYNC_ANDROID_CLASS = "easy-sync-android";
@@ -495,31 +416,10 @@ const KEY_SYNC_CORE_PLUGINS = "sync-core-plugins";
 const KEY_SYNC_BOOKMARKS = "sync-bookmarks";
 const KEY_SYNC_COMMUNITY_PLUGINS = "sync-community-plugins";
 const KEY_SYNC_PLUGIN_DATA = "sync-plugin-data";
-/** SecretStorage key for the dev LAN pairing local copy (S2b2). */
-const KEY_LAN_PAIRING_SECRET = "easy-sync-lan-pairing-v1";
 /** S4 experimental LAN acceleration settings (persisted in data.json). */
 const KEY_LAN_ACCELERATION = "lan-acceleration";
 const KEY_LAN_ACCELERATION_THRESHOLD_MB = "lan-acceleration-threshold-mb";
 
-/**
- * OneDriveClient 与 WebDavProvider 共有的 LAN 安装面（S2 接线，2026-11-29）。
- * 结构面：main 只按活动云端调这几个方法，不关心背后是哪个实现；两边的下载
- * 回退与云端权威语义逐字一致（发送端 V2 base 证明是同一信任模型）。
- */
-interface LanCarrierSurface {
-  setLanAcceleration(config: {
-    enabled: boolean;
-    thresholdBytes: number;
-  } | null): void;
-  setLanDiagnostics(diagnostics: LanDiagnostics | null): void;
-  setLanContentSource(source: LanContentSource | null): void;
-  setLanSourceProvider(provider: LanSourceProvider | null): void;
-  prewarmLanSource(expectDownloads: boolean): void;
-  getDriveItemMetadata(
-    vaultName: string,
-    itemPath: string,
-  ): Promise<DriveItem | null>;
-}
 const KEY_COMMUNITY_PLUGIN_SYNC_POLICY = "community-plugin-sync-policy";
 const KEY_SYNC_EXCLUDED_FOLDERS = "sync-excluded-folders";
 const KEY_AUTO_SYNC_PAUSED = "auto-sync-paused";
@@ -541,18 +441,6 @@ const KEY_RS_ADOPTION_MARKER = "rs-adoption-marker";
 /** 云端连接设置（C1 形状）：非秘密坐标与最近一次测试结论。 */
 const KEY_CLOUD_PROVIDER = "cloud-provider";
 const KEY_CLOUD_WEBDAV = "cloud-webdav";
-
-/** Device-local memory that the confirmed adoption transaction has already
- *  placed the foreign vault content into this vault's files/ root, so fresh
- *  activations keep seeding identical-content baselines until the V2
- *  authority commits. Never a sync authority; survives reset on purpose
- *  (the adopted content stays in the cloud folder). */
-interface RsAdoptionMarker {
-  vaultName: string;
-  sourceVaultDirId: string;
-  strategy: "moved" | "copied";
-  completedAt: number;
-}
 
 function parseRsAdoptionMarker(value: unknown): RsAdoptionMarker | null {
   if (typeof value !== "object" || value === null) return null;
@@ -594,12 +482,19 @@ const KEY_ACCOUNT_CREDENTIAL_BINDING = "easy-sync-account-credential-binding-v1"
  *  (plan no longer uploads the bundle), so a future real misalignment can
  *  notify again. Never authorizes any mutation. */
 const KEY_UPLOAD_DOWNGRADE_NOTICE = "easy-sync-upload-downgrade-notice-v1";
-const RIBBON_SUCCESS_DURATION_MS = 5_000;
-const SYNC_RESULT_NOTICE_DURATION_MS = 2_000;
-const SYNC_PROGRESS_NOTICE_KEY = "sync-progress";
 /** Render-path floor between plugin-folder manifest reads while the running
  *  version still looks behind the published release (see update reminder). */
 const INSTALLED_MANIFEST_REREAD_MS = 10_000;
+/** While the update row is on screen, re-read the installed manifest every
+ *  second so a host update that lands without a reload retires the row almost
+ *  immediately. The window is re-armed by renders, focus/visibility, layout
+ *  changes and user input; it is not a permanent poll. */
+const UPDATE_PROMPT_WATCH_INTERVAL_MS = 1_000;
+const UPDATE_PROMPT_WATCH_WINDOW_MS = 5 * 60 * 1000;
+/** 「去更新」 hands off to the host updater, whose download can outlive the
+ *  ordinary watch window; keep the fast watch armed long enough for the
+ *  manifest write to be observed. */
+const UPDATE_PROMPT_WATCH_UPDATE_PAGE_WINDOW_MS = 10 * 60 * 1000;
 const DESCENDANT_FILE_RECONSTRUCTION_CONTINUATION_DELAY_MS = 250;
 const COMMUNITY_PLUGIN_FILE_DELETE_UNINSTALL_DELAY_MS = 150;
 const DESCENDANT_FILE_RECONSTRUCTION_RETRY_DELAYS_MS =
@@ -945,9 +840,6 @@ export default class EasySyncPlugin extends Plugin {
   // reload seed could never pass the 10s freshness window).
   private transferRateSampler = new TransferRateSampler();
   private transferRateRunWasActive = false;
-  /** 局域网会话阶段与实测速率（实验性）。只服务侧栏既有速度胶囊的图标与
-   *  字节槽：会话在就优先显示局域网，会话结束即回到云读数。 */
-  private lanTransferActivity = new LanTransferActivity();
 
   // M14: single serialized write queue for PluginData — prevents
   // StateManager.save() / saveSyncSettings() / auth profile writes
@@ -966,13 +858,6 @@ export default class EasySyncPlugin extends Plugin {
     readonly view: Readonly<Record<string, unknown>>;
   } | null = null;
   private pluginDataLoadPromise: Promise<Record<string, unknown> | null> | null = null;
-  /** In-memory fallback for the LAN pairing secret when host SecretStorage is
-   *  unavailable. Used by the automatic manager; never persisted itself. */
-  private lanPairingFallbackSecret: string | null = null;
-  /** S5a automatic LAN manager, loaded on first switch-on and stopped on
-   *  switch-off/unload. Dynamically imported: never in the startup closure. */
-  private lanAutoConnect: LanAutoConnectManagerType | null = null;
-  private lanAutoConnectLoad: Promise<void> | null = null;
   /** Downloads completed by the last finished round; gates LAN prewarming on
    *  desktop so an upload-only machine never writes presence requests. */
   private lastRoundDownloaded = 0;
@@ -1027,8 +912,6 @@ export default class EasySyncPlugin extends Plugin {
   autoSyncPaused = false;
   /** 切换活动云端后，自动轮在第一次成功的手动同步之前一律让路（F3-c）。 */
   activationFirstManualPending = false;
-  /** 用户已确认「切回 OneDrive」，等登录成功再真正切换（内存态，不落盘）。 */
-  private pendingOneDriveActivation = false;
   lastResetFacts: DiagnosticResetFacts | null = null;
   rsAdoptionMarker: RsAdoptionMarker | null = null;
   notificationPopups: EasySyncNotificationPopupsLevel = "all";
@@ -1048,11 +931,6 @@ export default class EasySyncPlugin extends Plugin {
    * 坐标/密码继续跑。
    */
   private webdavRuntime: ReturnType<typeof import("./cloud/webdav-runtime").createWebDavRuntime> | null = null;
-  /**
-   * 执行器当前挂的是哪个云端。`null`＝还没切过（仍是构造时传入的 OneDrive）。
-   * 用于避免每轮重复 setProvider，也用于判断切换是否需要先重新引导。
-   */
-  private activeSyncProviderKind: "onedrive" | "webdav" | null = null;
   /** 状态图标开关（「显示」页，默认开）。桌面＝本插件状态项的显隐；移动端 UI
    *  形态＝宿主隐藏状态栏的强显（2026-11-29 起跨端同一个开关）。 */
   statusIcon = true;
@@ -1061,6 +939,184 @@ export default class EasySyncPlugin extends Plugin {
   lanAccelerationThresholdMb = DEFAULT_LAN_ACCELERATION_THRESHOLD_MB;
   /** 设置页「最近一次局域网尝试」的唯一来源；纯内存，不落盘、不进同步历史。 */
   readonly lanDiagnostics = new LanDiagnostics();
+  /** 仅云端文件控制器（刀 4 外移）；端口全是 getter，不构造时快照。 */
+  readonly cloudOnlyController = new CloudOnlyController({
+    getApp: () => this.app,
+    getState: () => this.state,
+    getSyncExecutor: () => this.syncExecutor,
+    getScanner: () => this.scanner,
+    getDiag: () => this.diag,
+    getI18n: () => this.i18n,
+    isUnloaded: () => this.unloaded,
+    isWebDavActive: () => this.isWebDavSyncActive(),
+    getCloudReadiness: () => this.activeCloudReadiness(),
+    activateSyncView: () => this.activateSyncView(),
+    getSyncView: () => this.syncView,
+    noteSelfDeletedLocalPath: (path) => this.noteSelfDeletedLocalPath(path),
+  });
+  /** 局域网运行时控制器（刀 4 外移）；端口全是 getter，不构造时快照。 */
+  readonly lanController = new LanRuntimeController({
+    getOneDrive: () => this.onedrive,
+    getWebDavConnection: () => this.webdavRuntime?.peek() ?? null,
+    isWebDavActive: () => this.isWebDavSyncActive(),
+    isUnloaded: () => this.unloaded,
+    isEnabled: () => this.lanAccelerationEnabled,
+    getThresholdMb: () => this.lanAccelerationThresholdMb,
+    getDiagnostics: () => this.lanDiagnostics,
+    getPlatform: () => this.platformFacts,
+    getDiag: () => this.diag,
+    getState: () => this.state,
+    getScanner: () => this.scanner,
+    getVaultName: () => this.app.vault.getName(),
+    readBinary: (path) => this.app.vault.adapter.readBinary(path),
+    saveSecret: this.saveSecret.bind(this),
+    loadSignalTransports: () => this.loadLanSignalTransports(),
+    refreshTransferIndicator: () =>
+      this.syncView?.refreshTransferIndicator(),
+  });
+  /** RS 迁移控制器（刀 4 外移）；设备标记仍归装配根，端口全为活读取口。 */
+  readonly rsMigrationController = new RsMigrationController({
+    getOneDrive: () => this.onedrive,
+    getState: () => this.state,
+    getMarker: () => this.rsAdoptionMarker,
+    setMarker: (marker) => {
+      this.rsAdoptionMarker = marker;
+    },
+    persistMarker: (marker) =>
+      this.updatePluginData((data) => {
+        data[KEY_RS_ADOPTION_MARKER] = marker;
+      }),
+    hasCompletedSyncState: () => this.hasCompletedSyncState(),
+    getCloudInquiryDeps: () => this.firstSyncCloudInquiryDeps(),
+    getVaultName: () => this.app.vault.getName(),
+    getDiag: () => this.diag,
+    isEntryCancellationAborted: () =>
+      this.entryCancelController?.signal.aborted === true,
+    endEntryCancellation: () => this.endEntryCancellation(),
+    isDriveUnavailableError: (error) =>
+      error instanceof OneDriveDriveUnavailableError,
+    logDriveUnavailable: (error) => this.logRsDriveUnavailable(error),
+    showNotice: (kind) => this.showRsMigrationNotice(kind),
+    showOfferModal: (vaultName) => this.showRsMigrationOfferModal(vaultName),
+    showFailureModal: (destinationBlocked) =>
+      this.showRsMigrationFailureModal(destinationBlocked),
+  });
+  /** 同步面板与生命周期 Notice 控制器（刀 4 外移）；端口全是活读取口。 */
+  readonly syncPanelController = new SyncPanelController({
+    getApp: () => this.app,
+    getI18n: () => this.i18n,
+    getNoticeCenter: () => this.noticeCenter,
+    getProgressStore: () => this.progressStore,
+    getSyncExecutor: () => this.syncExecutor,
+    getSyncView: () => this.syncView,
+    isNoticeSuppressed: () => this.shouldSuppressSyncNotice(),
+    refreshNoticeVisibility: () => this.refreshSyncNoticeVisibility(),
+    isRunCancelled: (result) => this.isCancelled(result),
+    isRunPlanReviewPaused: (result) => this.isPlanReviewPaused(result),
+    noteSelfSyncBundleUpdate: (path, actionType, success) =>
+      this.trackSelfSyncBundleUpdate(path, actionType, success),
+  });
+  /** WebDAV 连接配置控制器（刀 4 外移）；端口全是活读取闭包。 */
+  readonly webDavConnectionController = new WebDavConnectionController({
+    getApp: () => this.app,
+    getPluginId: () => this.manifest.id,
+    getPluginVersion: () => this.manifest.version,
+    getI18n: () => this.i18n,
+    getDiag: () => this.diag,
+    getNoticeCenter: () => this.noticeCenter,
+    getWebDavConnection: () => this.cloudSettings.webdav,
+    isWebDavProviderActive: () => this.cloudSettings.provider === "webdav",
+    getHasSavedPassword: () => this.hasSavedWebDavPassword,
+    setHasSavedPassword: (value) => {
+      this.hasSavedWebDavPassword = value;
+    },
+    applyWebDavConnection: (connection) => {
+      this.cloudSettings = {
+        // 激活由保存并测试成功后的 `switchActiveCloud` 完成（F3-c/A8）：
+        // 写连接本身不改「当前活动云端」。否则一次失败的连接测试也会把
+        // 活动云端偷走——用户还没看到测试结果，账本已经换了。
+        provider: connection === null
+          ? "onedrive"
+          : this.cloudSettings.provider,
+        webdav: connection,
+      };
+    },
+    saveSyncSettings: () => this.saveSyncSettings(),
+    invalidateRuntime: () =>
+      this.cloudActivationController.invalidateWebDavRuntime(),
+    shouldConfirmActivation: () => this.shouldConfirmCloudActivation(),
+    confirmActivation: (options) => this.confirmCloudActivation(options),
+    switchActiveCloud: (provider) => this.switchActiveCloud(provider),
+    isSyncPathBusy: () => this.isSyncPathBusy(),
+    showSyncModeBusyNotice: () => this.showSyncModeBusyNotice(),
+    refreshSettings: () => {
+      this.settingsTab?.refreshSyncState();
+    },
+    refreshStatusBar: () => this.updateStatusBar(),
+  });
+  /** 云端激活与切换控制器（刀 4 外移）；端口全是活读取闭包。 */
+  readonly cloudActivationController = new CloudActivationController({
+    getCloudSettings: () => this.cloudSettings,
+    setCloudSettings: (next) => {
+      this.cloudSettings = next;
+    },
+    getActivationFirstManualPending: () => this.activationFirstManualPending,
+    setActivationFirstManualPending: (value) => {
+      this.activationFirstManualPending = value;
+    },
+    getWebDavRuntime: () => this.webdavRuntime,
+    setWebDavRuntime: (next) => {
+      this.webdavRuntime = next;
+    },
+    isWebDavActive: () => this.isWebDavSyncActive(),
+    getAuth: () => this.auth,
+    getSyncExecutor: () => this.syncExecutor,
+    getOneDrive: () => this.onedrive,
+    getState: () => this.state,
+    ensureStateLoaded: () => this.ensureStateLoaded(),
+    hasCompletedSyncState: () => this.hasCompletedSyncState(),
+    saveSyncSettings: () => this.saveSyncSettings(),
+    isSyncPathBusy: () => this.isSyncPathBusy(),
+    reloadStateForActiveBook: () => this.reloadStateForActiveBook(),
+    refreshSettings: () => {
+      this.settingsTab?.refreshSyncState();
+    },
+    showSyncBusyHint: () => this.showSyncBusyHint(),
+    showSyncModeBusyNotice: () => this.showSyncModeBusyNotice(),
+    getApp: () => this.app,
+    getI18n: () => this.i18n,
+    getDiag: () => this.diag,
+    readCapabilityProfile: () =>
+      this.webDavConnectionController.readWebDavCapabilityProfile(),
+    writeCapabilityProfile: (profile) =>
+      this.webDavConnectionController.writeWebDavCapabilityProfile(profile),
+    reportSyncUnavailable: (error) =>
+      this.webDavConnectionController.reportWebDavSyncUnavailable(error),
+    getPluginVersion: () => this.manifest.version,
+    applyLanAccelerationRuntime: () =>
+      this.lanController.applyAccelerationRuntime(),
+    applyLanSourceOwnership: () => this.lanController.applySourceOwnership(),
+  });
+  /** 状态栏与 Ribbon 呈现控制器（刀 4 外移）；端口全是活读取口。 */
+  readonly statusRibbonController = new StatusRibbonController({
+    getStatusBarEl: () => this.statusBarEl,
+    getState: () => this.state,
+    getProgressStore: () => this.progressStore,
+    getI18n: () => this.i18n,
+    getSyncExecutor: () => this.syncExecutor,
+    getAuth: () => this.auth,
+    isStateLoaded: () => this._stateLoaded,
+    isAutoSyncPaused: () => this.autoSyncPaused,
+    getOpLock: () => this.opLock,
+    opHolderStatusKey: (lock) => this.opHolderStatusKey(lock),
+    isSyncEntryInProgress: () => this.isSyncEntryInProgress,
+    refreshSettingsSyncState: () => this.refreshSettingsSyncStateSoon(),
+    shouldShowPendingLocalChanges: () => this.shouldShowPendingLocalChanges(),
+    activeCloudReadiness: () => this.activeCloudReadiness(),
+    getLocalOnlyEntryCount: () => this.getLocalOnlyEntryCount(),
+    getMutationRecoveryDisplayState: () =>
+      this.getMutationRecoveryDisplayState(),
+  });
   /** 设置页「规则」行的已读记忆（本设备；清空该字段即恢复显示）。 */
   acknowledgedRules: string[] = [];
   private opLock: string | null = null;
@@ -1070,17 +1126,14 @@ export default class EasySyncPlugin extends Plugin {
   /** 入口只读准备期的取消范围（2026-10-10 R1）：非空＝armed，期间两个云端仓库
    *  检测可被「取消同步」中止；进入弹框/写事务前清空（见 endEntryCancellation）。 */
   private entryCancelController: AbortController | null = null;
+  /** 本会话已答过首同步入口询问（RS 迁移、新建/加入）：按库名＋账号记，
+   *  计划生成时置位；换库名、重置或退出登录即失效。纯内存，不落盘。 */
+  private firstSyncEntryAnswered: {
+    vaultName: string;
+    accountId: string;
+  } | null = null;
   /** 本会话已经提示过（模态或 Notice）；检测失败不置位，下一轮可重试。 */
   private vaultCloudClientWarningShown = false;
-  /**
-   * 当前打开着的 WebDAV 配置弹窗的阶段监听（2026-11-29）。
-   *
-   * 弹窗关掉就必须置空：探针可能在用户取消后仍在跑（`requestUrl` 不可中断），
-   * 让阶段回调落在一个已销毁的节点上既无用也会留引用。
-   */
-  private webDavProbeStageListener:
-    | ((stage: import("./providers/webdav/webdav-probe").WebDavProbeStage) => void)
-    | null = null;
   /** 本设备「今日不再提醒」的本地日期；空串＝未设置。 */
   private vaultCloudClientWarningSnoozeDate = "";
   /** 卸载即置位：晚到的 onLayoutReady 回调（vault 监听挂载）据此退场。 */
@@ -1137,25 +1190,17 @@ export default class EasySyncPlugin extends Plugin {
   private v2StateReloadAttempts = 0;
   private v2StateReloadRetryTimer: TimeoutHandle | null = null;
   private statusBarEl: HTMLElement | null = null;
-  private statusBarFrame: AnimationFrameHandle | null = null;
-  /** Last painted tuple. Status-bar updates are rAF-coalesced but still fire
-   *  on many events with the same visible state; rebuilding the segment and
-   *  its icon SVG again is pure host work. */
-  private statusBarRenderSignature = "";
   private mobileStatusBarObserver: MutationObserver | null = null;
   private mobileStatusBarResizeHandler: (() => void) | null = null;
   private mobileStatusBarRecomputeTimer: TimeoutHandle | null = null;
   private mobileStatusBarLayoutRef: EventRef | null = null;
   private mobileStatusBarLayoutRetryArmed = false;
-  private ribbonEl: HTMLElement | null = null;
-  /** Last painted (status, label); same guard as the status bar. */
-  private ribbonRenderSignature = "";
-  private ribbonSuccessTimer: TimeoutHandle | null = null;
-  private ribbonSuccessVisible = false;
   /** Delayed "migration completed" notice; cleared on unload so a queued
    *  reminder cannot surface after the plugin is gone. */
   private rsMigrationCompletionNoticeTimer: TimeoutHandle | null = null;
   private settingsTab: EasySyncSettingTab | null = null;
+  /** 登录页云盘容量 chip 的内存缓存（按账号键控；不落盘，见 drive-quota.ts）。 */
+  private readonly driveQuotaCache = new DriveQuotaCache();
   /** Status-bar-driven settings repaint limiter: skip hidden pages entirely
    *  and coalesce visible ones to one repaint per second. */
   private settingsSyncRefreshTimer: TimeoutHandle | null = null;
@@ -1164,14 +1209,6 @@ export default class EasySyncPlugin extends Plugin {
   /** One attempt per reload for the retired self-sync opt-in: see
    *  `ensureEasySyncSelfSyncScope`. */
   private selfSyncScopeTransitionAttempted = false;
-  private syncNoticeFrame: AnimationFrameHandle | null = null;
-  private syncNoticeSignature: string | null = null;
-  /** One-shot Notice-stage reveal deadline; cleared with the lifecycle notice
-   *  and on unload. The sidebar view's 1s interval is not involved here. */
-  private syncNoticeRevealTimer: TimeoutHandle | null = null;
-  /** Keeps the last stable Notice stage through a short next stage; reset with
-   *  the lifecycle notice. */
-  private readonly syncNoticeRevealer = new SyncActivityRevealer();
   private readonly operationLifecycle = new OperationLifecycle();
   private readonly startupPerformance = new StartupPerformanceTracker();
   private communityPluginInventoryRevision = 0;
@@ -1384,7 +1421,7 @@ export default class EasySyncPlugin extends Plugin {
 
     // ════ ① Fast init (all synchronous / negligible I/O) ════
 
-    const lang = I18n.detectLanguage(this.app as unknown as { vault: { getConfig: (key: string) => string } });
+    const lang = I18n.detectLanguage(this.app as unknown as { vault: { getConfig(key: string): string } });
     this.i18n = new I18n(lang);
     this.startupPerformance.markStage("onload:i18n");
     // Start the settings read now (the I/O overlaps every registration below)
@@ -1621,7 +1658,7 @@ export default class EasySyncPlugin extends Plugin {
     // S4: the diagnostics recorder and the (default-off) runtime gate are
     // installed before any sync can start; the settings read re-applies them.
     this.onedrive.setLanDiagnostics?.(this.lanDiagnostics);
-    this.applyLanAccelerationRuntime();
+    this.lanController.applyAccelerationRuntime();
     this.syncExecutor = new SyncExecutor(
       this.onedrive,
       this.scanner,
@@ -1668,13 +1705,12 @@ export default class EasySyncPlugin extends Plugin {
       "active-leaf-change",
       () => this.refreshSyncNoticeVisibility(),
     ));
-    this.ribbonEl = this.addRibbonIcon(
+    const ribbonEl = this.addRibbonIcon(
       "cloud",
       this.i18n.t("syncView.title"),
       () => this.handleRibbonClick(),
     );
-    this.ribbonEl.addClass("easy-sync-ribbon");
-    this.ribbonRenderSignature = "";
+    this.statusRibbonController.attachRibbon(ribbonEl);
     this.statusBarEl = this.addStatusBarItem();
     this.initStatusBar();
     this.updateStatusBar(); // Shows "Connecting…" while auth initializes
@@ -1684,6 +1720,9 @@ export default class EasySyncPlugin extends Plugin {
     this.addCommand({
       id: "start-sync",
       name: this.i18n.t("command.syncNow"),
+      // Same glyph as the ribbon's "syncing" state (RIBBON_STATUS_ICONS.syncing):
+      // the command is the manual form of exactly that action.
+      icon: "refresh-cw",
       callback: () => {
         void this.startManualSync();
       },
@@ -1691,6 +1730,8 @@ export default class EasySyncPlugin extends Plugin {
     this.addCommand({
       id: "show-detail",
       name: this.i18n.t("command.showDetail"),
+      // activateSyncView opens the view in the left sidebar (getLeftLeaf).
+      icon: "panel-left",
       callback: () => {
         void this.activateSyncView();
       },
@@ -1718,13 +1759,27 @@ export default class EasySyncPlugin extends Plugin {
           // network round runs; read the installed copy first so an update
           // that landed while Obsidian was closed never flashes the row.
           this.refreshInstalledManifestVersion(true);
-          this.runUpdateCheckFlow();
+          this.runUpdateCheckFlow({ coldStart: true });
         })
         .catch(() => undefined);
     });
 
-    // ════ ⑤ Background auth init + state load ════
-    // Official load-time guide: heavy startup work belongs in onLayoutReady,
+    // 文件列表投影：动态导入，不占启动闭包。宿主内部接口随时可能变，所以
+    // 失败只记诊断、整体关闭，并回退到命令面板取回（C12 出口）。
+    this.app.workspace.onLayoutReady(() => {
+      if (this.unloaded) return;
+      void this.cloudOnlyController.ensureCloudOnlyExplorer();
+    });
+    // 移动端（以及桌面折叠侧栏）的文件列表是**延迟创建**的：`onLayoutReady`
+    // 触发时抽屉还没建，`getLeavesOfType("file-explorer")` 拿不到带
+    // `getSortedFolderItems` 的视图，安装会安静地放弃。释放过的文件因此在
+    // 手机上永远不出现 —— 用户会以为文件被删了（2026-12-01 实测反馈）。
+    // 每次布局变化都重试一次：已装上是幂等的，没装上就现在装。
+    this.registerEvent(this.app.workspace.on("layout-change", () => {
+      this.cloudOnlyController.handleLayoutChange();
+    }));
+
+    // ════ ⑤ Background auth init + state load ════    // Official load-time guide: heavy startup work belongs in onLayoutReady,
     // which runs only after Obsidian finishes loading. Deferring keeps the
     // envelope materialization from competing with Obsidian's own layout
     // rendering for the main thread during the interaction-blocked loading
@@ -1776,6 +1831,17 @@ export default class EasySyncPlugin extends Plugin {
           });
           this.emitColdStartSummaryIfReady();
           this.updateStatusBar();
+          // 文件列表投影在 onLayoutReady 就装好了，那时状态还没加载完，
+          // `getRecords()` 只能拿到空表。状态就绪后必须重投一次，否则
+          // 冷启动后已释放文件要等到某个无关的库事件才出现。
+          this.cloudOnlyController.refreshExplorer();
+          // 状态加载读的是上次提交的云端索引：重启期间发生的云端改名、
+          // 或用户手动放回的文件，都要在列表读它之前先对齐记录。
+          void this.cloudOnlyController.reconcileCloudOnlyRecords("state-loaded").then(() => {
+            // 记录族读不出来时不再停下来等用户点按钮：按基线+完整云端
+            // 索引把所有候选补成仅云端记录，不下载。
+            void this.cloudOnlyController.autoRecoverCloudOnlyRecords();
+          });
           // Auth may bind /me before the state finishes loading; retry the
           // release here so a persisted account-changed block is not left
           // waiting for the next session.
@@ -1786,6 +1852,12 @@ export default class EasySyncPlugin extends Plugin {
           void this.scheduleCommunityPluginLocalReconciliation("state-loaded");
           this.schedulePersistedCommunityPluginJoinSync("state-loaded");
           this.noteStartupReadinessSettled("state");
+          // Device-local maintenance is independent of sync authority. It is
+          // deferred past the first paint and coalesced by StateManager, so a
+          // first-launch scan never delays the UI or the startup sync.
+          if (typeof this.state?.scheduleLocalStorageCleanup === "function") {
+            this.state.scheduleLocalStorageCleanup("startup");
+          }
         })
         .catch((e) => {
           this.startupPerformance.markStateReady({
@@ -1832,6 +1904,7 @@ export default class EasySyncPlugin extends Plugin {
         // Returning to the app often follows an update outside it; re-read the
         // installed copy so the reminder retires without waiting for a reload.
         this.refreshInstalledManifestVersion(true);
+        this.armUpdatePromptWatchIfVisible();
         // Device-code login: check the token endpoint immediately on return
         // instead of waiting for the next (possibly throttled) poll tick.
         void this.auth?.checkDeviceCodeNow();
@@ -1840,23 +1913,46 @@ export default class EasySyncPlugin extends Plugin {
         void this.auth?.refreshNowIfNeeded();
         // A peer that wants to download writes its request at the start of its
         // own round; returning to this window is the best moment to look.
-        this.lanAutoConnect?.pokeWatcher();
+        this.lanController.pokeWatcher();
+        // Mobile: establish the LAN channel before the next download instead
+        // of starting the first file on the cloud while the handshake runs.
+        // The desktop manager's prewarm() is a no-op.
+        this.lanController.prewarm();
       }
     });
     this.registerDomEvent(window, "focus", () => {
       this.refreshInstalledManifestVersion(true);
+      this.armUpdatePromptWatchIfVisible();
       this.auth?.setVerificationRetryActive(true);
       void this.auth?.checkDeviceCodeNow();
       void this.auth?.refreshNowIfNeeded();
-      this.lanAutoConnect?.pokeWatcher();
+      this.lanController.pokeWatcher();
     });
+    // Layout changes are the host's cheapest "the surface under the user
+    // changed" signal: closing a settings modal/page, revealing the sidebar or
+    // returning from another view commonly lands here. Re-evaluate the row
+    // without waiting for a sync round; the read is gated on the version facts
+    // and costs nothing while no prompt can show.
+    this.registerEvent(this.app.workspace.on("layout-change", () => {
+      this.refreshInstalledManifestVersion(true);
+      this.armUpdatePromptWatchIfVisible();
+    }));
+    // Any tap/click is a cheap re-arm for the mobile same-window update path:
+    // the host updater is reached through taps, and the fast watch only lives
+    // around this user activity instead of polling all day.
+    this.registerDomEvent(document, "pointerdown", () => {
+      this.armUpdatePromptWatchIfVisible();
+    }, true);
     this.registerDomEvent(window, "online", () => {
       // Connectivity restored (e.g. laptop wake or network reconnection):
       // give the silent token refresh a fresh chance immediately, clearing
       // any transient backoff. The verification chain restarts as well.
       this.auth?.setVerificationRetryActive(true);
       void this.auth?.refreshNowIfNeeded(true);
-      this.lanAutoConnect?.pokeWatcher();
+      this.lanController.pokeWatcher();
+      // Mobile: a network change is another good moment to establish the
+      // channel before the next download; desktop remains a no-op.
+      this.lanController.prewarm();
     });
     this.registerDomEvent(window, "offline", () => {
       // Mirror the online listener: the retry-pending presentation splits on
@@ -1884,10 +1980,53 @@ export default class EasySyncPlugin extends Plugin {
   }
 
   private registerRecoveryUi(): void {
+    // Use the host's own CloudUpload glyph when it ships one, and register a
+    // correctly-scaled fallback only when it does not. The previous version
+    // registered a copy unconditionally under a private id, which shadowed the
+    // host icon and rendered nothing: `addIcon` builds custom icons in a
+    // 100×100 viewBox with no default paint, so a 24-unit Lucide path drew a
+    // quarter-size black blob. Resolved once, at registration time.
+    const releaseIconId = resolveCloudOnlyReleaseIconId({
+      getIconIds,
+      addIcon,
+    });
     this.addCommand({
       id: "open-recovery",
       name: this.i18n.t("recovery.command"),
+      // Same glyph as the file-menu entry that opens this same panel (main.ts,
+      // `setIcon("history")` on recovery.menuItem): one action, one icon.
+      icon: "history",
       callback: () => this.openRecoveryEntry(),
+    });
+    // Commands are the only entry until the file-list projection lands: a
+    // released file has no row anywhere, so without these two the user could
+    // not get it back at all.
+    this.addCommand({
+      id: "download-cloud-only-file",
+      name: this.i18n.t("cloudOnly.command.download"),
+      // Same glyph the file explorer paints on a row that is downloading.
+      icon: "download",
+      checkCallback: (checking) => {
+        const path = this.cloudOnlyController.activeFileReleasedPath();
+        if (!path) return false;
+        if (!checking) this.cloudOnlyController.requestReleasedFileDownload(path);
+        return true;
+      },
+    });
+    this.addCommand({
+      id: "download-all-cloud-only-files",
+      name: this.i18n.t("cloudOnly.command.downloadAll"),
+      // Bulk form of the row download above; the doubled-arrow glyph reads as
+      // "many files" against the single-file `download`.
+      icon: "cloud-download",
+      checkCallback: (checking) => {
+        // 可用性不来自抑制集（`DECISIONS` 2026-12-03.04）：记录不可信时抑制集
+        // 是空的，而那条设备级说明行指的就是这条命令。它与抑制集解耦，才能
+        // 在唯一需要它的场合可用。
+        if (this.cloudOnlyController.cloudOnlyRecoveryCandidatePaths().length === 0) return false;
+        if (!checking) void this.cloudOnlyController.downloadAllReleasedFiles();
+        return true;
+      },
     });
     this.registerEvent(this.app.workspace.on("file-menu", (menu, file) => {
       if (!(file instanceof TFile)) return;
@@ -1904,6 +2043,49 @@ export default class EasySyncPlugin extends Plugin {
           .setSection("easy-sync")
           .onClick(() => this.openRecoveryEntry(file.path));
       });
+      // 「释放本地空间」只在真的能用时出现：稳定身份的云端（OneDrive）、
+      // 够大的附件、且本机与云端已对齐。任一条不满足就不显示——菜单里放一个
+      // 点了必然失败的按钮，比不显示更糟。
+      // The entry is ALWAYS offered for a normal attachment — never silently
+      // withheld. Hiding it made the feature look broken ("空间释放选项挂得
+      // 不够稳，经常不显示", 2026-12-01 field feedback): the user cannot tell a
+      // withheld item from a missing feature. Unsuitable files get a disabled
+      // item whose title states the reason instead.
+      const evictState = this.state;
+      if (evictState && !this.isWebDavSyncActive() && !file.path.endsWith(".md")) {
+        const eligibility = this.cloudOnlyController.evaluateEvictionFor(file, evictState);
+        menu.addItem((item) => {
+          const title = eligibility.ok
+            ? this.i18n.t("cloudOnly.menu.release")
+            : this.i18n.t("cloudOnly.menu.releaseBlocked", {
+                reason: this.cloudOnlyController.evictionBlockedReason(eligibility.reason),
+              });
+          item
+            .setTitle(title)
+            .setIcon(releaseIconId)
+            .setSection("easy-sync");
+          if (!eligibility.ok) {
+            // Visible but inert: the row explains why, and clicking does
+            // nothing. `setDisabled` keeps the native look.
+            item.setDisabled(true);
+            return;
+          }
+          item.onClick(() => {
+            void this.cloudOnlyController.releaseLocalFileToCloud(file, evictState).catch(
+              (error) => {
+                this.diag.warn(
+                  "execute",
+                  "release local file failed",
+                  describeError(error),
+                );
+                this.cloudOnlyController.showCloudOnlyNotice(
+                  this.i18n.t("cloudOnly.notice.releaseFailed"),
+                );
+              },
+            );
+          });
+        });
+      }
     }));
   }
 
@@ -1961,6 +2143,17 @@ export default class EasySyncPlugin extends Plugin {
   private updateLastKnownLatest: string | null = null;
   private updateSnooze: UpdateReminderSnooze | null = null;
   private updateCheckTimer: number | null = null;
+  /** Row-visible fast watch for the installed manifest (see the interval
+   *  constants above). Armed only while the reminder can actually show; the
+   *  deadline keeps it from becoming a permanent background poll. */
+  private updatePromptWatchTimer: number | null = null;
+  private updatePromptWatchUntil = 0;
+  /** Own-bundle downloads observed in the round currently executing. Reset
+   *  when the round starts and consumed once at its end; the restart notice
+   *  and the fast prompt refresh both read them. */
+  private selfSyncBundleDownloadedThisRound = false;
+  private selfSyncManifestDownloadedThisRound = false;
+  private selfSyncBundleDownloadFailedThisRound = false;
   /** Inline release-notes read for the sidebar update row. One cache entry per
    *  published latest; the request itself only starts when the row renders. */
   private updateNotesCache: {
@@ -1979,9 +2172,25 @@ export default class EasySyncPlugin extends Plugin {
    *  of truth for both the body-mode gate and the row render. */
   getUpdatePromptState(): { latest: string; current: string } | null {
     const latest = this.updateLastKnownLatest;
-    if (!latest) return null;
+    if (!latest) {
+      this.stopUpdatePromptWatch();
+      return null;
+    }
     this.refreshInstalledManifestVersion();
-    return this.computeUpdatePromptState();
+    const prompt = this.computeUpdatePromptState();
+    if (prompt) {
+      this.ensureUpdatePromptWatch();
+    } else {
+      this.stopUpdatePromptWatch();
+    }
+    return prompt;
+  }
+
+  /** Force one disk re-read from the row's fast watch or a sync event,
+   *  bypassing the render-path throttle. Cheap and safe when no prompt can
+   *  show (the private read already gates on the two version facts). */
+  refreshUpdatePromptFromDisk(): void {
+    this.refreshInstalledManifestVersion(true);
   }
 
   /** Pure read of the current row model; the disk refresh lives in the
@@ -2023,7 +2232,11 @@ export default class EasySyncPlugin extends Plugin {
     }
     this.installedManifestVersionReadAt = now;
     this.installedManifestVersionReading = true;
-    const { manifestFile } = getEasySyncPaths(this.app.vault, this.manifest.id);
+    const manifestFile = getEasySyncInstalledManifestFile(
+      getConfigDir(this.app.vault),
+      this.manifest.id,
+      this.manifest.dir,
+    );
     let read: Promise<string>;
     try {
       read = this.app.vault.adapter.read(manifestFile);
@@ -2047,6 +2260,7 @@ export default class EasySyncPlugin extends Plugin {
         }
         if ((this.computeUpdatePromptState() !== null) !== wasVisible) {
           this.syncView?.render();
+          this.settingsTab?.refreshSyncState();
         }
       },
       () => {
@@ -2062,9 +2276,65 @@ export default class EasySyncPlugin extends Plugin {
 
   /** 「去更新」：stateless handoff to the host's own plugin detail page.
    *  The sidebar row must stay until the update actually runs or a snooze is
-   *  confirmed (行不清规则) — this method intentionally mutates nothing. */
+   *  confirmed (行不清规则) — this method intentionally mutates nothing. The
+   *  host updater downloads in the background, so keep the fast disk watch
+   *  armed for the whole handoff instead of the ordinary short window. */
   openUpdatePage(): void {
+    if (this.computeUpdatePromptState() !== null) {
+      this.ensureUpdatePromptWatch(UPDATE_PROMPT_WATCH_UPDATE_PAGE_WINDOW_MS);
+    }
     window.open(`obsidian://show-plugin?id=${encodeURIComponent(this.manifest.id)}`);
+  }
+
+  /** Arm/renew the 1s installed-manifest watch. Only meaningful while the row
+   *  can show: kills itself on the first tick where the prompt is gone, when
+   *  the deadline passes, or on unload. Ticks are skipped while the document
+   *  is hidden; the next visible interaction re-arms through the event hooks. */
+  private ensureUpdatePromptWatch(
+    windowMs = UPDATE_PROMPT_WATCH_WINDOW_MS,
+  ): void {
+    if (this.unloaded) return;
+    // A full round owns the surface and hides the row; polling its disk
+    // version then is pure waste. The round-end render re-arms if needed.
+    if (this.syncExecutor?.isRunning === true || this.isSyncEntryInProgress) {
+      this.stopUpdatePromptWatch();
+      return;
+    }
+    const until = Date.now() + windowMs;
+    this.updatePromptWatchUntil = Math.max(this.updatePromptWatchUntil, until);
+    if (this.updatePromptWatchTimer !== null) return;
+    this.updatePromptWatchTimer = window.setInterval(() => {
+      if (this.unloaded || Date.now() > this.updatePromptWatchUntil) {
+        this.stopUpdatePromptWatch();
+        return;
+      }
+      if (
+        typeof document !== "undefined"
+        && document.visibilityState === "hidden"
+      ) {
+        return;
+      }
+      this.refreshUpdatePromptFromDisk();
+      if (this.computeUpdatePromptState() === null) {
+        this.stopUpdatePromptWatch();
+      }
+    }, UPDATE_PROMPT_WATCH_INTERVAL_MS);
+  }
+
+  private stopUpdatePromptWatch(): void {
+    if (this.updatePromptWatchTimer !== null) {
+      window.clearInterval(this.updatePromptWatchTimer);
+      this.updatePromptWatchTimer = null;
+    }
+    this.updatePromptWatchUntil = 0;
+  }
+
+  /** Re-arm the fast watch after an interaction that commonly precedes a host
+   *  update (focus/visibility/layout/pointer). No-op when no row can show. */
+  private armUpdatePromptWatchIfVisible(): void {
+    if (this.computeUpdatePromptState() !== null) {
+      this.ensureUpdatePromptWatch();
+    }
   }
 
   /**
@@ -2148,15 +2418,21 @@ export default class EasySyncPlugin extends Plugin {
   /** Startup-tail + 24h-cycle check. lastKnownLatest persists the prompt
    *  across restarts even when the throttle skips the network call; a failed
    *  round leaves lastCheckAt untouched and is retried after one hour (still
-   *  silent) instead of waiting the regular 24h cycle. Bookkeeping persists
+   *  silent) instead of waiting the regular 24h cycle. A cold start checks
+   *  again once the last success is at least one hour old, so a release that
+   *  landed while the app was closed does not wait for the full daily window;
+   *  the in-session timer keeps the plain 24h cadence. Bookkeeping persists
    *  via the official App localStorage API (not the plugin data file) so a
    *  routine write can never drift a V2 migration input digest mid-activation
    *  (issue #18). */
-  private runUpdateCheckFlow(): void {
+  private runUpdateCheckFlow(options: { coldStart?: boolean } = {}): void {
     void (async () => {
       const now = Date.now();
+      const intervalMs = options.coldStart === true
+        ? UPDATE_CHECK_COLD_START_INTERVAL_MS
+        : UPDATE_CHECK_INTERVAL_MS;
       let nextDelayMs = UPDATE_CHECK_INTERVAL_MS;
-      if (isUpdateCheckDue(this.updateLastCheckAt, now)) {
+      if (isUpdateCheckDue(this.updateLastCheckAt, now, intervalMs)) {
         const latest = await fetchLatestStableVersion((opts) =>
           requestUrl(opts),
         );
@@ -2174,6 +2450,7 @@ export default class EasySyncPlugin extends Plugin {
           this.diag.log("lifecycle", "update check found release", {
             latest,
             current: this.manifest.version,
+            trigger: options.coldStart === true ? "cold-start" : "timer",
           });
         } else {
           this.diag.log("lifecycle", "update check unavailable; retry scheduled", {
@@ -2181,6 +2458,14 @@ export default class EasySyncPlugin extends Plugin {
           });
         }
         nextDelayMs = resolveNextUpdateCheckDelay(latest);
+      } else {
+        // Skipped round: wake at the actual throttle boundary instead of
+        // pushing the next check a full interval past "now".
+        nextDelayMs = resolveSkippedUpdateCheckDelay(
+          this.updateLastCheckAt ?? now,
+          now,
+          intervalMs,
+        );
       }
       this.syncView?.render();
       this.scheduleNextUpdateCheck(nextDelayMs);
@@ -2221,18 +2506,18 @@ export default class EasySyncPlugin extends Plugin {
     if (typeof document !== "undefined") {
       document.body.classList.remove(EASY_SYNC_ANDROID_CLASS);
     }
+    // The projection patches host methods, so it must be restored before
+    // anything else can observe a half-removed plugin.
+    this.cloudOnlyController.unload();
     this.unloaded = true;
     if (this.updateCheckTimer !== null) {
       window.clearTimeout(this.updateCheckTimer);
       this.updateCheckTimer = null;
     }
+    this.stopUpdatePromptWatch();
     this.startupPerformance.cancel();
     this.diag.log("lifecycle", "unloading");
-    this.lanAutoConnect?.stop();
-    this.lanAutoConnect = null;
-    this.lanAutoConnectLoad = null;
-    this.onedrive?.setLanSourceProvider?.(null);
-    this.onedrive?.setLanContentSource(null);
+    this.lanController.unload();
     if (this.syncExecutor) {
       this.syncExecutor.invalidateLifecycle("unload");
     } else {
@@ -2265,13 +2550,11 @@ export default class EasySyncPlugin extends Plugin {
     this.auth?.stopVerificationRetry();
     this.cancelDescendantFileReconstructionContinuation();
     this.disableMobileStatusBar();
-    compatClearTimeout(this.ribbonSuccessTimer);
+    this.statusRibbonController.clearSuccessTimer();
     compatClearTimeout(this.rsMigrationCompletionNoticeTimer);
     this.rsMigrationCompletionNoticeTimer = null;
-    this.clearSyncNoticeRevealTimer();
-    compatCancelAnimationFrame(this.syncNoticeFrame);
-    compatCancelAnimationFrame(this.statusBarFrame);
-    this.statusBarFrame = null;
+    this.syncPanelController.unload();
+    this.statusRibbonController.cancelPendingStatusFrame();
     this.noticeCenter.dispose();
     void this.state?.close().catch(() => undefined);
     void this.diag.dispose().catch(() => undefined);
@@ -2311,26 +2594,8 @@ export default class EasySyncPlugin extends Plugin {
 
   // ---- Public API for UI callbacks ----
 
-  /**
-   * The EasySync leaf every plugin-driven refresh targets. A second EasySync
-   * leaf can exist (the user splits the view, or a dev opens it directly):
-   * picking "the first one" blindly let a hidden, never-opened duplicate
-   * swallow every render while the visible panel froze at the moment the
-   * duplicate appeared (2026-09-29 实测). Prefer a leaf the host actually
-   * shows; fall back to the first when none is shown.
-   *
-   * 当前适用上限：多个面板同时可见时只驱动其中一个（先发现即用），其余面板
-   * 停在上一次渲染。重开触发＝真机反馈「拆分出第二个 EasySync 面板后其中一侧
-   * 不再更新」，届时改为对全部叶渲染。
-   */
-  private primarySyncViewLeaf(): WorkspaceLeaf | null {
-    const leaves = this.app.workspace.getLeavesOfType(SYNC_VIEW_TYPE);
-    if (leaves.length === 0) return null;
-    return leaves.find((leaf) => leaf.view.containerEl?.isShown()) ?? leaves[0];
-  }
-
   get syncView(): EasySyncSyncView | null {
-    const leaf = this.primarySyncViewLeaf();
+    const leaf = this.syncPanelController.primarySyncViewLeaf();
     if (!leaf) return null;
     const view = leaf.view as unknown as Partial<EasySyncSyncView>;
     // Hot reload can leave an old ItemView instance without the new prototype.
@@ -2339,40 +2604,7 @@ export default class EasySyncPlugin extends Plugin {
 
   /** Open the sync detail view in the left sidebar */
   async activateSyncView(): Promise<void> {
-    const existing = this.primarySyncViewLeaf();
-    if (existing) {
-      await this.app.workspace.revealLeaf(existing);
-      this.focusSyncPanel(existing);
-      this.refreshSyncNoticeVisibility();
-      return;
-    }
-    const leaf = this.app.workspace.getLeftLeaf(false);
-    if (!leaf) return;
-    await leaf.setViewState({
-      type: SYNC_VIEW_TYPE,
-      active: true,
-    });
-    // setViewState only creates the view: with the sidebar collapsed the panel
-    // stayed hidden, so a first entry (no leaf yet) looked like a no-op
-    // (2026-10-09 宿主实测). revealLeaf is the host's documented way to bring
-    // a sidebar leaf forward — "If the leaf is in a sidebar, the sidebar will
-    // be uncollapsed" (obsidian.d.ts, @since 1.7.2).
-    await this.app.workspace.revealLeaf(leaf);
-    this.focusSyncPanel(leaf);
-    this.refreshSyncNoticeVisibility();
-  }
-
-  /**
-   * 「打开同步面板」的强聚焦（2026-11-10 用户反馈：桌面端点入口像没反应）。
-   *
-   * 只 revealLeaf 时侧栏虽已展开，但该 leaf 不是活动叶、容器也没拿到焦点；桌面
-   * 设置面又是独立窗口，用户看不到变化。按 OpenPlug 的现役写法成对调用：
-   * `revealLeaf`（展开侧栏／选中 tab）＋ `setActiveLeaf(leaf, { focus: true })`
-   * （设为活动叶并聚焦容器）。移动端由 openSyncPanelFromSettings() 关闭设置面，
-   * 同样无害。
-   */
-  private focusSyncPanel(leaf: WorkspaceLeaf): void {
-    this.app.workspace.setActiveLeaf(leaf, { focus: true });
+    return await this.syncPanelController.activateSyncView();
   }
 
   /**
@@ -2398,283 +2630,9 @@ export default class EasySyncPlugin extends Plugin {
     await this.activateSyncView();
   }
 
-  /**
-   * 打开 WebDAV 配置弹窗（C3 入口；登录页「WebDAV 连接」行调用）。
-   *
-   * 保存与测试全在 `createCloudConnectionController` 里：本方法只负责把
-   * 现役 SecretStorage 包装、真实 `requestUrl` 传输与「写回 settings」接上。
-   * 成功后重存设置并刷新设置页，让行说明立刻变成「已连接」。
-   */
+  /** 打开 WebDAV 配置弹窗（C3 入口）；实现已迁 `WebDavConnectionController`。 */
   async openWebDavConfig(): Promise<void> {
-    // A8：点「登录」这一刻就问「要不要切过去」，而不是等他填完表单、点保存
-    // 才发现这是在换同步方式（2026-11-23 用户实测反馈：直接打开输入框没有
-    // 任何提醒）。确认只是意图，不写任何东西；保存并测试通过后才真正切换。
-    const activating = this.cloudSettings.provider !== "webdav";
-    if (activating && !await this.confirmCloudActivation()) return;
-    // 全部按需加载：WebDAV 客户端与探针约 160 KB 源码，默认启动面不该为它付费
-    // （启动预算门实测）。用户点「配置」时才拉起，失败就只说一句、不抛到宿主。
-    let modules: WebDavConfigModules;
-    try {
-      modules = await loadWebDavConfigModules();
-    } catch {
-      this.noticeCenter.show({
-        key: "cloud-config-load-failed",
-        message: this.i18n.t("settings.cloudConfig.saveFailed"),
-        priority: NOTICE_PRIORITY.failure,
-      });
-      return;
-    }
-    const { createCloudSecrets, createCloudConnectionController, createRequestUrlWebDavTransport, WebDavConfigModal } = modules;
-    const secrets = createCloudSecrets(this.app.secretStorage ?? null);
-    this.hasSavedWebDavPassword = (await secrets.readWebDavPassword()) !== null;
-    const controller = createCloudConnectionController({
-      readConnection: () => this.cloudSettings.webdav,
-      writeConnection: async (connection) => {
-        this.cloudSettings = {
-          // 激活由保存并测试成功后的 `switchActiveCloud` 完成（F3-c/A8）：
-          // 写连接本身不改「当前活动云端」。否则一次失败的连接测试也会把
-          // 活动云端偷走——用户还没看到测试结果，账本已经换了。
-          provider: connection === null
-            ? "onedrive"
-            : this.cloudSettings.provider,
-          webdav: connection,
-        };
-        // 坐标或凭据变了：丢掉已引导的运行时，下次同步重新探测（旧密码不能
-        // 继续用于新地址）。
-        this.invalidateWebDavRuntime();
-        await this.saveSyncSettings();
-      },
-      readPassword: () => secrets.readWebDavPassword(),
-      writePassword: (password) => secrets.saveWebDavPassword(password),
-      transport: createRequestUrlWebDavTransport(),
-      now: () => Date.now(),
-      // 2026-11-29：没换配置就别把整套探测再走一遍。画像按「本账本」存放
-      // （随云端实例分目录），不进 data.json，也不随同步上传到别的设备——
-      // 别的设备有自己的平台与网络，结论不能借。
-      readCapabilityProfile: () => this.readWebDavCapabilityProfile(),
-      writeCapabilityProfile: (profile) => this.writeWebDavCapabilityProfile(profile),
-      pluginVersion: this.manifest.version,
-      onProbeStage: (stage) => this.reportWebDavProbeStage(stage),
-    });
-    const modal = new WebDavConfigModal({
-      app: this.app,
-      t: this.i18n.t.bind(this.i18n),
-      coordinates: this.cloudSettings.webdav?.coordinates ?? null,
-      hasSavedPassword: this.hasSavedWebDavPassword,
-      submit: async (draft: CloudDraft, report: WebDavConfigProgressReporter) => {
-        // S3：保存前先**只读**看一眼根目录，把「切过去点同步才发现」提前到
-        // 「配置时就知道」。跑在 `controller.submit` 之前——后者成功就会把
-        // 坐标落盘，那之后再拒绝已经晚了。
-        const refusal = await this.precheckWebDavRootBeforeSave(draft, secrets);
-        if (refusal) return refusal;
-        // 确认在入口已经问过（`openWebDavConfig`），这里只执行：保存并测试
-        // 成功后才真正换账本；失败则活动云端不动（写连接本身不改 provider）。
-        if (activating) {
-          // 2026-11-28 收窄：未结算恢复不再拦切换（恢复账本按云端各存一份）；
-          // 只拦「正在跑一轮/别的操作占着同步路径」。
-          if (this.isSyncPathBusy()) {
-            // 守卫在保存前问一次，避免「配置已存、云端没切」的半状态。
-            // 2026-11-28：不再 silent——弹窗内常驻状态行要说清「还没保存」。
-            this.showSyncModeBusyNotice();
-            return {
-              ok: false,
-              message: this.i18n.t("settings.webdav.switchBlockedBeforeSave"),
-            };
-          }
-        }
-        // 探针阶段 → 弹窗状态行。只在这次提交期间有效，`finally` 摘掉：
-        // 用户取消后请求可能仍在宿主侧跑，不能让它往已销毁的节点里写。
-        this.webDavProbeStageListener = (stage) => {
-          report({ kind: "stage", stage });
-        };
-        let result: Awaited<ReturnType<typeof controller.submit>>;
-        try {
-          result = await controller.submit(draft);
-        } finally {
-          this.webDavProbeStageListener = null;
-        }
-        if (result.ok) {
-          this.hasSavedWebDavPassword = true;
-          // 「复用了上次结论」这件事已经由复用阶段文案
-          // （`reuse:verify` → 「这台服务器之前测过，正在复核关键写入能力…」）
-          // 说过一次，这里不再重复一句同义的话。
-          if (activating) {
-            // 测试通过、配置已落盘，这时才换账本（并按守卫重读新账）。
-            const switched = await this.switchActiveCloud("webdav");
-            if (!switched) {
-              // 2026-11-28：配置已保存、测试已通过，只是活动云端没切；
-              // 弹窗内说清这一步，避免「验证完成却没生效」的误判。
-              return {
-                ok: false,
-                message: this.i18n.t("settings.webdav.switchBlockedAfterTest"),
-              };
-            }
-          }
-          // UI 刷新失败不能把已经成功的保存/切换反报成失败。
-          try {
-            this.settingsTab?.refreshSyncState();
-          } catch (error) {
-            this.diag.warn(
-              "state",
-              "settings refresh after WebDAV activation failed",
-              describeError(error),
-            );
-          }
-          try {
-            this.updateStatusBar();
-          } catch (error) {
-            this.diag.warn(
-              "state",
-              "status bar refresh after WebDAV activation failed",
-              describeError(error),
-            );
-          }
-          return { ok: true };
-        }
-        return { ok: false, message: this.describeCloudSubmitFailure(result.reason) };
-      },
-    });
-    await modal.openAndWait();
-  }
-
-  /**
-   * 能力画像的落盘位置（2026-11-29）。
-   *
-   * 放在本账本的 `runtime/cache/` 下：与 `scanCacheFile` 同类——可丢弃、
-   * 可重算的运行期缓存，**不进 `data.json`**（那是会被同步到远端的东西，
-   * 别的设备读到桌面机的单次 PUT 上限会照着 100 MiB 收包），也不进同步范围。
-   *
-   * **刻意按 WebDAV 坐标推导账本目录，而不是用 `activeCloudBookDirectory`**：
-   * 保存配置时活动云端还是 OneDrive（切换发生在测试通过之后），用当前活动
-   * 账本会把画像写进 OneDrive 目录，切过去再读就落空——首次同步又得完整
-   * 探测一次，正好抵消复用的全部收益。坐标在保存前后是同一份，据此推导
-   * 才能写到「切过去之后会读的那一本」。
-   */
-  private webDavCapabilityProfilePath(): string | null {
-    const coordinates = this.cloudSettings.webdav?.coordinates ?? null;
-    if (!coordinates) return null;
-    const { tmpDir } = getEasySyncPaths(
-      this.app.vault,
-      this.manifest.id,
-      cloudBookDirectory(webDavBookIdFromCoordinates(coordinates)),
-    );
-    return `${tmpDir}/cache/webdav-capability-profile.json`;
-  }
-
-  /** 读画像；不存在／读不出／解析失败一律返回 null（＝完整探针）。 */
-  private async readWebDavCapabilityProfile(): Promise<
-    import("./providers/webdav/webdav-probe").WebDavCapabilityProfile | null
-  > {
-    try {
-      const path = this.webDavCapabilityProfilePath();
-      if (!path) return null;
-      const { parseWebDavCapabilityProfile } = await import(
-        "./providers/webdav/webdav-probe"
-      );
-      const raw = await this.app.vault.adapter.read(path);
-      return parseWebDavCapabilityProfile(JSON.parse(raw));
-    } catch {
-      // 缓存读不出来不是错误：下一次完整探测会重写它。
-      return null;
-    }
-  }
-
-  /** 写画像；失败只影响下一次的速度，绝不让保存配置因此失败。 */
-  private async writeWebDavCapabilityProfile(
-    profile: import("./providers/webdav/webdav-probe").WebDavCapabilityProfile,
-  ): Promise<void> {
-    try {
-      const path = this.webDavCapabilityProfilePath();
-      if (!path) return;
-      const directory = path.slice(0, path.lastIndexOf("/"));
-      await this.app.vault.adapter.mkdir(directory).catch(() => undefined);
-      await this.app.vault.adapter.write(path, JSON.stringify(profile));
-    } catch (error) {
-      this.diag.warn(
-        "state",
-        "webdav capability profile not written; the next save re-probes in full",
-        describeError(error),
-      );
-    }
-  }
-
-  /**
-   * 探针阶段 → 弹窗状态行。
-   *
-   * 阶段是探针内部的粗粒度事实（读根、条件写、移动、建目录、特殊文件名、
-   * 清理），这里只负责把它转成一句人话；用户看到的是「还在动、还差几步」，
-   * 不再是一条不变的「正在验证连接…」卡很久（2026-11-29 用户反馈）。
-   */
-  private reportWebDavProbeStage(
-    stage: import("./providers/webdav/webdav-probe").WebDavProbeStage,
-  ): void {
-    const listener = this.webDavProbeStageListener;
-    if (!listener) return;
-    try {
-      listener(stage);
-    } catch {
-      // 展示面异常不能影响探测。
-    }
-  }
-
-  /**
-   * S3 的保存前预检。返回非空＝不要保存，直接把这句话交给弹窗。
-   *
-   * 只读：不写标记、不建目录。任何执行失败（`precheckWebDavRoot` 返回 null）
-   * 都放行——预检是加固而不是新门槛，把它变成门槛只会在弱服务器上卡死正常
-   * 用户；真正的安全闸仍在同步引导里。
-   */
-  private async precheckWebDavRootBeforeSave(
-    draft: CloudDraft,
-    secrets: { readWebDavPassword(): Promise<string | null> },
-  ): Promise<
-    | { ok: false; message: string; rootPrefixError: string }
-    | null
-  > {
-    const validated = validateWebDavCoordinates({
-      url: draft.url,
-      username: draft.username,
-      rootPrefix: draft.rootPrefix,
-    });
-    // 坐标本身不合法属于既有校验的事，交给 controller 报同一条明确的话。
-    if (!validated.value) return null;
-    const password = draft.password.length > 0
-      ? draft.password
-      : await secrets.readWebDavPassword();
-    if (password === null || password.length === 0) return null;
-
-    const { precheckWebDavRoot } = await import("./cloud/webdav-root-precheck");
-    const { createRequestUrlWebDavTransport } = await import(
-      "./providers/webdav/webdav-probe"
-    );
-    const verdict = await precheckWebDavRoot({
-      coordinates: validated.value,
-      password,
-      vaultName: this.app.vault.getName(),
-      transport: createRequestUrlWebDavTransport(),
-    });
-    if (!verdict || verdict.action === "allow") return null;
-    const message = verdict.kind === "other-vault"
-      ? this.i18n.t("settings.webdav.rootPrefix.otherVault")
-      : this.i18n.t("settings.webdav.rootPrefix.existingContent");
-    // 字段级错误与 Notice 说同一句话：红框留在弹窗上，Notice 负责即时可见。
-    return { ok: false, message, rootPrefixError: message };
-  }
-
-  /** 提交失败原因 → 用户可见一句话（复用设置面既有中性文案）。 */
-  private describeCloudSubmitFailure(
-    reason: CloudSubmitFailure,
-  ): string {
-    switch (reason) {
-      case "urlInvalid": return this.i18n.t("settings.cloudConfig.urlInvalid");
-      case "usernameInvalid": return this.i18n.t("settings.cloudConfig.usernameInvalid");
-      case "rootPrefixInvalid": return this.i18n.t("settings.cloudConfig.rootPrefixInvalid");
-      case "passwordRequired": return this.i18n.t("settings.cloudConfig.passwordRequired");
-      case "secretUnavailable": return this.i18n.t("settings.cloudConfig.secretUnavailable");
-      case "saveFailed": return this.i18n.t("settings.cloudConfig.saveFailed");
-      case "testFailed": return webDavTestFailureMessage(this.i18n, this.cloudSettings.webdav);
-      default: return this.i18n.t("settings.cloudConfig.saveFailed");
-    }
+    return await this.webDavConnectionController.openWebDavConfig();
   }
 
   private async runSideActionIntent(
@@ -2860,6 +2818,15 @@ export default class EasySyncPlugin extends Plugin {
       path,
       "notice.conflict.failed",
       (executor) => executor.resolveConflictKeepLocal(path),
+    );
+  }
+
+  /** Keep the local path and save the cloud version as a same-folder copy. */
+  resolveConflictKeepBoth(path: string): Promise<boolean> {
+    return this.runSideActionIntent(
+      path,
+      "notice.conflict.failed",
+      (executor) => executor.resolveConflictKeepBoth(path),
     );
   }
 
@@ -3649,7 +3616,7 @@ export default class EasySyncPlugin extends Plugin {
     if (request.options?.recoveryOnly !== true) {
       // S2（2026-11-29）：按活动云端预热——WebDAV 激活时预热 WebDAV provider，
       // 不再向未使用的 OneDrive 发信令获取。
-      this.lanCarrier()?.prewarmLanSource?.(this.expectsDownloads());
+      this.lanController.prewarmForRun();
     }
     await this.showVaultCloudClientWarningOnce(request.mode);
     await this.preparePublic113MigrationSettings(request.options);
@@ -3711,6 +3678,12 @@ export default class EasySyncPlugin extends Plugin {
           ? "mutationRecovery"
           : "fullSync",
       );
+      this.selfSyncBundleDownloadedThisRound = false;
+      this.selfSyncManifestDownloadedThisRound = false;
+      this.selfSyncBundleDownloadFailedThisRound = false;
+      // The row is hidden for the round; stop the fast poll and let the
+      // explicit manifest/round-end events do the only reads that matter.
+      this.stopUpdatePromptWatch();
       // 「待同步」覆盖判据锚在本轮扫描开始时：这之后才发生的编辑不算被
       // 这一轮带走（2026-11-29）。
       this.localChangeWatermark.markRoundStarted();
@@ -3768,7 +3741,7 @@ export default class EasySyncPlugin extends Plugin {
     // likely to be waiting: look once now instead of waiting out the timer.
     // The download count also feeds the next round's prewarm decision.
     this.lastRoundDownloaded = Math.max(0, result.downloaded ?? 0);
-    this.lanAutoConnect?.pokeWatcher();
+    this.lanController.pokeWatcher();
     if (
       this.rsAdoptionMarker
       && this.state?.isV2StateActive === true
@@ -3975,6 +3948,13 @@ export default class EasySyncPlugin extends Plugin {
       await this.syncRoundCommunityPluginCatalogUpdate();
     }
     this.advanceCommunityPluginInventoryRevision();
+    // Consume the round's own-bundle facts even on reset/recovery rounds so a
+    // later ordinary round can never inherit them. The disk refresh applies to
+    // every owner: the row must retire whenever the files actually landed.
+    const selfSyncBundleUpdate = this.consumeSelfSyncBundleUpdateFact();
+    if (selfSyncBundleUpdate.downloaded) {
+      this.refreshUpdatePromptFromDisk();
+    }
     if (
       request.resultOwner !== "reset"
       && request.options?.recoveryOnly !== true
@@ -3982,6 +3962,7 @@ export default class EasySyncPlugin extends Plugin {
       this.maybeNoticeCommunityPluginAutoUpdates(
         result,
         autoUpdateBaselinePluginIds,
+        selfSyncBundleUpdate,
       );
     }
     if (
@@ -4031,28 +4012,53 @@ export default class EasySyncPlugin extends Plugin {
   private maybeNoticeCommunityPluginAutoUpdates(
     result: SyncResult,
     baseline: ReadonlySet<string>,
+    selfSyncUpdate?: {
+      downloaded: boolean;
+      manifestDownloaded: boolean;
+      failed: boolean;
+    },
   ): void {
     const progress = this.progressStore.state;
     if (progress.startedAt <= 0) return;
-    if (baseline.size === 0) return;
     const configDir = getConfigDir(this.app.vault);
-    const candidates = buildCommunityPluginUpdateFacts({
-      files: progress.completedFiles,
+    const ownBundle = selfSyncUpdate?.downloaded && !selfSyncUpdate.failed
+      ? { manifestDownloaded: selfSyncUpdate.manifestDownloaded }
+      : null;
+    const candidates = baseline.size === 0
+      ? []
+      : buildCommunityPluginUpdateFacts({
+          files: progress.completedFiles,
+          configDir,
+          participatingBeforePluginIds: [...baseline],
+          ownPluginId: this.manifest.id,
+        });
+    if (!ownBundle && candidates.length === 0) return;
+    void this.presentCommunityPluginUpdateNotice(
+      candidates,
       configDir,
-      participatingBeforePluginIds: [...baseline],
-      ownPluginId: this.manifest.id,
-    });
-    if (candidates.length === 0) return;
-    void this.presentCommunityPluginUpdateNotice(candidates, configDir);
+      ownBundle,
+    );
   }
 
   private async presentCommunityPluginUpdateNotice(
     candidates: readonly CommunityPluginAutoUpdateCandidate[],
     configDir: string,
+    ownBundle: { manifestDownloaded: boolean } | null = null,
   ): Promise<void> {
     const t = this.t;
     const labels: string[] = [];
     let anyVersioned = false;
+    // EasySync itself leads the list: its restart requirement is the one the
+    // user is most likely to conflate with "the sync did not land".
+    if (ownBundle) {
+      if (ownBundle.manifestDownloaded) anyVersioned = true;
+      labels.push(await this.describeUpdatedPluginBundle(
+        this.manifest.id,
+        configDir,
+        ownBundle.manifestDownloaded,
+        this.manifest.dir,
+      ));
+    }
     for (const candidate of candidates) {
       if (candidate.manifestDownloaded) anyVersioned = true;
       labels.push(await this.describeUpdatedPluginBundle(
@@ -4081,10 +4087,14 @@ export default class EasySyncPlugin extends Plugin {
     pluginId: string,
     configDir: string,
     readVersion: boolean,
+    installedPluginDir?: string,
   ): Promise<string> {
     try {
-      const manifestPath =
-        `${configDir.replace(/\/+$/, "")}/plugins/${pluginId}/manifest.json`;
+      const manifestPath = getEasySyncInstalledManifestFile(
+        configDir,
+        pluginId,
+        installedPluginDir,
+      );
       const parsed: unknown = JSON.parse(
         await this.app.vault.adapter.read(manifestPath),
       );
@@ -4382,7 +4392,9 @@ export default class EasySyncPlugin extends Plugin {
       return;
     }
     await this.state.clearPlanReview();
-    await this.startFirstSync();
+    // 只重算计划，不重放首同步入口询问：新建/加入与 RS 迁移在生成这份
+    // 待确认计划时已经问过，改设置（如调整范围）不应让同一仓库再选一次。
+    await this.startFirstSync({}, { skipInquiry: true });
   }
 
   hasCompletedSyncState(): boolean {
@@ -4406,34 +4418,6 @@ export default class EasySyncPlugin extends Plugin {
    *  「取消同步」；弹框询问与写事务期间为假（那时各自的出口在弹框本身）。 */
   get isSyncEntryCancellable(): boolean {
     return this.entryCancelController !== null;
-  }
-
-  /**
-   * F2 绑定闭环：登记「这个库属于谁」。
-   *
-   * 两个云端各有自己的身份来源，但写的是**同一个**账本位置：
-   * - OneDrive：登录态的账号 id（`authState.accountId`）；
-   * - WebDAV：地址＋用户名的指纹（`credentialBindingId`，也是 `scope.accountId`）。
-   *
-   * 界面永不出现「账号」这个词：对 WebDAV 用户这只是「这台设备连的是哪个
-   * 网盘」的内部记号。
-   *
-   * 只管「写进去」：冲突判据与未结恢复的拦截都在 `checkAccountBinding`。
-   */
-  private async bindActiveCloudIdentity(accountId: string): Promise<void> {
-    const state = this.state;
-    if (!state || accountId.length === 0) return;
-    try {
-      await state.bindAccount(accountId);
-    } catch (error) {
-      // 登记失败不阻断本轮：账本身份是「下一次提交能用」的前提，不是同步
-      // 本身的前提，而且下一轮会重试。
-      this.diag.warn(
-        "state",
-        "cloud identity binding failed; the next round retries",
-        describeError(error),
-      );
-    }
   }
 
   /**
@@ -4523,16 +4507,7 @@ export default class EasySyncPlugin extends Plugin {
       && this.cloudSettings.webdav !== null;
   }
 
-  /**
-   * F5：三个状态载体（状态栏／侧栏／Ribbon）只消费这一份事实，不再各自读
-   * 「微软是否登录」。
-   *
-   * WebDAV 激活时 OneDrive 的登录态与它无关——从没登录过微软的库也能正常
-   * 同步、显示就绪；只有停用回 OneDrive 后才重新看登录态。字段刻意与
-   * `authState` 同名同义，让调用点的既有表达式原样成立：WebDAV 给出
-   * 「已登录（＝已配置）、非冷启动、无待校验会话、无设备码等待」的中性值，
-   * OneDrive 逐字返回现役 auth 事实，因此 OneDrive 下的行为零变化。
-   */
+  /** F5：三个状态载体只消费这一份事实；实现已迁控制器。 */
   activeCloudReadiness(): {
     provider: "onedrive" | "webdav";
     initializing: boolean;
@@ -4540,160 +4515,11 @@ export default class EasySyncPlugin extends Plugin {
     loginPending: boolean;
     sessionPending: boolean;
   } {
-    if (this.isWebDavSyncActive()) {
-      return {
-        provider: "webdav",
-        initializing: false,
-        loggedIn: true,
-        loginPending: false,
-        sessionPending: false,
-      };
-    }
-    const auth = this.auth;
-    return {
-      provider: "onedrive",
-      initializing: auth?.isInitializing ?? false,
-      loggedIn: auth?.authState.isLoggedIn ?? false,
-      loginPending: auth?.isPending ?? false,
-      sessionPending: auth?.isSessionPending ?? false,
-    };
+    return this.cloudActivationController.activeCloudReadiness();
   }
 
-  /**
-   * WebDAV 同步前的准备（W2b-1c）。
-   *
-   * 把运行时引导结果装到执行器上：provider 换成本次的 WebDAV provider，
-   * scope 作为 `providerScope` 供首同步写五字段。任何失败都不进入同步轮，
-   * 只用一句现役文案说清原因（不新增界面）。
-   *
-   * 返回 true＝执行器已挂好 WebDAV，可以继续走同步入口。
-   */
   private async ensureWebDavSyncReady(): Promise<boolean> {
-    const executor = this.syncExecutor;
-    if (!executor) return false;
-    let runtime = this.webdavRuntime;
-    if (!runtime) {
-      try {
-        const { createWebDavRuntime } = await import("./cloud/webdav-runtime");
-        const { createCloudSecrets } = await import("./cloud/cloud-secrets");
-        const { createRequestUrlWebDavTransport } = await import(
-          "./providers/webdav/webdav-probe"
-        );
-        const secrets = createCloudSecrets(this.app.secretStorage ?? null);
-        runtime = createWebDavRuntime({
-          coordinates: this.cloudSettings.webdav?.coordinates ?? null,
-          readPassword: () => secrets.readWebDavPassword(),
-          transport: createRequestUrlWebDavTransport(),
-          vaultName: this.app.vault.getName(),
-          localStatePresent: () => this.hasCompletedSyncState(),
-          // 2026-11-29：保存配置时已经完整探测过；同一份服务器结论在画像
-          // 有效期内直接复用，首次同步不再重复整套探测请求。
-          readCapabilityProfile: () => this.readWebDavCapabilityProfile(),
-          writeCapabilityProfile: (profile) => this.writeWebDavCapabilityProfile(profile),
-          pluginVersion: this.manifest.version,
-          // W2b-2：「重建未确认」标记。引导真的重建了账本时由运行时写入，
-          // 一轮真的成功同步后清除；存在期间身份推断与自动删除保持关闭。
-          // 读写都经 StateManager：与其它设备本地状态同一份内存副本，不会
-          // 出现「刚写完却读不到」的半状态。
-          ledgerTrust: {
-            read: async () => this.state?.webDavLedgerRebuildMarker ?? null,
-            write: async (marker) => {
-              await this.state?.replaceWebDavLedgerRebuildMarker(marker);
-            },
-            clear: async () => {
-              await this.state?.replaceWebDavLedgerRebuildMarker(null);
-            },
-          },
-        });
-        this.webdavRuntime = runtime;
-      } catch (error) {
-        this.reportWebDavSyncUnavailable(error);
-        return false;
-      }
-    }
-
-    let connection: Awaited<ReturnType<typeof runtime.connect>>;
-    try {
-      connection = await runtime.connect();
-    } catch (error) {
-      this.reportWebDavSyncUnavailable(error);
-      return false;
-    }
-
-    if (this.activeSyncProviderKind === "webdav") return true;
-    if (!executor.setProvider(connection.provider, connection.scope)) {
-      // 有轮次在跑：不硬切，也不静默继续（那会用 OneDrive 引擎跑 WebDAV 配置）。
-      this.showSyncBusyHint();
-      return false;
-    }
-    // F2 绑定闭环：把「这个库属于谁」登记到账本上。
-    //
-    // WebDAV 的身份是地址＋用户名的指纹（`scope.accountId`，即
-    // `credentialBindingId`），本来就在 scope 里算好了（`buildWebDavScopeFields`），
-    // 只是从来没有被写进账本——整个 WebDAV 分流都跳过了账号绑定闸。后果是
-    // 账上的身份是空串，`isSyncScope` 要求非空，于是每一轮提交都被自己的
-    // 完整性校验拒绝：能扫描、能算计划，就是落不了账。
-    //
-    // 登记点刻意放在「引导成功、执行器已挂好 provider」之后：此刻 scope 是
-    // 真实探测出来的，不是配置里推的，登记失败也只是下一轮重试，不会挡住同步。
-    await this.bindActiveCloudIdentity(connection.scope.accountId);
-    this.activeSyncProviderKind = "webdav";
-    this.diag.log("execute", "sync provider switched to webdav", {
-      root: connection.rootLabel,
-      identityState: connection.identityState,
-    });
-    // S2（2026-11-29）：LAN 加速装到新激活的 WebDAV provider，并清掉
-    // OneDrive 侧的源（「切走时清源」边界）；重复连接时配置幂等。
-    this.applyLanAccelerationRuntime();
-    return true;
-  }
-
-  /** 丢弃 WebDAV 运行时与执行器上的 provider（改配置／切回 OneDrive 时）。 */
-  private invalidateWebDavRuntime(): void {
-    this.webdavRuntime?.invalidate();
-    this.webdavRuntime = null;
-    if (this.activeSyncProviderKind === "webdav") {
-      this.restoreOneDriveProvider();
-    }
-  }
-
-  /** 把执行器换回构造时的 OneDrive provider（没有在跑的轮次时）。 */
-  private restoreOneDriveProvider(): void {
-    const executor = this.syncExecutor;
-    const onedrive = this.onedrive;
-    if (!executor || !onedrive) return;
-    if (!executor.setProvider(onedrive, undefined)) return;
-    this.activeSyncProviderKind = "onedrive";
-    this.diag.log("execute", "sync provider restored to onedrive");
-    // S2（2026-11-29）：LAN 加速装回 OneDrive，并清掉 WebDAV 侧的源。
-    this.applyLanSourceOwnership();
-  }
-
-  /** WebDAV 不可同步时的一句话反馈；不新增界面、不猜结论。 */
-  private reportWebDavSyncUnavailable(error: unknown): void {
-    const runtimeModule = this.webdavRuntimeErrorMessage(error);
-    this.diag.warn("execute", "webdav sync unavailable", describeError(error));
-    this.noticeCenter?.show({
-      key: "webdav-sync-unavailable",
-      message: runtimeModule,
-      priority: NOTICE_PRIORITY.attention,
-    });
-  }
-
-  /** 把运行时错误折成现役中性文案（复用已有键，不新增界面句子）。 */
-  private webdavRuntimeErrorMessage(error: unknown): string {
-    const name = error instanceof Error ? error.name : "";
-    if (name === "WebDavRuntimeNeedsConfirmationError") {
-      return this.i18n.t("notice.webdav.needsConfirmation");
-    }
-    if (name === "WebDavRuntimeError") {
-      const reason = (error as { reason?: string }).reason ?? "";
-      if (reason === "not-configured") return this.i18n.t("settings.webdav.connection.desc.unconfigured");
-      if (reason === "no-password") return this.i18n.t("settings.cloudConfig.passwordRequired");
-      if (reason === "rate-limited") return webDavFailureMessage(this.i18n, "rateLimited");
-      return webDavFailureMessage(this.i18n, "unknown");
-    }
-    return webDavFailureMessage(this.i18n, "unknown");
+    return await this.cloudActivationController.ensureWebDavSyncReady();
   }
 
   private async checkAccountBindingForSync(): Promise<boolean> {
@@ -4839,37 +4665,97 @@ export default class EasySyncPlugin extends Plugin {
     );
   }
 
-  /** One-shot login-time hint (carrier plan §11.1 幕1): a fresh login that
-   *  has never synced may be told a Remotely Save repository exists. Silent
-   *  and side-effect free — detection errors never surface here. Returns
-   *  whether the notice was shown, so the EasySync join notice can yield the
-   *  one-shot slot to the migration line (carrier 20261003-2128 §五.3). */
-  private async offerRsMigrationNoticeAfterFreshLogin(): Promise<boolean> {
-    try {
-      if (!this.onedrive || !this.state) return false;
-      if (
-        this.rsAdoptionMarker
-        || this.hasCompletedSyncState()
-        || this.state.planReviewActive
-      ) return false;
-      const detected = await this.onedrive.detectRemotelySaveRepository(
-        this.app.vault.getName(),
-      );
-      if (!detected) return false;
+  private showRsMigrationNotice(kind: RsMigrationNoticeKind): void {
+    if (kind === "detect") {
       this.noticeCenter?.show({
         key: "rs-migration-detect",
         message: this.i18n.t("rsMigration.detectNotice"),
         priority: NOTICE_PRIORITY.info,
       });
-      return true;
-    } catch (error) {
-      this.diag.warn(
-        "state",
-        "Remotely Save detection after login failed",
-        describeError(error),
-      );
-      return false;
+      return;
     }
+    if (kind === "no-one-drive") {
+      this.noticeCenter?.show({
+        key: "rs-migration-no-onedrive",
+        message: this.i18n.t("rsMigration.noOneDriveNotice"),
+        priority: NOTICE_PRIORITY.attention,
+        durationMs: 12_000,
+      });
+      return;
+    }
+    this.noticeCenter?.show({
+      key: "rs-migration-detect-failed",
+      message: this.i18n.t("rsMigration.detectFailedNotice"),
+      priority: NOTICE_PRIORITY.attention,
+      durationMs: 8_000,
+    });
+  }
+
+  private showRsMigrationOfferModal(vaultName: string): Promise<
+    { action: "migrate" } | { action: "fresh-sync" } | { action: "dismiss" }
+  > {
+    return new RsMigrationOfferModal(this.app, {
+      title: this.i18n.t("rsMigration.offerTitle"),
+      body: this.i18n.t("rsMigration.offerBody", { vault: vaultName }),
+      migrate: {
+        title: this.i18n.t("rsMigration.offerMigrateTitle"),
+        description: this.i18n.t("rsMigration.offerMigrateDesc"),
+      },
+      fresh: {
+        title: this.i18n.t("rsMigration.offerFreshTitle"),
+        description: this.i18n.t("rsMigration.offerFreshDesc"),
+      },
+      crossDeviceNote: this.i18n.t("rsMigration.offerCrossDeviceNote"),
+    }).awaitAction();
+  }
+
+  private showRsMigrationFailureModal(destinationBlocked: boolean): Promise<
+    { action: "retry" } | { action: "fresh-sync" } | { action: "dismiss" }
+  > {
+    return new RsMigrationFailureModal(this.app, {
+      title: this.i18n.t(
+        destinationBlocked
+          ? "rsMigration.unavailableTitle"
+          : "rsMigration.failureTitle",
+      ),
+      body: destinationBlocked
+        ? this.i18n.t("rsMigration.failureBodyDestination")
+        : this.i18n.t("rsMigration.failureBody"),
+      ...(destinationBlocked
+        ? {}
+        : { retryLabel: this.i18n.t("rsMigration.failureRetry") }),
+      freshLabel: this.i18n.t("rsMigration.failureFreshSync"),
+      guideLabel: this.i18n.t("rsMigration.failureGuide"),
+      guideTitle: this.i18n.t("rsMigration.guideTitle"),
+      guideBody: destinationBlocked
+        ? this.i18n.t("rsMigration.guideBodyDestination")
+        : this.i18n.t("rsMigration.guideBody"),
+      guideOk: this.i18n.t("rsMigration.guideOk"),
+    }).awaitAction();
+  }
+
+  private logRsDriveUnavailable(error: unknown): void {
+    if (!(error instanceof OneDriveDriveUnavailableError)) return;
+    this.diag.warn(
+      "state",
+      "OneDrive drive is unavailable for this account; first sync deferred",
+      {
+        mutations: 0,
+        accountType: this.auth?.authState.userType ?? null,
+        grantedScopes: this.auth?.authState.grantedScopes ?? null,
+        statusCode: error.detail?.statusCode ?? null,
+        graphCode: error.detail?.graphError?.code ?? null,
+        graphMessage: error.detail?.graphError?.message ?? null,
+        graphInnerCode: error.detail?.graphError?.innerCode ?? null,
+        requestId: error.detail?.graphError?.requestId ?? null,
+        drivesProbe: error.detail?.drivesProbe ?? null,
+        drivesCount: error.detail?.drivesCount ?? null,
+        driveTypes: error.detail?.driveTypes ?? null,
+        drivesGraphCode: error.detail?.drivesGraphCode ?? null,
+        drivesRequestId: error.detail?.drivesRequestId ?? null,
+        drivesError: error.detail?.drivesError ?? null,
+      },
+    );
   }
 
   /** Login-time repository notices, migration first: when a paired Remotely
@@ -4879,7 +4765,8 @@ export default class EasySyncPlugin extends Plugin {
    *  未使用的云端不该替它发问（2026-11-29 串线清理 S1）。 */
   private async offerPostLoginRepositoryNotices(): Promise<void> {
     if (this.isWebDavSyncActive()) return;
-    const rsNoticeShown = await this.offerRsMigrationNoticeAfterFreshLogin();
+    const rsNoticeShown =
+      await this.rsMigrationController.offerNoticeAfterFreshLogin();
     if (!rsNoticeShown) await this.offerVaultJoinNoticeAfterFreshLogin();
   }
 
@@ -4968,209 +4855,6 @@ export default class EasySyncPlugin extends Plugin {
     this.syncView?.render();
   }
 
-  /** Remotely Save adoption decision point (carrier plan §11.3). Runs at
-   *  first-sync triggers when this vault has never synced and a foreign
-   *  repository pairs by exact vault name. Returns how the caller proceeds:
-   *  "migrated" (transaction done — dispatch with the adoption option),
-   *  "fresh" (plain first sync), or "abort" (this round ends here; the
-   *  adoption choice stays available for the next trigger). */
-  private async maybeRunRsMigrationOffer(): Promise<
-    "migrated" | "fresh" | "abort"
-  > {
-    if (this.rsAdoptionMarker) return "migrated";
-    const deps = this.firstSyncCloudInquiryDeps();
-    if (!deps) return "fresh";
-    const vaultName = this.app.vault.getName();
-    let detected: Awaited<
-      ReturnType<OneDriveClient["detectRemotelySaveRepository"]>
-    >;
-    try {
-      // GET /me/drive is the documented auto-provisioning entry for a licensed
-      // account that has never opened OneDrive. The root listing below does
-      // not carry that guarantee, so a fresh account can otherwise 404 here
-      // forever. Auth/permission errors keep their own path and wording.
-      await deps.onedrive.ensureDriveAvailable();
-      detected = await deps.onedrive.detectRemotelySaveRepository(vaultName);
-    } catch (error) {
-      // 入口取消是用户自己按的，不是检测失败：不出失败提示，只留诊断。
-      if (this.entryCancelController?.signal.aborted) {
-        this.diag.log(
-          "state",
-          "Remotely Save detection aborted by the sync-entry cancel",
-          { mutations: 0 },
-        );
-        return "abort";
-      }
-      if (error instanceof OneDriveDriveUnavailableError) {
-        this.diag.warn(
-          "state",
-          "OneDrive drive is unavailable for this account; first sync deferred",
-          {
-            mutations: 0,
-            accountType: this.auth?.authState.userType ?? null,
-            grantedScopes: this.auth?.authState.grantedScopes ?? null,
-            statusCode: error.detail?.statusCode ?? null,
-            graphCode: error.detail?.graphError?.code ?? null,
-            graphMessage: error.detail?.graphError?.message ?? null,
-            graphInnerCode: error.detail?.graphError?.innerCode ?? null,
-            requestId: error.detail?.graphError?.requestId ?? null,
-            drivesProbe: error.detail?.drivesProbe ?? null,
-            drivesCount: error.detail?.drivesCount ?? null,
-            driveTypes: error.detail?.driveTypes ?? null,
-            drivesGraphCode: error.detail?.drivesGraphCode ?? null,
-            drivesRequestId: error.detail?.drivesRequestId ?? null,
-            drivesError: error.detail?.drivesError ?? null,
-          },
-        );
-        this.noticeCenter?.show({
-          key: "rs-migration-no-onedrive",
-          message: this.i18n.t("rsMigration.noOneDriveNotice"),
-          priority: NOTICE_PRIORITY.attention,
-          durationMs: 12_000,
-        });
-        return "abort";
-      }
-      // A detection error is not an absence: keep the choice alive instead
-      // of silently closing the adoption window. 静默中止曾让用户只看到面板
-      // 闪一下又回原样（2026-10-10 R2）：补一条告知，行为语义不变。
-      this.diag.warn(
-        "state",
-        "Remotely Save detection failed; first sync deferred",
-        describeError(error),
-      );
-      this.noticeCenter?.show({
-        key: "rs-migration-detect-failed",
-        message: this.i18n.t("rsMigration.detectFailedNotice"),
-        priority: NOTICE_PRIORITY.attention,
-        durationMs: 8_000,
-      });
-      return "abort";
-    }
-    if (!detected) {
-      // 只读检测段到此结束：后面的弹框与搬迁写事务一律不可取消（写一半停下
-      // 比等一会更危险，2026-10-10 R1 边界）。
-      this.endEntryCancellation();
-      return "fresh";
-    }
-
-    // 目标目录预检（2026-11-17 P2）：EasySync 的 files/ 已有内容时，自动迁移
-    // 必然失败，所以不把「迁移」摆到用户面前。预检仍属只读准备期，可被取消；
-    // 探测失败保持原样，写事务的非空守卫仍是最终闸门。
-    const destination = await probeRsMigrationDestination(
-      deps.onedrive,
-      vaultName,
-    );
-    if (this.entryCancelController?.signal.aborted) {
-      this.diag.log(
-        "state",
-        "EasySync destination pre-check aborted by the sync-entry cancel",
-        { mutations: 0 },
-      );
-      return "abort";
-    }
-    // 只读检测段到此结束：后面的弹框与搬迁写事务一律不可取消（写一半停下比
-    // 等一会更危险，2026-10-10 R1 边界）。
-    this.endEntryCancellation();
-    if (destination.status === "unknown") {
-      this.diag.warn(
-        "state",
-        "EasySync destination pre-check failed; the migration offer keeps its normal shape",
-        { reason: destination.reason, mutations: 0 },
-      );
-    }
-    if (destination.status === "non-empty") {
-      const unavailable = await new RsMigrationFailureModal(this.app, {
-        title: this.i18n.t("rsMigration.unavailableTitle"),
-        body: this.i18n.t("rsMigration.failureBodyDestination"),
-        freshLabel: this.i18n.t("rsMigration.failureFreshSync"),
-        guideLabel: this.i18n.t("rsMigration.failureGuide"),
-        guideTitle: this.i18n.t("rsMigration.guideTitle"),
-        guideBody: this.i18n.t("rsMigration.guideBodyDestination"),
-        guideOk: this.i18n.t("rsMigration.guideOk"),
-      }).awaitAction();
-      return unavailable.action === "fresh-sync" ? "fresh" : "abort";
-    }
-
-    const offer = await new RsMigrationOfferModal(this.app, {
-      title: this.i18n.t("rsMigration.offerTitle"),
-      body: this.i18n.t("rsMigration.offerBody", { vault: vaultName }),
-      migrate: {
-        title: this.i18n.t("rsMigration.offerMigrateTitle"),
-        description: this.i18n.t("rsMigration.offerMigrateDesc"),
-      },
-      fresh: {
-        title: this.i18n.t("rsMigration.offerFreshTitle"),
-        description: this.i18n.t("rsMigration.offerFreshDesc"),
-      },
-      crossDeviceNote: this.i18n.t("rsMigration.offerCrossDeviceNote"),
-    }).awaitAction();
-    if (offer.action === "dismiss") return "abort";
-    if (offer.action === "fresh-sync") return "fresh";
-
-    // Adoption confirmed: create the App Folder layout first (files/ is the
-    // move destination), then run the transaction.
-    try {
-      const scope = await deps.onedrive.initVaultScope(vaultName);
-      const outcome = await runRsMigrationTransaction({
-        onedrive: deps.onedrive,
-        vaultName,
-        filesRootId: scope.filesRootId,
-      });
-      if (outcome.status === "moved" || outcome.status === "copied") {
-        this.rsAdoptionMarker = outcome.marker;
-        await this.updatePluginData((data) => {
-          data[KEY_RS_ADOPTION_MARKER] = outcome.marker;
-        });
-        this.diag.log("state", "Remotely Save adoption transaction completed", {
-          strategy: outcome.status,
-          adoptedCount: outcome.adoptedCount,
-          mutations: 0,
-        });
-        return "migrated";
-      }
-      if (outcome.status === "empty-source" || outcome.status === "not-found") {
-        return "fresh";
-      }
-      this.diag.warn("state", "Remotely Save adoption transaction failed", {
-        status: outcome.status,
-        reason: outcome.reason,
-        mutations: 0,
-      });
-      const destinationBlocked = outcome.status === "destination-not-empty";
-      const failure = await new RsMigrationFailureModal(this.app, {
-        title: this.i18n.t(
-          destinationBlocked
-            ? "rsMigration.unavailableTitle"
-            : "rsMigration.failureTitle",
-        ),
-        // destination-not-empty is persistent, not transient: the pre-check
-        // normally refuses it before the offer; this branch is the race guard,
-        // so it uses the two-exit variant and offers no doomed retry.
-        body: destinationBlocked
-          ? this.i18n.t("rsMigration.failureBodyDestination")
-          : this.i18n.t("rsMigration.failureBody"),
-        ...(destinationBlocked
-          ? {}
-          : { retryLabel: this.i18n.t("rsMigration.failureRetry") }),
-        freshLabel: this.i18n.t("rsMigration.failureFreshSync"),
-        guideLabel: this.i18n.t("rsMigration.failureGuide"),
-        guideTitle: this.i18n.t("rsMigration.guideTitle"),
-        guideBody: destinationBlocked
-          ? this.i18n.t("rsMigration.guideBodyDestination")
-          : this.i18n.t("rsMigration.guideBody"),
-        guideOk: this.i18n.t("rsMigration.guideOk"),
-      }).awaitAction();
-      return failure.action === "fresh-sync" ? "fresh" : "abort";
-    } catch (error) {
-      this.diag.warn(
-        "state",
-        "Remotely Save adoption transaction threw; the choice is preserved",
-        describeError(error),
-      );
-      return "abort";
-    }
-  }
-
   /** EasySync repository join offer (carrier 20261003-2128 §五.3, R1). Runs at
    *  first-sync triggers when this vault has never synced: a read-only cloud
    *  scan looks for EasySync repositories; when every one of them differs
@@ -5210,6 +4894,19 @@ export default class EasySyncPlugin extends Plugin {
       );
       return "continue";
     }
+    if (detection.kind === "unknown") {
+      // 读不到清单时不猜：既不当作"云端为空"直接建仓，也不静默放行。
+      // 本次现场正是这一支——一次偶发 404 被当成空云端，两台设备各自建了
+      // 一条线，而用户全程没看到任何提示（2026-12-01）。
+      this.diag.warn(
+        "state",
+        "EasySync repository detection is inconclusive; asking before the first sync",
+        { reason: detection.reason, mutations: 0 },
+      );
+      return await this.askWhenRepositoryDetectionInconclusive()
+        ? "continue"
+        : "abort";
+    }
     if (detection.kind !== "others") return "continue";
     const repositories = detection.repositories;
     if (repositories.some((name) => name === vaultName)) return "continue";
@@ -5220,10 +4917,9 @@ export default class EasySyncPlugin extends Plugin {
     );
     for (;;) {
       const offer = await new VaultJoinOfferModal(this.app, {
-        title: this.i18n.t("vaultJoin.offerTitle"),
-        body: this.i18n.t("vaultJoin.offerBody", {
-          count: repositories.length,
-        }),
+        title: this.i18n.t("vaultJoin.offerTitle", { vault: vaultName }),
+        titleParams: { vault: vaultName },
+        body: this.i18n.t("vaultJoin.offerBody"),
         join: {
           title: this.i18n.t("vaultJoin.offerJoinTitle"),
           description: this.i18n.t("vaultJoin.offerJoinDesc"),
@@ -5233,11 +4929,21 @@ export default class EasySyncPlugin extends Plugin {
           description: this.i18n.t("vaultJoin.offerFreshDesc"),
         },
       }).awaitAction();
-      if (offer.action === "fresh-sync") return "continue";
+      if (offer.action === "fresh-sync") {
+        // 新建仓库会把用户带到一条与云端既有仓库互不相通的新线上，且这个
+        // 选择后面很难纠正（改名不清同步状态，首同步询问不会再出现），所以
+        // 要一次逐字手输确认（2026-12-01 拍板）。取消＝回到本选择页。
+        const created = await this.confirmNewRepositoryCreation();
+        if (!created) continue;
+        return "continue";
+      }
       if (offer.action === "dismiss") return "abort";
       await new VaultJoinRepositoryListModal(this.app, {
         title: this.i18n.t("vaultJoin.listTitle"),
-        guide: this.i18n.t("vaultJoin.listGuide"),
+        guideSteps: [
+          this.i18n.t("vaultJoin.listGuideStepRename"),
+          this.i18n.t("vaultJoin.listGuideStepSync"),
+        ],
         empty: this.i18n.t("vaultJoin.listEmpty"),
         rows: repositories,
         copiedNotice: this.i18n.t("vaultJoin.nameCopied"),
@@ -5246,8 +4952,30 @@ export default class EasySyncPlugin extends Plugin {
     }
   }
 
-  /** Start a first sync (manual trigger from settings) */
-  async startFirstSync(options: SyncRunOptions = {}): Promise<void> {
+  /** Whether this session already answered the first-sync entry questions for
+   *  the current vault/account. Set when a first-sync entry passes its
+   *  inquiries (manual and automatic paths both do this before dispatch), so
+   *  later re-entries must not ask again. In-memory on purpose; reset/logout
+   *  clear it, and a different vault name or account makes it inapplicable. */
+  private firstSyncEntryInquiryAnswered(): boolean {
+    const answered = this.firstSyncEntryAnswered;
+    return Boolean(
+      answered
+      && answered.vaultName === this.app.vault.getName()
+      && answered.accountId === (this.state?.boundAccountId ?? ""),
+    );
+  }
+
+  /** Start a first sync (manual trigger from settings).
+   *
+   *  `entryOptions.skipInquiry` is internal to plan-review recalculation: the
+   *  entry-level choices (Remotely Save adoption, vault join/create) were
+   *  already answered for the review being recalculated, so a settings change
+   *  must not replay them. Normal first-sync entries keep asking. */
+  async startFirstSync(
+    options: SyncRunOptions = {},
+    entryOptions: { skipInquiry?: boolean } = {},
+  ): Promise<void> {
     if (!this.syncExecutor) return;
     if (this.acquireOpLock("sync")) {
       this.showSyncBusyHint();
@@ -5274,23 +5002,34 @@ export default class EasySyncPlugin extends Plugin {
     // 面板先开：用户点完同步马上能在侧栏看到「同步进行中…」，而不是等云端
     // 仓库检测（实测 6.5 秒以上）跑完才把面板弹出来（2026-10-10 拍板）。
     await this.activateSyncView();
-    // 只读准备期＝可取消窗口（2026-10-10 R1）：两个云端仓库检测并发（R4），
-    // 期间侧栏主动作显示现役「取消同步」；进入弹框/写事务前由各自负责点收回。
-    const entryCancel = this.beginEntryCancellation();
     let rsMigration: "migrated" | "fresh" | "abort" = "fresh";
-    try {
-      const joinDetection = this.prefetchVaultJoinDetection();
-      rsMigration = await this.maybeRunRsMigrationOffer();
-      if (rsMigration === "abort") return;
-      if (rsMigration !== "migrated") {
-        const vaultJoin = await this.maybeOfferExistingVaultJoin(joinDetection);
-        if (vaultJoin === "abort") return;
+    if (
+      entryOptions.skipInquiry !== true
+      && !this.firstSyncEntryInquiryAnswered()
+    ) {
+      // 只读准备期＝可取消窗口（2026-10-10 R1）：两个云端仓库检测并发（R4），
+      // 期间侧栏主动作显示现役「取消同步」；进入弹框/写事务前由各自负责点收回。
+      const entryCancel = this.beginEntryCancellation();
+      try {
+        const joinDetection = this.prefetchVaultJoinDetection();
+        rsMigration = await this.rsMigrationController.maybeRunOffer();
+        if (rsMigration === "abort") return;
+        if (rsMigration !== "migrated") {
+          const vaultJoin = await this.maybeOfferExistingVaultJoin(joinDetection);
+          if (vaultJoin === "abort") return;
+        }
+        // 取消落在最后一段（检测已结束、还没派发）：本轮作废，不进入同步。
+        if (entryCancel.signal.aborted) return;
+      } finally {
+        this.endEntryCancellation();
       }
-      // 取消落在最后一段（检测已结束、还没派发）：本轮作废，不进入同步。
-      if (entryCancel.signal.aborted) return;
-    } finally {
-      this.endEntryCancellation();
     }
+    // 入口问题（或计划重算的续做）已经通过：本会话后续手动/自动入口
+    // 不再重问；重置、退出登录、换库名或换账号会让它失效。
+    this.firstSyncEntryAnswered = {
+      vaultName: this.app.vault.getName(),
+      accountId: this.state?.boundAccountId ?? "",
+    };
     await this.dispatchSyncRun({
       mode: "first",
       options: {
@@ -5378,7 +5117,7 @@ export default class EasySyncPlugin extends Plugin {
     } else {
       // 从 WebDAV 切回 OneDrive：执行器上还挂着 WebDAV provider 时必须换回来，
       // 否则会用错误的云端跑 OneDrive 配置。
-      if (this.activeSyncProviderKind === "webdav") this.restoreOneDriveProvider();
+      this.cloudActivationController.restoreOneDriveProviderIfNeeded();
       // A pending session used to make this entry return silently. Give the
       // click one live verification attempt; the existing busy state covers the
       // wait, and the background retry chain continues if it cannot bind. No
@@ -5390,6 +5129,11 @@ export default class EasySyncPlugin extends Plugin {
       }
       if (!await this.checkAccountBindingForSync()) return;
     }
+
+    // 改名之后先判一次：能不能直接沿用已提交的云端目录（2026-12-01）。
+    // 改名不清同步状态，`hasCompletedSyncState()` 仍为真，所以首同步询问与
+    // 登录提示都不会再出现；不同步这一步，用户就永远没有"加入"的入口。
+    if (!await this.resolveRenamedVaultBeforeSync()) return;
 
     // If a plan review is pending, execute it directly — but keep the
     // reviewed bundle in state until SyncExecutor re-validates its digest.
@@ -5433,6 +5177,160 @@ export default class EasySyncPlugin extends Plugin {
     } finally {
       this.releaseOpLock();
     }
+  }
+
+  /**
+   * 库改名之后、手动同步之前的一次判定（2026-12-01，2026-12-02 收窄为纯改名）。
+   *
+   * 只在意一种处境：这台设备同步过（有已提交的云端目录），但当前库名和那个
+   * 目录的名字对不上。**这个场景真实可达的唯一路径是在文件资源管理器里改库
+   * 文件夹名后重开 Obsidian**——Obsidian 的库名取自文件夹名，且同步状态存在
+   * 与库名无关的 localStorage 键上，所以重开后名字变了、状态还在。而在
+   * Obsidian 内部改名会被宿主直接拒绝（「不能重命名正在打开的仓库」）；从库
+   * 列表改名则会新建一个文件夹、变成一个没有状态的新库。
+   *
+   * 判定结果只有两种走向：
+   *
+   * - `free`（本机名下没有别的仓库占位）：纯改名。把 storage 名绑到云端真名，
+   *   本轮继续正常同步。**没有任何界面**——用户不需要重置，也不需要被问一句
+   *   已经确定的事。
+   * - `occupied`（本机名下已有另一条同步线）：绝不自动跟随（会把本机内容推进
+   *   别人的仓库），**也不给"加入"按钮**——真正接管另一个 scope 要换掉已提交
+   *   envelope 并退役全部锚点，是独立的高风险改动。这里只留痕，让既有恢复链
+   *   按它自己的语义停车。
+   *
+   * 曾经设计过一屏「要加入这个仓库吗？」，已废弃：名字改到与云端一致时，首同步
+   * 的同名快通道本就命中并静默认领，那一屏问的是已经确定的事（2026-12-02）。
+   *
+   * 边界：只在 V2 活跃且没有未结算账本时介入；其余情况原样返回 true，让既有
+   * 恢复链按它自己的语义处理。不改云端、不改任何文件名、不改用户的库名。
+   */
+  private async resolveRenamedVaultBeforeSync(): Promise<boolean> {
+    const client = this.onedrive;
+    const state = this.state;
+    if (!client || !state || typeof client.resolveCommittedScopeAfterRename !== "function") {
+      return true;
+    }
+    if (!state.isV2StateActive || state.mutationLedger.length > 0) return true;
+    const committed = state.remoteScope;
+    if (!committed) return true;
+    try {
+      const outcome = await client.resolveCommittedScopeAfterRename(
+        this.app.vault.getName(),
+        {
+          driveId: committed.driveId,
+          vaultFolderId: committed.vaultFolderId,
+          filesRootId: committed.filesRootId,
+        },
+      );
+      if (outcome.kind === "unreachable") return true;
+      if (outcome.kind === "free") {
+        if (outcome.cloudName !== this.app.vault.getName()) {
+          this.diag.log(
+            "state",
+            "vault was renamed; continuing on the committed cloud directory",
+            {
+              cloudNameLength: outcome.cloudName.length,
+              localNameLength: this.app.vault.getName().length,
+              mutations: 0,
+            },
+          );
+        }
+        return true;
+      }
+      // occupied：本机现在这个名字，云端已被**另一条同步线**占着。既不能自动
+      // 跟随（会把本机内容推进别人的仓库），也不给"加入"按钮——真正接管另一个
+      // scope 需要换掉已提交 envelope 并退役全部锚点，属独立的高风险改动。
+      // 这里只如实留痕，让既有恢复链按它的语义停车，不假装已经给了选择。
+      this.diag.warn(
+        "state",
+        "vault name now matches a different cloud repository; keeping the existing recovery path",
+        {
+          cloudNameLength: outcome.cloudName.length,
+          occupyingIdLength: outcome.occupiedVaultFolderId.length,
+          mutations: 0,
+        },
+      );
+      return true;
+    } catch (error) {
+      // 判定本身失败不改变现役行为：交给既有恢复链。
+      this.diag.warn(
+        "state",
+        "rename resolution failed; keeping the existing recovery path",
+        describeError(error),
+      );
+      return true;
+    }
+  }
+
+  /**
+   * 云端仓库清单读不到时的一次询问（2026-12-01）。
+   *
+   * 此时既不能断定云端是空的（那就可能建出重复仓库），也不能一味挡住用户
+   * （网络抖动会让人永远无法首次同步）。所以把处境说出来，给两个真实出口：
+   * **重试**（读到了就按真实结果继续，可能仍会问一次），或**稍后再说**
+   * （本轮不同步）。
+   *
+   * 注意这里**不提供"仍然新建"**：清单读不到时替用户决定新建，正是本次故障
+   * 的成因。用户真想新建，重试读到"云端没有别的仓库"后自然会走到新建分支。
+   *
+   * 返回 true＝继续本轮首同步；false＝本轮中止。
+   */
+  private async askWhenRepositoryDetectionInconclusive(): Promise<boolean> {
+    const t = this.i18n.t.bind(this.i18n);
+    const retry = await new ConfirmModal(
+      this.app,
+      t("vaultJoin.detectUnknownTitle"),
+      t("vaultJoin.detectUnknownRetry"),
+      t("vaultJoin.detectUnknownLater"),
+      t,
+      { message: t("vaultJoin.detectUnknownMessage") },
+    ).awaitConfirm();
+    if (!retry) return false;
+    // 重试一次：成功就按真实结果走完整的分支（可能仍然一问，也可能直接继续）。
+    const client = this.onedrive;
+    if (!client) return true;
+    try {
+      const retried = await client.detectExistingEasySyncRepositories(
+        this.app.vault.getName(),
+      );
+      if (retried.kind === "unknown") return true;
+      if (retried.kind === "others"
+        && !retried.repositories.some((name) => name === this.app.vault.getName())) {
+        // 仍然有别的仓库：交回原选择页，而不是替用户决定。
+        return (await this.maybeOfferExistingVaultJoin(
+          Promise.resolve(retried),
+        )) === "continue";
+      }
+      return true;
+    } catch (error) {
+      this.diag.warn(
+        "state",
+        "retried EasySync repository detection failed; the first sync proceeds",
+        describeError(error),
+      );
+      return true;
+    }
+  }
+
+  /** 「作为新仓库同步」的逐字门槛（2026-12-01）。门槛本体用共享
+   *  `TypedGateModal`，与切云端／切单向同一形态：短语逐字一致前「新建」
+   *  不可用，Esc／点外部＝取消（返回 false，调用方回到选择页）。 */
+  private async confirmNewRepositoryCreation(): Promise<boolean> {
+    const { TypedGateModal, typedGateViews } = await import(
+      "./ui/typed-gate-modal"
+    );
+    return new TypedGateModal(
+      this.app,
+      typedGateViews(this.i18n.t.bind(this.i18n), {
+        title: "vaultJoin.createGateTitle",
+        message: "vaultJoin.createGateMessage",
+        input: "vaultJoin.createGateInput",
+        phrase: "vaultJoin.createGatePhrase",
+        confirm: "vaultJoin.createGateConfirm",
+        cancel: "confirm.cancel",
+      }),
+    ).awaitDecision();
   }
 
   private async acknowledgeV2MigrationRisk(): Promise<boolean> {
@@ -5573,119 +5471,28 @@ export default class EasySyncPlugin extends Plugin {
     });
   }
 
-  private clearSyncNoticeRevealTimer(): void {
-    if (this.syncNoticeRevealTimer !== null) {
-      compatClearTimeout(this.syncNoticeRevealTimer);
-      this.syncNoticeRevealTimer = null;
-    }
-  }
-
   private clearSyncLifecycleNotice(): void {
-    this.clearSyncNoticeRevealTimer();
-    this.syncNoticeRevealer.reset();
-    const activeKey = this.noticeCenter.activeKey;
-    this.noticeCenter.clear(SYNC_PROGRESS_NOTICE_KEY);
-    if (activeKey?.startsWith("sync-result:")) this.noticeCenter.clear(activeKey);
+    this.syncPanelController.clearSyncLifecycleNotice();
   }
 
   private refreshSyncNoticeVisibility(): void {
     if (this.shouldSuppressSyncNotice()) {
-      this.syncNoticeSignature = null;
-      this.clearSyncLifecycleNotice();
+      this.syncPanelController.clearSuppressedSyncNotice();
       return;
     }
     if (this.syncExecutor?.isRunning) this.renderSyncNoticeProgress();
   }
 
   private beginSyncNotice(): void {
-    compatCancelAnimationFrame(this.syncNoticeFrame);
-    this.syncNoticeFrame = null;
-    this.clearSyncLifecycleNotice();
-    if (this.shouldSuppressSyncNotice()) {
-      this.syncNoticeSignature = null;
-      return;
-    }
-    const recovering =
-      this.progressStore.state.activityKind === "mutationRecovery";
-    const label = this.i18n.t(
-      recovering
-        ? "progress.recoveringOperations"
-        : "notice.sync.start",
-    );
-    this.syncNoticeSignature = `start:${label}`;
-    this.noticeCenter.show({
-      key: SYNC_PROGRESS_NOTICE_KEY,
-      message: () => createSyncProgressNoticeMessage(label, 0, false, false),
-      priority: NOTICE_PRIORITY.progress,
-      durationMs: 0,
-      className: "easy-sync-notice-progress",
-      resumable: true,
-      category: "ambient",
-    });
+    this.syncPanelController.beginSyncNotice();
   }
 
   private scheduleSyncNoticeUpdate(): void {
-    if (this.syncNoticeFrame !== null) return;
-    this.syncNoticeFrame = compatRequestAnimationFrame(() => {
-      this.syncNoticeFrame = null;
-      if (this.syncExecutor?.isRunning) this.renderSyncNoticeProgress();
-    });
+    this.syncPanelController.scheduleSyncNoticeUpdate();
   }
 
   private renderSyncNoticeProgress(): void {
-    this.clearSyncNoticeRevealTimer();
-    if (this.shouldSuppressSyncNotice()) {
-      this.syncNoticeSignature = null;
-      this.clearSyncLifecycleNotice();
-      return;
-    }
-    const progress = this.progressStore.state;
-    const now = Date.now();
-    const reveal = this.syncNoticeRevealer.resolve(progress, now);
-    const presentation = resolveSyncProgressNoticePresentation(
-      progress,
-      now,
-      reveal.presentation,
-    );
-    const t = this.t;
-    const label = formatSyncProgressNoticeLabel(presentation, t);
-    const signature = [
-      presentation.kind,
-      presentation.activity.kind,
-      label,
-      presentation.percent,
-      presentation.determinate,
-      presentation.showProgressBar,
-    ].join(":");
-    if (signature !== this.syncNoticeSignature) {
-      this.syncNoticeSignature = signature;
-      this.noticeCenter.show({
-        key: SYNC_PROGRESS_NOTICE_KEY,
-        message: () => createSyncProgressNoticeMessage(
-          label,
-          presentation.percent,
-          presentation.determinate,
-          presentation.showProgressBar,
-        ),
-        priority: NOTICE_PRIORITY.progress,
-        durationMs: 0,
-        className: "easy-sync-notice-progress",
-        resumable: true,
-        category: "ambient",
-      });
-    }
-    // The Notice has no 1s tick of its own. A stage that is still inside its
-    // readable window schedules one delayed re-render; counts, actions and
-    // cancellation are already immediate and never wait here.
-    if (this.syncExecutor?.isRunning && presentation.kind === "stage") {
-      const delay = resolveSyncActivityRevealDelay(progress, now);
-      if (delay > 0) {
-        this.syncNoticeRevealTimer = window.setTimeout(() => {
-          this.syncNoticeRevealTimer = null;
-          this.scheduleSyncNoticeUpdate();
-        }, delay + 16);
-      }
-    }
+    this.syncPanelController.renderSyncNoticeProgress();
   }
 
   /** Structured run-fact checks for sync results. Localised-message
@@ -5702,94 +5509,19 @@ export default class EasySyncPlugin extends Plugin {
   }
 
   private finishSyncNotice(result: SyncResult): void {
-    compatCancelAnimationFrame(this.syncNoticeFrame);
-    this.syncNoticeFrame = null;
-    this.syncNoticeSignature = null;
-    const suppressNotice = this.shouldSuppressSyncNotice();
-    this.clearSyncLifecycleNotice();
-
-    const outcome = resolveSyncNoticeOutcome(result, {
-      pausedForReview: this.isPlanReviewPaused(result),
-      cancelled: this.isCancelled(result),
-    }, this.progressStore.state.completedFiles);
-    if (
-      !outcome
-      || suppressNotice
-    ) return;
-
-    const messageKeys: Record<SyncNoticeOutcomeKind, string> = {
-      completed: "notice.sync.completed",
-      conflicts: "notice.sync.conflicts",
-      remoteDeletes: "notice.sync.remoteDeletes",
-      mixedPending: "notice.sync.mixedPending",
-      review: "notice.sync.review",
-      cancelled: "notice.sync.cancelled",
-      failed: "notice.sync.failed",
-      authExpired: "notice.sync.authExpired",
-    };
-    const priorities: Record<SyncNoticeOutcomeKind, number> = {
-      completed: NOTICE_PRIORITY.info,
-      conflicts: NOTICE_PRIORITY.attention,
-      remoteDeletes: NOTICE_PRIORITY.attention,
-      mixedPending: NOTICE_PRIORITY.attention,
-      review: NOTICE_PRIORITY.attention,
-      cancelled: NOTICE_PRIORITY.action,
-      failed: NOTICE_PRIORITY.failure,
-      authExpired: NOTICE_PRIORITY.critical,
-    };
-    // Direction 3 (user decision 2026-09-02): automatic sync proceeds when
-    // the threshold gate would otherwise pause a large plan; show the
-    // one-line summary instead of the durable review flow.
-    // 2026-09-15 copy-reduction round R-7: when the run completed, the summary
-    // alone replaces the completed notice — the previous double-show made the
-    // completed notice flash and get replaced downstream. Non-completed
-    // outcomes keep both notices (the outcome carries the real news).
-    const thresholdSkippedInAuto =
-      result.runFacts?.thresholdSkippedInAuto === true;
-    if (!thresholdSkippedInAuto || outcome.kind !== "completed") {
-      this.noticeCenter.show({
-        key: `sync-result:${outcome.kind}`,
-        message: outcome.message ?? this.i18n.t(
-          messageKeys[outcome.kind],
-          {
-            count: outcome.count,
-            remoteDeletes: outcome.remoteDeletes ?? 0,
-          },
-        ),
-        priority: priorities[outcome.kind],
-        durationMs: SYNC_RESULT_NOTICE_DURATION_MS,
-        className: "easy-sync-notice-result",
-        category: outcome.kind === "authExpired" ? "safety" : "ambient",
-      });
-    }
-
-    if (thresholdSkippedInAuto) {
-      this.noticeCenter.show({
-        key: "sync-result:threshold-skipped-auto",
-        message: this.i18n.t("notice.sync.thresholdSkippedInAuto"),
-        priority: NOTICE_PRIORITY.info,
-        durationMs: SYNC_RESULT_NOTICE_DURATION_MS,
-        className: "easy-sync-notice-result",
-        category: "ambient",
-      });
-    }
+    this.syncPanelController.finishSyncNotice(result);
   }
 
   /** Forward progress from executor to the store for sync-view display.
    *  Phase and progress are set directly by the executor on the store;
    *  this callback only triggers UI refresh. */
   private handleProgress(_current: number, _total: number, _currentFile: string): void {
-    // Store already updated by SyncExecutor — just refresh UI
-    this.scheduleSyncNoticeUpdate();
+    this.syncPanelController.handleProgress(_current, _total, _currentFile);
   }
 
   /** Track byte-level progress for the current file download */
   private handleFileProgress(downloaded: number, total: number): void {
-    this.progressStore?.setByteProgress(downloaded, total);
-    // 每个字节块都会到这里：只走轻量数字补丁（同一帧内合并），整屏重建由
-    // 状态回调负责。
-    this.syncView?.renderProgress();
-    this.scheduleSyncNoticeUpdate();
+    this.syncPanelController.handleFileProgress(downloaded, total);
   }
 
   /** Track a completed file in the progress store */
@@ -5805,28 +5537,72 @@ export default class EasySyncPlugin extends Plugin {
      *  never changes the row's status, wording or any decision. */
     error?: SyncFileErrorFactV1,
   ): void {
-    const safelyDeferred = actionType === SyncActionType.RetryLater
-      || actionType === SyncActionType.FolderDeferred;
-    const status = success || safelyDeferred
-      ? SyncProgressStore.actionToStatus(actionType)
-      : "error";
-    this.progressStore.completeCurrentItem();
-    this.progressStore.addCompletedFile({
+    this.syncPanelController.handleFileComplete(
       path,
-      sourcePath,
-      status,
       actionType,
+      success,
       reason,
       fileSize,
-      failedAt: status === "error" ? Date.now() : undefined,
-      ...(error ? { error } : {}),
-    });
-    this.scheduleSyncNoticeUpdate();
-    // Surface the completed row immediately: the pool reports each file as its
-    // own PUT and receipt land, so the row must not wait for the batch's shared
-    // checkpoint or the round end. renderProgress() coalesces per frame and only
-    // patches the top numbers plus the diffed completed list.
-    this.syncView?.renderProgress();
+      sourcePath,
+      error,
+    );
+  }
+
+  /**
+   * Record EasySync's own bundle arriving over the ordinary sync path.
+   *
+   * Only full-sync downloads count: a side-action "keep cloud" choice is an
+   * explicit user decision and carries its own semantics. A successful
+   * manifest.json write also refreshes the reminder immediately, so the row
+   * retires even while the rest of the round continues. A failed bundle member
+   * suppresses the round-end restart notice, mirroring community bundles: a
+   * partially written bundle must not be announced as updated.
+   */
+  private trackSelfSyncBundleUpdate(
+    path: string,
+    actionType: SyncActionType,
+    success: boolean,
+  ): void {
+    if (actionType !== SyncActionType.Download) return;
+    if (this.progressStore.state.activityKind !== "fullSync") return;
+    if (
+      !isEasySyncSelfSyncFilePath(
+        path,
+        getConfigDir(this.app.vault),
+        this.manifest.id,
+        this.manifest.dir,
+      )
+    ) {
+      return;
+    }
+    if (!success) {
+      this.selfSyncBundleDownloadFailedThisRound = true;
+      return;
+    }
+    this.selfSyncBundleDownloadedThisRound = true;
+    if (path.replace(/\\/g, "/").endsWith("/manifest.json")) {
+      this.selfSyncManifestDownloadedThisRound = true;
+      this.refreshUpdatePromptFromDisk();
+    }
+  }
+
+  /** Read-and-clear the round's own-bundle facts; the caller owns announcing
+   *  them. Consume-once keeps an executor-busy rejection or a reset-owned
+   *  round from re-emitting the previous round's facts. */
+  private consumeSelfSyncBundleUpdateFact(): {
+    downloaded: boolean;
+    manifestDownloaded: boolean;
+    failed: boolean;
+  } {
+    const fact = {
+      downloaded: this.selfSyncBundleDownloadedThisRound,
+      manifestDownloaded: this.selfSyncManifestDownloadedThisRound,
+      failed: this.selfSyncBundleDownloadFailedThisRound,
+    };
+    this.selfSyncBundleDownloadedThisRound = false;
+    this.selfSyncManifestDownloadedThisRound = false;
+    this.selfSyncBundleDownloadFailedThisRound = false;
+    return fact;
   }
 
   /**
@@ -5837,9 +5613,7 @@ export default class EasySyncPlugin extends Plugin {
    * in the mutation receipts; the next round's recovery settles it.
    */
   private handleFileReverted(path: string, reason: string): void {
-    if (!this.progressStore.revertCompletedFile(path, reason)) return;
-    this.scheduleSyncNoticeUpdate();
-    this.syncView?.renderProgress();
+    this.syncPanelController.handleFileReverted(path, reason);
   }
 
   async cancelSync(): Promise<void> {
@@ -5863,23 +5637,23 @@ export default class EasySyncPlugin extends Plugin {
       });
       return;
     }
-    if (!this.syncExecutor?.isRunning) return;
+    if (!this.syncExecutor?.hasActivityInFlight) return;
     this.progressStore.requestCancel();
     this.scheduleSyncNoticeUpdate();
     this.syncExecutor.invalidateLifecycle("cancel");
-    this.diag.log("execute", "sync cancellation requested, waiting for drain...");
+    this.diag.log("execute", "sync activity cancellation requested, waiting for drain...");
     this.updateStatusBar();
     this.syncView?.render();
 
     const deadline = Date.now() + 30_000;
-    while (this.syncExecutor.isRunning && Date.now() < deadline) {
+    while (this.syncExecutor.hasActivityInFlight && Date.now() < deadline) {
       await new Promise<void>((resolve) => compatSetTimeout(() => resolve(), 100));
     }
 
-    if (this.syncExecutor.isRunning) {
-      this.diag.warn("execute", "sync did not drain within 30s timeout");
+    if (this.syncExecutor.hasActivityInFlight) {
+      this.diag.warn("execute", "sync activity did not drain within 30s timeout");
     } else {
-      this.diag.log("execute", "sync drained after cancellation");
+      this.diag.log("execute", "sync activity drained after cancellation");
     }
 
     this.updateStatusBar();
@@ -6068,6 +5842,9 @@ export default class EasySyncPlugin extends Plugin {
       // of reusing the old root (2026-11-26 field: cloud vault rebuilt, reset
       // appeared ineffective because the old filesRootId kept coming back).
       this.onedrive?.invalidateVaultScope(this.app.vault.getName());
+      // 重置会丢弃本地基线，改名绑定（"继续用原目录"的已确认结论）随之失效，
+      // 否则重置后仍会被旧绑定拽回原来的云端目录。
+      this.onedrive?.forgetRenameBinding(this.app.vault.getName());
       // V2 participation is part of the discarded local baseline. Keep the
       // user's current sync settings, then let the next V2 join rebuild a new
       // participation projection from those settings and current file facts.
@@ -6115,6 +5892,9 @@ export default class EasySyncPlugin extends Plugin {
         message: this.i18n.t("settings.reset.done"),
         priority: NOTICE_PRIORITY.action,
       });
+      // A reset starts a new sync history: the next first-sync entry must be
+      // free to ask the entry questions again.
+      this.firstSyncEntryAnswered = null;
       const leftoverDirectories =
         this.state?.lastResetLeftoverDirectories ?? [];
       if (leftoverDirectories.length === 1) {
@@ -6302,6 +6082,7 @@ export default class EasySyncPlugin extends Plugin {
     try {
       await this.auth?.logout();
     } finally {
+      this.firstSyncEntryAnswered = null;
       this.releaseOpLock();
     }
   }
@@ -6326,6 +6107,17 @@ export default class EasySyncPlugin extends Plugin {
     // 「待同步」结算（2026-11-29）：健康轮会把 lastSyncTime 推进到本轮开始
     // 之后；只有那时才开始覆盖本轮开始前的改动。失败 / 取消轮不动水位线。
     this.settleLocalChangeWatermark();
+    // 本轮提交的云端索引可能改了已释放文件的路径，用户也可能在这期间把
+    // 文件放回了本地；先把记录对齐，再让列表按新事实重投。云端只缺不存的
+    // 记录不动——那是用户要显式处理的「云端已没有」。
+    await this.cloudOnlyController.reconcileCloudOnlyRecords("round");
+    // A round may have discovered an unreadable/lost family. Rebuild it in the
+    // background; the user sees the file rows immediately instead of a
+    // blocking prompt, and no bytes are downloaded.
+    void this.cloudOnlyController.autoRecoverCloudOnlyRecords();
+    // 已释放行的粗状态里有一个「云端已没有」，它来自本轮刚提交的云端索引；
+    // 在这里先重投一次，下面的分支再早退也不会让图标停在上一个状态。
+    this.cloudOnlyController.refreshExplorer();
     const harmlessRejectedRun = result.message === this.i18n.t("result.alreadyRunning");
     const retryableMutationRecovery =
       result.mutationRecovery?.state === "network-unavailable"
@@ -8371,21 +8163,28 @@ export default class EasySyncPlugin extends Plugin {
         // decision (plan §1): the modal shows while the app is foregrounded,
         // which is the only state in which timers run.
         // 与手动首同步同一套只读准备期（R4 并发 + R1 可取消）：自动触发同样让
-        // 用户可以从侧栏取消这段等待。
-        const entryCancel = this.beginEntryCancellation();
+        // 用户可以从侧栏取消这段等待。本会话已经生成过首同步计划时不再重问。
         let rsMigration: "migrated" | "fresh" | "abort" = "fresh";
-        try {
-          const joinDetection = this.prefetchVaultJoinDetection();
-          rsMigration = await this.maybeRunRsMigrationOffer();
-          if (rsMigration === "abort") return true;
-          if (rsMigration !== "migrated") {
-            const vaultJoin = await this.maybeOfferExistingVaultJoin(joinDetection);
-            if (vaultJoin === "abort") return true;
+        if (!this.firstSyncEntryInquiryAnswered()) {
+          const entryCancel = this.beginEntryCancellation();
+          try {
+            const joinDetection = this.prefetchVaultJoinDetection();
+            rsMigration = await this.rsMigrationController.maybeRunOffer();
+            if (rsMigration === "abort") return true;
+            if (rsMigration !== "migrated") {
+              const vaultJoin = await this.maybeOfferExistingVaultJoin(joinDetection);
+              if (vaultJoin === "abort") return true;
+            }
+            if (entryCancel.signal.aborted) return true;
+          } finally {
+            this.endEntryCancellation();
           }
-          if (entryCancel.signal.aborted) return true;
-        } finally {
-          this.endEntryCancellation();
         }
+        // 自动入口同样登记：后续手动/自动入口不再重放这些询问。
+        this.firstSyncEntryAnswered = {
+          vaultName: this.app.vault.getName(),
+          accountId: this.state?.boundAccountId ?? "",
+        };
         this.diag.log("execute", `auto sync started — trigger=${trigger}`);
         dispatched = true;
         await this.dispatchSyncRun({
@@ -8613,6 +8412,38 @@ export default class EasySyncPlugin extends Plugin {
    *  switch's derived on/off display). */
   refreshSettingsTab(): void {
     this.settingsTab?.refreshSyncState();
+  }
+
+  /** 登录页 OneDrive 账号行详情 chip 的只读快照；账号未绑定时不返回。 */
+  readDriveQuotaSnapshot(): DriveQuotaSnapshot | null {
+    return this.driveQuotaCache.read(this.auth?.authState.accountId ?? "");
+  }
+
+  /** 登录页渲染时调用：TTL 内或在途时复用，失败静默（只留诊断）。
+   *  这是展示路径，不是同步门禁——读数不代表下一次写入一定成功。 */
+  refreshDriveQuota(): Promise<DriveQuotaSnapshot | null> {
+    const auth = this.auth;
+    if (
+      !auth
+      || auth.authState.isLoggedIn !== true
+      || auth.isInitializing
+      || auth.isPending
+    ) return Promise.resolve(null);
+    const accountId = auth.authState.accountId;
+    if (!accountId) return Promise.resolve(null);
+    const onedrive = this.onedrive;
+    if (!onedrive) return Promise.resolve(null);
+    return this.driveQuotaCache.refresh(
+      accountId,
+      () => onedrive.getDriveQuota().catch((error) => {
+        this.diag.log(
+          "onedrive",
+          "drive quota read failed",
+          error instanceof Error ? error.message : String(error),
+        );
+        return null;
+      }),
+    );
   }
 
   /** Status-bar updates are frequent; the settings page is a full re-render.
@@ -9053,233 +8884,32 @@ export default class EasySyncPlugin extends Plugin {
         })
         .catch(() => undefined);
     }
-    this.applyLanAccelerationRuntime();
+    this.lanController.applyAccelerationRuntime();
   }
 
-  /**
-   * S4: push the persisted switch/threshold into the live client.
-   *
-   * S2 接线（2026-11-29）：开关与阈值是全局事实，两个云端都推（未激活的一侧
-   * 没有内容源，不会尝试）；内容源与连接 seam 只装活动云端——切走时清源，
-   * 避免 WebDAV 下载拿到 OneDrive 的内容源（或反过来）。
-   */
   applyLanAccelerationRuntime(): void {
-    const config = {
-      enabled: this.lanAccelerationEnabled,
-      thresholdBytes: lanAccelerationThresholdBytes(
-        this.lanAccelerationThresholdMb,
-      ),
-    };
-    this.onedrive?.setLanAcceleration?.(config);
-    this.activeWebDavProvider()?.setLanAcceleration?.(config);
-    this.applyLanSourceOwnership();
-    this.applyLanAutoConnectRuntime();
+    this.lanController.applyAccelerationRuntime();
   }
 
-  /** 当前活动云端的 WebDAV provider（未激活或未连接时 null，不触发引导）。 */
-  private activeWebDavProvider(): WebDavProvider | null {
-    if (!this.isWebDavSyncActive()) return null;
-    return this.webdavRuntime?.peek()?.provider ?? null;
-  }
-
-  /**
-   * LAN 加速当前挂在哪朵云：按活动云端返回共享安装面；未就绪返回 null。
-   * OneDriveClient 与 WebDavProvider 的 LAN 面同形（S2 接线 2026-11-29）。
-   */
-  private lanCarrier(): LanCarrierSurface | null {
-    if (this.isWebDavSyncActive()) return this.activeWebDavProvider();
-    return this.onedrive;
-  }
-
-  /** 自动连接管理器的源 seam（管理器未装载时 null＝不装，装载回调再装）。 */
-  private lanSourceSeam(): LanSourceProvider | null {
-    const manager = this.lanAutoConnect;
-    if (manager === null) return null;
-    return {
-      acquire: (hint) => manager.acquire(hint),
-      prewarm: () => manager.prewarm(),
-      stop: () => manager.stop(),
-    };
-  }
-
-  /**
-   * 内容源与连接 seam 只装活动云端；另一侧清空（「切走时清源」边界，S2）。
-   * WebDAV 的句柄取「runtime 已连接的 provider」而不是「激活中的 provider」
-   * ——切回 OneDrive 的瞬间激活门已经翻过去，清源必须仍然够得到刚被切走的
-   * WebDAV provider。诊断 sink 两边都装：记录的是本机事实，读数归属由当时
-   * 的活动云端决定。
-   */
-  private applyLanSourceOwnership(): void {
-    const webDavActive = this.isWebDavSyncActive();
-    const onedrive = this.onedrive;
-    const webdav = this.webdavRuntime?.peek()?.provider ?? null;
-    if (onedrive) {
-      onedrive.setLanDiagnostics?.(this.lanDiagnostics);
-      onedrive.setLanSourceProvider?.(
-        webDavActive ? null : this.lanSourceSeam(),
-      );
-    }
-    if (webdav) {
-      webdav.setLanDiagnostics(this.lanDiagnostics);
-      webdav.setLanSourceProvider(webDavActive ? this.lanSourceSeam() : null);
-    }
-  }
-
-  /**
-   * Whether this device should prewarm a LAN acquisition.
-   *
-   * Only mobile qualifies. This feature is receive-only and mobile is the
-   * receive-only platform: a desktop that prewarms competes with its own
-   * sender role (one manager, one acquisition slot), and the desktop is the
-   * side that has to stay free to answer. Field evidence 2026-11-20 23:27:
-   * a desktop that had downloaded a diagnostic report prewarmed, blocked its
-   * watcher for 20 s, and the phone's request went unanswered until long
-   * after the phone had already fallen back to a 79 KB/s cloud download.
-   */
-  private expectsDownloads(): boolean {
-    return this.platformFacts.isMobileApp;
-  }
-
-  /**
-   * S5a: start or stop the automatic connection manager with the same switch.
-   *
-   * The manager (watcher + acquirer + WebRTC) is dynamically imported so it
-   * stays out of the startup closure; `getSettingDefinitions()` never reaches
-   * this method. Turning the switch off stops polling and removes any injected
-   * source immediately, restoring the exact cloud download shape.
-   */
-  applyLanAutoConnectRuntime(): void {
-    // `== null` covers harnesses that leave the field undefined before onload
-    // builds the client; production always has an instance here — regardless
-    // of which cloud is active (the transport choice happens per attempt, not
-    // at manager startup).
-    if (this.unloaded || this.onedrive == null) return;
-    if (!this.lanAccelerationEnabled) {
-      this.lanAutoConnect?.stop();
-      this.lanAutoConnect = null;
-      // Optional call: test harnesses may inject a partial client surface;
-      // production always has the method.
-      this.onedrive.setLanSourceProvider?.(null);
-      this.activeWebDavProvider()?.setLanSourceProvider?.(null);
-      return;
-    }
-    if (this.lanAutoConnect !== null || this.lanAutoConnectLoad !== null) return;
-    const load = Promise.all([
-      import("./sync/lan-auto-connect"),
+  private async loadLanSignalTransports(): Promise<LanSignalTransportFactories> {
+    const [
+      { createOneDriveLanSignalTransport },
+      { createWebDavLanSignalTransport },
+    ] = await Promise.all([
       import("./onedrive/lan-signal-transport"),
       import("./providers/webdav/webdav-lan-signal-transport"),
-    ])
-      .then(([
-        { LanAutoConnectManager },
-        { createOneDriveLanSignalTransport },
-        { createWebDavLanSignalTransport },
-      ]) => {
-        if (this.unloaded || !this.lanAccelerationEnabled) return;
-        if (this.onedrive === null) return;
-        const manager = new LanAutoConnectManager({
-          createTransport: () => {
-            // S2（2026-11-29）：信令传输按活动云端选面——OneDrive 走 Graph
-            // 控制面，WebDAV 走已连接 runtime 的客户端；未连接时抛错，由
-            // 管理器按传输失败回退（不伪造 CAS）。
-            if (this.isWebDavSyncActive()) {
-              const connection = this.webdavRuntime?.peek() ?? null;
-              if (!connection) {
-                throw new Error("WebDAV runtime is not connected");
-              }
-              return createWebDavLanSignalTransport(connection.client);
-            }
-            const active = this.onedrive;
-            if (active === null) throw new Error("LAN client is not ready");
-            // The same OneDrive-backed control-file adapter used for signaling.
-            return createOneDriveLanSignalTransport(
-              active,
-              this.app.vault.getName(),
-            );
-          },
-          serveGate: this.lanServeGateDeps(),
-          injectSource: (source) => {
-            const carrier = this.lanCarrier();
-            if (carrier === null) return false;
-            carrier.setLanContentSource(source);
-            return true;
-          },
-          clearSource: () => {
-            this.lanCarrier()?.setLanContentSource(null);
-          },
-          platform: this.platformFacts,
-          log: (event, message) => {
-            // Only step/route/bytes/elapsed leave this sink; no secret, IP or
-            // candidate text can reach the diagnostic log.
-            this.diag.log("execute", message, {
-              step: event.step,
-              result: event.result,
-              route: event.route,
-              bytes: event.bytes,
-              elapsedMs: event.elapsedMs,
-            });
-          },
-          savePairing: (raw) => this.saveLanPairingSecret(raw),
-          // The sidebar chip is display-only; this manager is its only writer.
-          reportPhase: (phase) => this.setLanAutoTransferPhase(phase),
-          reportProgress: (downloaded, total) => {
-            this.reportLanAutoTransferProgress(downloaded, total);
-          },
-        });
-        this.lanAutoConnect = manager;
-        manager.start();
-        // 源 seam 与诊断 sink 装到活动云端（管理器此刻才存在；此后云端切换的
-        // 重装由 applyLanSourceOwnership 的调用点承接）。
-        this.applyLanSourceOwnership();
-      })
-      .catch((error: unknown) => {
-        this.diag.warn(
-          "execute",
-          "LAN auto connect module failed to load",
-          describeError(error),
-        );
-      })
-      .finally(() => {
-        this.lanAutoConnectLoad = null;
-      });
-    this.lanAutoConnectLoad = load;
-  }
-
-  /** Six-check sender gate deps for the automatic LAN manager. */
-  private lanServeGateDeps(): LanServeGateDeps {
+    ]);
     return {
-      isReady: () => this.state !== null && this.scanner !== null,
-      getBaseEntry: (path) => this.state?.getBaseEntry(path),
-      shouldSyncPath: (path) => this.scanner?.shouldSyncPath(path) === true,
-      inspectFile: async (path) => {
-        // The gate only reads this when state/scanner are ready (`isReady`);
-        // a missing scanner still fails closed as "not available".
-        if (this.scanner === null) return { status: "missing" };
-        return this.scanner.inspectFile(path);
-      },
-      readRemoteETag: async (path) => {
-        // S2（2026-11-29）：按活动云端读。OneDrive 与 WebDAV 的合同方法同名
-        // （SyncProvider.getDriveItemMetadata），返回的都是该路径的远端 eTag；
-        // 路径身份下 eTag 缺失／变化 → 拒绝服务，控制面路径由 shouldSyncPath 先挡。
-        const carrier = this.lanCarrier();
-        if (carrier === null) return null;
-        const remote = await carrier.getDriveItemMetadata(
-          this.app.vault.getName(),
-          path,
-        );
-        return remote?.eTag ?? null;
-      },
-      readLocalBytes: (path) => this.app.vault.adapter.readBinary(path),
-      hashBytes: (bytes) => sha256Hex(bytes),
+      oneDrive: (client, vaultName) =>
+        createOneDriveLanSignalTransport(
+          client as OneDriveClient,
+          vaultName,
+        ),
+      webDav: (client) =>
+        createWebDavLanSignalTransport(
+          client as Parameters<typeof createWebDavLanSignalTransport>[0],
+        ),
     };
-  }
-
-  private async saveLanPairingSecret(raw: string): Promise<void> {
-    this.lanPairingFallbackSecret = raw;
-    try {
-      await this.saveSecret(KEY_LAN_PAIRING_SECRET, raw);
-    } catch {
-      // Session fallback keeps the in-memory copy for this run.
-    }
   }
 
   /** M14: serialized PluginData write. All callers (StateManager, settings,
@@ -10066,6 +9696,11 @@ export default class EasySyncPlugin extends Plugin {
    * is intentionally blocked. Each plugin is notified once until the deferral
    * is gone (the plan stops uploading that bundle), then its marker is dropped
    * so a future misalignment can notify again. Pure notice; never mutates.
+   *
+   * Each plugin gets its own `Notice` on purpose (user decision 2026-12-03):
+   * when several downgrades land in one round, the shared single-slot center
+   * would keep only the last one while every marker already claims "notified".
+   * This family is a deliberate exception to the one-floating-notice rule.
    */
   private maybeNoticeCommunityPluginUploadDowngrades(
     deferredPluginIds: readonly string[] | undefined,
@@ -10081,15 +9716,13 @@ export default class EasySyncPlugin extends Plugin {
     for (const pluginId of active) {
       if (noticed.has(pluginId)) continue;
       next.push({ pluginId, noticedAt: Date.now() });
-      this.noticeCenter.show({
-        key: `plugin-upload-downgrade:${pluginId}`,
-        message: this.i18n.t(
+      const notice = new Notice(
+        this.i18n.t(
           "notice.communityPlugins.uploadDowngradeDeferred",
           { plugin: pluginId },
         ),
-        priority: NOTICE_PRIORITY.attention,
-        className: "easy-sync-notice-action",
-      });
+      );
+      notice.messageEl.classList.add("easy-sync-notice-action");
     }
     const changed = next.length !== markers.length
       || next.some((marker, index) =>
@@ -11054,29 +10687,10 @@ export default class EasySyncPlugin extends Plugin {
     return this.transferRateSampler.getReading();
   }
 
-  /** 局域网会话的唯一读数出口。会话不在时返回 null，侧栏速度胶囊随即沿用
-   *  原云读数规则（不另建显示面、不新增文案）。 */
+  /** 局域网会话的唯一读数出口（转发到 `LanRuntimeController`）。会话不在时
+   *  返回 null，侧栏速度胶囊随即沿用原云读数规则（不另建显示面、不新增文案）。 */
   getLanTransferIndicator(): LanTransferIndicator | null {
-    return this.lanTransferActivity.getIndicator();
-  }
-
-  /** 自动连接管理器上报会话阶段；`null` 表示会话结束。 */
-  setLanAutoTransferPhase(phase: Parameters<
-    LanTransferActivity["setPhase"]
-  >[0]): void {
-    this.lanTransferActivity.setPhase(phase);
-    // Phase changes are rare; the sidebar's live ticker is demand-driven, so
-    // each write also refreshes the chip immediately and arms the ticker.
-    this.syncView?.refreshTransferIndicator();
-  }
-
-  /** 自动连接管理器上报字节进度（发送端上线字节／接收端已收字节）。 */
-  reportLanAutoTransferProgress(downloaded: number, total: number): void {
-    // The first byte flips the activity to `transferring`; the demand ticker
-    // must be armed on that edge and stopped when the payload settles.
-    if (this.lanTransferActivity.reportProgress(downloaded, total)) {
-      this.syncView?.refreshTransferIndicator();
-    }
+    return this.lanController.getIndicator();
   }
 
   /**
@@ -12411,83 +12025,14 @@ export default class EasySyncPlugin extends Plugin {
     });
   }
 
-  /**
-   * F3 停用：把活动云端交还 OneDrive，**配置与账本都留着**。
-   *
-   * 这是设计稿 §5.1 里唯一没有写入通路的动作。原先只有
-   * `writeConnection(null)`（会连地址密码一起删）和「保存配置即激活」，所以
-   * 「停用」在代码里根本表达不出来。`writeCloudSettings` 本来就支持
-   * `{provider:"onedrive", webdav:{...}}` 这个形状（只有两边都空才删字段），
-   * 缺的只是调用方——就是这里。
-   *
-   * 守卫复用现役谓词（与模式切换同一套）：有轮次在跑／有权锁／有未结算恢复
-   * 都不许切，并按现役文案指名实际阻塞者。停用不弹确认、不写任何账。
-   *
-   * 返回 true＝已停用。
-   */
   async deactivateCloudAndRestoreOneDrive(): Promise<boolean> {
-    if (this.cloudSettings.provider !== "webdav") return false;
-    return this.switchActiveCloud("onedrive");
+    return await this.cloudActivationController.deactivateCloudAndRestoreOneDrive();
   }
 
-  /**
-   * F3-c 真正切换活动云端（两个方向共用）。
-   *
-   * 与停用的差别只在入口是否弹手输确认；守卫、写入、账本重建完全同一条路。
-   * **必须重建状态**：账本换了，内存里的 `state` 还是旧账的内容；不重读的话
-   * 下一次 `updatePluginData` 会把旧账写进新账本（数据零丢失优先级下这是
-   * 最不能接受的一类污染）。
-   *
-   * 守卫（2026-11-28 收窄）：只拦「正在跑一轮或别的操作占着同步路径」
-   * （`isSyncPathBusy`）。**未结算恢复不再拦云端切换**——恢复账本按云端各存
-   * 一份，切走后原地保留、切回来继续；旧行为让「云端卡在未完成操作」时连
-   * 停用都点不了（用户 2026-11-28 实测）。改同步方向（`updateSyncDirection`）
-   * 仍保留未结算恢复这道闸：方向会改变那些 intent 的结算语义。
-   *
-   * 返回 true＝已切换或本来就在目标云端。
-   */
   private async switchActiveCloud(
     provider: "onedrive" | "webdav",
   ): Promise<boolean> {
-    if (this.cloudSettings.provider === provider) return true;
-    if (this.isSyncPathBusy()) {
-      this.showSyncModeBusyNotice();
-      return false;
-    }
-    const previous = this.cloudSettings;
-    const previousFirstManual = this.activationFirstManualPending;
-    this.cloudSettings = { provider, webdav: previous.webdav };
-    // 首轮必须手动：切换后的自动轮一律让路，直到一轮手动同步成功跑完。
-    this.activationFirstManualPending = true;
-    try {
-      await this.saveSyncSettings();
-    } catch (error) {
-      this.cloudSettings = previous;
-      this.activationFirstManualPending = previousFirstManual;
-      throw error;
-    }
-    // 运行时与执行器换到新云端；账本目录由 provider 派生，随后必须重读。
-    this.invalidateWebDavRuntime();
-    // 2026-11-28：切换本身已落盘，重读/刷新失败不能让调用方误判「没切」。
-    try {
-      await this.reloadStateForActiveBook();
-    } catch (error) {
-      this.diag.warn(
-        "state",
-        "state reload after cloud switch failed",
-        describeError(error),
-      );
-    }
-    try {
-      this.settingsTab?.refreshSyncState();
-    } catch (error) {
-      this.diag.warn(
-        "state",
-        "settings refresh after cloud switch failed",
-        describeError(error),
-      );
-    }
-    return true;
+    return await this.cloudActivationController.switchActiveCloud(provider);
   }
 
   /** 换账本后从新账重读状态；失败不抛给调用方（切换本身已落盘）。 */
@@ -12507,54 +12052,22 @@ export default class EasySyncPlugin extends Plugin {
     this.syncView?.render();
   }
 
-  /**
-   * A8 手输确认的本体（纯确认，不记任何意图）。
-   *
-   * 两个入口共用：WebDAV 侧在打开配置弹窗之前，OneDrive 侧在开始登录之前。
-   * 调用方决定要不要弹（「只在真正要切过去时」）。
-   */
-  async confirmCloudActivation(): Promise<boolean> {
-    const { CloudSwitchGateModal } = await import(
-      "./ui/cloud-switch-gate-modal"
-    );
-    return new CloudSwitchGateModal(
-      this.app,
-      this.i18n.t.bind(this.i18n),
-    ).awaitDecision();
+  private async shouldConfirmCloudActivation(): Promise<boolean> {
+    return await this.cloudActivationController.shouldConfirmCloudActivation();
   }
 
-  /**
-   * 登录入口（`auth-entry-flow`）用的确认：确认后才把「切回 OneDrive」的
-   * 意图记下来，等登录成功那一刻兑换成切换。WebDAV 不在用时无需确认。
-   */
+  async confirmCloudActivation(options: {
+    readonly toWebDav: boolean;
+  }): Promise<boolean> {
+    return await this.cloudActivationController.confirmCloudActivation(options);
+  }
+
   async confirmOneDriveActivation(): Promise<boolean> {
-    if (!this.isWebDavSyncActive()) return true;
-    const confirmed = await this.confirmCloudActivation();
-    if (confirmed) this.pendingOneDriveActivation = true;
-    return confirmed;
+    return await this.cloudActivationController.confirmOneDriveActivation();
   }
 
-  /**
-   * 登录 OneDrive 成功后完成激活（`confirmCloudActivation` 已点过「切换」）。
-   *
-   * 取消／失败时清掉意图：下一次恢复出来的会话不该替用户做切换决定。
-   */
   private handleOneDriveActivationProgress(): void {
-    if (!this.pendingOneDriveActivation) return;
-    const auth = this.auth;
-    if (!auth) return;
-    if (auth.authState.isLoggedIn && !auth.isSessionPending) {
-      void this.completeOneDriveActivation();
-      return;
-    }
-    if (!auth.isPending) this.pendingOneDriveActivation = false;
-  }
-
-  private async completeOneDriveActivation(): Promise<void> {
-    if (!this.pendingOneDriveActivation) return;
-    this.pendingOneDriveActivation = false;
-    if (!this.isWebDavSyncActive()) return;
-    await this.switchActiveCloud("onedrive");
+    this.cloudActivationController.handleOneDriveActivationProgress();
   }
 
   /** Diagnostic report section (extracted verbatim; pushes into ctx.lines). */
@@ -13398,7 +12911,7 @@ export default class EasySyncPlugin extends Plugin {
    */
   private initStatusBar(): void {
     if (!this.statusBarEl) return;
-    this.statusBarRenderSignature = "";
+    this.statusRibbonController.resetStatusBarRenderSignature();
     this.statusBarEl.addClass("easy-sync-status-bar-item");
     this.statusBarEl.addClass("mod-clickable");
     this.statusBarEl.onClickEvent(() => {
@@ -13571,388 +13084,13 @@ export default class EasySyncPlugin extends Plugin {
     );
   }
 
-  /**
-   * Rebuild the status bar item: icon-only (slice 3, 2026-08-26 ③ 方案 A,
-   * isomorphic with the official Obsidian Sync item) — host
-   * `status-bar-item-segment` > icon container (`status-bar-item-icon`,
-   * filled via setIcon), **no text span**. The full status text is carried by
-   * setTooltip + `aria-label` (same wording, 无障碍一致), so hover / screen
-   * readers still get the state without any permanent text.
-   * `empty()` only clears child nodes, so the item classes are managed
-   * explicitly here: the full `.is-*` set is cleared first, then the current
-   * group class is added (same first-clear/add-current pattern as the sidebar
-   * status line, sync-view.ts). The connecting branch carries no group and
-   * therefore no `.is-*` class (default grey).
-   *
-   * 「待同步」(2026-11-29) 也遵守这条：右下角是纯图标位，字只属侧栏；用户
-   * 当日更正——状态栏不放可见短词，改由橙色时钟 + tooltip/aria 说明。
-   */
-  private renderStatusBarItem(
-    el: HTMLElement,
-    iconId: string,
-    group: StatusBarStatusGroup | null,
-    text: string,
-  ): void {
-    const signature = `${iconId}\u0000${group ?? ""}\u0000${text}`;
-    if (this.statusBarRenderSignature === signature) return;
-    el.empty();
-    // Must list every StatusBarStatusGroup value: the group class is added
-    // below from `group`, so one left behind here keeps tinting the icon after
-    // the status it represents has already cleared.
-    el.removeClass(
-      "is-loggedOut",
-      "is-cancelling",
-      "is-syncing",
-      "is-attention",
-      "is-offline",
-      "is-success",
-      "is-ready",
-      "is-pendingChanges",
-    );
-    if (group) {
-      el.addClass(`is-${group}`);
-    }
-    const segment = el.createDiv({ cls: "status-bar-item-segment" });
-    const iconEl = segment.createDiv({ cls: "status-bar-item-icon" });
-    setIcon(iconEl, iconId);
-    setTooltip(el, text);
-    el.setAttr("aria-label", text);
-    // Record only after the paint succeeds so a throw retries next time.
-    this.statusBarRenderSignature = signature;
-  }
-
-  /** Public entry point — merges multiple calls within the same animation
-   *  frame. Progress callbacks fire once per plan item, and each uncoalesced
-   *  run rebuilt the status bar item, the ribbon and (when open) the whole
-   *  settings page; the sidebar and Notice updates already coalesce the same
-   *  way (sync-view `render()`, `syncNoticeFrame`). */
+  /** Public entry point — 转发到状态栏/Ribbon 控制器（rAF 合并由控制器负责）。 */
   updateStatusBar(): void {
-    if (this.statusBarFrame !== null) return;
-    this.statusBarFrame = compatRequestAnimationFrame(() => {
-      this.statusBarFrame = null;
-      this.doUpdateStatusBar();
-    });
-  }
-
-  private doUpdateStatusBar(): void {
-    this.updateRibbon();
-    this.refreshSettingsSyncStateSoon();
-    if (!this.statusBarEl) return;
-    const t = this.t;
-    const fullSyncRunning = this.syncExecutor?.isRunning ?? false;
-    const sideActionRunning = this.syncExecutor?.hasSideActionsInFlight ?? false;
-    const isRunning = isAnySyncActivityRunning(this.progressStore.state, fullSyncRunning, sideActionRunning);
-
-    // Auth still initializing in background -> show "Connecting…" with a plain
-    // cloud icon (no alarming color while the auth outcome is still unknown).
-    // F5：WebDAV 激活时 `initializing` 恒为 false——OneDrive 的会话恢复不该
-    // 让一台走 WebDAV 的设备显示「连接中」。
-    const readiness = this.activeCloudReadiness();
-    if (readiness.initializing) {
-      this.renderStatusBarItem(
-        this.statusBarEl,
-        RIBBON_STATUS_ICONS.ready,
-        null,
-        t("status.connecting"),
-      );
-      return;
-    }
-
-    if (!readiness.loggedIn) {
-      this.renderStatusBarItem(
-        this.statusBarEl,
-        RIBBON_STATUS_ICONS.loggedOut,
-        "loggedOut",
-        t("status.notLoggedIn"),
-      );
-      return;
-    }
-
-    // Session restored but the account is not verified yet (transient restore
-    // or refresh failure). Sync authorization is fail-closed until Graph /me
-    // binds the account, so do not claim the vault is ready or in sync — reuse
-    // the same "connecting" presentation as the initializing state.
-    if (readiness.sessionPending) {
-      this.renderStatusBarItem(
-        this.statusBarEl,
-        RIBBON_STATUS_ICONS.ready,
-        null,
-        t("status.connecting"),
-      );
-      return;
-    }
-
-    // Cancelling is its own wide-status presentation and both other carriers
-    // switch to it the moment the request lands (`resolveRibbonStatus` ranks
-    // cancelling ahead of syncing). Keeping the bar on the rotating "syncing…"
-    // form through the drain window made it the only carrier still claiming
-    // work is moving (2026-09-29 三载体一致性门实测；is-cancelling 着色规则自
-    // 2026-08-26 起就是备位，本轮启用，文案复用侧栏现役短句).
-    if (this.progressStore.state.cancelRequested) {
-      this.renderStatusBarItem(
-        this.statusBarEl,
-        RIBBON_STATUS_ICONS.cancelling,
-        "cancelling",
-        t("syncView.cancelling"),
-      );
-      return;
-    }
-
-    if (isRunning) {
-      this.renderStatusBarItem(
-        this.statusBarEl,
-        RIBBON_STATUS_ICONS.syncing,
-        "syncing",
-        this.progressStore.state.activityKind === "mutationRecovery"
-          ? t("status.recovering")
-          : t("status.syncing"),
-      );
-      return;
-    }
-
-    // The shared operation lock is held without a running round (reset
-    // preflight, settings commit, participation reconciliation). Without
-    // this branch the bar looks idle while every side action bounces off
-    // the busy gateway (2026-09-20 实测「正在运行/空闲」对不上).
-    if (this.opLock !== null) {
-      this.renderStatusBarItem(
-        this.statusBarEl,
-        RIBBON_STATUS_ICONS.syncing,
-        "syncing",
-        t(this.opHolderStatusKey(this.opLock)),
-      );
-      return;
-    }
-
-    // Plan review active (sync paused, user needs to confirm in sidebar)
-    if (this.state?.planReviewActive) {
-      this.renderStatusBarItem(
-        this.statusBarEl,
-        RIBBON_STATUS_ICONS.attention,
-        "attention",
-        t("status.planReview"),
-      );
-      return;
-    }
-
-    const conflicts = this.state?.pendingConflicts?.length ?? 0;
-    const deletes = this.state?.pendingRemoteDeletes?.length ?? 0;
-    if (conflicts > 0 && deletes > 0) {
-      this.renderStatusBarItem(
-        this.statusBarEl,
-        RIBBON_STATUS_ICONS.attention,
-        "attention",
-        t("status.conflictsAndDeletes", { conflicts, deletes }),
-      );
-      return;
-    }
-    if (conflicts > 0) {
-      this.renderStatusBarItem(
-        this.statusBarEl,
-        RIBBON_STATUS_ICONS.attention,
-        "attention",
-        t("status.conflicts", { count: conflicts }),
-      );
-      return;
-    }
-    if (deletes > 0) {
-      this.renderStatusBarItem(
-        this.statusBarEl,
-        RIBBON_STATUS_ICONS.attention,
-        "attention",
-        t("status.pendingDeletes", { count: deletes }),
-      );
-      return;
-    }
-    // The wide status has four attention members (plan review, pending items,
-    // a blocking recovery and an active automatic pause); the bar must cover
-    // each one it can render specifically or it silently falls through to the
-    // green ready claim below. Pending items are counted here with the
-    // sidebar's own phrase, so the two carriers read the same fact the same
-    // way — the bar itself stays a reminder, not a second information surface.
-    // 本机独有条目（片④）与待处理问题同属"需要注意"这一档：两者都用侧栏那句
-    // 合计文案，两个载体的读法一致（不新增文案、不另立一档）。
-    const issues = (this.state?.pendingIssues?.length ?? 0)
-      + this.getLocalOnlyEntryCount();
-    if (issues > 0) {
-      this.renderStatusBarItem(
-        this.statusBarEl,
-        RIBBON_STATUS_ICONS.attention,
-        "attention",
-        t("syncView.issues.title", { count: issues }),
-      );
-      return;
-    }
-
-    const recovery = this.getMutationRecoveryDisplayState();
-    if (recovery?.kind === "waiting-network") {
-      this.renderStatusBarItem(
-        this.statusBarEl,
-        RIBBON_STATUS_ICONS.attention,
-        "attention",
-        t("status.waitingForNetwork"),
-      );
-      return;
-    }
-    if (recovery?.kind === "blocked") {
-      this.renderStatusBarItem(
-        this.statusBarEl,
-        RIBBON_STATUS_ICONS.attention,
-        "attention",
-        t("status.recoveryBlocked"),
-      );
-      return;
-    }
-    if (recovery?.kind === "checking") {
-      this.renderStatusBarItem(
-        this.statusBarEl,
-        RIBBON_STATUS_ICONS.syncing,
-        "syncing",
-        t("status.recovering"),
-      );
-      return;
-    }
-
-    const lastSync = this.state?.lastSyncTime;
-    const latestRound = this.state?.syncHistory?.[0];
-    if (latestRound?.status === "retry-pending") {
-      // The latest round was a retry-pending observation (a remote read failed
-      // before ordinary planning). A green "last sync" here would mislead the
-      // user into believing the vault is currently in sync. The system offline
-      // flag is the only honest source for a "no network" claim: while the
-      // device reports having a network, the only known fact is "the cloud was
-      // not readable", which shares the neutral connecting form with auth
-      // initialization / session-pending. The next healthy round returns to
-      // the ready state.
-      if (navigator.onLine === false) {
-        this.renderStatusBarItem(
-          this.statusBarEl,
-          RIBBON_STATUS_ICONS.offline,
-          "offline",
-          t("status.offline"),
-        );
-      } else {
-        this.renderStatusBarItem(
-          this.statusBarEl,
-          RIBBON_STATUS_ICONS.ready,
-          null,
-          t("status.connecting"),
-        );
-      }
-      return;
-    }
-    // The wide status reads an active automatic pause as "attention" (ribbon
-    // and sidebar both use `autoSyncPaused`). While it is set every automatic
-    // entry stays silent and only a user-initiated round resumes it, so the bar
-    // is the one signal left and must not claim the vault is healthy
-    // (2026-09-29: cancelled round → orange sidebar, green bar). Recovery and
-    // retry-pending keep their more specific forms above; the sentence is the
-    // settings page's own wording for this flag, so no new copy is introduced.
-    if (this.autoSyncPaused) {
-      this.renderStatusBarItem(
-        this.statusBarEl,
-        RIBBON_STATUS_ICONS.attention,
-        "attention",
-        t("settings.autoSync.desc.paused"),
-      );
-      return;
-    }
-
-    // 「待同步」(2026-11-29)：本机改动没有任何自动通道会接手时，状态栏不再
-    // 声称「上次同步 / 已就绪」的绿色，改亮橙色时钟（纯图标——右下角不承接
-    // 文字，完整句进 tooltip / aria；「待同步」三个字只属侧栏）。橙色沿用
-    // 现役「需要你处理」语义：此刻只有手动同步能把它传上去。点击仍走
-    // handleRibbonClick 的就绪分支（开始手动同步），不新增交互。
-    if (this.shouldShowPendingLocalChanges()) {
-      this.renderStatusBarItem(
-        this.statusBarEl,
-        RIBBON_STATUS_ICONS.pendingChanges,
-        "pendingChanges",
-        t("status.pendingChanges"),
-      );
-      return;
-    }
-
-    if (lastSync) {
-      this.renderStatusBarItem(
-        this.statusBarEl,
-        RIBBON_STATUS_ICONS.ready,
-        "ready",
-        t("status.lastSync", {
-          time: formatUserClockTime(lastSync, this.i18n.language, {
-            seconds: true,
-          }),
-        }),
-      );
-    } else {
-      this.renderStatusBarItem(
-        this.statusBarEl,
-        RIBBON_STATUS_ICONS.ready,
-        "ready",
-        t("status.ready"),
-      );
-    }
-  }
-
-  private updateRibbon(): void {
-    if (!this.ribbonEl) return;
-    // F5：走 WebDAV 时不看 OneDrive 的会话恢复——冷启动期间 Ribbon 也要能
-    // 立刻反映当前云端；OneDrive 下的守卫逐字不变（`auth` 未建好仍跳过）。
-    if (this.activeCloudReadiness().provider === "onedrive"
-      && (this.auth?.isInitializing ?? true)) return;
-    if (!this._stateLoaded) return;
-    const status = this.getRibbonStatus();
-    const recovery = this.getMutationRecoveryDisplayState();
-    const hasHigherPriorityAttention =
-      (this.state?.planReviewActive ?? false)
-      || (this.state?.pendingIssues.length ?? 0) > 0
-      || (this.state?.pendingConflicts.length ?? 0) > 0
-      || (this.state?.pendingRemoteDeletes.length ?? 0) > 0
-      || this.getLocalOnlyEntryCount() > 0;
-    const label =
-      status === "attention"
-      && recovery
-      && !hasHigherPriorityAttention
-        ? this.i18n.t(
-            recovery.kind === "waiting-network"
-              ? "ribbon.waitingForNetwork"
-              : "ribbon.recoveryBlocked",
-          )
-        : resolveRibbonStatusLabel(
-            status,
-            this.progressStore.state,
-            this.i18n.t.bind(this.i18n),
-          );
-    const signature = `${status}\u0000${label}`;
-    if (this.ribbonRenderSignature === signature) return;
-    setIcon(this.ribbonEl, RIBBON_STATUS_ICONS[status]);
-    setTooltip(this.ribbonEl, label);
-    this.ribbonEl.setAttr("aria-label", label);
-    this.ribbonEl.dataset.easySyncStatus = status;
-    this.ribbonRenderSignature = signature;
+    this.statusRibbonController.updateStatusBar();
   }
 
   private getRibbonStatus(): RibbonOwnStatus {
-    const fullSyncRunning = this.syncExecutor?.isRunning ?? false;
-    const sideActionRunning = this.syncExecutor?.hasSideActionsInFlight ?? false;
-    return resolveRibbonStatus({
-      loggedIn: this.activeCloudReadiness().loggedIn,
-      cancelling: this.progressStore.state.cancelRequested,
-      // 同步入口占用（检测/准备期）并入运行档：Ribbon 是「点同步」的入口本身，
-      // 整段窗口保持「立即同步」会让用户以为没点上（2026-10-10 拍板）。
-      syncing: isAnySyncActivityRunning(this.progressStore.state, fullSyncRunning, sideActionRunning)
-        || this.isSyncEntryInProgress,
-      needsAttention: this.autoSyncPaused
-        || (this.state?.planReviewActive ?? false)
-        || (this.state?.pendingIssues.length ?? 0) > 0
-        || (this.state?.pendingConflicts.length ?? 0) > 0
-        || (this.state?.pendingRemoteDeletes.length ?? 0) > 0
-        // 片④ 本机独有条目与其它"需要处理"同档：三个载体（侧栏／状态栏／
-        // Ribbon）读同一份记录，图标档位一致。
-        || this.getLocalOnlyEntryCount() > 0
-        || this.getMutationRecoveryDisplayState() !== null,
-      recentSuccess: this.ribbonSuccessVisible,
-    });
+    return this.statusRibbonController.getRibbonStatus();
   }
 
   private async handleRibbonClick(): Promise<void> {
@@ -13988,19 +13126,11 @@ export default class EasySyncPlugin extends Plugin {
   }
 
   private showRibbonSuccess(): void {
-    this.clearRibbonSuccess();
-    this.ribbonSuccessVisible = true;
-    this.ribbonSuccessTimer = compatSetTimeout(() => {
-      this.ribbonSuccessVisible = false;
-      this.ribbonSuccessTimer = null;
-      this.updateStatusBar();
-    }, RIBBON_SUCCESS_DURATION_MS);
+    this.statusRibbonController.showRibbonSuccess();
   }
 
   private clearRibbonSuccess(): void {
-    compatClearTimeout(this.ribbonSuccessTimer);
-    this.ribbonSuccessTimer = null;
-    this.ribbonSuccessVisible = false;
+    this.statusRibbonController.clearRibbonSuccess();
   }
 
   // ---- SecretStorage wrappers ----
@@ -14036,7 +13166,7 @@ export default class EasySyncPlugin extends Plugin {
     if (!ss) return;
     // deleteSecret 自宿主 1.11.4 起运行时必有，minAppVersion 1.13.4 下恒走
     // 真删；官方类型仍未收录，调用经本地 cast（原空串回写兜底已退场）。
-    await (ss as unknown as { deleteSecret: (k: string) => Promise<void> }).deleteSecret(key);
+    await (ss as unknown as { deleteSecret(k: string): Promise<void> }).deleteSecret(key);
   }
 }
 

@@ -30,7 +30,10 @@ import {
   type SyncPlan,
   type SyncPlanItem,
 } from "./types";
-import { findOneDriveInvalidNameIssue } from "../onedrive/types";
+import {
+  DEFAULT_REMOTE_NAMING_POLICY,
+  type RemoteNamingPolicy,
+} from "./provider-naming-policy";
 
 /**
  * True when any path segment has a name OneDrive can never store (Graph
@@ -38,9 +41,12 @@ import { findOneDriveInvalidNameIssue } from "../onedrive/types";
  * so the path can never exist remotely). The remote index can therefore never
  * contain this path and no remote-targeting action can ever succeed for it.
  */
-export function hasOneDriveInvalidNamePath(path: string): boolean {
+export function hasOneDriveInvalidNamePath(
+  path: string,
+  policy: RemoteNamingPolicy = DEFAULT_REMOTE_NAMING_POLICY,
+): boolean {
   return path.split("/").some(
-    (segment) => findOneDriveInvalidNameIssue(segment) !== null,
+    (segment) => policy.describeInvalidName(segment) !== null,
   );
 }
 
@@ -49,6 +55,14 @@ export interface FileDecisionFactsV2 {
   remoteEntries: readonly RemoteFileEntry[];
   baseEntries: readonly BaseFileEntry[];
   skippedLarge: readonly string[];
+  /**
+   * Paths whose bytes are deliberately not on this device (the user released
+   * them to free space; the cloud copy is all that is left). Their local
+   * absence is not a deletion signal, so every decision for these paths is
+   * suppressed. Optional and defaulting to empty keeps every existing caller
+   * and fixture byte-identical.
+   */
+  cloudOnlyPaths?: readonly string[];
   configDir: string;
   /**
    * Installed EasySync plugin folder (`manifest.dir`) when known. The device
@@ -69,6 +83,8 @@ export interface FileDecisionFactsV2 {
    * `maxSinglePutBytes` is a session cutover, not a cap.
    */
   providerUploadLimitBytes?: number;
+  /** 远端命名策略；缺省为 OneDrive 历史口径。 */
+  namingPolicy?: RemoteNamingPolicy;
 }
 
 /** Build a lookup map from path to the immutable input entry. */
@@ -320,15 +336,18 @@ export function generateFileDecisionPlanV2(
     remoteEntries,
     baseEntries,
     skippedLarge,
+    cloudOnlyPaths,
     configDir,
     ownPluginDir,
     maxFileSizeBytes,
     providerUploadLimitBytes,
+    namingPolicy = DEFAULT_REMOTE_NAMING_POLICY,
   } = facts;
   const localMap = toMap(localEntries);
   const remoteMap = toMap(remoteEntries);
   const baseMap = toMap(baseEntries);
   const skippedSet = new Set(skippedLarge);
+  const cloudOnlySet = new Set(cloudOnlyPaths ?? []);
 
   const plan: SyncPlanItem[] = [];
 
@@ -339,6 +358,7 @@ export function generateFileDecisionPlanV2(
     remoteMap,
     baseMap,
     skippedSet,
+    cloudOnlySet,
   );
   const renamedOldPaths = new Set(renames.keys());
   const renamedNewPaths = new Set(
@@ -349,11 +369,12 @@ export function generateFileDecisionPlanV2(
     remoteMap,
     baseMap,
     skippedSet,
+    cloudOnlySet,
     renamedOldPaths,
   );
 
   for (const [oldPath, { newPath, localEntry, remoteEntry }] of renames) {
-    if (hasOneDriveInvalidNamePath(newPath)) {
+    if (hasOneDriveInvalidNamePath(newPath, namingPolicy)) {
       // Renaming the remote item to this path would fail forever with 400 and
       // leave an unreceipted intent that mutation recovery can never settle.
       // Surface a visible skip with a rename hint instead; the remote old path
@@ -384,6 +405,15 @@ export function generateFileDecisionPlanV2(
   for (const entry of baseEntries) allPaths.add(entry.path);
 
   for (const path of allPaths) {
+    // A deliberately-absent local file (released to free space) is neither a
+    // deletion nor a conflict: the cloud copy is the only copy this device
+    // intends to keep. Checked before every other skip so it always wins.
+    //
+    // Fetching one back is NOT expressed here. It is one queued side action
+    // that never reaches this planner; making the round download it was the
+    // roundabout path that, in its first form, removed the path from this set
+    // and destroyed the cloud copy (2026-12-01 field data loss).
+    if (cloudOnlySet.has(path)) continue;
     // Oversized files are intentionally absent from localEntries. They must
     // never be mistaken for a local deletion.
     if (skippedSet.has(path)) continue;
@@ -393,7 +423,7 @@ export function generateFileDecisionPlanV2(
     // instead of planning an upload that fails with 400 forever and re-blocks
     // mutation recovery. Renaming the local file to a storable name resumes
     // ordinary decisions next round.
-    if (hasOneDriveInvalidNamePath(path)) {
+    if (hasOneDriveInvalidNamePath(path, namingPolicy)) {
       plan.push({
         type: SyncActionType.SkipOneDriveInvalidName,
         path,
@@ -451,6 +481,10 @@ export function generateFileDecisionPlanV2(
   }
 
   for (const path of skippedLarge) {
+    // A path can be both oversized and cloud-only. Emitting the large-file row
+    // here would surface a "skipped" entry for a file the user deliberately
+    // released, so the cloud-only set keeps it out of the visible plan.
+    if (cloudOnlySet.has(path)) continue;
     plan.push({
       type: SyncActionType.SkipLargeFile,
       path,
@@ -604,6 +638,7 @@ function detectRenames(
   remoteMap: ReadonlyMap<string, RemoteFileEntry>,
   baseMap: ReadonlyMap<string, BaseFileEntry>,
   skippedSet: ReadonlySet<string>,
+  cloudOnlySet: ReadonlySet<string>,
 ): Map<string, RenameDecision> {
   const renames = new Map<string, RenameDecision>();
   const disappearedByHash = new Map<
@@ -615,6 +650,7 @@ function detectRenames(
     if (localMap.has(path)) continue;
     if (!remoteMap.has(path)) continue;
     if (skippedSet.has(path)) continue;
+    if (cloudOnlySet.has(path)) continue;
     if (base.size === 0) continue;
     const entries = disappearedByHash.get(base.hash) ?? [];
     entries.push({ path, base });
@@ -629,6 +665,7 @@ function detectRenames(
     if (baseMap.has(path)) continue;
     if (remoteMap.has(path)) continue;
     if (skippedSet.has(path)) continue;
+    if (cloudOnlySet.has(path)) continue;
     if (local.size === 0) continue;
     const entries = appearedByHash.get(local.hash) ?? [];
     entries.push({ path, local });
@@ -665,6 +702,7 @@ function detectUnresolvedRelocations(
   remoteMap: ReadonlyMap<string, RemoteFileEntry>,
   baseMap: ReadonlyMap<string, BaseFileEntry>,
   skippedSet: ReadonlySet<string>,
+  cloudOnlySet: ReadonlySet<string>,
   resolvedOldPaths: ReadonlySet<string>,
 ): Set<string> {
   const protectedPaths = new Set<string>();
@@ -673,6 +711,7 @@ function detectUnresolvedRelocations(
       resolvedOldPaths.has(oldPath)
       || localMap.has(oldPath)
       || skippedSet.has(oldPath)
+      || cloudOnlySet.has(oldPath)
       || base.size === 0
     ) continue;
     const remote = remoteMap.get(oldPath);
@@ -681,6 +720,7 @@ function detectUnresolvedRelocations(
       !baseMap.has(local.path)
       && !remoteMap.has(local.path)
       && !skippedSet.has(local.path)
+      && !cloudOnlySet.has(local.path)
       && local.hash === base.hash
       && local.size === base.size,
     );

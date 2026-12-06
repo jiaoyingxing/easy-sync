@@ -26,8 +26,8 @@ import type {
 } from "../src/sync/types";
 import { SyncExecutor } from "../src/sync/sync-executor";
 import type { SyncResult } from "../src/sync/sync-executor";
-import { OneDriveClient, ResponseByteBudgetError } from "../src/onedrive/client";
-import { OneDriveError, OneDriveErrorType, type DriveItem } from "../src/onedrive/types";
+import { OneDriveClient } from "../src/onedrive/client";
+import { OneDriveError, OneDriveErrorType, ResponseByteBudgetError, type DriveItem } from "../src/onedrive/types";
 import type { LocalScanner } from "../src/sync/local-scanner";
 import type { PendingIssue } from "../src/sync/types";
 import type { MutationRecoveryRunSummary } from "../src/sync/types";
@@ -3099,6 +3099,149 @@ describe("Persistent remote delta state", () => {
     expect(probe.state.mutationLedger).toHaveLength(1);
     // The refusal was traced, not silent (2026-09-20 死路现场的教训).
     expect(warnings.join("\n")).toContain("auto-settlement unavailable");
+  });
+
+  // 2026-12-01: the same absorption-refused branch for a receipted file on the
+  // EasySync self-sync bundle. The folder-only settlement refuses files; the
+  // self-sync observed exit must run there instead, or the bundle path stays
+  // frozen until a forced reset.
+  it("settles a verified self-sync file receipt as-observed when the committed state cannot absorb it", async () => {
+    const activeScope: SyncScope = { ...TEST_SYNC_SCOPE, accountId: "account-id" };
+    const path = ".obsidian/plugins/easy-sync/manifest.json";
+    const bytes = new Uint8Array([1, 2, 3]).buffer;
+    const hash = await sha256Hex(bytes);
+    const remote: RemoteFileEntry = {
+      path,
+      driveId: "file-easy-sync-manifest",
+      parentId: "folder-easy-sync",
+      size: bytes.byteLength,
+      mtime: 3,
+      eTag: "etag-uploaded",
+      cTag: "ctag-uploaded",
+      sha256Hash: hash,
+    };
+    const record: MutationLedgerEntryV1 = {
+      intent: {
+        version: 1,
+        operationId: "op-self-sync-absorb-refused",
+        planRevision: 1,
+        scope: activeScope,
+        action: "upload",
+        path,
+        expectedLocal: { exists: true, hash, size: bytes.byteLength },
+        expectedRemote: {
+          exists: true,
+          driveId: "file-easy-sync-manifest",
+          eTag: "etag-before",
+          size: 2,
+          sha256Hash: "ef".repeat(32),
+        },
+        createdAt: 1,
+      },
+      receipt: {
+        version: 1,
+        operationId: "op-self-sync-absorb-refused",
+        completedAt: 2,
+        checkpoint: {
+          baseUpserts: [{
+            path,
+            hash,
+            size: bytes.byteLength,
+            eTag: "etag-uploaded",
+          }],
+          baseRemovals: [],
+          remoteUpserts: [remote],
+          remoteDeletes: [],
+          pendingConflictRemovals: [],
+          pendingDeleteRemovals: [],
+        },
+      },
+    };
+    const state = makeActiveV2State([remote], [], {
+      mutationLedger: [record],
+      remoteFolders: [
+        {
+          path: ".obsidian",
+          driveId: "folder-obsidian",
+          parentId: activeScope.filesRootId,
+          name: ".obsidian",
+        },
+        {
+          path: ".obsidian/plugins",
+          driveId: "folder-plugins",
+          parentId: "folder-obsidian",
+          name: "plugins",
+        },
+        {
+          path: ".obsidian/plugins/easy-sync",
+          driveId: "folder-easy-sync",
+          parentId: "folder-plugins",
+          name: "easy-sync",
+        },
+      ],
+    });
+    vi.mocked(state.retireMutationCheckpointIfReflected).mockResolvedValue(false);
+    (state.commitMutationCheckpoint as unknown as {
+      mockImplementation(fn: (operationId: string) => Promise<unknown>): void;
+    }).mockImplementation(async () => {
+      throw new V2StateRefusalError(
+        "V2 remote move is missing its source deletion",
+        path,
+      );
+    });
+    const settleAsObserved = vi.fn(async () => true);
+    (state as unknown as {
+      settleSelfSyncBundleRecordAsObserved: unknown;
+    }).settleSelfSyncBundleRecordAsObserved = settleAsObserved;
+    const executor = new SyncExecutor(
+      makeMockOneDrive({
+        getFileMetadata: vi.fn().mockResolvedValue({ ...remote }),
+      }),
+      Object.assign(emptyScanner(), {
+        inspectFile: vi.fn().mockResolvedValue({
+          status: "present",
+          entry: {
+            path,
+            hash,
+            size: bytes.byteLength,
+            mtime: 1,
+            binary: false,
+          },
+        }),
+      }),
+      state,
+      "testVault",
+    );
+    (executor as unknown as { activeSyncScope: SyncScope }).activeSyncScope =
+      activeScope;
+
+    const summary = await (executor as unknown as {
+      recoverMutationLedger(
+        scope: SyncScope,
+        metrics: unknown,
+        epoch: number,
+        observationOnly: boolean,
+        commitSeq: unknown,
+        result: unknown,
+      ): Promise<MutationRecoveryRunSummary>;
+    }).recoverMutationLedger(
+      activeScope,
+      undefined,
+      1,
+      false,
+      undefined,
+      {} as never,
+    );
+
+    // The fake state keeps its ledger row on purpose (the settle API is stubbed
+    // here); what this probe pins is the branch: the verified receipt reaches
+    // the self-sync observed exit instead of a whole-vault blocked outcome.
+    expect(summary).toMatchObject({
+      state: "settled",
+      total: 1,
+      settled: 1,
+    });
+    expect(settleAsObserved).toHaveBeenCalledTimes(1);
   });
 
 });

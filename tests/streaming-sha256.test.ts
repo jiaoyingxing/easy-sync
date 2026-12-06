@@ -5,7 +5,7 @@
 // 行为验证。以下用例以 WebCrypto 的 SHA-256 为独立预言机，钉住分块边界、
 // 填充边界和大流摘要，任何实现错误都会在这里变红。
 import { describe, expect, it } from "vitest";
-import { StreamingSha256, sha256BitLengthWords } from "../src/onedrive/client";
+import { StreamingSha256, sha256BitLengthWords } from "../src/crypto";
 
 /** Independent oracle: the platform's own SHA-256, never this class. */
 async function webCryptoSha256(bytes: Uint8Array): Promise<string> {

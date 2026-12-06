@@ -107,11 +107,8 @@ function instrument(el: HTMLElement): void {
 
 function ensureListeners(child: MockEl): void {
   const el = child as unknown as Record<string, unknown>;
-  if (typeof el.addEventListener !== "function") {
-    el.addEventListener = (type: string, handler: () => void) => {
-      if (type === "click") child.__click = handler;
-    };
-  }
+  // 点击处理器的观测现在由宿主元素工厂负责：`addEventListener("click", …)`
+  // 会同时写 `__click`，用例据此驱动交互。这里只补工厂没提供的 setProperty。
   // 宿主元素工厂的 style 是空壳：补上 setProperty（差异渲染器要用）。
   const style = el.style as Record<string, unknown> | undefined;
   if (style && typeof style.setProperty !== "function") {
@@ -265,6 +262,8 @@ function makeState(input: {
   ledger?: DeletionLedgerEntryV1[];
   remoteIds?: Record<string, string>;
   remoteEtags?: Record<string, string>;
+  /** 本机同步基线：给路径模式提供一条可读的同步快照。 */
+  baseline?: { at: number; size: number; hash: string; content: string };
 }) {
   // 记录簿读取次数：全局列表的"重列"靠它观察（总列表不扫云端）。
   const reads = { ledger: 0 };
@@ -285,8 +284,15 @@ function makeState(input: {
       reads.ledger += 1;
       return (input.ledger ?? []) as readonly DeletionLedgerEntryV1[];
     },
-    getBaseContent: vi.fn(async () => undefined),
-    baselineFactsForPath: vi.fn(() => undefined),
+    getBaseContent: vi.fn(async () => input.baseline?.content),
+    baselineFactsForPath: vi.fn(() =>
+      input.baseline === undefined
+        ? undefined
+        : {
+          hash: input.baseline.hash,
+          size: input.baseline.size,
+          at: input.baseline.at,
+        }),
   };
 }
 
@@ -319,6 +325,8 @@ function openModal(input: {
   versions?: DriveItemVersion[];
   remoteIds?: Record<string, string>;
   remoteEtags?: Record<string, string>;
+  /** 本机同步基线：给路径模式提供一条可读的同步快照。 */
+  baseline?: { at: number; size: number; hash: string; content: string };
   path?: string;
   pageSize?: number;
   /** WebDAV 形态：云端不提供版本/回收站，弹框隐藏云端来源并显示说明。 */
@@ -338,6 +346,7 @@ function openModal(input: {
     ledger: input.ledger ?? [],
     remoteIds: input.remoteIds,
     remoteEtags: input.remoteEtags,
+    baseline: input.baseline,
   });
   const i18n: I18n = new I18n("zh-cn");
   const show = vi.fn();
@@ -879,6 +888,28 @@ describe("RecoveryModal detail", () => {
     expect(byClass(content, "easy-sync-diff-view")).toBeUndefined();
     expect(textOf(content)).toContain("两边内容一致，没有差异");
   });
+
+  it("explains the local sync snapshot and its short history in the detail", async () => {
+    const { content, i18n } = openModal({
+      path: NOTE_PATH,
+      vaultFiles: { [NOTE_PATH]: "当前内容" },
+      baseline: {
+        at: NOW - 60_000,
+        size: 15,
+        hash: "baseline-hash",
+        content: "更早的内容",
+      },
+    });
+    await waitForList(content, i18n);
+    const snapshotRow = rowsOf(content).find((row) =>
+      textOf(row).includes(i18n.t("recovery.source.syncBaseline")));
+    expect(snapshotRow).toBeDefined();
+    snapshotRow!.__click?.();
+    await vi.waitFor(() => {
+      expect(textOf(byClass(content, "easy-sync-recovery-detail-pane")!))
+        .toContain(i18n.t("recovery.sourceIntro.syncBaseline"));
+    });
+  });
 });
 
 describe("RecoveryModal read-only opening", () => {
@@ -925,12 +956,17 @@ describe("RecoveryModal read-only opening", () => {
     expect(adapter.calls.remove).toEqual([]);
     expect(cloud.restoreDeletedDriveItemById).not.toHaveBeenCalled();
 
-    // 窗口诚实：云端版本详情如实说时限口径（内容读取本身也仍然是只读）。
+    // 窗口诚实：云端历史介绍句自带时限口径（内容读取本身也仍然是只读）。
     rowsOf(content)[0].__click?.();
     await vi.waitFor(() => {
       expect(textOf(byClass(content, "easy-sync-recovery-detail-pane")!))
-        .toContain(i18n.t("recovery.windowHint"));
+        .toContain(i18n.t("recovery.sourceIntro.cloudVersion"));
     });
+    // 两行合并后只剩来源介绍一行，旧的独立 30 天提示不再重复出现。
+    expect(allByClass(
+      byClass(content, "easy-sync-recovery-detail-pane")!,
+      "easy-sync-recovery-note",
+    )).toHaveLength(1);
     expect(adapter.calls.write).toEqual([]);
     expect(adapter.calls.rename).toEqual([]);
     expect(adapter.calls.remove).toEqual([]);
@@ -1175,6 +1211,23 @@ describe("RecoveryModal 定稿文案钉子（2026-10-20 用户圈定）", () => 
     );
     expect(en.t("recovery.reason.renamePending")).toBe(
       "Just renamed — previous versions will be available after the next sync",
+    );
+  });
+
+  it("来源介绍句双语逐字（2026-12-04 云端并入保留期·同步快照改为本机短史）", () => {
+    const zh = new I18n("zh-cn");
+    const en = new I18n("en");
+    expect(zh.t("recovery.sourceIntro.cloudVersion")).toBe(
+      "OneDrive 自动保存的历史版本，约保留 30 天。",
+    );
+    expect(zh.t("recovery.sourceIntro.syncBaseline")).toBe(
+      "本机同步快照，仅保留近期数个版本。",
+    );
+    expect(en.t("recovery.sourceIntro.cloudVersion")).toBe(
+      "Historical versions saved automatically by OneDrive are kept for about 30 days.",
+    );
+    expect(en.t("recovery.sourceIntro.syncBaseline")).toBe(
+      "Sync snapshots on this device; only a few recent versions are kept.",
     );
   });
 });

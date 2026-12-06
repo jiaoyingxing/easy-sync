@@ -21,12 +21,7 @@ import {
   type DataAdapter,
   type FileManager,
 } from "obsidian";
-import { sha256Hex } from "../crypto";
-import {
-  parseEasySyncBuildStamp,
-  readBakedBuildStamp,
-  type EasySyncBuildStampV1,
-} from "../build-version";
+import { quickXorHashBase64, sha256Hex } from "../crypto";
 import {
   compatSetTimeout,
   describeError,
@@ -40,30 +35,45 @@ import {
 } from "../obsidian-compat";
 import { BundleReviewBytesCache } from "./bundle-review-bytes-cache";
 import {
+  classifyRoundPreflight,
+  legacyRunArgsToRoundSpec,
+  roundPreflightResult,
+  roundSpecToLegacyOptions,
+  type SyncRoundSpec,
+} from "./sync-round-spec";
+import { SyncRoundContext } from "./sync-round-context";
+import {
   EASY_SYNC_RECOVERY_SUFFIX,
   LocalReplacementTruncatedError,
   LocalReplacementVerificationError,
   localMtimeWriteOptions,
   restorableLocalMtime,
   writeReplacementInPlace,
+  type RestoreMtimeOptions,
 } from "./local-replacement-writer";
+import {
+  cloudOnlyContentMatches,
+  type CloudOnlyEntryV1,
+} from "./cloud-only-records";
 import {
   RemoteError,
   RemoteErrorType,
-} from "../remote/errors";
-import {
   RemoteVaultScopeIdentityError,
   SharedSyncProtocolObservationError,
   SyntheticRequestTimeoutError,
-  findOneDriveInvalidNameIssue,
-  type DeltaPageSnapshot,
-} from "../onedrive/types";
+  type SharedSyncProtocolObservationComponent,
+} from "../remote/errors";
+import { isResponseByteBudgetError } from "../remote/errors";
+import {
+  DEFAULT_REMOTE_NAMING_POLICY,
+  type RemoteNamingPolicy,
+} from "./provider-naming-policy";
 import type {
+  DeltaPageSnapshot,
   DeltaResponse,
   DriveItem,
-  SharedSyncProtocolObservationComponent,
   UploadResult,
-} from "../onedrive/types";
+} from "./provider-types";
 import { AuthError, AuthErrorType } from "../auth/types";
 import { PLAN_REASON } from "./plan-reason";
 import {
@@ -86,18 +96,19 @@ import type {
   OneDriveMetadataReason,
   SharedSyncProtocolBindingProvenObject,
 } from "../onedrive/client";
-import { isResponseByteBudgetError } from "../onedrive/client";
-import type { SyncProvider } from "./sync-provider";
+import type {
+  ProviderBootstrapGroup,
+  SyncProvider,
+  SyncProviderV2,
+} from "./sync-provider";
 import { countChangedRemoteSnapshotItems } from "./remote-snapshot-stability";
 import { isEasySyncInternalPath } from "./local-scanner";
 import type { LocalFileInspection, LocalFileStatInspection, LocalScanMetrics, LocalScanner } from "./local-scanner";
 import {
   hasOneDriveInvalidNamePath,
   isObsidianManagedConfigPath,
-  planSelfSyncBundleResolutionV2,
   protectEasySyncSelfSyncPlan,
   remoteContentMatchesBase,
-  type SelfSyncBundleResolutionV2,
 } from "./file-decision-planner-v2";
 import {
   localDeleteDecisionCompositionAuthorized,
@@ -110,12 +121,16 @@ import {
   MAX_SIZE_EXCLUSION_BASELINE_PATHS,
   normalizeHistorySkipPaths,
 } from "./skip-baseline";
-import { MAX_MUTATION_CHECKPOINT_BATCH, StateManager } from "./state-manager";
+import {
+  MAX_MUTATION_CHECKPOINT_BATCH,
+  StateManager,
+} from "./state-manager";
 import { shouldUseDesktopResumableDownload } from "./download-resume-policy";
 import type {
   MutationCheckpointCommitMetrics,
   PendingIssue,
   RemoteEnumCheckpoint,
+  RemoteEnumCheckpointPage,
   V2CommitBreakdown,
 } from "./state-manager";
 import {
@@ -129,6 +144,7 @@ import {
 } from "./empty-folder-resolution";
 import {
   classifyManualResolutionEntry,
+  manualResolutionExitAllowedFor,
   type ManualResolutionEntryReason,
   type ManualResolutionEntrySnapshot,
 } from "./manual-resolution-entry";
@@ -141,12 +157,18 @@ import {
   type StaleIdentityIssueCodeV1,
   type StaleIdentityRemoteFactV1,
   type StaleIdentityResolutionSnapshotV1,
+  type StaleIdentitySnapshotUnavailableReasonV1,
 } from "./stale-identity-resolution";
+import {
+  collectDeadFolderIssuePaths,
+  DEAD_FOLDER_ISSUE_CODES,
+} from "./dead-folder-convergence";
 import { selectNextProvablyReplacedIdentityRetirementV2 } from "./stale-replacement-settlement";
 import {
   buildScopeCrossingResolutionSnapshotV1,
   type ScopeCrossingResolutionSnapshotV1,
 } from "./scope-crossing-resolution";
+import { SelfSyncBundleOrdering } from "./self-sync-bundle-ordering";
 import type {
   BaseFileEntry,
   CloudBaseline,
@@ -188,12 +210,10 @@ import {
   buildBlockedUploadRemoteFacts,
 } from "./blocked-upload-version-history";
 import {
-  observeSyncRoundEnd,
   type SyncIdleObservationInput,
-  type SyncIdleObservationState,
 } from "./sync-idle-observation";
 import {
-  SyncItemTerminationTracker,
+  SyncRoundObservation,
   mutationRecoveryItemKey,
   pendingIssueExitKind,
   pendingIssueTerminationKey,
@@ -225,17 +245,10 @@ import {
 } from "./sync-progress";
 import { OperationLifecycle } from "./operation-lifecycle";
 import { EasySyncNoticeCenter, NOTICE_PRIORITY } from "../ui/notice-center";
-// The S4 blade resolves a recovery record's live review exit with the very
-// rule the sidebar renders from (`manualResolutionExitAllowedFor`), so the
-// verdict and the visible button can never disagree. Presentation-only
-// import: it carries no runtime dependency beyond locale key names.
-import { manualResolutionExitAllowedFor } from "../ui/mutation-recovery-presentation";
-import type { TransferRateTickSnapshot } from "./transfer-rate";
-import { WholeBodyRateWindow } from "./transfer-rate";
+import { TransferMetricsTracker, type TransferRateTickSnapshot } from "./transfer-rate";
 import { LocalRecoveryJournal } from "./local-recovery-journal";
 import {
   LocalArchiveSourceChangedError,
-  localArchiveFilePathV1,
   writeLocalArchiveCopyV1,
 } from "./local-archive";
 import { MergeReadyStore } from "./merge-ready-store";
@@ -255,6 +268,7 @@ import {
   type ConservativeResetRecordFootprint,
   isOrdinaryFileRecoveryRecord,
   isParentSpellingAlias,
+  MutationReceiptEvidenceError,
 } from "./conservative-reset-recovery";
 import {
   createTextMergeManualEvidenceV1,
@@ -352,6 +366,19 @@ import {
   type SharedSyncProtocolV3,
 } from "./sync-protocol-v3";
 import {
+  WEBDAV_REMOTE_SNAPSHOT_MAX_AGE_MS,
+  buildWebDavRemoteManifest,
+  parseWebDavRemoteManifest,
+  serializeWebDavRemoteManifest,
+  webDavRemoteIndexDigest,
+  webDavRemoteManifestScopeFingerprint,
+  type WebDavRemoteManifestV1,
+} from "./webdav-remote-manifest";
+import type {
+  CachedRemoteProtocolControlObject,
+  WebDavRemoteSnapshotCacheV1,
+} from "./remote-snapshot-cache";
+import {
   classifySharedSyncProtocolProfile,
   SHARED_SYNC_PROTOCOL_PROFILE_DIAGNOSTIC_EVENT,
   type SharedSyncProtocolInconsistencyEvidence,
@@ -373,6 +400,7 @@ import type { RetainedEmptyCollectionV1 } from "./retained-empty-collections";
 import type { PendingPathIdentityFolderMoveV1 } from "./pending-path-identity-folder-moves";
 import {
   collectOneWayLocalOnlyPaths,
+  isExcludedFromConflictCopyPath,
   isExcludedFromOneWaySyncPath,
 } from "./sync-direction";
 import {
@@ -455,10 +483,8 @@ import {
   type ExecutionMetrics,
   type ExecutionPhaseState,
   type FileTransferMetrics,
-  type InFlightTransfer,
   type PreparedDownload,
   type SyncRunPhase,
-  type SyncRunPhaseDurations,
   type UploadTransferObservation,
 } from "./executor-metrics";
 import { queueWaitObservation } from "./queue-wait-observation";
@@ -989,6 +1015,8 @@ function excludeSelectedCommunityPluginFiles(
 interface RemoteProjection {
   entries: RemoteFileEntry[];
   folders: RemoteFolderEntry[];
+  /** Present on full projections; used by the manifest folder-diff digest check. */
+  index?: RemoteIndexV2;
 }
 
 type LocalFolderInspection =
@@ -998,6 +1026,15 @@ type LocalFolderInspection =
   | { status: "present"; path?: string }
   | { status: "file" }
   | { status: "uncertain" };
+
+/** Three-valued emptiness of one local folder. `unknown` is a read failure,
+ *  not "non-empty": the caller must defer and leave a diagnostic instead of
+ *  pretending the folder still holds content. */
+type LocalFolderEmptiness = "empty" | "non-empty" | "unknown";
+
+/** Outcome of the automatic empty-shell delete. Non-empty / unknown never
+ *  throw: the folder delete defers and keeps the shell. */
+type LocalFolderShellDeleteOutcome = "deleted" | "non-empty" | "unknown";
 
 type RemoteFolderInspection =
   | { status: "missing" }
@@ -1106,6 +1143,12 @@ const DESKTOP_RECONSTRUCTION_BATCH_BYTES = 32 * 1024 * 1024;
 const MOBILE_RECONSTRUCTION_BATCH_BYTES = 8 * 1024 * 1024;
 const ANDROID_TEMP_WRITE_MAX_ATTEMPTS = 3;
 /**
+ * Manifest folder diff budgets: above either bound a full scan is cheaper and
+ * avoids turning a manifest change into an unbounded folder walk.
+ */
+const WEBDAV_INCREMENTAL_MAX_CHANGED_FOLDERS = 64;
+const WEBDAV_INCREMENTAL_MAX_SCANNED_FOLDERS = 128;
+/**
  * B3a：路径身份 provider 的小文件夹改名拆解上限（2026-11-24 用户拍板）。
  * 每个文件约 4 次请求，16 个文件仍在坚果云 600 请求/30 分钟预算内；更大的
  * 文件夹保持可见的 FolderDeferred，等下一刀的真实读数再放宽。
@@ -1113,14 +1156,20 @@ const ANDROID_TEMP_WRITE_MAX_ATTEMPTS = 3;
 const PATH_IDENTITY_FOLDER_MOVE_MAX_FILES = 16;
 const PATH_IDENTITY_FOLDER_MOVE_MAX_BYTES = 16 * 1024 * 1024;
 /**
- * 路径身份 provider（WebDAV/S3）同一依赖波内的并发建夹上限。
+ * 同一依赖波内的并发建夹上限（全部 provider 族）。
  *
  * 2026-11-29 现场（手机 → Tailscale → OpenList/夸克）：单次 MKCOL 约 2–3
  * 秒，六个独立目录串行 11 秒，六个并发 1.7 秒且 6/6 成功。建夹是幂等
  * 写（已存在由客户端回 405 吞掉），父级链顺序由依赖波保证；4 给每次
  * MKCOL 两侧的 PROPFIND／回读留出并发余量，不与上传池抢连接。
+ *
+ * 2026-12-04 起稳定身份 provider（OneDrive）同样按依赖波并发：一次建夹
+ * 固定要付「目标探测 + 父级归属 + POST + 按 ID 回读」四次串行往返，
+ * 首次同步里文件夹多的库会整段停在建夹上。服务端分配的身份与回执顺序
+ * 语义由每条目自己的 intent → create → read-back → receipt → checkpoint
+ * 保持；依赖波只让互不依赖的条目重叠。
  */
-const PATH_IDENTITY_FOLDER_CREATE_CONCURRENCY = 4;
+const FOLDER_CREATE_CONCURRENCY = 4;
 /** Mobile-only bounded settle re-reads after a local folder create. */
 const MOBILE_FOLDER_CREATE_READBACK_SETTLE_ATTEMPTS = 3;
 // M17 network backoff: while the last real transfer failure of a
@@ -1176,10 +1225,6 @@ function uploadCheckpointBatch(platform: HostPlatformFacts): number {
  *  has to stay responsive, so the wait re-checks the round instead of sleeping
  *  the full Retry-After in one go. */
 const UPLOAD_PAUSE_POLL_MS = 250;
-/** Upper bound for reading one self-sync bundle file to order a conflict by
- *  manifest version / build stamp. The real bundle is ~2.3 MB; a corrupted
- *  remote entry above this never becomes an ordering authority. */
-const SELF_SYNC_ORDERING_MAX_BYTES = 16 * 1024 * 1024;
 /** Bounded read-only observation retries for one failed upload intent. The
  *  first probe after a failed PUT is the only step that can settle the
  *  intent in the same round; a degraded link (2026-11-28 field: the tunnel
@@ -1273,6 +1318,59 @@ export interface ReviewedContentEqualityProof {
   remoteETag: string;
 }
 
+/**
+ * Result of fetching one released (cloud-only) file back.
+ *
+ * Every value is a disk/cloud fact, never "the round did not fail":
+ * - `downloaded` — verified bytes were atomically committed at the target path;
+ * - `already-local` — the bytes were already on disk (the record was stale);
+ * - `remote-missing` — the record names a cloud copy the cloud no longer has;
+ * - `cancelled` — the user stopped this fetch; no bytes were committed;
+ * - `failed` — network, auth or write failure.
+ */
+type FetchReleasedFileOutcome =
+  | "downloaded"
+  | "already-local"
+  | "remote-missing"
+  | "cancelled"
+  | "failed";
+
+/** Outcome plus the already-localized short cause carried for `failed`. */
+interface FetchReleasedFileResult {
+  status: FetchReleasedFileOutcome;
+  reason?: string;
+}
+
+/**
+ * Result of deleting the cloud copy behind one released (cloud-only) row.
+ *
+ * Every value is a live fact, not "the action did not throw":
+ * - `deleted` — the cloud item was deleted by this device and the read-back
+ *   proved it is gone (the deletion ledger carries the recovery clue);
+ * - `record-missing` — the release record disappeared before the action ran
+ *   (another path reconciled it); nothing was deleted;
+ * - `local-present` — bytes are back on this device, so the release no longer
+ *   authorises a cloud delete;
+ * - `cloud-missing` — the cloud copy is already gone; the record is kept;
+ * - `cloud-changed` — the path now holds another object or content other
+ *   devices changed; the record's facts were refreshed and the delete stopped;
+ * - `cancelled` — the queue entry was dropped before the delete request;
+ * - `failed` — network, auth or delete failure; the record is kept.
+ */
+type DeleteReleasedCloudCopyOutcome =
+  | "deleted"
+  | "record-missing"
+  | "local-present"
+  | "cloud-missing"
+  | "cloud-changed"
+  | "cancelled"
+  | "failed";
+
+interface DeleteReleasedCloudCopyResult {
+  status: DeleteReleasedCloudCopyOutcome;
+  reason?: string;
+}
+
 interface PlanItemMutationReceiptArgs {
   item: SyncPlanItem;
   itemResult: ItemExecutionResult;
@@ -1337,45 +1435,28 @@ export interface SyncCallbacks {
 }
 
 function availableSharedSyncProtocolTransportV2(
-  client: SyncProvider,
+  client: SyncProviderV2,
   vaultName: string,
 ): SharedSyncProtocolMutationTransportV2 | null {
-  const candidate = client as OneDriveClient & {
-    createSharedSyncProtocolV2?: OneDriveClient["createSharedSyncProtocolV2"];
-    readSharedSyncProtocolV2ById?:
-      OneDriveClient["readSharedSyncProtocolV2ById"];
+  const writes = client.protocolWrites;
+  if (!writes) return null;
+  return {
+    createOnly: (content) =>
+      writes.createSharedSyncProtocolV2(vaultName, content),
+    readById: (id) => writes.readSharedSyncProtocolV2ById(id),
   };
-  return typeof candidate.createSharedSyncProtocolV2 === "function"
-    && typeof candidate.readSharedSyncProtocolV2ById === "function"
-    ? {
-        createOnly: (content) =>
-          candidate.createSharedSyncProtocolV2(vaultName, content),
-        readById: (id) => candidate.readSharedSyncProtocolV2ById(id),
-      }
-    : null;
 }
 
 function availableSharedSyncProtocolRepairTransportV2(
-  client: SyncProvider,
+  client: SyncProviderV2,
 ): SharedSyncProtocolRepairTransportV2 | null {
-  const candidate = client as OneDriveClient & {
-    overwriteSharedSyncProtocolV2?:
-      OneDriveClient["overwriteSharedSyncProtocolV2"];
-    readSharedSyncProtocolV2ById?:
-      OneDriveClient["readSharedSyncProtocolV2ById"];
+  const writes = client.protocolWrites;
+  if (!writes) return null;
+  return {
+    overwriteOnly: (id, eTag, content) =>
+      writes.overwriteSharedSyncProtocolV2(id, eTag, content),
+    readById: (id) => writes.readSharedSyncProtocolV2ById(id),
   };
-  return typeof candidate.overwriteSharedSyncProtocolV2 === "function"
-    && typeof candidate.readSharedSyncProtocolV2ById === "function"
-    ? {
-        overwriteOnly: (id, eTag, content) =>
-          candidate.overwriteSharedSyncProtocolV2(
-            id,
-            eTag,
-            content,
-          ),
-        readById: (id) => candidate.readSharedSyncProtocolV2ById(id),
-      }
-    : null;
 }
 
 /** Per-chunk observer accepted by the batch metadata client (see
@@ -1398,17 +1479,9 @@ export function resolveBatchMetadataClient(
   metadataReason?: OneDriveMetadataReason,
   options?: { onChunkResolved?: BatchMetadataChunkObserver },
 ) => Promise<Map<string, DriveItem | null>>) | null {
-  const candidate = provider as OneDriveClient & {
-    getDriveItemMetadataByIds?: (
-      driveItemIds: readonly string[],
-      metadataReason?: OneDriveMetadataReason,
-      options?: { onChunkResolved?: BatchMetadataChunkObserver },
-    ) => Promise<Map<string, DriveItem | null>>;
-  } | null | undefined;
-  return candidate != null
-    && typeof candidate.getDriveItemMetadataByIds === "function"
-    ? candidate.getDriveItemMetadataByIds.bind(candidate)
-    : null;
+  const batch = (provider as Partial<SyncProviderV2> | null | undefined)
+    ?.batchMetadata;
+  return batch ? batch.getDriveItemMetadataByIds.bind(batch) : null;
 }
 
 /** Identity gate shared by every batched metadata refresh site: the refreshed
@@ -1426,28 +1499,49 @@ export function refreshedMetadataMatchesIdentity(
 }
 
 function availableSharedSyncProtocolTransportV3(
-  client: SyncProvider,
+  client: SyncProviderV2,
   vaultName: string,
 ): SharedSyncProtocolMutationTransportV3 | null {
-  const candidate = client as OneDriveClient & {
-    createSharedSyncProtocolV3?: OneDriveClient["createSharedSyncProtocolV3"];
-    readSharedSyncProtocolV3ById?:
-      OneDriveClient["readSharedSyncProtocolV3ById"];
+  const writes = client.protocolWrites;
+  if (!writes) return null;
+  return {
+    createOnly: (content) =>
+      writes.createSharedSyncProtocolV3(vaultName, content),
+    readById: (id) => writes.readSharedSyncProtocolV3ById(id),
   };
-  return typeof candidate.createSharedSyncProtocolV3 === "function"
-    && typeof candidate.readSharedSyncProtocolV3ById === "function"
-    ? {
-        createOnly: (content) =>
-          candidate.createSharedSyncProtocolV3(vaultName, content),
-        readById: (id) => candidate.readSharedSyncProtocolV3ById(id),
-      }
-    : null;
 }
 
 type SharedSyncProtocolObjects = {
   v2: SharedSyncProtocolObjectV2 | null;
   v3: SharedSyncProtocolObjectV3 | SharedSyncProtocolBindingProvenObject | null;
 };
+
+/** WebDAV manifest 增量候选；只在 Step 1.8→Step 3 的本轮内传递。 */
+type WebDavIncrementalCandidateV1 = {
+  readonly manifest: WebDavRemoteManifestV1;
+  readonly manifestETag: string;
+  readonly cache: WebDavRemoteSnapshotCacheV1;
+  readonly scope: SyncScope;
+};
+
+/** Convert a real-bytes observation to the cache shape; binding-proven slots
+ *  (content:null) are not cacheable and make the fast path fall back. */
+function cachedProtocolObject(
+  value:
+    | SharedSyncProtocolObjectV2
+    | SharedSyncProtocolObjectV3
+    | SharedSyncProtocolBindingProvenObject
+    | null,
+): CachedRemoteProtocolControlObject | null {
+  if (value === null || value.content === null) return null;
+  return { id: value.id, eTag: value.eTag, content: value.content };
+}
+
+function isStrongEtag(value: string | null): value is string {
+  return value !== null
+    && value.length > 0
+    && !/^W\//iu.test(value);
+}
 
 /** A protocol observation whose V3 slot is guaranteed to carry real bytes
  *  (binding-proven slots have been materialized or rejected). */
@@ -1642,6 +1736,8 @@ type SharedSyncProtocolStepResult<T> =
 type SharedSyncProtocolMutationReady = {
   status: "ready";
   source: "existing" | "created" | "create-race";
+  /** The byte-verified object of the slot this step read or created. */
+  object?: { id: string; eTag: string; content: string };
 };
 type SharedSyncProtocolMutationOutcome<
   T extends SharedSyncProtocolMutationReady,
@@ -1897,10 +1993,25 @@ type VerifyPendingV2ScopeRecoveryCandidatesArgs = {
   publishRecoveryVerification: (patch?: Partial<RemoteScopeRecoveryVerificationSummary>) => void;
 };
 
+
+type ExecutorRound = SyncRoundContext<
+  SharedSyncProtocolObjects,
+  SharedSyncProtocolObservationResult,
+  WebDavIncrementalCandidateV1
+>;
+
 export class SyncExecutor {
+
+  // ---- 00. 构造与字段区（声明顺序固定，不参与类内重排） ----
+
+
   private running = false;
   private sideActionRunning = false;
   private sideActionQueue: Promise<void> = Promise.resolve();
+  /** Abort signal for the one side action that is currently executing.
+   *  Side actions never overlap a round (`run()` refuses while the queue is
+   *  non-empty), so this is the provider's only active signal while set. */
+  private sideActionAbortController: AbortController | null = null;
   /** Single-flight tail for work a completed round deliberately does not
    *  await: currently only the healthy-round cloud bootstrap publication (a
    *  non-authoritative recovery hint, two Graph round trips). It is chained
@@ -1912,10 +2023,6 @@ export class SyncExecutor {
   private sideActionBatchSettled = 0;
   private cancelled = false;
   private cancelController: AbortController | null = null;
-  /** The main scan's cost facts for this round's diagnostic summary. Null
-   *  when the round ends before scanning; never a decision or cache input. */
-  private lastScanMetrics?: LocalScanMetrics;
-  private startGeneration = 0;
   private mutationSequence = 0;
   /** Cleanup-wave collector for cloud deletion ledger entries: while set, a
    *  delete hands its recovery clue to the wave instead of paying one whole
@@ -1943,12 +2050,6 @@ export class SyncExecutor {
    *  settled delete checkpoint may consume those paths. */
   private activeLocalDeleteDecisionEntries: ReadonlyMap<string, string> | null =
     null;
-  private activeSyncScope: SyncScope | null = null;
-  private remoteRecoveryPreviewRequired = false;
-  private localVersionRecoveredDuringLedger = false;
-  /** Execution-layer mismatches silently converged this round
-   * (candidate ①, 2026-09-06).  Reset at the start of every execute(). */
-  private convergencesThisRound = 0;
   /** One bounded remote-identity rebuild per round for the same-round
    *  checkpoint-repair lane. A receipted mutation whose checkpoint the
    *  committed tree refuses (stale path spelling, drifted parent) gets one
@@ -1956,13 +2057,6 @@ export class SyncExecutor {
    *  round cannot reveal a different tree because every own mutation is
    *  already checkpointed. Reset at the start of every execute(). */
   private mutationRecoveryHierarchyRebuiltThisRound = false;
-  /** Upload intents this round that failed for a transient reason and could
-   *  not be adjudicated read-only yet. Only these may be carried past the
-   *  round's shared checkpoint (availability: an upload never authorizes a
-   *  delete); a local I/O or permanent provider failure keeps the historical
-   *  fail-closed stop. Reset at the start of every execute(). */
-  private deferrableUnconfirmedUploadOperationIds = new Set<string>();
-  private completeRemoteItems: DriveItem[] | null = null;
   private isolatedMutationRecoveryPathCache: {
     records: readonly Readonly<MutationLedgerEntryV1>[];
     exactPathKeys: ReadonlySet<string>;
@@ -1982,7 +2076,7 @@ export class SyncExecutor {
   private readonly blockedUploadVersionHistory =
     new BlockedUploadVersionHistoryProbe({
       listVersions: (driveItemId) =>
-        this.provider.listDriveItemVersionsById(
+        this.provider.listRemoteItemVersionsById(
           driveItemId,
           "blockedRecoveryVersionHistory",
         ),
@@ -2010,15 +2104,6 @@ export class SyncExecutor {
     factsIdentity: readonly [unknown, unknown];
     snapshot: ManualMutationResolutionSnapshotV1;
   }>();
-  /** Latest mutation facts (ledger + pending conflicts references) used to
-   *  invalidate the bundle-review snapshot cache. Cache-hit comparison must
-   *  compare the two element references, never this tuple: the tuple is
-   *  freshly allocated on every call, so whole-tuple equality would never hit
-   *  and every reopen would rebuild + re-download the whole bundle (host
-   *  finding 2026-09-08: content ready 9–13.5s instead of 秒级). */
-  private bundleReviewCacheFacts(): readonly [unknown, unknown] {
-    return [this.state.mutationLedger, this.state.pendingConflicts];
-  }
   private communityPluginPreparedManifests = new Map<string, {
     sourceKey: string;
     prepared: PreparedDownload;
@@ -2040,27 +2125,14 @@ export class SyncExecutor {
    *  (network / service / timeout) since the last healthy observation.
    *  Session-scoped diagnostic counter; never gates behavior. */
   private consecutiveSharedProtocolObservationFailures = 0;
-  /** S1 observation blade comparison state (2026-10-16 §六 S1, user decision
-   *  2026-10-17): previous round's fact fingerprint + idle streak, held in
-   *  memory for the instance lifetime and deliberately not persisted — a
-   *  reload restarts the streak, so a verdict always takes two freshly
-   *  observed consecutive rounds. Diagnostic-only; never read by any sync
-   *  decision. */
-  private syncIdleObservation: SyncIdleObservationState = {
-    previousFingerprint: null,
-    streak: 0,
-  };
-  /** S4 termination-criterion blade (2026-10-16 §五 D3／§六 S4, user decision
-   *  2026-10-17): per-blocked-item fact fingerprints + consecutive-identical
-   *  streak, held in memory and never persisted (a reload restarts the
-   *  streak). Presentation state only: it classifies and remembers, performs
-   *  no data action and no sync decision reads it back — the sidebar consumes
-   *  {@link getSyncItemTerminationSnapshot} to replace a doomed re-check with
-   *  one terminal ending. */
-  private syncItemTermination = new SyncItemTerminationTracker();
+  /** 自同步三件套的冲突证据排序（刀 2 簇 1 外移；模块自身无状态）。 */
+  private readonly selfSyncBundleOrdering: SelfSyncBundleOrdering;
+
+  /** 轮末空转观测与逐项终止判定（刀 2 簇 2 外移；观察态在模块内）。 */
+  private readonly syncRoundObservation: SyncRoundObservation<SyncResult>;
 
   constructor(
-    private provider: SyncProvider,
+    private provider: SyncProviderV2,
     private scanner: LocalScanner,
     private state: StateManager,
     private vaultName: string,
@@ -2082,11 +2154,29 @@ export class SyncExecutor {
     private onSelfLocalDelete?: (path: string) => void,
     /** Provider-neutral first-sync scope source. When supplied and its four
      *  legacy identities match the observed vault scope, its S0 provider
-     *  fields are merged into `runStep1_5`'s scope before the first V2
+     *  fields are merged into `runStep02PrepareRemoteVaultScope`'s scope before the first V2
      *  protocol/envelope is written. Without it (every OneDrive caller today)
      *  the four-field behavior is byte-identical. */
     private providerScope?: SyncScope,
-  ) {}
+  ) {
+    this.selfSyncBundleOrdering = new SelfSyncBundleOrdering(
+      this.scanner,
+      () => this.provider,
+      this.vaultName,
+      (targetPath, tempPath, content) =>
+        this.writeBinaryTempFileWithAndroidZeroByteRetry(targetPath, tempPath, content),
+      this.diag,
+    );
+    this.syncRoundObservation = new SyncRoundObservation(
+      (result) => this.buildSyncRoundObservationInput(result),
+      (result) => this.collectBlockedItemRoundFacts(result),
+      this.diag,
+    );
+    this.transferMetrics = new TransferMetricsTracker(
+      () => this.activeRunMetrics,
+      () => this.provider,
+    );
+  }
 
   /** Live accumulator of the run in flight; the connection-speed sampler
    *  polls it on a fixed cadence. Not cleared at run end — callers gate on
@@ -2103,198 +2193,66 @@ export class SyncExecutor {
   private uploadConcurrencyMemory: number | null = null;
   private downloadConcurrencyMemory: number | null = null;
 
-  /** Transfers currently moving bytes, one handle per transport call.
-   *  Handles enter at the first nonzero byte event and always leave via the
-   *  trackTransfer finally, so a settled transfer never lingers here. */
-  private inFlightTransfers = new Set<InFlightTransfer>();
+  /** 本轮上下文；`run()` 入口新建、收尾丢弃。字段按主题分组，见
+   *  `SyncRoundContext`。 */
+  private round: SyncRoundContext<
+    SharedSyncProtocolObjects,
+    SharedSyncProtocolObservationResult,
+    WebDavIncrementalCandidateV1
+  > | null = null;
+  /** Side actions run outside a round and keep the historical shared
+   *  `activeSyncScope` value themselves; this preserves its null timing. */
+  private sideActionScope: SyncScope | null = null;
 
-  /** 整包提供方（`transferByteSignal = "whole-body"`）的活体读数窗口，
-   *  按运行账本对象归属：跨轮存活的传输只记到它开始时那一轮。只有达标
-   *  传输（声明大小 ≥ 256 KiB）入账，忙碌取这些传输在飞墙钟并集。 */
-  private wholeBodyRateWindows = new WeakMap<ExecutionMetrics, WholeBodyRateWindow>();
 
+  /** 传输度量跟踪器（刀 2 簇 4 外移；轮次账本经活读取口传入）。 */
+  private readonly transferMetrics: TransferMetricsTracker;
+
+  // ---- 01. 传输度量转发 — 进度、速率与令牌计量 ----
   /** Cumulative per-direction byte/time totals of the run in flight,
    *  composed with the byte-level overlay of transfers still in flight so
    *  the sampler's Δbytes/Δms is true throughput while a single file is
-   *  still transferring. `ms` is the direction's **busy wall clock**
-   *  (`busyMs`): it advances only while at least one transfer of that
-   *  direction is moving bytes — never the sum of the concurrent calls'
-   *  durations, which would divide the reading by the pool depth. Idle gaps,
-   *  planning, queueing and verification time fold into neither term. */
+   *  still transferring. */
   getActiveTransferMetrics(now: number = Date.now()): TransferRateTickSnapshot | null {
-    const metrics = this.activeRunMetrics;
-    if (!metrics) return null;
-    let uploadInFlightBytes = 0;
-    let downloadInFlightBytes = 0;
-    for (const transfer of this.inFlightTransfers) {
-      if (transfer.startedAt === 0) continue;
-      if (transfer.direction === "upload") {
-        uploadInFlightBytes += transfer.bytesSoFar;
-      } else {
-        downloadInFlightBytes += transfer.bytesSoFar;
-      }
-    }
-    return {
-      upload: {
-        bytes: metrics.fileTransfers.upload.logicalBytes + uploadInFlightBytes,
-        ms: this.busyWallClockMs("upload", metrics, now),
-      },
-      download: {
-        bytes: metrics.fileTransfers.download.logicalBytes + downloadInFlightBytes,
-        ms: this.busyWallClockMs("download", metrics, now),
-      },
-    };
+    return this.transferMetrics.getActiveTransferMetrics(now);
   }
 
-  /** One direction's busy wall clock: settled busy spans plus the span still
-   *  open, if a transfer is moving bytes right now. */
-  private busyWallClockMs(
-    direction: "upload" | "download",
-    metrics: ExecutionMetrics,
-    now: number,
-  ): number {
-    const settledMs = metrics.fileTransfers[direction].busyMs;
-    const openSince = this.transferBusySince[direction];
-    return openSince > 0
-      ? settledMs + Math.max(0, now - openSince)
-      : settledMs;
+  /** 提供方的字节进度形状是否为整包；转发给度量跟踪器。 */
+  providerReportsWholeBodyTransfers(): boolean {
+    return this.transferMetrics.providerReportsWholeBodyTransfers();
   }
 
-  /** A transfer signalled transfer start — any progress callback of the call,
-   *  including a pre-dispatch (0, size): the first one opens the busy span,
-   *  later ones only raise the in-flight depth. Whole-body transports report
-   *  their bytes only after the call settles, so waiting for downloaded>0
-   *  here would open the span after the payload already moved. */
-  private beginTransferBusy(
-    direction: "upload" | "download",
-    metrics: ExecutionMetrics | null,
-  ): void {
-    if (!metrics) return;
-    if (this.transferInFlightByDirection[direction]++ === 0) {
-      this.transferBusySince[direction] = Date.now();
-    }
+  /** 本轮整包传输的累计读数；转发给度量跟踪器。 */
+  getWholeBodyTransferFacts(
+    now: number = Date.now(),
+  ): Record<"upload" | "download", { bytes: number; ms: number }> {
+    return this.transferMetrics.getWholeBodyTransferFacts(now);
   }
 
-  /** A byte-moving transfer settled: the last one closes the busy span and
-   *  books its wall time into that direction's ledger. Concurrent spans
-   *  overlap, so the ledger holds wall clock — not the sum of the calls. */
-  private endTransferBusy(
-    direction: "upload" | "download",
-    metrics: ExecutionMetrics | null,
-  ): void {
-    if (!metrics) return;
-    const depth = this.transferInFlightByDirection[direction];
-    if (depth <= 0) return;
-    if (depth > 1) {
-      this.transferInFlightByDirection[direction] = depth - 1;
-      return;
-    }
-    this.transferInFlightByDirection[direction] = 0;
-    const openSince = this.transferBusySince[direction];
-    this.transferBusySince[direction] = 0;
-    if (openSince > 0) {
-      metrics.fileTransfers[direction].busyMs += Math.max(0, Date.now() - openSince);
-    }
-  }
-
-  /** Byte-moving depth per direction plus the open busy-span start (0 = idle).
-   *  The attribution to a run is the metrics object captured when the transfer
-   *  started, so a transfer outliving its run cannot bill the next one. */
-  private transferInFlightByDirection: Record<"upload" | "download", number> = {
-    upload: 0,
-    download: 0,
-  };
-  private transferBusySince: Record<"upload" | "download", number> = {
-    upload: 0,
-    download: 0,
-  };
-
-  /** Byte-level overlay for the connection-speed sampler: wrap a transport
-   *  progress callback so bytes moved by the transfer in flight are visible
-   *  to getActiveTransferMetrics before the file-level ledger accrues. The
-   *  handle leaves the set when the transport call settles, and the ledger
-   *  takes the bytes over at completion — the composed total never counts
-   *  them twice. */
-  private async trackTransfer<T>(
+  private trackTransfer<T>(
     direction: "upload" | "download",
     onProgress: ((downloaded: number, total: number) => void) | undefined,
     transfer: (report: (downloaded: number, total: number) => void) => Promise<T>,
   ): Promise<T> {
-    const runMetrics = this.activeRunMetrics;
-    const wholeBodyWindow = this.providerReportsWholeBodyTransfers()
-      ? this.wholeBodyRateWindowFor(runMetrics)
-      : null;
-    let wholeBodyCounted = false;
-    let wholeBodySucceeded = false;
-    const handle: InFlightTransfer = {
-      direction,
-      bytesSoFar: 0,
-      startedAt: 0,
-    };
-    this.inFlightTransfers.add(handle);
-    try {
-      const result = await transfer((downloaded, total) => {
-        // The busy span opens on the call's FIRST progress callback, including
-        // a pre-dispatch (0, size) signal — whole-body transports (simple PUT
-        // ≤4 MiB, the requestUrl whole-buffer fallback) move every byte before
-        // their only downloaded>0 report; opening on bytes alone books ~0 ms
-        // of busy time for the whole payload and the sampler folds MB-per-ms
-        // samples (真机 2026-10-28: 2694.5 MB/s on opening). A call that never
-        // fires a callback still owns no busy time.
-        if (handle.startedAt === 0) {
-          handle.startedAt = Date.now();
-          this.beginTransferBusy(direction, runMetrics);
-          if (wholeBodyWindow !== null) {
-            wholeBodyCounted = wholeBodyWindow.beginTransfer(
-              direction,
-              total,
-              handle.startedAt,
-            );
-          }
-        }
-        if (downloaded !== handle.bytesSoFar) handle.bytesSoFar = downloaded;
-        onProgress?.(downloaded, total);
-      });
-      wholeBodySucceeded = true;
-      return result;
-    } catch (error) {
-      // A3 (2026-10-26): stamp the bytes this call already moved onto the
-      // failure, so the diagnostic report can say "died after 1.2MB of 3.4MB"
-      // instead of only naming the error. One place covers every wrapped
-      // transfer (upload, download, streamed download to a temp file).
-      // Evidence only — the same error instance is rethrown unchanged, so
-      // every classification and retry decision downstream is untouched.
-      attachTransferredBytes(error, handle.bytesSoFar);
-      throw error;
-    } finally {
-      this.inFlightTransfers.delete(handle);
-      // A call owns busy time once it has fired any progress callback (its
-      // span opened); a call that failed before signalling anything never
-      // opened one. A signalled call that still settles byte-less books its
-      // burn as byte-less busy time — the sampler's zero fact, not a rate.
-      if (handle.startedAt > 0) this.endTransferBusy(direction, runMetrics);
-      // 整包窗口必须收口（在飞快照不能永久挂着），但只有成功包把字节
-      // 计入样本：失败包记 0 字节，免得把半包算成吞吐。
-      if (wholeBodyWindow !== null && wholeBodyCounted) {
-        wholeBodyWindow.endTransfer(
-          direction,
-          true,
-          wholeBodySucceeded ? handle.bytesSoFar : 0,
-          Date.now(),
-        );
-      }
-    }
+    return this.transferMetrics.trackTransfer(direction, onProgress, transfer);
   }
 
   private t(key: string, params?: Record<string, string | number>): string {
     return this.i18n?.t(key, params) ?? key;
   }
 
+  // ---- 02. 通知与待决问题文案 — 失败原因已归位 ----
   /**
    * Build one pending row. A deferred plugin-directory rename that is only a
    * case/NFC spelling divergence gets the exact two spellings and the manual
    * exit instead of the generic rename-conflict copy. The row and its issue
    * code stay the existing folder-deferred family; this changes copy only.
+   *
+   * 熔断行同理只改文案（2026-11-30）：breaker 把计划项改成 RetryLater 时，这一
+   * 行会整句替换成 `reason.circuitBreaker`，上一轮的真实原因（如「云端存储
+   * 空间不足」）就此消失——用户连续三轮后只看到「连续失败」，看不到为什么。
+   * 有旧行时改用带 `{cause}` 的句子把原因接回来。`item.reason` 与 issueCode
+   * 一律不动：前者封在计划摘要里，后者是熔断自己的分类依据。
    */
   private buildPendingIssueForPlanItem(item: SyncPlanItem): PendingIssue {
     const issue = buildPendingIssueFromPlanItem(
@@ -2302,6 +2260,22 @@ export class SyncExecutor {
       (key) => this.t(key),
       Date.now(),
     );
+    const carriedCause = this.breakerCarriedCauseForPlanItem(item);
+    if (carriedCause !== null) {
+      return {
+        ...issue,
+        reason: this.t("reason.circuitBreaker.withCause", { cause: carriedCause }),
+        // Persist the cause so later rounds re-read this field instead of the
+        // rendered sentence (which would nest on the next pass).
+        breakerCause: carriedCause,
+        breakerDeferral: true,
+      };
+    }
+    // A breaker row whose previous row carried no cause still needs the
+    // structured flag: the row is a back-off, not a stuck object.
+    if (item.type === SyncActionType.RetryLater && this.isBreakerPlanReason(item)) {
+      return { ...issue, breakerDeferral: true };
+    }
     if (issue.issueCode !== "local-rename-evidence-conflict") return issue;
     const conflict = this.communityPluginDirectorySpellingConflicts.get(
       item.path,
@@ -2314,6 +2288,66 @@ export class SyncExecutor {
         remoteDirectory: conflict.remoteDirectory,
       }),
     };
+  }
+
+  /**
+   * The real failure reason a breaker-deferred row would otherwise lose.
+   *
+   * The breaker rewrites the plan item's reason to `reason.circuitBreaker*`, so
+   * a row rebuilt from the item alone keeps only "failed several times in a
+   * row" — the actual cause ("cloud storage is full") is gone from the row
+   * for every round after the third failure. The previous round's row still
+   * carries it (the end-of-round reconcile is what overwrites it, and that
+   * runs after planning).
+   *
+   * `breakerCause` is what makes this stable across rounds: the previous row's
+   * `reason` is a rendered sentence, so re-reading it would nest the text
+   * ("failed several times: failed several times"). The first breaker round
+   * captures the real cause into the field; every later round re-reads the
+   * field instead of the sentence.
+   *
+   * Returns `null` whenever there is nothing honest to carry, so the caller
+   * falls back to the existing sentence byte-for-byte.
+   */
+  private breakerCarriedCauseForPlanItem(item: SyncPlanItem): string | null {
+    if (item.type !== SyncActionType.RetryLater) return null;
+    // Only the breaker's own reason: plan layers outside this file write other
+    // RetryLater literals, and those rows already state their own cause.
+    if (!this.isBreakerPlanReason(item)) return null;
+    const previous = this.state.pendingIssues.find(
+      (issue) => issue.path === item.path,
+    );
+    if (!previous) return null;
+    // By-design skips never reach the network; carrying their copy here would
+    // turn "excluded by your settings" into a failure cause.
+    if (
+      previous.actionType === SyncActionType.SkipLargeFile
+      || previous.actionType === SyncActionType.SkipIgnoredPath
+      || previous.actionType === SyncActionType.SkipOneDriveInvalidName
+    ) {
+      return null;
+    }
+    const carried = previous.breakerCause
+      // A previous row that is already a breaker deferral carries no real
+      // cause of its own: its `reason` is a breaker sentence, so feeding it
+      // back would nest ("failed several times: failed several times").
+      // Structural check against the persisted flag — never a comparison
+      // against translated copy. Rows written before that flag existed keep
+      // the same protection through `actionType === RetryLater`.
+      ?? (previous.breakerDeferral === true
+        || previous.actionType === SyncActionType.RetryLater
+        ? undefined
+        : previous.reason);
+    const cause = carried?.trim() ?? "";
+    return cause.length > 0 ? cause : null;
+  }
+
+  /** Whether this plan item's reason is one of the breaker's own sentences.
+   *  Compared against the raw plan-reason keys, which is what a plan item
+   *  carries (the rendered form only appears on a persisted pending row). */
+  private isBreakerPlanReason(item: SyncPlanItem): boolean {
+    const reason = item.reason as string | undefined;
+    return reason !== undefined && reason.startsWith("reason.circuitBreaker");
   }
 
   /**
@@ -2378,6 +2412,99 @@ export class SyncExecutor {
     return this.t("result.folderListIncomplete");
   }
 
+  private failureReason(error: unknown, path?: string): string {
+    if (error instanceof MutationNotAppliedError) {
+      return this.failureReason(error.original, path);
+    }
+    if (error instanceof LocalFolderCreateUnconfirmedError) {
+      return this.t("reason.folder.local-create-unconfirmed");
+    }
+    if (error instanceof LocalVersionChangedBeforeDeleteError) {
+      return this.t("syncView.failure.localChangedBeforeDelete");
+    }
+    if (
+      error instanceof DownloadRemoteVersionChangedError
+      || error instanceof DownloadedPayloadSizeMismatchError
+      || (isResponseByteBudgetError(error)
+        && (error.kind === "observed"
+          || error.kind === "declared-over-expected"))
+    ) {
+      // The same physical race ("the remote moved while we were reading it")
+      // has three detection points; they share one user-facing reason. The
+      // third one (2026-10-16) is the response header declaring more than the
+      // file's own metadata size — it used to share kind="declared" with the
+      // standing "this item can never transfer" fact and so failed the round.
+      return this.t("syncView.failure.remoteChangedDuringDownload");
+    }
+    const graphCode = error instanceof Error && "graphCode" in error
+      ? (error as { readonly graphCode?: unknown }).graphCode
+      : null;
+    if (typeof graphCode === "string") {
+      const webDavKey = webDavFailureReasonKey(graphCode);
+      if (webDavKey !== null) return this.t(webDavKey);
+    }
+    if (error instanceof RemoteError) {
+      // A Graph 400 on a file whose name contains characters OneDrive can never
+      // store (e.g. `?`) can never succeed, no matter how many times we retry or
+      // how correctly we encode the URL. Surface the exact offending character
+      // instead of the generic "remote request failed" so the user knows which
+      // part of the name to fix.
+      if (path && error.type === RemoteErrorType.Unknown && error.statusCode === 400) {
+        for (const segment of path.split("/")) {
+          const issue = this.providerNamingPolicy.describeInvalidName(segment);
+          if (!issue) continue;
+          switch (issue.kind) {
+            case "char":
+              return this.t("syncView.failure.remoteInvalidNameChar", { char: issue.char });
+            case "trailing-dot":
+              return this.t("syncView.failure.remoteInvalidNameTrailingDot");
+            case "trailing-space":
+              return this.t("syncView.failure.remoteInvalidNameTrailingSpace");
+            case "control-char":
+              return this.t("syncView.failure.remoteInvalidNameControlChar");
+          }
+        }
+      }
+      // 408 is classified as Unknown by HTTP status, but the pause gate and
+      // retry accounting already treat it as network-class; keep the visible
+      // reason consistent with them.
+      if (error.statusCode === 408) {
+        return this.t("syncView.failure.network");
+      }
+      switch (error.type) {
+        case RemoteErrorType.Unauthorized:
+        case RemoteErrorType.Forbidden:
+          return this.t("syncView.failure.contentUnavailable");
+        case RemoteErrorType.NetworkError:
+          return this.t("syncView.failure.network");
+        case RemoteErrorType.RateLimited:
+          return this.t("syncView.failure.rateLimited");
+        case RemoteErrorType.InsufficientStorage:
+          return this.t("syncView.failure.storageFull");
+        case RemoteErrorType.AuthExpired:
+          return this.t("syncView.failure.authExpired");
+        default:
+          return this.t("syncView.failure.remote");
+      }
+    }
+    if (error instanceof LocalWriteNotLandedError) {
+      // 本机写入的诚实结论：调用方（含手动/恢复链）一律给本地化的一句，绝不落到
+      // 英文内部串上；本机内容无法确认时用如实的那一句（`DECISIONS` 2026-09-23 第 9 点）。
+      return this.t(error.localStateUncertain
+        ? "notice.localWriteStateUncertain"
+        : "notice.localWriteNotLanded");
+    }
+    if (error instanceof Error) {
+      return presentKnownError(
+        error.message,
+        (key, params) => this.t(key, params),
+        (this.i18n?.language ?? "en") as "en" | "zh-cn",
+      )
+        ?? (error.message || this.t("syncView.failure.unknown"));
+    }
+    return this.t("syncView.failure.unknown");
+  }
+
   /** Show a translated notice to the user */
   private notice(key: string, params?: Record<string, string | number>): void {
     const critical = key === "result.legacyStateDisabled"
@@ -2403,80 +2530,19 @@ export class SyncExecutor {
     });
   }
 
-  private stopSideActionForStateRecovery(): boolean {
-    if (this.state.hasV2StateLoadRecoveryBlock) {
-      this.notice("result.v2StateLoadBlocked");
-      return true;
-    }
-    if (this.state.hasV2RemoteScopeRecovery) {
-      this.notice("result.v2ScopeRecoveryPending");
-      return true;
-    }
-    return false;
-  }
 
-  /**
-   * 切换本轮及后续轮次使用的远端 provider（W2b 接线）。
-   *
-   * 只在没有轮次在跑时允许；调用方负责保证已拿到同步锁。切换是**整实例**的：
-   * 执行器里 176 处 `this.provider` 全部经这一个字段读取，所以换 provider 不需要
-   * 逐处改签名。OneDrive 与 WebDAV 的 scope、能力位、身份语义都不同，因此调用方
-   * （`main.ts` 的云端分流）必须同时提供匹配的 `providerScope`。
-   *
-   * 返回 false 表示当前有同步在跑，调用方应按「稍后重试」处理，不要强切。
-   */
-  setProvider(provider: SyncProvider, providerScope?: SyncScope): boolean {
-    if (this.running || this.sideActionRunning) return false;
-    this.provider = provider;
-    this.providerScope = providerScope;
-    return true;
-  }
 
-  get isRunning(): boolean {
-    return this.running;
-  }
 
-  setAutomaticHandlingPolicy(policy: Readonly<AutomaticHandlingPolicy>): void {
-    this.automaticHandlingPolicy = { ...policy };
-  }
 
-  setSyncDirection(direction: SyncDirection): void {
-    this.syncDirection = readSyncDirection(direction);
-  }
-
-  /**
-   * 建计划时喂给 `buildCanonicalPlanCandidateV2` 的目录级确认标记输入＝**设备设置
-   * 本身**，不是本轮的模式生效策略。
-   *
-   * 单向模式把文件级删除跟随强制恒开（见 run() 里的模式生效策略与 finalize 挂点），
-   * 但排除块（配置白名单含 `themes/`／`snippets/`、社区插件、自身构筑物）保留双向
-   * 裁决：标记必须按设置值先建出来，再由 finalize 对模式自己的范围清掉。若这里直接
-   * 喂强制值，排除块的非空目录会被静默跟随删除，用户拿不到双向该有的确认行
-   * （2026-10-12 review）。
-   *
-   * W2b-2：提供方报告身份账本尚未确认时强制 false——目录级删除的
-   * `requiresConfirmation=false` 正是在这里定下来的，执行器的策略收口管不到
-   * 已经建好的标记，所以必须在建计划期就关掉。
-   */
-  private planBuildAutomaticDeleteLocalFiles(): boolean {
-    if (!this.providerConfirmsIdentity()) return false;
-    // 2026-11-28 B：路径身份云端的单向同步不自动跟随云端删除——建计划期就
-    // 保留目录删除的确认标记，避免它们在 finalize 前被标成自动动作。
-    if (this.syncDirection === "one-way" && this.providerUsesPathIdentity()) {
-      return false;
-    }
-    return this.automaticHandlingPolicy.autoDeleteLocalFiles;
-  }
-
-  setCommunityPluginSyncPolicy(
-    policy: Readonly<CommunityPluginSyncPolicyV1>,
-  ): void {
-    this.communityPluginSyncPolicy = cloneCommunityPluginSyncPolicy(policy);
-  }
-
-  getMobileDesktopOnlyCommunityPluginIds(): string[] {
-    return [...this.mobileDesktopOnlyPluginIds].sort((left, right) =>
-      left.localeCompare(right));
+  // ---- 03. 评审快照与用户决议 — 缓存事实已归位 ----
+  /** Latest mutation facts (ledger + pending conflicts references) used to
+   *  invalidate the bundle-review snapshot cache. Cache-hit comparison must
+   *  compare the two element references, never this tuple: the tuple is
+   *  freshly allocated on every call, so whole-tuple equality would never hit
+   *  and every reopen would rebuild + re-download the whole bundle (host
+   *  finding 2026-09-08: content ready 9–13.5s instead of 秒级). */
+  private bundleReviewCacheFacts(): readonly [unknown, unknown] {
+    return [this.state.mutationLedger, this.state.pendingConflicts];
   }
 
   /** Cheap eligibility gate for the fixed recovery CTA; it grants no I/O or mutation. */
@@ -2574,6 +2640,82 @@ export class SyncExecutor {
     }
   }
 
+  /**
+   * Zero-write exit for one blocked **receipted** ordinary-file record on the
+   * EasySync self-sync bundle (main.js / manifest.json / styles.css).
+   *
+   * The self-update bundle deliberately has no manual keep-side review
+   * (2026-08-05) and no plugin-ownership channel; before this exit, a receipt
+   * whose remote version was superseded could only be cleared by forced reset
+   * (field case 2026-12-01, iOS 1.7.4, manifest.json). Retiring the record
+   * writes no file: the path's next state is re-derived from the current
+   * two-sided facts by ordinary planning, including the existing self-sync
+   * bundle ordering (manifest version, then main.js build stamp).
+   *
+   * Every refusal is fail-closed and traced; the record then stays blocked
+   * exactly as before. Reset preflight (`observationOnly`) is deliberately
+   * excluded so the forced-reset tier does not silently become a normal reset
+   * (B1, 2026-10-13).
+   */
+  private async trySettleSelfSyncBundleMutationAsObserved(
+    record: Readonly<MutationLedgerEntryV1>,
+    observationOnly: boolean,
+  ): Promise<boolean> {
+    if (observationOnly) return false;
+    if (
+      !this.state.isV2StateActive
+      || this.state.hasMutationLedgerCorruption
+      || this.state.hasV2StateLoadRecoveryBlock
+      || this.state.hasV2RemoteScopeRecovery
+    ) return false;
+    const intent = record.intent;
+    if (isFolderMutationIntent(intent) || intent.version !== 1) return false;
+    const fileIntent: MutationIntentV1 = intent;
+    if (
+      !record.receipt
+      || (fileIntent.action !== "upload" && fileIntent.action !== "download")
+      || fileIntent.stateEffect !== undefined
+      || fileIntent.sourcePath !== undefined
+      || fileIntent.target !== undefined
+    ) return false;
+    if (
+      !isEasySyncSelfSyncFilePath(
+        fileIntent.path,
+        getConfigDir(this.scanner.vault),
+        this.scanner.pluginId,
+        this.scanner.ownPluginDir,
+      )
+    ) return false;
+    if (!isOrdinaryFileRecoveryRecord(record, fileIntent.scope)) return false;
+    try {
+      const settledObserved = await this.state
+        .settleSelfSyncBundleRecordAsObserved({ expectedRecord: record });
+      if (settledObserved) {
+        this.diag?.warn(
+          "state",
+          `blocked self-sync bundle record settled from current facts (zero write) — ${fileIntent.path}`,
+          {
+            operationId: fileIntent.operationId,
+            action: fileIntent.action,
+            mutations: 0,
+          },
+        );
+      }
+      return settledObserved;
+    } catch (error) {
+      this.diag?.warn(
+        "state",
+        `self-sync bundle record auto-settlement unavailable; keeping the record blocked — ${fileIntent.path}`,
+        {
+          operationId: fileIntent.operationId,
+          reason: describeError(error),
+          mutations: 0,
+        },
+      );
+      return false;
+    }
+  }
+
   /** Read-only facts for the narrow empty-folder resolution UI. */
   async getEmptyFolderResolutionSnapshot(
     path: string,
@@ -2635,10 +2777,17 @@ export class SyncExecutor {
     const entryReason = this.manualResolutionEntryReason();
     if (entryReason !== "ready") return { snapshot: null, reason: entryReason };
     const review = await this.buildCurrentStaleIdentityResolutionReview(path);
+    if (review.status === "already-gone") {
+      return { snapshot: null, reason: "already-gone" };
+    }
     if (review.status !== "ready") {
       this.diag?.warn("state", "stale identity resolution snapshot unavailable", {
         path,
         reason: review.status,
+        ...(review.status === "snapshot-unavailable"
+          && review.unavailableReason !== undefined
+          ? { unavailableReason: review.unavailableReason }
+          : {}),
         mutations: 0,
       });
       return { snapshot: null, reason: "facts-changed" };
@@ -3382,7 +3531,7 @@ export class SyncExecutor {
             await this.createLocalFolder(latest.path);
             if (
               (await this.inspectLocalFolder(latest.path)).status !== "present"
-              || !await this.isLocalFolderEmpty(latest.path)
+              || await this.inspectLocalFolderEmptiness(latest.path) !== "empty"
             ) {
               throw new Error(`Local empty-folder restore read-back failed: ${latest.path}`);
             }
@@ -3619,6 +3768,11 @@ export class SyncExecutor {
           return;
         }
         accepted = true;
+        // Restoring the folder means the bytes come back to this device, so
+        // any release record under it must stop suppressing them. Safe only
+        // after the anchors are retired: with no base entry left the cloud
+        // copy plans as a download, never as a mirrored deletion.
+        await this.dropReleaseRecordsBelow(reviewed.path);
         this.diag?.log(
           "state",
           "reviewed cloud folder subtree selected for ordinary local restore",
@@ -3782,6 +3936,11 @@ export class SyncExecutor {
       );
       if (!committed) return { deleted, value: undefined };
       deleted = true;
+      await this.dropReleaseRecordsBelow(current.path);
+      // The released files inside this subtree were part of what just went to
+      // the cloud recycle bin. Their records now describe objects that no
+      // longer exist, so drop them; a failure here only leaves stale rows the
+      // user can remove by hand.
       this.diag?.log(
         "execute",
         "reviewed cloud folder subtree deleted by root identity and content tag",
@@ -3936,6 +4095,10 @@ export class SyncExecutor {
               {
                 path: reviewed.path,
                 reason: current.status,
+                ...(current.status === "snapshot-unavailable"
+                  && current.unavailableReason !== undefined
+                  ? { unavailableReason: current.unavailableReason }
+                  : {}),
                 phase: "confirm",
                 mutations: 0,
               },
@@ -3966,7 +4129,13 @@ export class SyncExecutor {
             folderAnchors: publication.retiredFolderAnchors,
           },
         );
-        this.notice("notice.staleIdentity.retired", { path: reviewed.path });
+        this.notice(
+          reviewed.kind === "folder-active-forget"
+            && reviewed.issueCode === "target-occupied"
+            ? "notice.staleIdentity.keptBoth"
+            : "notice.staleIdentity.retired",
+          { path: reviewed.path },
+        );
         return true;
       },
       reviewed.kind === "folder-missing-remote" ? { status: "folder" } : undefined,
@@ -4042,68 +4211,9 @@ export class SyncExecutor {
     );
   }
 
-  get hasSideActionsInFlight(): boolean {
-    return this.sideActionRunning || this.queuedSideActionPaths.size > 0;
-  }
 
-  /** Side-action rows registered but not settled yet. While a round runs this
-   *  is exactly the confirmed-delete batch waiting behind it, so the panel can
-   *  fold the queued work into the round's own XX/XX counter. */
-  get queuedSideActionCount(): number {
-    return this.queuedSideActionPaths.size;
-  }
 
-  isSideActionQueued(path: string): boolean {
-    return this.queuedSideActionPaths.has(path);
-  }
-
-  cancel(): void {
-    this.invalidateLifecycle("cancel");
-  }
-
-  invalidateLifecycle(reason: string): void {
-    this.cancelled = true;
-    this.lifecycle.invalidate(reason);
-    this.cancelController?.abort();
-  }
-
-  get hasActivityInFlight(): boolean {
-    return this.running || this.hasSideActionsInFlight;
-  }
-
-  private markCancelled(result: SyncResult): void {
-    result.message = this.t("result.cancelled");
-    if (result.runFacts) result.runFacts.termination = "cancelled";
-  }
-
-  /** Record that this run paused with a durable plan held for review.
-   * Structured replacement for the pausedForReview localised-message sniff
-   * (review 2026-09-02, C9/C13 cross-cluster finding 6): consumers read
-   * `runFacts.planReviewPaused` instead of comparing translated text. */
-  private markPlanReviewPaused(result: SyncResult): SyncResult {
-    result.message = this.t("result.pausedForReview");
-    const prior = result.runFacts;
-    result.runFacts = {
-      termination: prior?.termination ?? "normal",
-      ordinaryPlanning: prior?.ordinaryPlanning ?? "not-entered",
-      userFileChanges: prior?.userFileChanges ?? "unknown",
-      planReviewPaused: true,
-    };
-    return result;
-  }
-
-  private canContinue(epoch: number, result?: SyncResult): boolean {
-    return !this.cancelled
-      && this.lifecycle.isCurrent(epoch)
-      && !result?.authExpired;
-  }
-
-  private shouldStop(result: SyncResult, epoch: number): boolean {
-    if (this.canContinue(epoch, result)) return false;
-    this.markCancelled(result);
-    return true;
-  }
-
+  // ---- 04. 当前评审事实与隔离恢复 — 含原 inspect 早期事实 ----
   private localMatchesRemoteHash(
     local: Pick<LocalFileEntry, "hash" | "size">,
     remote: { sha256Hash?: string; size: number },
@@ -5150,15 +5260,30 @@ export class SyncExecutor {
   private isolatableMutationRecoveryRecords(
     summary: Readonly<MutationRecoveryRunSummary>,
     syncScope: Readonly<SyncScope>,
-    options: { allowManagedConfigPaths: boolean },
+    options: {
+      allowManagedConfigPaths: boolean;
+      /**
+       * Live upload batches may refuse a receipt whose record shape no longer
+       * matches the just-written facts. The record itself is still an
+       * ordinary, path-bounded file record, so the same capsule can freeze it
+       * locally instead of stopping the whole vault. Recovery-time callers
+       * keep the historical facts-changed-only admission.
+       */
+      allowStateUnavailable?: boolean;
+    },
   ): {
     records: MutationLedgerEntryV1[];
     capsuleCounts: Partial<Record<IsolationCapsuleId, number>>;
   } | null {
     const records = this.state.mutationLedger;
+    const admittedBlockReason = summary.blockReason === "facts-changed"
+      || (
+        options.allowStateUnavailable === true
+        && summary.blockReason === "state-unavailable"
+      );
     if (
       summary.state !== "blocked"
-      || summary.blockReason !== "facts-changed"
+      || !admittedBlockReason
       || !summary.blockedOperationId
       || records.length < 1
       || !records.some((record) => record.intent.operationId
@@ -5419,14 +5544,6 @@ export class SyncExecutor {
     return this.isolatedMutationRecoveryPathCache;
   }
 
-  private sameRetainedMutationRecovery(
-    current: readonly Readonly<MutationLedgerEntryV1>[],
-    expected: readonly Readonly<MutationLedgerEntryV1>[],
-  ): boolean {
-    return expected.length > 0
-      && JSON.stringify(current) === JSON.stringify(expected);
-  }
-
   private planItemIntersectsIsolatedRecovery(
     item: Readonly<SyncPlanItem>,
     records: readonly Readonly<MutationLedgerEntryV1>[],
@@ -5544,7 +5661,19 @@ export class SyncExecutor {
   ): Promise<FolderSubtreeReviewSnapshotV1 | null> {
     const pending = this.state.pendingIssues.some((issue) =>
       issue.actionType === SyncActionType.FolderDeferred
-        && issue.issueCode === "anchored-folder-missing-local"
+        && (
+          issue.issueCode === "anchored-folder-missing-local"
+          || issue.issueCode === "released-files-in-folder"
+        )
+        && (
+          issue.path === path
+          || issue.path.startsWith(`${path}/`)
+          || path.startsWith(`${issue.path}/`)
+        ),
+    );
+    const releasedPending = this.state.pendingIssues.some((issue) =>
+      issue.actionType === SyncActionType.FolderDeferred
+        && issue.issueCode === "released-files-in-folder"
         && (
           issue.path === path
           || issue.path.startsWith(`${path}/`)
@@ -5557,6 +5686,10 @@ export class SyncExecutor {
     const scan = await this.scanner.scanAll();
     if (!scan.complete || !scan.folderScanComplete) return null;
     const scope = this.currentManualResolutionScanScope();
+    // Only the deleted-folder-with-released-files row carries this; the
+    // ordinary missing-local review keeps its own wording and never sees the
+    // field. Read from the row itself so a plan that stopped emitting it
+    // cannot resurrect a stale list.
     const snapshot = buildFolderSubtreeReviewSnapshotV1(path, {
       envelope,
       localFiles: scan.entries.filter((entry) =>
@@ -5568,6 +5701,7 @@ export class SyncExecutor {
       includeFilePath: scope.includeFilePath,
       includeFolderPath: scope.includeFolderPath,
       preserveFolderPath: scope.preserveFolderPath,
+      ...(releasedPending ? { releasedPaths: this.state.cloudOnlyPaths } : {}),
     });
     return snapshot;
   }
@@ -5610,12 +5744,12 @@ export class SyncExecutor {
     const [byId, atRemotePath, atLocalPath, targetParentById, targetParentByPath] =
       await Promise.all([
         this.provider.getDriveItemMetadataById(reviewed.remoteId),
-        this.provider.getDriveItemMetadata(this.vaultName, reviewed.remotePath),
-        this.provider.getDriveItemMetadata(this.vaultName, reviewed.localPath),
+        this.provider.getRemoteItemMetadata(this.vaultName, reviewed.remotePath),
+        this.provider.getRemoteItemMetadata(this.vaultName, reviewed.localPath),
         this.provider.getDriveItemMetadataById(reviewed.localTargetParentId),
         reviewed.localTargetParentPath === ""
           ? Promise.resolve(null)
-          : this.provider.getDriveItemMetadata(
+          : this.provider.getRemoteItemMetadata(
             this.vaultName,
             reviewed.localTargetParentPath,
           ),
@@ -5647,7 +5781,7 @@ export class SyncExecutor {
     }
     const [rootById, rootByPath] = await Promise.all([
       this.provider.getDriveItemMetadataById(root.remoteId),
-      this.provider.getDriveItemMetadata(this.vaultName, root.path),
+      this.provider.getRemoteItemMetadata(this.vaultName, root.path),
     ]);
     if (
       !rootById
@@ -5717,6 +5851,8 @@ export class SyncExecutor {
     const localFiles = scan.entries.filter(
       (entry) => scope.includeFilePath(entry.path),
     );
+    const releasedPaths = new Set(this.state.cloudOnlyPaths);
+    const releasedRemoteIds = new Set(this.state.cloudOnlyRemoteIds);
     const outcome = buildSharedFolderIdentityResolutionSnapshotV1(path, {
       envelope,
       localFiles,
@@ -5727,6 +5863,9 @@ export class SyncExecutor {
       includeFilePath: scope.includeFilePath,
       includeFolderPath: scope.includeFolderPath,
       preserveFolderPath: scope.preserveFolderPath,
+      allowSamePathSharedFolderReview: this.allowSamePathSharedFolderReview(),
+      isReleasedRemoteFile: (entry) =>
+        releasedRemoteIds.has(entry.id) || releasedPaths.has(entry.path),
     });
     if (outcome.status !== "ready") return outcome;
     const snapshot = outcome.snapshot;
@@ -5734,7 +5873,7 @@ export class SyncExecutor {
     for (const folder of snapshot.folders) {
       const [byId, byPath] = await Promise.all([
         this.provider.getDriveItemMetadataById(folder.driveId),
-        this.provider.getDriveItemMetadata(this.vaultName, folder.path),
+        this.provider.getRemoteItemMetadata(this.vaultName, folder.path),
       ]);
       if (
         !byId?.folder
@@ -5760,11 +5899,15 @@ export class SyncExecutor {
   ): Promise<
     | { status: "ready"; snapshot: StaleIdentityResolutionSnapshotV1 }
     | {
+        status: "snapshot-unavailable";
+        unavailableReason?: StaleIdentitySnapshotUnavailableReasonV1;
+      }
+    | { status: "already-gone" }
+    | {
         status:
           | "pending-missing"
           | "remote-index-incomplete"
           | "local-scan-incomplete"
-          | "snapshot-unavailable"
           | "live-facts-changed";
       }
   > {
@@ -5793,6 +5936,7 @@ export class SyncExecutor {
       return { status: "local-scan-incomplete" };
     }
     const scope = this.currentManualResolutionScanScope();
+    let unavailableReason: StaleIdentitySnapshotUnavailableReasonV1 | undefined;
     const snapshot = buildStaleIdentityResolutionSnapshotV1(
       path,
       issueCode,
@@ -5815,8 +5959,106 @@ export class SyncExecutor {
         automaticDeleteLocalFiles:
           this.automaticHandlingPolicy.autoDeleteLocalFiles,
       },
+      (reason) => {
+        unavailableReason = reason;
+      },
     );
-    if (!snapshot) return { status: "snapshot-unavailable" };
+    if (!snapshot) {
+      // A planner-derived folder row can outlive the plan that produced it
+      // when the round stops before Step 5.12. The plan-pre pass now owns the
+      // ordinary complete-facts shape; this branch stays the sidebar fallback
+      // for rows whose round cannot run the pass (failed cleanup/commit, an
+      // older plan, or a provider answer the committed index cannot prove).
+      // If a complete local scan and the committed remote index prove the
+      // whole tracked lineage is gone, retire the row and its dead anchors
+      // here instead of sending the user back through "sync again" forever.
+      // State-only; no content write.
+      if (DEAD_FOLDER_ISSUE_CODES.has(issueCode)) {
+        // The committed remote index may be older than a third-party cloud
+        // move. Before retiring anything, verify the live provider no longer
+        // has the anchor id or the path; an ambiguous/network answer keeps
+        // the row and the anchors.
+        let liveGone = false;
+        try {
+          const anchor = Object.values(
+            envelope.folderAnchors?.byAnchorId ?? {},
+          ).find((candidate) => candidate.lastPath === path);
+          const [byId, byPath] = await Promise.all([
+            anchor
+              ? this.provider.getDriveItemMetadataById(anchor.remoteId)
+              : Promise.resolve(null),
+            this.provider.getRemoteItemMetadata(this.vaultName, path),
+          ]);
+          liveGone = !byId && !byPath;
+        } catch {
+          liveGone = false;
+        }
+        if (!liveGone) {
+          this.diag?.warn(
+            "state",
+            "dead folder row retirement skipped: live remote object still present",
+            { path, issueCode, mutations: 0 },
+          );
+          return {
+            status: "snapshot-unavailable",
+            ...(unavailableReason !== undefined ? { unavailableReason } : {}),
+          };
+        }
+        const retired = await this.state.retireDeadFolderFacts({
+          scope: envelope.scope,
+          issuePaths: [path],
+          localFiles: scan.entries.filter((entry) =>
+            scope.includeFilePath(entry.path)),
+          localFolders: scan.folders,
+          localFolderScanComplete: scan.folderScanComplete,
+          includeFilePath: scope.includeFilePath,
+          includeFolderPath: scope.includeFolderPath,
+          preserveFolderPath: scope.preserveFolderPath,
+        }).catch((error: unknown) => {
+          this.diag?.warn(
+            "state",
+            "dead folder row retirement failed",
+            {
+              path,
+              issueCode,
+              detail: error instanceof Error ? error.message : String(error),
+              mutations: 0,
+            },
+          );
+          return null;
+        });
+        if (retired?.status === "accepted") {
+          this.diag?.log(
+            "state",
+            "dead folder row retired from complete facts",
+            {
+              path,
+              issueCode,
+              folderAnchors: retired.retiredFolderAnchors,
+              fileAnchors: retired.retiredFileAnchors,
+              mutations: 0,
+            },
+          );
+          return { status: "already-gone" };
+        }
+        if (retired?.status === "blocked") {
+          this.diag?.warn(
+            "state",
+            "dead folder row retirement was not committed",
+            {
+              path,
+              issueCode,
+              reason: retired.reason ?? "unknown",
+              mutations: 0,
+            },
+          );
+        }
+      }
+      return {
+        status: "snapshot-unavailable",
+        ...(unavailableReason !== undefined ? { unavailableReason } : {}),
+      };
+    }
     if (!await this.staleIdentityLiveFactsMatch(snapshot)) {
       return { status: "live-facts-changed" };
     }
@@ -5829,7 +6071,7 @@ export class SyncExecutor {
     const [primary, ...pathItems] = await Promise.all([
       this.provider.getDriveItemMetadataById(reviewed.primaryRemote.remoteId),
       ...reviewed.pathFacts.map((fact) =>
-        this.provider.getDriveItemMetadata(this.vaultName, fact.path)),
+        this.provider.getRemoteItemMetadata(this.vaultName, fact.path)),
     ]);
     if (!driveItemMatchesStaleIdentityFact(primary, reviewed.primaryRemote)) {
       return false;
@@ -5921,495 +6163,7 @@ export class SyncExecutor {
     }
   }
 
-  private currentRemoteFolderNode(remoteId: string):
-    { eTag?: string } | undefined {
-    const node = this.state.peekCommittedV2Envelope()?.remoteIndex.itemsById[remoteId];
-    return node?.kind === "folder" ? node : undefined;
-  }
-
-  private async inspectExactEmptyRemoteFolder(
-    reviewed: Readonly<Pick<
-      EmptyFolderResolutionSnapshotV1,
-      "path" | "remoteId" | "remoteCTag" | "parentRemoteId"
-    > & { remoteETag?: string }>,
-  ): Promise<ExactEmptyRemoteFolderInspection> {
-    const readExactIdentity = async (): Promise<DriveItem | null> => {
-      const [byId, byPath] = await Promise.all([
-        this.provider.getDriveItemMetadataById(reviewed.remoteId),
-        this.provider.getDriveItemMetadata(this.vaultName, reviewed.path),
-      ]);
-      if (
-        !byId?.folder
-        || !byPath?.folder
-        || byId.id !== reviewed.remoteId
-        || byPath.id !== reviewed.remoteId
-        || byId.parentReference?.id !== reviewed.parentRemoteId
-        || byPath.parentReference?.id !== reviewed.parentRemoteId
-        || (reviewed.remoteETag !== undefined
-          && byId.eTag !== reviewed.remoteETag)
-        || (reviewed.remoteETag !== undefined
-          && byPath.eTag !== reviewed.remoteETag)
-        || byId.cTag !== byPath.cTag
-        || (reviewed.remoteCTag !== undefined
-          && byId.cTag !== reviewed.remoteCTag)
-      ) return null;
-      return byId;
-    };
-
-    const first = await readExactIdentity();
-    if (!first) return { status: "changed" };
-    const children = await this.provider.listFolderChildrenById(
-      reviewed.remoteId,
-    );
-    if (children.length !== 0) return { status: "not-empty" };
-    const final = await readExactIdentity();
-    if (
-      !final
-      || final.eTag !== first.eTag
-      || final.cTag !== first.cTag
-    ) return { status: "changed" };
-    return {
-      status: "exact",
-      entry: toRemoteFolderEntry(reviewed.path, final),
-      ...(final.cTag ? { contentTag: final.cTag } : {}),
-    };
-  }
-
-  private async inspectLocalFolder(path: string): Promise<LocalFolderInspection> {
-    const vault = this.scanner.vault as LocalScanner["vault"] & {
-      getAbstractFileByPath?: (folderPath: string) => unknown;
-    };
-    try {
-      const abstract = vault.getAbstractFileByPath?.(path);
-      if (abstract) {
-        if (!(abstract instanceof TFolder)) return { status: "file" };
-        const canonicalPath = (abstract as { path?: unknown }).path;
-        return typeof canonicalPath === "string" && canonicalPath.length > 0
-          ? { status: "present", path: canonicalPath }
-          : { status: "present" };
-      }
-    } catch (error) {
-      this.reportLocalFolderInspectionUncertainty("index", error);
-      return { status: "uncertain" };
-    }
-
-    try {
-      const stat = await vault.adapter.stat(path);
-      if (!stat) return { status: "missing" };
-      const type = (stat as { type?: unknown }).type;
-      if (type === "folder") return { status: "present" };
-      if (type === "file") return { status: "file" };
-      const observedAdapter = vault.adapter as DataAdapter & {
-        list?: (folderPath: string) => Promise<unknown>;
-      };
-      if (typeof observedAdapter.list === "function") {
-        try {
-          await observedAdapter.list.call(observedAdapter, path);
-          return { status: "present" };
-        } catch (error) {
-          this.reportLocalFolderInspectionUncertainty("adapter-list", error);
-          return { status: "file" };
-        }
-      }
-      this.reportLocalFolderInspectionUncertainty("adapter-type", null);
-      return { status: "uncertain" };
-    } catch (error) {
-      this.reportLocalFolderInspectionUncertainty("adapter-stat", error);
-      return { status: "uncertain" };
-    }
-  }
-
-  /** Layer + error fingerprint of one `uncertain` local folder inspection.
-   *  Only the first occurrence of each layer+name emits a warn row; later
-   *  identical occurrences are counted and suppressed, so a bad storage
-   *  bridge failing 46 folders in one round leaves one row instead of 46
-   *  (2026-11-11 field report: eight partly-completed rounds, zero diagnostic
-   *  rows). The map persists for the instance lifetime by design: the count is
-   *  a cumulative fingerprint of the environment, not per-round state. */
-  private readonly localFolderUncertaintyCounts = new Map<string, number>();
-
-  private reportLocalFolderInspectionUncertainty(
-    layer: "index" | "adapter-stat" | "adapter-type" | "adapter-list",
-    error: unknown,
-  ): void {
-    const errorName = error instanceof Error ? error.name : null;
-    const key = `${layer}:${errorName ?? "no-error"}`;
-    const count = (this.localFolderUncertaintyCounts.get(key) ?? 0) + 1;
-    this.localFolderUncertaintyCounts.set(key, count);
-    if (count > 1) {
-      // The first occurrence already emitted the row; later identical
-      // failures are only counted (46 identical failures stay one diag row).
-      return;
-    }
-    this.diag?.warn(
-      "execute",
-      `local folder inspection uncertain — ${layer}${errorName ? ` (${errorName})` : ""}`,
-      {
-        layer,
-        errorName: errorName ?? undefined,
-        count,
-        description: error ? describeError(error) : undefined,
-      },
-    );
-  }
-
-  private async inspectRemoteFolder(path: string): Promise<RemoteFolderInspection> {
-    const item = await this.provider.getDriveItemMetadata(this.vaultName, path);
-    if (!item) return { status: "missing" };
-    if (!item.folder) return { status: "file" };
-    if (!item.id || !item.name || !item.parentReference?.id) {
-      throw new Error(`Remote folder identity is incomplete: ${path}`);
-    }
-    return {
-      status: "folder",
-      entry: {
-        path,
-        driveId: item.id,
-        parentId: item.parentReference.id,
-        name: item.name,
-        eTag: item.eTag,
-        cTag: item.cTag,
-      },
-    };
-  }
-
-  private folderRemoteExpectationMatches(
-    current: RemoteFolderInspection,
-    expected: FolderMutationIntentV2["expectedRemote"],
-  ): boolean {
-    if (!expected.exists) return current.status === "missing";
-    return current.status === "folder"
-      && current.entry.driveId === expected.driveId
-      && current.entry.parentId === expected.parentId
-      && (
-        expected.eTag === undefined
-        || current.entry.eTag === expected.eTag
-      );
-  }
-
-  private async createLocalFolder(path: string): Promise<void> {
-    const configDir = getConfigDir(this.scanner.vault);
-    const useAdapter = path === configDir || path.startsWith(`${configDir}/`);
-    const vault = this.scanner.vault as LocalScanner["vault"] & {
-      createFolder?: (folderPath: string) => Promise<void>;
-    };
-    if (!useAdapter && typeof vault.createFolder === "function") {
-      await vault.createFolder(path);
-      return;
-    }
-    await vault.adapter.mkdir(path);
-  }
-
-  /**
-   * Mobile Obsidian's index and adapter can lag one beat behind a newly
-   * created folder (the iOS diagnostic report shows the same adapter
-   * divergence as per-round `stat = null` on hosted config files). After a
-   * local folder create, settle re-read with a bounded budget: visible means
-   * the normal receipt/checkpoint close runs; still invisible falls through
-   * to the existing failure-classification chain instead of failing the
-   * round on a mere read-back lag.
-   */
-  private async inspectLocalFolderAfterFolderCreate(
-    path: string,
-  ): Promise<LocalFolderInspection> {
-    const attempts = this.platform.isMobileApp
-      ? MOBILE_FOLDER_CREATE_READBACK_SETTLE_ATTEMPTS
-      : 1;
-    for (let attempt = 1; attempt <= attempts; attempt++) {
-      const inspection = await this.inspectLocalFolder(path);
-      if (inspection.status === "present" || attempt === attempts) {
-        return inspection;
-      }
-      await new Promise<void>((resolve) =>
-        compatSetTimeout(() => resolve(), FOLDER_CREATE_READBACK_SETTLE_MS));
-    }
-    return { status: "uncertain" };
-  }
-
-  /**
-   * A case-insensitive host resolves both spellings of a folder to the same
-   * directory. The vault index may still answer the old casing with null, so
-   * list the shared parent and count the children at this identity: exactly
-   * one means the source and target are the same folder (a case rename), two
-   * means a real destination occupant. An unavailable listing is a defer.
-   */
-  private async localFolderAliasAtIdentity(
-    parent: string,
-    path: string,
-  ): Promise<boolean> {
-    const adapter = this.scanner.vault.adapter as DataAdapter & {
-      list?: (folderPath: string) => Promise<{ folders?: string[] }>;
-    };
-    if (typeof adapter.list !== "function") return false;
-    try {
-      const listing = await adapter.list(parent);
-      return (listing.folders ?? []).filter((folder) =>
-        normalizeRemotePathKey(folder)
-          === normalizeRemotePathKey(path)).length === 1;
-    } catch (error) {
-      this.reportLocalFolderInspectionUncertainty("adapter-list", error);
-      return false;
-    }
-  }
-
-  private async renameLocalFolder(sourcePath: string, targetPath: string): Promise<void> {
-    const configDir = getConfigDir(this.scanner.vault);
-    const touchesConfig = [sourcePath, targetPath].some(
-      (path) => path === configDir || path.startsWith(`${configDir}/`),
-    );
-    await this.ensureParentDirs(targetPath);
-    if (touchesConfig) {
-      const adapter = this.scanner.vault.adapter as DataAdapter & {
-        rename?: (from: string, to: string) => Promise<void>;
-      };
-      if (typeof adapter.rename !== "function") {
-        throw new Error(`Local adapter cannot move a config folder safely: ${sourcePath}`);
-      }
-      await adapter.rename(sourcePath, targetPath);
-    } else {
-      const vault = this.scanner.vault as LocalScanner["vault"] & {
-        getAbstractFileByPath?: (path: string) => unknown;
-        rename?: (file: TFolder, target: string) => Promise<void>;
-      };
-      const source = vault.getAbstractFileByPath?.(sourcePath);
-      if (!(source instanceof TFolder) || typeof vault.rename !== "function") {
-        throw new Error(`Local folder identity changed before move: ${sourcePath}`);
-      }
-      await vault.rename(source, targetPath);
-    }
-    const [sourceAfter, targetAfter] = await Promise.all([
-      this.inspectLocalFolder(sourcePath),
-      this.inspectLocalFolder(targetPath),
-    ]);
-    if (sourceAfter.status !== "missing" || targetAfter.status !== "present") {
-      throw new Error(`Local folder move read-back failed: ${sourcePath} -> ${targetPath}`);
-    }
-  }
-
-  private async renameLocalFile(sourcePath: string, targetPath: string): Promise<void> {
-    const configDir = getConfigDir(this.scanner.vault);
-    const touchesConfig = [sourcePath, targetPath].some(
-      (path) => path === configDir || path.startsWith(`${configDir}/`),
-    );
-    await this.ensureParentDirs(targetPath);
-    if (touchesConfig) {
-      const adapter = this.scanner.vault.adapter as DataAdapter & {
-        rename?: (from: string, to: string) => Promise<void>;
-      };
-      if (typeof adapter.rename !== "function") {
-        throw new Error(`Local adapter cannot move a config file safely: ${sourcePath}`);
-      }
-      await adapter.rename(sourcePath, targetPath);
-      return;
-    }
-    const vault = this.scanner.vault as LocalScanner["vault"] & {
-      getAbstractFileByPath?: (path: string) => unknown;
-      rename?: (file: TFile, target: string) => Promise<void>;
-    };
-    const source = vault.getAbstractFileByPath?.(sourcePath);
-    if (!(source instanceof TFile) || typeof vault.rename !== "function") {
-      throw new Error(`Local file identity changed before move: ${sourcePath}`);
-    }
-    await vault.rename(source, targetPath);
-  }
-
-  private async isLocalFolderEmpty(path: string): Promise<boolean> {
-    const adapter = this.scanner.vault.adapter as DataAdapter & {
-      list?: (folderPath: string) => Promise<unknown>;
-    };
-    if (typeof adapter.list !== "function") return false;
-    try {
-      const result = await adapter.list(path) as {
-        files?: unknown;
-        folders?: unknown;
-      };
-      return Array.isArray(result?.files)
-        && Array.isArray(result?.folders)
-        && result.files.length === 0
-        && result.folders.length === 0;
-    } catch {
-      return false;
-    }
-  }
-
-  private async deleteEmptyLocalFolder(path: string): Promise<void> {
-    const configDir = getConfigDir(this.scanner.vault);
-    if (isProtectedFolderDeletePath(path, configDir)) {
-      throw new Error(`Protected config folder cannot be deleted by folder sync: ${path}`);
-    }
-    if (!await this.isLocalFolderEmpty(path)) {
-      throw new Error(`Local folder is not confirmed empty: ${path}`);
-    }
-    // 宿主把配置目录整棵子树排除在库索引外（2026-11-25 真宿主实测：
-    // `.obsidian` 及其后代在 `getAbstractFileByPath` 里都是 null），
-    // FileManager 拿不到可擦除的 TFolder，主题/代码片段的空壳删除会永久
-    // 失败并卡在「需要处理」。配置目录里的空壳没有可保留的内容，也不写进
-    // 宿主管理的 `.trash`（那是黑箱）；空壳已由上面证明为空，直接用目录
-    // 删除接口移除。非递归删除是第二道闸：判空与删除之间若落进内容，宿主
-    // 会拒绝而不是把新内容一起删掉（可逆性优先）。普通目录仍走库索引 +
-    // 回收站；索引里缺身份时保持失败关闭。
-    if (path === configDir || path.startsWith(`${configDir}/`)) {
-      const adapter = this.scanner.vault.adapter as DataAdapter & {
-        rmdir?: (folderPath: string, recursive: boolean) => Promise<void>;
-      };
-      if (typeof adapter.rmdir !== "function") {
-        throw new Error(`Local folder cannot be removed safely: ${path}`);
-      }
-      this.onSelfLocalDelete?.(path);
-      try {
-        await adapter.rmdir(path, false);
-      } catch (error) {
-        this.diag?.warn(
-          "execute",
-          `config folder shell remove failed — ${path}`,
-          { reason: describeError(error), mutations: 0 },
-        );
-        const after = await this.inspectLocalFolder(path);
-        if (after.status !== "missing") {
-          throw new Error(
-            after.status === "present" && !await this.isLocalFolderEmpty(path)
-              ? `Local folder is not confirmed empty: ${path}`
-              : `Local folder delete read-back failed: ${path}`,
-          );
-        }
-      }
-    } else {
-      const vault = this.scanner.vault as LocalScanner["vault"] & {
-        getAbstractFileByPath?: (folderPath: string) => unknown;
-      };
-      const folder = vault.getAbstractFileByPath?.(path);
-      if (!(folder instanceof TFolder) || !this.fileManager) {
-        throw new Error(`Local folder cannot be moved to trash safely: ${path}`);
-      }
-      this.onSelfLocalDelete?.(path);
-      await this.fileManager.trashFile(folder);
-    }
-    if ((await this.inspectLocalFolder(path)).status !== "missing") {
-      throw new Error(`Local folder delete read-back failed: ${path}`);
-    }
-  }
-
-  private localExpectationMatches(
-    expected: LocalFileEntry | undefined,
-    current: LocalFileInspection,
-  ): boolean {
-    if (current.status === "uncertain") return false;
-    if (!expected) return current.status === "missing";
-    return current.status === "present"
-      && Boolean(current.entry)
-      && current.entry!.hash === expected.hash
-      && current.entry!.size === expected.size;
-  }
-
-  /** Ask the scanner for its content-free stat probe. Returns null only for
-   *  legacy scanner doubles that predate the probe; production `LocalScanner`
-   *  always exposes it, so the wave gate below is a test-double no-op rather
-   *  than a production bypass. */
-  private async inspectLocalVersionStat(
-    path: string,
-  ): Promise<LocalFileStatInspection | null> {
-    const scanner = this.scanner as LocalScanner & {
-      inspectFileStat?: (filePath: string) => Promise<LocalFileStatInspection>;
-    };
-    if (typeof scanner.inspectFileStat !== "function") return null;
-    return scanner.inspectFileStat(path);
-  }
-
-  /** Last-instant gate for one confirm-delete erase (2026-10-26): the reviewed
-   *  local mtime+size must still match. It reads the same `adapter.stat` facts
-   *  `guardReviewedLocalVersion` starts from, but skips the whole-file read and
-   *  SHA-256, so the window is one millisecond-scale stat per member instead
-   *  of the whole wave. It supplements, never replaces, the hash guard: a
-   *  mismatch skips only this member (notice + pending row kept), an unreadable
-   *  probe fails closed, and a scanner without the probe (legacy test doubles)
-   *  keeps its pre-gate behavior. A metadata-only change is treated as drift
-   *  too (conservative; the next round refreshes the row from current facts). */
-  private async localVersionStillMatchesReviewedFacts(
-    pending: SyncPlanItem,
-  ): Promise<boolean> {
-    const expected = pending.local;
-    if (!expected) return true;
-    let current: LocalFileStatInspection | null;
-    try {
-      current = await this.inspectLocalVersionStat(pending.path);
-    } catch (error) {
-      this.diag?.warn(
-        "execute",
-        `local stat re-check failed before reviewed erase — ${pending.path}`,
-        describeError(error),
-      );
-      return false;
-    }
-    if (current === null) return true;
-    if (current.status !== "present" || current.size !== expected.size) {
-      return false;
-    }
-    // Legacy rows without a finite mtime keep the size half of the gate; the
-    // reviewed content was already proven by the wave's SHA-256 guard.
-    return !Number.isFinite(expected.mtime) || current.mtime === expected.mtime;
-  }
-
-  /** Read-only eligibility gate used before adaptive network prefetch.
-   *  A2 (2026-09-08): mobile is no longer excluded — it joins the same
-   *  bounded prefetch machinery with a lower concurrency ceiling
-   *  (MOBILE_DOWNLOAD_MAX_CONCURRENCY = 2). Local CAS, temp verification,
-   *  intent/receipt and checkpoint commits below remain strictly serial
-   *  per file on every platform. */
-  private async canPrefetchDownload(item: SyncPlanItem): Promise<boolean> {
-    if (
-      item.type !== SyncActionType.Download
-      || !item.remote
-      || item.remote.size > ADAPTIVE_DOWNLOAD_MAX_BYTES
-    ) return false;
-    const current = await this.inspectLocalPath(item.path);
-    return current === null || this.localExpectationMatches(item.local, current);
-  }
-
-  /** Compare the current local file with the exact version shown to the user.
-   *  Legacy scanner doubles do not expose inspectFile(); production always does.
-   *  When the decision's local facts have demonstrably changed (present but
-   *  different, or now missing), mirror guardReviewedRemoteVersion: rebuild
-   *  the pending row from current facts with a fresh decision token instead of
-   *  re-blocking the same stale snapshot forever (SC-07: re-show the current
-   *  difference, never silently reuse or execute the old choice). An
-   *  uncertain read keeps the plain block — a failed read is not a fact
-   *  change. A scanner without inspection (test doubles only; production
-   *  always implements it) has no version evidence to compare, so the
-   *  reviewed action proceeds. */
-  private async guardReviewedLocalVersion(
-    path: string,
-    expected: LocalFileEntry | undefined,
-    noticeKey: "notice.conflict.failed" | "notice.delete.failed",
-    refresh?: { pendingKind: "conflict" | "delete"; item: SyncPlanItem },
-  ): Promise<boolean> {
-    let current: LocalFileInspection | null;
-    try {
-      current = await this.inspectLocalPath(path);
-      if (current === null || this.localExpectationMatches(expected, current)) return true;
-    } catch (error) {
-      this.diag?.warn(
-        "execute",
-        `local version check failed before reviewed action — ${path}`,
-        describeError(error),
-      );
-      this.diag?.warn("execute", `reviewed action blocked — ${path} changed locally`);
-      this.notice(noticeKey, { path, reason: this.t("notice.localChangedSinceReview") });
-      return false;
-    }
-    if (current.status === "uncertain" || !refresh) {
-      this.diag?.warn("execute", `reviewed action blocked — ${path} changed locally`);
-      this.notice(noticeKey, { path, reason: this.t("notice.localChangedSinceReview") });
-      return false;
-    }
-    await this.refreshPendingDecisionAfterLocalChange(refresh.pendingKind, refresh.item, current);
-    this.diag?.warn(
-      "execute",
-      `reviewed decision rebuilt from current local facts — ${path} (${current.status})`,
-    );
-    this.notice(noticeKey, { path, reason: this.t("notice.decisionExpired") });
-    return false;
-  }
-
+  // ---- 05. 待确认决策行与令牌 — 整块归位 ----
   /** Rebuild one pending decision row from current local facts, mirroring the
    *  remote-side rebuild inside guardReviewedRemoteVersion. Conflict rows are
    *  upserted with the current local entry and a fresh decision token; the
@@ -6478,7 +6232,7 @@ export class SyncExecutor {
   /**
    * The user-visible pending decision a plan item contributes, or null. Both
    * writers of that row — the plan-step delivery in
-   * `runStep7_6PrunePendingDecisions` and the execution loop's collection —
+   * `runStep26PrunePendingDecisions` and the execution loop's collection —
    * build it through this single mapping, so the row that lands with the plan
    * and the row the end-of-round upsert owns can never drift apart. The
    * `decisionToken` is derived deterministically from the plan item
@@ -6675,6 +6429,603 @@ export class SyncExecutor {
     return false;
   }
 
+  /** Retire one pending decision row because its reviewed versions can no
+   *  longer authorize any mutation (SC-08 safe subset). Zero mutations. */
+  private async retirePendingDecisionRow(
+    pendingKind: "conflict" | "delete",
+    path: string,
+  ): Promise<void> {
+    if (pendingKind === "delete") {
+      await this.state.removePendingDelete(path);
+      return;
+    }
+    await this.state.removePendingConflict(path);
+  }
+
+  // ---- 06. 本机/远端文件夹事实与空壳 ----
+  private currentRemoteFolderNode(remoteId: string):
+    { eTag?: string } | undefined {
+    const node = this.state.peekCommittedV2Envelope()?.remoteIndex.itemsById[remoteId];
+    return node?.kind === "folder" ? node : undefined;
+  }
+
+  private async inspectExactEmptyRemoteFolder(
+    reviewed: Readonly<Pick<
+      EmptyFolderResolutionSnapshotV1,
+      "path" | "remoteId" | "remoteCTag" | "parentRemoteId"
+    > & { remoteETag?: string }>,
+  ): Promise<ExactEmptyRemoteFolderInspection> {
+    const readExactIdentity = async (): Promise<DriveItem | null> => {
+      const [byId, byPath] = await Promise.all([
+        this.provider.getDriveItemMetadataById(reviewed.remoteId),
+        this.provider.getRemoteItemMetadata(this.vaultName, reviewed.path),
+      ]);
+      if (
+        !byId?.folder
+        || !byPath?.folder
+        || byId.id !== reviewed.remoteId
+        || byPath.id !== reviewed.remoteId
+        || byId.parentReference?.id !== reviewed.parentRemoteId
+        || byPath.parentReference?.id !== reviewed.parentRemoteId
+        || (reviewed.remoteETag !== undefined
+          && byId.eTag !== reviewed.remoteETag)
+        || (reviewed.remoteETag !== undefined
+          && byPath.eTag !== reviewed.remoteETag)
+        || byId.cTag !== byPath.cTag
+        || (reviewed.remoteCTag !== undefined
+          && byId.cTag !== reviewed.remoteCTag)
+      ) return null;
+      return byId;
+    };
+
+    const first = await readExactIdentity();
+    if (!first) return { status: "changed" };
+    const children = await this.provider.listFolderChildrenById(
+      reviewed.remoteId,
+    );
+    if (children.length !== 0) return { status: "not-empty" };
+    const final = await readExactIdentity();
+    if (
+      !final
+      || final.eTag !== first.eTag
+      || final.cTag !== first.cTag
+    ) return { status: "changed" };
+    return {
+      status: "exact",
+      entry: toRemoteFolderEntry(reviewed.path, final),
+      ...(final.cTag ? { contentTag: final.cTag } : {}),
+    };
+  }
+
+  private async inspectLocalFolder(path: string): Promise<LocalFolderInspection> {
+    const vault = this.scanner.vault as LocalScanner["vault"] & {
+      getAbstractFileByPath?: (folderPath: string) => unknown;
+    };
+    try {
+      const abstract = vault.getAbstractFileByPath?.(path);
+      if (abstract) {
+        if (!(abstract instanceof TFolder)) return { status: "file" };
+        const canonicalPath = (abstract as { path?: unknown }).path;
+        return typeof canonicalPath === "string" && canonicalPath.length > 0
+          ? { status: "present", path: canonicalPath }
+          : { status: "present" };
+      }
+    } catch (error) {
+      this.reportLocalFolderInspectionUncertainty("index", error);
+      return { status: "uncertain" };
+    }
+
+    try {
+      const stat = await vault.adapter.stat(path);
+      if (!stat) return { status: "missing" };
+      const type = (stat as { type?: unknown }).type;
+      if (type === "folder") return { status: "present" };
+      if (type === "file") return { status: "file" };
+      const observedAdapter = vault.adapter as DataAdapter & {
+        list?: (folderPath: string) => Promise<unknown>;
+      };
+      if (typeof observedAdapter.list === "function") {
+        try {
+          await observedAdapter.list.call(observedAdapter, path);
+          return { status: "present" };
+        } catch (error) {
+          this.reportLocalFolderInspectionUncertainty("adapter-list", error);
+          return { status: "file" };
+        }
+      }
+      this.reportLocalFolderInspectionUncertainty("adapter-type", null);
+      return { status: "uncertain" };
+    } catch (error) {
+      this.reportLocalFolderInspectionUncertainty("adapter-stat", error);
+      return { status: "uncertain" };
+    }
+  }
+
+  /** Layer + error fingerprint of one `uncertain` local folder inspection.
+   *  Only the first occurrence of each layer+name emits a warn row; later
+   *  identical occurrences are counted and suppressed, so a bad storage
+   *  bridge failing 46 folders in one round leaves one row instead of 46
+   *  (2026-11-11 field report: eight partly-completed rounds, zero diagnostic
+   *  rows). The map persists for the instance lifetime by design: the count is
+   *  a cumulative fingerprint of the environment, not per-round state. */
+  private readonly localFolderUncertaintyCounts = new Map<string, number>();
+
+  private reportLocalFolderInspectionUncertainty(
+    layer: "index" | "adapter-stat" | "adapter-type" | "adapter-list",
+    error: unknown,
+  ): void {
+    const errorName = error instanceof Error ? error.name : null;
+    const key = `${layer}:${errorName ?? "no-error"}`;
+    const count = (this.localFolderUncertaintyCounts.get(key) ?? 0) + 1;
+    this.localFolderUncertaintyCounts.set(key, count);
+    if (count > 1) {
+      // The first occurrence already emitted the row; later identical
+      // failures are only counted (46 identical failures stay one diag row).
+      return;
+    }
+    this.diag?.warn(
+      "execute",
+      `local folder inspection uncertain — ${layer}${errorName ? ` (${errorName})` : ""}`,
+      {
+        layer,
+        errorName: errorName ?? undefined,
+        count,
+        description: error ? describeError(error) : undefined,
+      },
+    );
+  }
+
+  private async inspectRemoteFolder(path: string): Promise<RemoteFolderInspection> {
+    const item = await this.provider.getRemoteItemMetadata(this.vaultName, path);
+    if (!item) return { status: "missing" };
+    if (!item.folder) return { status: "file" };
+    if (!item.id || !item.name || !item.parentReference?.id) {
+      throw new Error(`Remote folder identity is incomplete: ${path}`);
+    }
+    return {
+      status: "folder",
+      entry: {
+        path,
+        driveId: item.id,
+        parentId: item.parentReference.id,
+        name: item.name,
+        eTag: item.eTag,
+        cTag: item.cTag,
+      },
+    };
+  }
+
+  private folderRemoteExpectationMatches(
+    current: RemoteFolderInspection,
+    expected: FolderMutationIntentV2["expectedRemote"],
+  ): boolean {
+    if (!expected.exists) return current.status === "missing";
+    return current.status === "folder"
+      && current.entry.driveId === expected.driveId
+      && current.entry.parentId === expected.parentId
+      && (
+        expected.eTag === undefined
+        || current.entry.eTag === expected.eTag
+      );
+  }
+
+  private async createLocalFolder(path: string): Promise<void> {
+    const configDir = getConfigDir(this.scanner.vault);
+    const useAdapter = path === configDir || path.startsWith(`${configDir}/`);
+    const vault = this.scanner.vault as LocalScanner["vault"] & {
+      createFolder?: (folderPath: string) => Promise<void>;
+    };
+    if (!useAdapter && typeof vault.createFolder === "function") {
+      await vault.createFolder(path);
+      return;
+    }
+    await vault.adapter.mkdir(path);
+  }
+
+  /**
+   * Mobile Obsidian's index and adapter can lag one beat behind a newly
+   * created folder (the iOS diagnostic report shows the same adapter
+   * divergence as per-round `stat = null` on hosted config files). After a
+   * local folder create, settle re-read with a bounded budget: visible means
+   * the normal receipt/checkpoint close runs; still invisible falls through
+   * to the existing failure-classification chain instead of failing the
+   * round on a mere read-back lag.
+   */
+  private async inspectLocalFolderAfterFolderCreate(
+    path: string,
+  ): Promise<LocalFolderInspection> {
+    const attempts = this.platform.isMobileApp
+      ? MOBILE_FOLDER_CREATE_READBACK_SETTLE_ATTEMPTS
+      : 1;
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      const inspection = await this.inspectLocalFolder(path);
+      if (inspection.status === "present" || attempt === attempts) {
+        return inspection;
+      }
+      await new Promise<void>((resolve) =>
+        compatSetTimeout(() => resolve(), FOLDER_CREATE_READBACK_SETTLE_MS));
+    }
+    return { status: "uncertain" };
+  }
+
+  /**
+   * A case-insensitive host resolves both spellings of a folder to the same
+   * directory. The vault index may still answer the old casing with null, so
+   * list the shared parent and count the children at this identity: exactly
+   * one means the source and target are the same folder (a case rename), two
+   * means a real destination occupant. An unavailable listing is a defer.
+   */
+  private async localFolderAliasAtIdentity(
+    parent: string,
+    path: string,
+  ): Promise<boolean> {
+    const adapter = this.scanner.vault.adapter as DataAdapter & {
+      list?: (folderPath: string) => Promise<{ folders?: string[] }>;
+    };
+    if (typeof adapter.list !== "function") return false;
+    try {
+      const listing = await adapter.list(parent);
+      return (listing.folders ?? []).filter((folder) =>
+        normalizeRemotePathKey(folder)
+          === normalizeRemotePathKey(path)).length === 1;
+    } catch (error) {
+      this.reportLocalFolderInspectionUncertainty("adapter-list", error);
+      return false;
+    }
+  }
+
+  private async renameLocalFolder(sourcePath: string, targetPath: string): Promise<void> {
+    const configDir = getConfigDir(this.scanner.vault);
+    const touchesConfig = [sourcePath, targetPath].some(
+      (path) => path === configDir || path.startsWith(`${configDir}/`),
+    );
+    await this.ensureParentDirs(targetPath);
+    if (touchesConfig) {
+      const adapter = this.scanner.vault.adapter as DataAdapter & {
+        rename?: (from: string, to: string) => Promise<void>;
+      };
+      if (typeof adapter.rename !== "function") {
+        throw new Error(`Local adapter cannot move a config folder safely: ${sourcePath}`);
+      }
+      await adapter.rename(sourcePath, targetPath);
+    } else {
+      const vault = this.scanner.vault as LocalScanner["vault"] & {
+        getAbstractFileByPath?: (path: string) => unknown;
+        rename?: (file: TFolder, target: string) => Promise<void>;
+      };
+      const source = vault.getAbstractFileByPath?.(sourcePath);
+      if (!(source instanceof TFolder) || typeof vault.rename !== "function") {
+        throw new Error(`Local folder identity changed before move: ${sourcePath}`);
+      }
+      await vault.rename(source, targetPath);
+    }
+    const [sourceAfter, targetAfter] = await Promise.all([
+      this.inspectLocalFolder(sourcePath),
+      this.inspectLocalFolder(targetPath),
+    ]);
+    if (sourceAfter.status !== "missing" || targetAfter.status !== "present") {
+      throw new Error(`Local folder move read-back failed: ${sourcePath} -> ${targetPath}`);
+    }
+  }
+
+  private async renameLocalFile(sourcePath: string, targetPath: string): Promise<void> {
+    const configDir = getConfigDir(this.scanner.vault);
+    const touchesConfig = [sourcePath, targetPath].some(
+      (path) => path === configDir || path.startsWith(`${configDir}/`),
+    );
+    await this.ensureParentDirs(targetPath);
+    if (touchesConfig) {
+      const adapter = this.scanner.vault.adapter as DataAdapter & {
+        rename?: (from: string, to: string) => Promise<void>;
+      };
+      if (typeof adapter.rename !== "function") {
+        throw new Error(`Local adapter cannot move a config file safely: ${sourcePath}`);
+      }
+      await adapter.rename(sourcePath, targetPath);
+      return;
+    }
+    const vault = this.scanner.vault as LocalScanner["vault"] & {
+      getAbstractFileByPath?: (path: string) => unknown;
+      rename?: (file: TFile, target: string) => Promise<void>;
+    };
+    const source = vault.getAbstractFileByPath?.(sourcePath);
+    if (!(source instanceof TFile) || typeof vault.rename !== "function") {
+      throw new Error(`Local file identity changed before move: ${sourcePath}`);
+    }
+    await vault.rename(source, targetPath);
+  }
+
+  /** List one local folder's immediate entries, or `null` when the host
+   *  cannot answer. The read is deliberately not folded into "non-empty":
+   *  a listing failure is an unknown fact, not content. */
+  private async listLocalFolderEntries(
+    path: string,
+  ): Promise<{ files: string[]; folders: string[] } | null> {
+    const adapter = this.scanner.vault.adapter as DataAdapter & {
+      list?: (folderPath: string) => Promise<unknown>;
+    };
+    if (typeof adapter.list !== "function") return null;
+    try {
+      const result = await adapter.list(path) as {
+        files?: unknown;
+        folders?: unknown;
+      };
+      if (!Array.isArray(result?.files) || !Array.isArray(result?.folders)) {
+        this.reportLocalFolderInspectionUncertainty("adapter-list", null);
+        return null;
+      }
+      return { files: result.files as string[], folders: result.folders as string[] };
+    } catch (error) {
+      this.reportLocalFolderInspectionUncertainty("adapter-list", error);
+      return null;
+    }
+  }
+
+  private async inspectLocalFolderEmptiness(
+    path: string,
+  ): Promise<LocalFolderEmptiness> {
+    const entries = await this.listLocalFolderEntries(path);
+    if (!entries) return "unknown";
+    return entries.files.length === 0 && entries.folders.length === 0
+      ? "empty"
+      : "non-empty";
+  }
+
+  /** Whether one local folder subtree contains no files anywhere. Empty
+   *  descendant folders still count as an empty shell; any file or unreadable
+   *  listing makes the answer non-empty / unknown. Used where the caller only
+   *  needs "can this shell be removed without touching bytes". */
+  private async inspectLocalFolderSubtree(
+    path: string,
+    visited: Set<string> = new Set(),
+  ): Promise<LocalFolderEmptiness> {
+    if (visited.has(path)) return "unknown";
+    visited.add(path);
+    const entries = await this.listLocalFolderEntries(path);
+    if (!entries) return "unknown";
+    if (entries.files.length > 0) return "non-empty";
+    for (const child of entries.folders) {
+      const childState = await this.inspectLocalFolderSubtree(child, visited);
+      if (childState !== "empty") return childState;
+    }
+    return "empty";
+  }
+
+  /**
+   * Remove one empty local folder shell. A shell whose subtree contains only
+   * empty folders is removed bottom-up; any file, unreadable listing,
+   * protected path or out-of-scope path stops the walk and keeps the rest.
+   *
+   * Every level is re-listed immediately before its own delete, so a file
+   * that appears mid-walk is either caught by the next listing or moved to
+   * the host trash with its folder (recoverable); no recursive force-delete
+   * is used. The caller maps non-empty / unknown to a zero-write deferral.
+   */
+  private async deleteEmptyLocalFolder(
+    path: string,
+  ): Promise<LocalFolderShellDeleteOutcome> {
+    const configDir = getConfigDir(this.scanner.vault);
+    if (isProtectedFolderDeletePath(path, configDir)) {
+      throw new Error(`Protected config folder cannot be deleted by folder sync: ${path}`);
+    }
+    const emptiness = await this.inspectLocalFolderEmptiness(path);
+    if (emptiness === "empty") {
+      await this.deleteLocalFolderShell(path);
+      return "deleted";
+    }
+    if (emptiness === "unknown") return "unknown";
+    return this.deleteEmptyLocalFolderTree(path, new Set([path]));
+  }
+
+  private async deleteEmptyLocalFolderTree(
+    path: string,
+    visited: Set<string>,
+  ): Promise<LocalFolderShellDeleteOutcome> {
+    const configDir = getConfigDir(this.scanner.vault);
+    if (isProtectedFolderDeletePath(path, configDir)) return "non-empty";
+    if (
+      typeof this.scanner.shouldSyncFolderPath === "function"
+      && !this.scanner.shouldSyncFolderPath(path)
+    ) return "non-empty";
+    const entries = await this.listLocalFolderEntries(path);
+    if (!entries) return "unknown";
+    if (entries.files.length > 0) return "non-empty";
+    for (const child of entries.folders) {
+      if (visited.has(child)) return "unknown";
+      visited.add(child);
+      const childOutcome = await this.deleteEmptyLocalFolderTree(child, visited);
+      if (childOutcome !== "deleted") return childOutcome;
+    }
+    const after = await this.listLocalFolderEntries(path);
+    if (!after) return "unknown";
+    if (after.files.length > 0 || after.folders.length > 0) return "non-empty";
+    await this.deleteLocalFolderShell(path);
+    return "deleted";
+  }
+
+  /** Remove one already-proven-empty folder shell. Ordinary paths go through
+   *  the host trash preference; config shells use the host's non-recursive
+   *  directory remove (see the comment below). */
+  private async deleteLocalFolderShell(path: string): Promise<void> {
+    const configDir = getConfigDir(this.scanner.vault);
+    if (isProtectedFolderDeletePath(path, configDir)) {
+      throw new Error(`Protected config folder cannot be deleted by folder sync: ${path}`);
+    }
+    // 宿主把配置目录整棵子树排除在库索引外（2026-11-25 真宿主实测：
+    // `.obsidian` 及其后代在 `getAbstractFileByPath` 里都是 null），
+    // FileManager 拿不到可擦除的 TFolder，主题/代码片段的空壳删除会永久
+    // 失败并卡在「需要处理」。配置目录里的空壳没有可保留的内容，也不写进
+    // 宿主管理的 `.trash`（那是黑箱）；空壳已由上面证明为空，直接用目录
+    // 删除接口移除。非递归删除是第二道闸：判空与删除之间若落进内容，宿主
+    // 会拒绝而不是把新内容一起删掉（可逆性优先）。普通目录仍走库索引 +
+    // 回收站；索引里缺身份时保持失败关闭。
+    if (path === configDir || path.startsWith(`${configDir}/`)) {
+      const adapter = this.scanner.vault.adapter as DataAdapter & {
+        rmdir?: (folderPath: string, recursive: boolean) => Promise<void>;
+      };
+      if (typeof adapter.rmdir !== "function") {
+        throw new Error(`Local folder cannot be removed safely: ${path}`);
+      }
+      this.onSelfLocalDelete?.(path);
+      try {
+        await adapter.rmdir(path, false);
+      } catch (error) {
+        this.diag?.warn(
+          "execute",
+          `config folder shell remove failed — ${path}`,
+          { reason: describeError(error), mutations: 0 },
+        );
+        const after = await this.inspectLocalFolder(path);
+        if (after.status !== "missing") {
+          const afterEmptiness = after.status === "present"
+            ? await this.inspectLocalFolderEmptiness(path)
+            : "unknown";
+          throw new Error(
+            afterEmptiness === "non-empty"
+              ? `Local folder is not confirmed empty: ${path}`
+              : `Local folder delete read-back failed: ${path}`,
+          );
+        }
+      }
+    } else {
+      const vault = this.scanner.vault as LocalScanner["vault"] & {
+        getAbstractFileByPath?: (folderPath: string) => unknown;
+      };
+      const folder = vault.getAbstractFileByPath?.(path);
+      if (!(folder instanceof TFolder) || !this.fileManager) {
+        throw new Error(`Local folder cannot be moved to trash safely: ${path}`);
+      }
+      this.onSelfLocalDelete?.(path);
+      await this.fileManager.trashFile(folder);
+    }
+    if ((await this.inspectLocalFolder(path)).status !== "missing") {
+      throw new Error(`Local folder delete read-back failed: ${path}`);
+    }
+  }
+
+  private localExpectationMatches(
+    expected: LocalFileEntry | undefined,
+    current: LocalFileInspection,
+  ): boolean {
+    if (current.status === "uncertain") return false;
+    if (!expected) return current.status === "missing";
+    return current.status === "present"
+      && Boolean(current.entry)
+      && current.entry!.hash === expected.hash
+      && current.entry!.size === expected.size;
+  }
+
+  // ---- 07. 事实检查与版本守卫 — 早期事实检查归入当前评审节 ----
+  /** Ask the scanner for its content-free stat probe. Returns null only for
+   *  legacy scanner doubles that predate the probe; production `LocalScanner`
+   *  always exposes it, so the wave gate below is a test-double no-op rather
+   *  than a production bypass. */
+  private async inspectLocalVersionStat(
+    path: string,
+  ): Promise<LocalFileStatInspection | null> {
+    const scanner = this.scanner as LocalScanner & {
+      inspectFileStat?: (filePath: string) => Promise<LocalFileStatInspection>;
+    };
+    if (typeof scanner.inspectFileStat !== "function") return null;
+    return scanner.inspectFileStat(path);
+  }
+
+  /** Last-instant gate for one confirm-delete erase (2026-10-26): the reviewed
+   *  local mtime+size must still match. It reads the same `adapter.stat` facts
+   *  `guardReviewedLocalVersion` starts from, but skips the whole-file read and
+   *  SHA-256, so the window is one millisecond-scale stat per member instead
+   *  of the whole wave. It supplements, never replaces, the hash guard: a
+   *  mismatch skips only this member (notice + pending row kept), an unreadable
+   *  probe fails closed, and a scanner without the probe (legacy test doubles)
+   *  keeps its pre-gate behavior. A metadata-only change is treated as drift
+   *  too (conservative; the next round refreshes the row from current facts). */
+  private async localVersionStillMatchesReviewedFacts(
+    pending: SyncPlanItem,
+  ): Promise<boolean> {
+    const expected = pending.local;
+    if (!expected) return true;
+    let current: LocalFileStatInspection | null;
+    try {
+      current = await this.inspectLocalVersionStat(pending.path);
+    } catch (error) {
+      this.diag?.warn(
+        "execute",
+        `local stat re-check failed before reviewed erase — ${pending.path}`,
+        describeError(error),
+      );
+      return false;
+    }
+    if (current === null) return true;
+    if (current.status !== "present" || current.size !== expected.size) {
+      return false;
+    }
+    // Legacy rows without a finite mtime keep the size half of the gate; the
+    // reviewed content was already proven by the wave's SHA-256 guard.
+    return !Number.isFinite(expected.mtime) || current.mtime === expected.mtime;
+  }
+
+  /** Read-only eligibility gate used before adaptive network prefetch.
+   *  A2 (2026-09-08): mobile is no longer excluded — it joins the same
+   *  bounded prefetch machinery with a lower concurrency ceiling
+   *  (MOBILE_DOWNLOAD_MAX_CONCURRENCY = 2). Local CAS, temp verification,
+   *  intent/receipt and checkpoint commits below remain strictly serial
+   *  per file on every platform. */
+  private async canPrefetchDownload(item: SyncPlanItem): Promise<boolean> {
+    if (
+      item.type !== SyncActionType.Download
+      || !item.remote
+      || item.remote.size > ADAPTIVE_DOWNLOAD_MAX_BYTES
+    ) return false;
+    const current = await this.inspectLocalPath(item.path);
+    return current === null || this.localExpectationMatches(item.local, current);
+  }
+
+  /** Compare the current local file with the exact version shown to the user.
+   *  Legacy scanner doubles do not expose inspectFile(); production always does.
+   *  When the decision's local facts have demonstrably changed (present but
+   *  different, or now missing), mirror guardReviewedRemoteVersion: rebuild
+   *  the pending row from current facts with a fresh decision token instead of
+   *  re-blocking the same stale snapshot forever (SC-07: re-show the current
+   *  difference, never silently reuse or execute the old choice). An
+   *  uncertain read keeps the plain block — a failed read is not a fact
+   *  change. A scanner without inspection (test doubles only; production
+   *  always implements it) has no version evidence to compare, so the
+   *  reviewed action proceeds. */
+  private async guardReviewedLocalVersion(
+    path: string,
+    expected: LocalFileEntry | undefined,
+    noticeKey: "notice.conflict.failed" | "notice.delete.failed",
+    refresh?: { pendingKind: "conflict" | "delete"; item: SyncPlanItem },
+  ): Promise<boolean> {
+    let current: LocalFileInspection | null;
+    try {
+      current = await this.inspectLocalPath(path);
+      if (current === null || this.localExpectationMatches(expected, current)) return true;
+    } catch (error) {
+      this.diag?.warn(
+        "execute",
+        `local version check failed before reviewed action — ${path}`,
+        describeError(error),
+      );
+      this.diag?.warn("execute", `reviewed action blocked — ${path} changed locally`);
+      this.notice(noticeKey, { path, reason: this.t("notice.localChangedSinceReview") });
+      return false;
+    }
+    if (current.status === "uncertain" || !refresh) {
+      this.diag?.warn("execute", `reviewed action blocked — ${path} changed locally`);
+      this.notice(noticeKey, { path, reason: this.t("notice.localChangedSinceReview") });
+      return false;
+    }
+    await this.refreshPendingDecisionAfterLocalChange(refresh.pendingKind, refresh.item, current);
+    this.diag?.warn(
+      "execute",
+      `reviewed decision rebuilt from current local facts — ${path} (${current.status})`,
+    );
+    this.notice(noticeKey, { path, reason: this.t("notice.decisionExpired") });
+    return false;
+  }
+
+
   private async inspectRemotePath(
     path: string,
     metadataReason: "downloadVersionVerify" | "other" = "other",
@@ -6699,18 +7050,74 @@ export class SyncExecutor {
     };
   }
 
-  /** Retire one pending decision row because its reviewed versions can no
-   *  longer authorize any mutation (SC-08 safe subset). Zero mutations. */
-  private async retirePendingDecisionRow(
-    pendingKind: "conflict" | "delete",
-    path: string,
-  ): Promise<void> {
-    if (pendingKind === "delete") {
-      await this.state.removePendingDelete(path);
-      return;
+  /** Current remote versions for one read-only evidence wave.
+   *
+   *  Evidence publication used to read each entry with its own metadata GET, so
+   *  a four-file reconstruction batch paid four serial round trips before it
+   *  could commit. The provider's path batch answers the same current-version
+   *  question in one request and keeps every sub-response isolated; a path the
+   *  batch cannot answer (provider without batching, failed chunk) falls back
+   *  to the ordinary per-path read, so absence and errors keep their exact
+   *  meaning. Reads only — never a mutation. */
+  private async inspectRemoteEvidenceVersions(
+    paths: readonly string[],
+  ): Promise<Map<string, { driveId: string; eTag: string; size: number } | null>> {
+    const uniquePaths = [...new Set(paths)];
+    const resolved = new Map<
+      string,
+      { driveId: string; eTag: string; size: number } | null
+    >();
+    const batchRead = (
+      this.provider as Partial<Pick<SyncProvider, "getFileMetadataByPaths">>
+    ).getFileMetadataByPaths;
+    if (typeof batchRead === "function") {
+      try {
+        const byPath = await batchRead.call(
+          this.provider,
+          this.vaultName,
+          uniquePaths,
+          "other",
+        );
+        for (const path of uniquePaths) {
+          if (!byPath.has(path)) continue;
+          const item = byPath.get(path);
+          resolved.set(
+            path,
+            item
+              ? {
+                  driveId: item.id,
+                  eTag: item.eTag ?? "",
+                  size: item.size ?? 0,
+                }
+              : null,
+          );
+        }
+      } catch (error) {
+        this.diag?.warn(
+          "state",
+          "batch evidence metadata read failed — per-path verification takes over",
+          {
+            reason: describeError(error),
+            count: uniquePaths.length,
+            mutations: 0,
+          },
+        );
+      }
     }
-    await this.state.removePendingConflict(path);
+    const unresolved = uniquePaths.filter((path) => !resolved.has(path));
+    const fallback = await Promise.all(unresolved.map(async (path) => {
+      const current = await this.inspectRemotePath(path);
+      return [
+        path,
+        current
+          ? { driveId: current.driveId, eTag: current.eTag, size: current.size }
+          : null,
+      ] as const;
+    }));
+    for (const [path, current] of fallback) resolved.set(path, current);
+    return resolved;
   }
+
 
   /** SC-08 safe-subset classification for the six pre-action call sites.
    *
@@ -6988,6 +7395,7 @@ export class SyncExecutor {
     }
   }
 
+  // ---- 08. 本机写入/副本/删除账本 ----
   private getStreamDownloadAdapter(fileSize: number): DataAdapter | null {
     if (!this.platform.isMobileApp || fileSize < MOBILE_STREAM_DOWNLOAD_MIN_BYTES) {
       return null;
@@ -7020,8 +7428,7 @@ export class SyncExecutor {
     const kind = item.localOnlyCopyKind;
     const expected = item.local;
     if (!kind || !expected) return;
-    const adapter = this.scanner.vault.adapter;
-    const originalBytes = await adapter.readBinary(item.path);
+    const originalBytes = await this.scanner.vault.adapter.readBinary(item.path);
     if (!await this.bytesMatchLocalVersion(originalBytes, expected)) {
       throw new Error(
         `Local file changed before its copy could be kept: ${item.path}`,
@@ -7031,36 +7438,71 @@ export class SyncExecutor {
     const changedAt = Number.isFinite(expected.mtime) && expected.mtime > 0
       ? expected.mtime
       : Date.now();
+    const copyPath = await this.writeVaultCopy({
+      path: item.path,
+      label,
+      changedAt,
+      operationEpoch,
+      kind: "Local-only copy",
+      matches: (bytes) => this.bytesMatchLocalVersion(bytes, expected),
+      loadBytes: async () => originalBytes,
+    });
+    if (!copyPath) return;
+    await this.recordLocalOnlyCopy({ item, kind, copyPath });
+  }
+
+  /**
+   * Write one vault-visible copy next to `path` using the documented
+   * `{原名}（{标签} {yyyy-MM-dd HHmm}）{扩展名}` template. An existing
+   * candidate whose bytes match `matches` is reused; a different file at the
+   * same name moves to the next numeric suffix; nothing is overwritten.
+   * `loadBytes` is called only when a free name is found, so a retry that
+   * already has the matching copy does not download the source again.
+   *
+   * Returns null when the operation was cancelled before any write. Throws on
+   * verification/rename failure. A read-back mismatch never deletes the
+   * target: another writer may have won the race, and the next attempt or
+   * next round treats a same-content copy as reusable.
+   */
+  private async writeVaultCopy(input: {
+    path: string;
+    label: string;
+    changedAt: number;
+    operationEpoch: number;
+    kind: string;
+    matches: (bytes: ArrayBuffer) => Promise<boolean>;
+    loadBytes: () => Promise<ArrayBuffer>;
+  }): Promise<string | null> {
+    const adapter = this.scanner.vault.adapter;
     for (let attempt = 0; attempt <= LOCAL_ONLY_COPY_MAX_ATTEMPTS; attempt++) {
-      if (!this.canContinue(operationEpoch)) return;
+      if (!this.canContinue(input.operationEpoch)) return null;
       const candidate = localOnlyCopyPathV1({
-        path: item.path,
-        label,
-        changedAt,
+        path: input.path,
+        label: input.label,
+        changedAt: input.changedAt,
         attempt,
       });
       const existing = await this.readVaultFileBytes(candidate);
       if (existing) {
-        // 已留过的同一份本机字节（重放、或副本落盘后崩溃）：复用，不写第二份。
-        if (await this.bytesMatchLocalVersion(existing, expected)) {
-          await this.recordLocalOnlyCopy({ item, kind, copyPath: candidate });
-          return;
-        }
+        // 已留过的同一份字节（重放、或副本落盘后崩溃）：复用，不写第二份。
+        if (await input.matches(existing)) return candidate;
         // 撞名：换名落位，绝不覆盖既有文件。
         continue;
       }
+      const bytes = await input.loadBytes();
+      if (!this.canContinue(input.operationEpoch)) return null;
       const tempPath = this.getDownloadTempPath(candidate);
       await this.ensureParentDirs(tempPath);
       await this.removePathIfExists(tempPath);
       await this.writeBinaryTempFileWithAndroidZeroByteRetry(
-        item.path,
+        input.path,
         tempPath,
-        originalBytes,
+        bytes,
       );
       const staged = await this.readVaultFileBytes(tempPath);
-      if (!staged || !await this.bytesMatchLocalVersion(staged, expected)) {
+      if (!staged || !await input.matches(staged)) {
         await this.removePathIfExists(tempPath);
-        throw new Error(`Local-only copy verification failed: ${candidate}`);
+        throw new Error(`${input.kind} verification failed: ${candidate}`);
       }
       await this.ensureParentDirs(candidate);
       try {
@@ -7071,15 +7513,14 @@ export class SyncExecutor {
         throw renameError;
       }
       const written = await this.readVaultFileBytes(candidate);
-      if (!written || !await this.bytesMatchLocalVersion(written, expected)) {
+      if (!written || !await input.matches(written)) {
         // 不删目标：回读不符只可能是别人在这个窗口里先落位，删掉会毁数据。
         // 下一轮按内容判定（相同＝复用，不同＝换名），自愈且不丢东西。
-        throw new Error(`Local-only copy verification failed: ${candidate}`);
+        throw new Error(`${input.kind} verification failed: ${candidate}`);
       }
-      await this.recordLocalOnlyCopy({ item, kind, copyPath: candidate });
-      return;
+      return candidate;
     }
-    throw new Error(`No free local-only copy name for: ${item.path}`);
+    throw new Error(`No free ${input.kind} name for: ${input.path}`);
   }
 
   /** Durable copy record for 片④; identity is (原路径, 副本路径). */
@@ -7114,6 +7555,27 @@ export class SyncExecutor {
   ): Promise<boolean> {
     return bytes.byteLength === expected.size
       && await sha256Hex(bytes) === expected.hash;
+  }
+
+  /**
+   * Compare downloaded bytes with the remote version's declared facts. SHA-256
+   * wins when the provider exposes it; QuickXor is only a weaker fallback;
+   * size-only providers cannot prove equality, so the caller's version guards
+   * still own the decisive check.
+   */
+  private async bytesMatchRemoteVersion(
+    bytes: ArrayBuffer,
+    remote: RemoteFileEntry,
+  ): Promise<boolean> {
+    if (bytes.byteLength !== remote.size) return false;
+    if (remote.sha256Hash) {
+      return (await sha256Hex(bytes)).toLowerCase()
+        === remote.sha256Hash.toLowerCase();
+    }
+    if (remote.quickXorHash) {
+      return quickXorHashBase64(bytes) === remote.quickXorHash;
+    }
+    return true;
   }
 
   /**
@@ -7359,6 +7821,7 @@ export class SyncExecutor {
     );
   }
 
+  // ---- 09. 社区插件整包 — 准备/结算/降级分阶段 ----
   private async readCommunityPluginManifestText(path: string): Promise<string> {
     try {
       return await this.scanner.vault.adapter.read(path);
@@ -7958,16 +8421,41 @@ export class SyncExecutor {
           return preflightPrepared.prepared;
         }
         const transferStartedAt = Date.now();
+        // Selected plugin bundles are ordinary content downloads. Without this
+        // gate they bypass the LAN source entirely: the prepared bytes below
+        // are reused by the commit stage, so the generic download lane never
+        // runs for them.
+        const lanHint = this.provider.lanTransfer?.shouldAttempt(remote.size) === true
+          ? {
+            path: remote.path,
+            eTag: remote.eTag,
+            size: remote.size,
+            expectedSha256: remote.sha256Hash?.toLowerCase(),
+          }
+          : null;
+        const downloadWithLan = lanHint === null
+          ? undefined
+          : this.provider.lanTransfer?.downloadWithLan.bind(this.provider.lanTransfer);
         let content: ArrayBuffer;
         try {
-          content = await this.provider.downloadFile(
-            this.vaultName,
-            remote.path,
-            remote.downloadUrl,
-            remote.driveId,
-            remote.size,
-            onProgress,
-          );
+          content = await (downloadWithLan !== undefined && lanHint !== null
+            ? downloadWithLan(
+              this.vaultName,
+              remote.path,
+              remote.downloadUrl,
+              remote.driveId,
+              remote.size,
+              onProgress,
+              lanHint,
+            )
+            : this.provider.downloadFile(
+              this.vaultName,
+              remote.path,
+              remote.downloadUrl,
+              remote.driveId,
+              remote.size,
+              onProgress,
+            ));
         } finally {
           if (countAsPlanTransfer) {
             transferMetrics.stagesMs.contentTransfer +=
@@ -8071,6 +8559,13 @@ export class SyncExecutor {
     const totalByPath = new Map(
       items.map((item) => [item.path, item.remote?.size ?? 0]),
     );
+    const itemsByPath = new Map(items.map((item) => [item.path, item]));
+    // One visible preview per member, at the same beat as the prefetch
+    // pipeline and the single-file lane. The bundle pre-download runs before
+    // the download window, so without this the sidebar sat at `settled/N`
+    // (usually `0/N`) with an empty completed list for the whole pre-download
+    // on a device that only needs plugin bundles (2026-12-02 follow-up).
+    const previewedPaths = new Set<string>();
     const reportFileProgress = (
       path: string,
       downloaded: number,
@@ -8094,6 +8589,18 @@ export class SyncExecutor {
           reportedDownloaded,
         ),
       );
+      const downloadedSoFar = downloadedByPath.get(path) ?? 0;
+      if (
+        !previewedPaths.has(path)
+        && downloadedSoFar > 0
+        && downloadedSoFar >= (totalByPath.get(path) ?? 0)
+      ) {
+        const item = itemsByPath.get(path);
+        if (item) {
+          previewedPaths.add(path);
+          this.previewDownloadContentLanded(item);
+        }
+      }
       onBundleProgress?.(
         root,
         [...downloadedByPath.values()].reduce(
@@ -8480,6 +8987,912 @@ export class SyncExecutor {
     return result;
   }
 
+  private async detectCompletedCommunityPluginRestores(
+    policy: Readonly<CommunityPluginSyncPolicyV1>,
+    remoteEntries: readonly RemoteFileEntry[],
+    configDir: string,
+    restoringFilePluginIds: readonly string[],
+  ): Promise<{ files: string[]; data: string[] }> {
+    const restoringFiles = new Set(restoringFilePluginIds);
+    const restoringData = new Set(getRestoringPluginIds(policy.data));
+    if (restoringFiles.size === 0 && restoringData.size === 0) {
+      return { files: [], data: [] };
+    }
+
+    const remoteFiles = new Map<string, RemoteFileEntry[]>();
+    const remoteData = new Map<string, RemoteFileEntry>();
+    for (const entry of remoteEntries) {
+      const classified = classifyCommunityPluginManagedPath(
+        entry.path,
+        configDir,
+      );
+      if (!classified || classified.kind === "enablement") continue;
+      if (classified.kind === "data") {
+        if (restoringData.has(classified.pluginId)) {
+          remoteData.set(classified.pluginId, entry);
+        }
+        continue;
+      }
+      if (!restoringFiles.has(classified.pluginId)) continue;
+      const entries = remoteFiles.get(classified.pluginId) ?? [];
+      entries.push(entry);
+      remoteFiles.set(classified.pluginId, entries);
+    }
+
+    const locallyMatchesCommittedRemote = async (
+      remote: RemoteFileEntry,
+    ): Promise<boolean> => {
+      const base = this.state.getBaseEntry(remote.path);
+      if (!base || base.size !== remote.size) return false;
+      const remoteVersionMatches = remote.sha256Hash
+        ? remoteContentMatchesBase(remote, base)
+        : base.eTag === remote.eTag;
+      if (!remoteVersionMatches) return false;
+      try {
+        const content = await this.scanner.vault.adapter.readBinary(
+          remote.path,
+        );
+        return content.byteLength === base.size
+          && await sha256Hex(content) === base.hash;
+      } catch {
+        return false;
+      }
+    };
+
+    const files: string[] = [];
+    for (const pluginId of [...restoringFiles].sort()) {
+      const entries = remoteFiles.get(pluginId) ?? [];
+      if (entries.length === 0) continue;
+      const names = new Set(entries.map((entry) =>
+        parseCommunityPluginBundlePath(entry.path, configDir)?.fileName));
+      if (!names.has("main.js") || !names.has("manifest.json")) continue;
+      if ((await Promise.all(
+        entries.map(locallyMatchesCommittedRemote),
+      )).every(Boolean)) {
+        files.push(pluginId);
+      }
+    }
+
+    const data: string[] = [];
+    for (const pluginId of [...restoringData].sort()) {
+      const remote = remoteData.get(pluginId);
+      if (remote && await locallyMatchesCommittedRemote(remote)) {
+        data.push(pluginId);
+      }
+    }
+    return { files, data };
+  }
+
+  /**
+   * Close the identity gap between an explicit remote-only bundle download and
+   * the next ordinary sync. The completed file receipts already prove the
+   * current bundle bytes; re-read those exact members, then reuse the existing
+   * confirmed-descendant reducer to bind only their authorized folder chain.
+   * Participation is not completed unless the plugin root is durably anchored.
+   */
+  private async checkpointCompletedCommunityPluginJoinRoots(input: Readonly<{
+    pluginIds: readonly string[];
+    authorizationsByPluginId: ReadonlyMap<
+      string,
+      Readonly<CommunityPluginJoinAuthorization>
+    >;
+    remoteEntries: readonly RemoteFileEntry[];
+    scope: Readonly<SyncScope>;
+    localFolderScanComplete: boolean;
+  }>): Promise<string[]> {
+    if (input.pluginIds.length === 0 || !input.localFolderScanComplete) return [];
+    const completed: string[] = [];
+    for (const pluginId of [...input.pluginIds].sort()) {
+      const authorization = input.authorizationsByPluginId.get(pluginId);
+      if (
+        !authorization
+        || validateCommunityPluginJoinAuthorization(
+          authorization,
+          input.remoteEntries,
+          input.scope,
+        ).status !== "valid"
+      ) continue;
+      const pluginRoot = parentFolderPath(authorization.members[0]?.path ?? "");
+      const remoteRoot = this.state.remoteFolders.find(
+        (folder) => folder.path === pluginRoot,
+      );
+      if (
+        !pluginRoot
+        || !remoteRoot
+        || authorization.members.some((member) =>
+          parentFolderPath(member.path) !== pluginRoot
+          || member.parentId !== remoteRoot.driveId
+        )
+      ) continue;
+
+      const memberPaths = new Set(
+        authorization.members.map((member) => member.path),
+      );
+      const localFiles: LocalFileEntry[] = [];
+      for (const member of authorization.members) {
+        const local = await this.inspectLocalPath(member.path);
+        if (local?.status !== "present" || !local.entry) break;
+        localFiles.push(local.entry);
+      }
+      if (localFiles.length !== authorization.members.length) continue;
+
+      const folderPaths = new Set<string>();
+      let current = pluginRoot;
+      while (current) {
+        folderPaths.add(current);
+        current = parentFolderPath(current);
+      }
+      const accepted = await this.state.acceptConfirmedDescendantFolderAnchors({
+        scope: input.scope,
+        localFiles,
+        localFolders: [...folderPaths].map((path) => ({ path })),
+        localFolderScanComplete: true,
+        remoteIdentityComplete: this.state.hasCompleteRemoteFolderIndex,
+        includeFilePath: (path) => memberPaths.has(path),
+        includeFolderPath: (path) => folderPaths.has(path),
+        recordReconstructionCheckpoint: false,
+      });
+      const anchored = Object.values(
+        this.state.getCommittedV2Envelope()?.folderAnchors?.byAnchorId ?? {},
+      ).some((anchor) =>
+        anchor.lastPath === pluginRoot
+        && anchor.remoteId === remoteRoot.driveId
+        && anchor.parentRemoteId === remoteRoot.parentId
+      );
+      if (anchored) {
+        completed.push(pluginId);
+        this.diag?.log(
+          "state",
+          "explicit community plugin join committed its root identity",
+          {
+            pluginId,
+            status: accepted.status,
+            mutations: 0,
+          },
+        );
+      } else {
+        this.diag?.warn(
+          "state",
+          "explicit community plugin join root identity remained unconfirmed",
+          {
+            pluginId,
+            status: accepted.status,
+            mutations: 0,
+          },
+        );
+      }
+    }
+    return completed;
+  }
+
+  /**
+   * Advance the visible file-processing counter one bundle member at a time.
+   * A reviewed whole-plugin settlement runs inside one side action whose
+   * outer path is the plugin root, so without per-member updates the top
+   * status panel would show 1/1 while every member file is being written.
+   * `position` is the monotonic 1-based ordinal of the member being started
+   * (not its index in the members array: the keep-local commit order sorts
+   * manifest.json last, which would otherwise make the counter jump around).
+   */
+  private advanceBundleSettlementProgress(
+    settlement: Readonly<CommunityPluginBundleSettlementV2>,
+    position: number,
+    memberPath: string,
+    actionType: SyncActionType,
+  ): void {
+    const total = Math.max(1, settlement.members.length);
+    this.progressStore?.setProgress(
+      Math.min(Math.max(1, position), total),
+      total,
+      memberPath,
+      actionType,
+    );
+    this.onProgressUpdate?.();
+  }
+
+  /**
+   * Continue one reviewed whole-plugin choice without splitting its members
+   * into independent user decisions. Cloud-to-local replacement keeps its
+   * local rollback journal; local-to-cloud publication receipts each member
+   * before proceeding so an interruption resumes the same chosen direction.
+   */
+  private async resumeCommunityPluginBundleSettlement(
+    record: Readonly<MutationLedgerEntryV1>,
+    operationEpoch: number | undefined,
+    allowExternalMutation: boolean,
+    onExternalMutation?: () => void,
+  ): Promise<void> {
+    const settlement = record.manualResolution;
+    if (
+      !settlement
+      || settlement.version !== 2
+      || settlement.kind !== "community-plugin-bundle-settlement"
+      || isFolderMutationIntent(record.intent)
+    ) {
+      throw new Error(
+        `Community plugin bundle settlement is unavailable: ${record.intent.operationId}`,
+      );
+    }
+    const receipts = settlement.members.map((member) => member.receipt);
+    if (settlement.choice === "keep-local") {
+      await this.resumeCommunityPluginKeepLocalSettlement(
+        record,
+        settlement,
+        operationEpoch,
+        allowExternalMutation,
+        onExternalMutation,
+      );
+      return;
+    }
+    if (receipts.some(Boolean) && receipts.some((receipt) => !receipt)) {
+      throw new Error(
+        `Community plugin bundle receipts are incomplete: ${record.intent.operationId}`,
+      );
+    }
+
+    if (receipts.every(Boolean)) {
+      await this.verifyCommunityPluginBundleSettlementTarget(record);
+      await this.state.commitCommunityPluginBundleSettlementCheckpoint(record);
+      return;
+    }
+
+    const localByPath = new Map<string, LocalFileInspection>();
+    const remoteByPath = new Map<string, RemoteFileEntry | undefined>();
+    for (const member of settlement.members) {
+      const local = await this.inspectLocalPath(member.intent.path, {
+        allowExcludedForRecovery: true,
+      });
+      if (!local || local.status === "uncertain") {
+        throw new Error(
+          `Community plugin bundle local facts are unavailable: ${member.intent.path}`,
+        );
+      }
+      localByPath.set(member.intent.path, local);
+      remoteByPath.set(
+        member.intent.path,
+        await this.inspectCommunityPluginBundleRemote(member.intent),
+      );
+    }
+
+    const allOriginal = settlement.members.every((member) =>
+      this.inspectionMatchesExpectation(
+        localByPath.get(member.intent.path)!,
+        member.intent.expectedLocal,
+      ));
+    const allTarget = settlement.members.every((member) =>
+      this.communityPluginBundleLocalMatchesTarget(
+        localByPath.get(member.intent.path)!,
+        member.intent,
+      ));
+    if (!allOriginal && !allTarget) {
+      throw new Error(
+        `Community plugin bundle facts changed: ${record.intent.operationId}`,
+      );
+    }
+
+    if (!allTarget) {
+      await this.applyCommunityPluginBundleSettlementReplacement({
+        record,
+        settlement,
+        operationEpoch,
+        allowExternalMutation,
+        onExternalMutation,
+        localByPath,
+        remoteByPath,
+        allOriginal,
+      });
+    }
+
+    const nextReceipts = await this.buildCommunityPluginBundleSettlementReceipts(
+      settlement,
+    );
+    if (!await this.state.recordCommunityPluginBundleSettlementReceipts(
+      record,
+      nextReceipts,
+    )) {
+      throw new Error(
+        `Community plugin bundle receipts were not persisted: ${record.intent.operationId}`,
+      );
+    }
+    const updated = this.state.mutationLedger.find(
+      (candidate) => candidate.intent.operationId === record.intent.operationId,
+    );
+    if (
+      !updated?.manualResolution
+      || updated.manualResolution.version !== 2
+    ) {
+      throw new Error(
+        `Community plugin bundle settlement disappeared: ${record.intent.operationId}`,
+      );
+    }
+    await this.verifyCommunityPluginBundleSettlementTarget(updated);
+    await this.state.commitCommunityPluginBundleSettlementCheckpoint(updated);
+  }
+
+  /** Replace every member of a reviewed whole-plugin settlement from the
+   *  cloud: download and verify each member's remote bytes, snapshot the
+   *  local originals into the recovery journal, write the members in commit
+   *  order (manifest last), read the result back, then complete the journal
+   *  (rolling it back on any failure). The caller keeps the reviewed
+   *  direction; every collection is the caller's own object. */
+  private async applyCommunityPluginBundleSettlementReplacement(args: {
+    record: Readonly<MutationLedgerEntryV1>;
+    settlement: Readonly<CommunityPluginBundleSettlementV2>;
+    operationEpoch: number | undefined;
+    allowExternalMutation: boolean;
+    onExternalMutation?: () => void;
+    localByPath: Map<string, LocalFileInspection>;
+    remoteByPath: Map<string, RemoteFileEntry | undefined>;
+    allOriginal: boolean;
+  }): Promise<void> {
+    const {
+      record,
+      settlement,
+      operationEpoch,
+      allowExternalMutation,
+      onExternalMutation,
+      localByPath,
+      remoteByPath,
+      allOriginal,
+    } = args;
+    if (
+      !allOriginal
+      || !allowExternalMutation
+      || operationEpoch === undefined
+      || !this.canContinue(operationEpoch)
+    ) {
+      throw new Error(
+        `Community plugin bundle waits for its authorized continuation: ${record.intent.operationId}`,
+      );
+    }
+    const downloadedByPath = new Map<string, ArrayBuffer>();
+    for (const [memberIndex, member] of settlement.members.entries()) {
+      this.advanceBundleSettlementProgress(
+        settlement,
+        memberIndex + 1,
+        member.intent.path,
+        SyncActionType.Download,
+      );
+      const remote = remoteByPath.get(member.intent.path);
+      if (!remote) continue;
+      const expected = member.intent.expectedRemote;
+      if (!expected.exists || !expected.sha256Hash) {
+        throw new Error(
+          `Community plugin bundle remote proof is incomplete: ${member.intent.path}`,
+        );
+      }
+      const bytes = await this.provider.downloadFile(
+        this.vaultName,
+        member.intent.path,
+        remote.downloadUrl,
+        remote.driveId,
+        remote.size,
+      );
+      const hash = await sha256Hex(bytes);
+      if (bytes.byteLength !== expected.size || hash !== expected.sha256Hash) {
+        throw new Error(
+          `Community plugin bundle download verification failed: ${member.intent.path}`,
+        );
+      }
+      downloadedByPath.set(member.intent.path, bytes);
+    }
+
+    // The reviewed remote identities and every local source must still be
+    // exact after all network reads and immediately before the first write.
+    for (const member of settlement.members) {
+      await this.inspectCommunityPluginBundleRemote(member.intent);
+      const local = await this.inspectLocalPath(member.intent.path, {
+        allowExcludedForRecovery: true,
+      });
+      if (
+        !local
+        || local.status === "uncertain"
+        || !this.inspectionMatchesExpectation(local, member.intent.expectedLocal)
+      ) {
+        throw new Error(
+          `Community plugin bundle changed before replacement: ${member.intent.path}`,
+        );
+      }
+      localByPath.set(member.intent.path, local);
+    }
+    if (!this.canContinue(operationEpoch)) {
+      throw new Error(
+        `Community plugin bundle replacement was cancelled: ${record.intent.operationId}`,
+      );
+    }
+
+    const originalByPath = new Map<string, ArrayBuffer | null>();
+    for (const member of settlement.members) {
+      const local = localByPath.get(member.intent.path)!;
+      if (local.status !== "present") {
+        originalByPath.set(member.intent.path, null);
+        continue;
+      }
+      if (!local.entry) {
+        throw new Error(
+          `Community plugin bundle local proof is incomplete: ${member.intent.path}`,
+        );
+      }
+      const bytes = await this.scanner.vault.adapter.readBinary(member.intent.path);
+      if (
+        bytes.byteLength !== local.entry.size
+        || await sha256Hex(bytes) !== local.entry.hash
+      ) {
+        throw new Error(
+          `Community plugin bundle local source changed: ${member.intent.path}`,
+        );
+      }
+      originalByPath.set(member.intent.path, bytes);
+    }
+
+    const journal = this.getRecoveryJournal();
+    await journal.prepareCopiedBundleOriginals(settlement.members.map((member) => {
+      const local = localByPath.get(member.intent.path)!;
+      const expected = local.status === "present" ? local.entry : undefined;
+      const remote = member.intent.expectedRemote;
+      return {
+        targetPath: member.intent.path,
+        expected,
+        original: originalByPath.get(member.intent.path) ?? null,
+        downloaded: remote.exists
+          ? { hash: remote.sha256Hash!, size: remote.size }
+          : null,
+      };
+    }));
+    onExternalMutation?.();
+    try {
+      const membersInCommitOrder = [...settlement.members].sort((left, right) => {
+        const leftManifest = left.intent.path.endsWith("/manifest.json") ? 1 : 0;
+        const rightManifest = right.intent.path.endsWith("/manifest.json") ? 1 : 0;
+        return leftManifest - rightManifest
+          || left.intent.path.localeCompare(right.intent.path);
+      });
+      for (const member of membersInCommitOrder) {
+        const content = downloadedByPath.get(member.intent.path);
+        if (content) {
+          await this.ensureParentDirs(member.intent.path);
+          await this.writeBinaryTempFileWithAndroidZeroByteRetry(
+            member.intent.path,
+            member.intent.path,
+            content,
+          );
+        } else if (await this.scanner.vault.adapter.exists(member.intent.path)) {
+          await this.scanner.vault.adapter.remove(member.intent.path);
+        }
+      }
+      for (const member of settlement.members) {
+        const local = await this.inspectLocalPath(member.intent.path, {
+          allowExcludedForRecovery: true,
+        });
+        if (
+          !local
+          || local.status === "uncertain"
+          || !this.communityPluginBundleLocalMatchesTarget(local, member.intent)
+        ) {
+          throw new Error(
+            `Community plugin bundle local read-back failed: ${member.intent.path}`,
+          );
+        }
+      }
+      await journal.complete();
+    } catch (error) {
+      await journal.recover();
+      throw error;
+    }
+  }
+
+  private async resumeCommunityPluginKeepLocalSettlement(
+    initialRecord: Readonly<MutationLedgerEntryV1>,
+    settlement: Readonly<CommunityPluginBundleSettlementV2>,
+    operationEpoch: number | undefined,
+    allowExternalMutation: boolean,
+    onExternalMutation?: () => void,
+  ): Promise<void> {
+    let record = initialRecord;
+    const membersInCommitOrder = [...settlement.members].sort((left, right) => {
+      const leftManifest = left.intent.path.endsWith("/manifest.json") ? 1 : 0;
+      const rightManifest = right.intent.path.endsWith("/manifest.json") ? 1 : 0;
+      return leftManifest - rightManifest
+        || left.intent.path.localeCompare(right.intent.path);
+    });
+    for (const [ordinal, originalMember] of membersInCommitOrder.entries()) {
+      const currentSettlement = record.manualResolution;
+      if (
+        !currentSettlement
+        || currentSettlement.version !== 2
+        || currentSettlement.kind !== "community-plugin-bundle-settlement"
+      ) {
+        throw new Error(
+          `Community plugin bundle settlement disappeared: ${record.intent.operationId}`,
+        );
+      }
+      const member = currentSettlement.members.find(
+        (candidate) => candidate.intent.operationId
+          === originalMember.intent.operationId,
+      );
+      if (!member) {
+        throw new Error(
+          `Community plugin bundle member disappeared: ${originalMember.intent.path}`,
+        );
+      }
+      if (member.receipt) continue;
+      this.advanceBundleSettlementProgress(
+        settlement,
+        ordinal + 1,
+        member.intent.path,
+        member.intent.expectedLocal.exists
+          ? SyncActionType.Upload
+          : SyncActionType.DeleteRemote,
+      );
+
+      const recovered = await this.recoverCommunityPluginKeepLocalMemberReceipt(
+        member.intent,
+      );
+      let receipt = recovered;
+      if (!receipt) {
+        if (
+          !allowExternalMutation
+          || operationEpoch === undefined
+          || !this.canContinue(operationEpoch)
+        ) {
+          throw new Error(
+            `Community plugin bundle waits for its authorized continuation: ${record.intent.operationId}`,
+          );
+        }
+        onExternalMutation?.();
+        const checkpoint = await this.executeManualMutationIntentWithCanonicalExecutor(
+          member.intent,
+          operationEpoch,
+        );
+        receipt = {
+          version: 1,
+          operationId: member.intent.operationId,
+          completedAt: Date.now(),
+          checkpoint,
+        };
+        if (!await this.communityPluginKeepLocalTargetMatches(
+          member.intent,
+          await this.inspectRemotePath(member.intent.path),
+        )) {
+          throw new Error(
+            `Community plugin bundle remote read-back failed: ${member.intent.path}`,
+          );
+        }
+      }
+      if (!await this.state.recordCommunityPluginBundleSettlementReceipts(
+        record,
+        [receipt],
+      )) {
+        throw new Error(
+          `Community plugin bundle receipt was not persisted: ${member.intent.operationId}`,
+        );
+      }
+      const updated = this.state.mutationLedger.find(
+        (candidate) => candidate.intent.operationId === record.intent.operationId,
+      );
+      if (!updated?.manualResolution || updated.manualResolution.version !== 2) {
+        throw new Error(
+          `Community plugin bundle settlement disappeared: ${record.intent.operationId}`,
+        );
+      }
+      record = updated;
+    }
+    await this.verifyCommunityPluginBundleSettlementTarget(record);
+    await this.state.commitCommunityPluginBundleSettlementCheckpoint(record);
+  }
+
+  private async recoverCommunityPluginKeepLocalMemberReceipt(
+    intent: Readonly<MutationIntentV1>,
+  ): Promise<MutationReceiptV1 | null> {
+    const local = await this.inspectLocalPath(intent.path, {
+      allowExcludedForRecovery: true,
+    });
+    const remote = await this.inspectRemotePath(intent.path);
+    if (
+      !local
+      || local.status === "uncertain"
+      || !this.inspectionMatchesExpectation(local, intent.expectedLocal)
+    ) {
+      throw new Error(`Community plugin bundle local facts changed: ${intent.path}`);
+    }
+    if (await this.communityPluginKeepLocalTargetMatches(intent, remote)) {
+      return {
+        version: 1,
+        operationId: intent.operationId,
+        completedAt: Date.now(),
+        checkpoint: await this.buildCommunityPluginKeepLocalCheckpoint(
+          intent,
+          local,
+          remote,
+        ),
+      };
+    }
+    if (!this.remoteMatchesExpectation(remote, intent.expectedRemote)) {
+      throw new Error(`Community plugin bundle remote facts changed: ${intent.path}`);
+    }
+    return null;
+  }
+
+  private async communityPluginKeepLocalTargetMatches(
+    intent: Readonly<MutationIntentV1>,
+    remote: RemoteFileEntry | undefined,
+  ): Promise<boolean> {
+    if (!intent.expectedLocal.exists) return remote === undefined;
+    return Boolean(remote && await this.remoteMatchesTarget(
+      remote,
+      intent.expectedLocal,
+      true,
+    ));
+  }
+
+  private async buildCommunityPluginKeepLocalCheckpoint(
+    intent: Readonly<MutationIntentV1>,
+    local: LocalFileInspection,
+    remote: RemoteFileEntry | undefined,
+  ): Promise<MutationCheckpointV1> {
+    const checkpoint = emptyMutationCheckpoint();
+    if (!intent.expectedLocal.exists) {
+      checkpoint.baseRemovals.push(intent.path);
+      checkpoint.remoteDeletes.push(intent.path);
+      return checkpoint;
+    }
+    if (local.status !== "present" || !local.entry || !remote) {
+      throw new Error(
+        `Community plugin bundle target proof is incomplete: ${intent.path}`,
+      );
+    }
+    const bytes = await this.scanner.vault.adapter.readBinary(intent.path);
+    if (
+      bytes.byteLength !== intent.expectedLocal.size
+      || await sha256Hex(bytes) !== intent.expectedLocal.hash
+    ) {
+      throw new Error(`Community plugin bundle local source changed: ${intent.path}`);
+    }
+    const remoteEntry = { ...remote, sha256Hash: intent.expectedLocal.hash };
+    checkpoint.baseUpserts.push({
+      path: intent.path,
+      hash: intent.expectedLocal.hash,
+      size: intent.expectedLocal.size,
+      eTag: remote.eTag,
+    });
+    checkpoint.remoteUpserts.push(remoteEntry);
+    return checkpoint;
+  }
+
+  private communityPluginBundleLocalMatchesTarget(
+    local: LocalFileInspection,
+    intent: Readonly<MutationIntentV1>,
+  ): boolean {
+    if (!intent.expectedRemote.exists) return local.status === "missing";
+    return Boolean(
+      intent.expectedRemote.sha256Hash
+      && this.inspectionMatchesVersion(local, {
+        hash: intent.expectedRemote.sha256Hash,
+        size: intent.expectedRemote.size,
+      }),
+    );
+  }
+
+  private async inspectCommunityPluginBundleRemote(
+    intent: Readonly<MutationIntentV1>,
+  ): Promise<RemoteFileEntry | undefined> {
+    const current = await this.inspectRemotePath(intent.path);
+    if (!this.remoteMatchesExpectation(current, intent.expectedRemote)) {
+      throw new Error(`Community plugin bundle remote facts changed: ${intent.path}`);
+    }
+    if (!intent.expectedRemote.exists) return undefined;
+    if (
+      !current
+      || !intent.expectedRemote.sha256Hash
+      || current.size !== intent.expectedRemote.size
+    ) {
+      throw new Error(`Community plugin bundle remote proof is incomplete: ${intent.path}`);
+    }
+    return {
+      ...current,
+      parentId: this.requireKnownRemoteParentId(intent.path, current.parentId),
+      sha256Hash: intent.expectedRemote.sha256Hash,
+    };
+  }
+
+  private async buildCommunityPluginBundleSettlementReceipts(
+    settlement: Readonly<CommunityPluginBundleSettlementV2>,
+  ): Promise<MutationReceiptV1[]> {
+    const receipts: MutationReceiptV1[] = [];
+    for (const member of settlement.members) {
+      const local = await this.inspectLocalPath(member.intent.path, {
+        allowExcludedForRecovery: true,
+      });
+      const remote = await this.inspectCommunityPluginBundleRemote(member.intent);
+      if (
+        !local
+        || local.status === "uncertain"
+        || !this.communityPluginBundleLocalMatchesTarget(local, member.intent)
+      ) {
+        throw new Error(
+          `Community plugin bundle target changed: ${member.intent.path}`,
+        );
+      }
+      const checkpoint = emptyMutationCheckpoint();
+      if (member.intent.expectedRemote.exists && remote) {
+        const bytes = await this.scanner.vault.adapter.readBinary(member.intent.path);
+        const hash = await sha256Hex(bytes);
+        if (
+          bytes.byteLength !== member.intent.expectedRemote.size
+          || hash !== member.intent.expectedRemote.sha256Hash
+        ) {
+          throw new Error(
+            `Community plugin bundle target verification failed: ${member.intent.path}`,
+          );
+        }
+        checkpoint.baseUpserts.push({
+          path: member.intent.path,
+          hash,
+          size: bytes.byteLength,
+          eTag: remote.eTag,
+        });
+        checkpoint.remoteUpserts.push(remote);
+        this.state.cacheBaseContent(member.intent.path, bytes);
+      } else {
+        checkpoint.baseRemovals.push(member.intent.path);
+        checkpoint.remoteDeletes.push(member.intent.path);
+      }
+      receipts.push({
+        version: 1,
+        operationId: member.intent.operationId,
+        completedAt: Date.now(),
+        checkpoint,
+      });
+    }
+    return receipts;
+  }
+
+  private async verifyCommunityPluginBundleSettlementTarget(
+    record: Readonly<MutationLedgerEntryV1>,
+  ): Promise<void> {
+    const settlement = record.manualResolution;
+    if (
+      !settlement
+      || settlement.version !== 2
+      || settlement.kind !== "community-plugin-bundle-settlement"
+    ) {
+      throw new Error(
+        `Community plugin bundle settlement is unavailable: ${record.intent.operationId}`,
+      );
+    }
+    for (const member of settlement.members) {
+      if (!member.receipt) {
+        throw new Error(
+          `Community plugin bundle receipt is missing: ${member.intent.path}`,
+        );
+      }
+      const local = await this.inspectLocalPath(member.intent.path, {
+        allowExcludedForRecovery: true,
+      });
+      const remote = settlement.choice === "keep-local"
+        ? await this.inspectRemotePath(member.intent.path)
+        : await this.inspectCommunityPluginBundleRemote(member.intent);
+      if (
+        !local
+        || local.status === "uncertain"
+        || (settlement.choice === "keep-local"
+          ? !this.inspectionMatchesExpectation(local, member.intent.expectedLocal)
+            || !await this.communityPluginKeepLocalTargetMatches(
+              member.intent,
+              remote,
+            )
+          : !this.communityPluginBundleLocalMatchesTarget(local, member.intent))
+      ) {
+        throw new Error(
+          `Community plugin bundle receipt no longer matches: ${member.intent.path}`,
+        );
+      }
+      if (settlement.choice === "keep-local" && member.intent.expectedLocal.exists) {
+        const bytes = await this.scanner.vault.adapter.readBinary(member.intent.path);
+        if (
+          bytes.byteLength !== member.intent.expectedLocal.size
+          || await sha256Hex(bytes) !== member.intent.expectedLocal.hash
+        ) {
+          throw new Error(
+            `Community plugin bundle receipt content changed: ${member.intent.path}`,
+          );
+        }
+        this.state.cacheBaseContent(member.intent.path, bytes);
+      } else if (settlement.choice === "keep-remote" && member.intent.expectedRemote.exists) {
+        const bytes = await this.scanner.vault.adapter.readBinary(member.intent.path);
+        if (
+          bytes.byteLength !== member.intent.expectedRemote.size
+          || await sha256Hex(bytes) !== member.intent.expectedRemote.sha256Hash
+        ) {
+          throw new Error(
+            `Community plugin bundle receipt content changed: ${member.intent.path}`,
+          );
+        }
+        this.state.cacheBaseContent(member.intent.path, bytes);
+      }
+    }
+  }
+
+  /** Persisted plugin-bundle upload recovery downgrade pass of
+   *  executeManualMutationIntentWithCanonicalExecutor — moved verbatim;
+   *  the pass only leaves a reviewable conflict row or throws. */
+  private async deferPersistedPluginUploadDowngradeToReview(args: DeferPersistedPluginUploadDowngradeToReviewArgs): Promise<void> {
+    const { intent, item, result, operationEpoch } = args;
+    if (this.isPersistedSelectedPluginCodeUploadRecovery(intent)) {
+      const bundle = parseCommunityPluginBundlePath(
+        intent.path,
+        getConfigDir(this.scanner.vault),
+      );
+      if (!bundle) {
+        throw new MutationNotAppliedError(
+          new Error("Manual plugin upload no longer has a bundle owner"),
+        );
+      }
+      const currentRemoteManifest = await this.inspectRemotePath(
+        `${getConfigDir(this.scanner.vault)}/plugins/${bundle.pluginId}/manifest.json`,
+      );
+      const preflightErrors = await this.prepareCommunityPluginBundleUploads(
+        [item],
+        this.communityPluginSyncPolicy,
+        result,
+        operationEpoch,
+        currentRemoteManifest ? [currentRemoteManifest] : [],
+      );
+      const preflightError = preflightErrors.get(intent.path);
+      if (preflightError !== undefined) {
+        // A plugin-version downgrade in a manual recovery is not a dead end:
+        // surface the whole bundle as a reviewable conflict so the user can
+        // inspect the diff and explicitly confirm (mirror of the plan-level
+        // downgrade guards). Anything else fails closed as before.
+        const downgradeError = preflightError instanceof MutationNotAppliedError
+          ? preflightError.original
+          : preflightError;
+        if (downgradeError instanceof CommunityPluginBundleDowngradeError) {
+          // Idempotency: keep an existing downgrade-review row of this bundle
+          // untouched so its decision token (and an already-open review
+          // dialog) survives recovery retries. The recovery still stays
+          // pending either way.
+          const alreadyPending = this.state.pendingConflicts.some((candidate) =>
+            candidate.reason === PLAN_REASON.pluginDowngradeRemote
+            && parseCommunityPluginBundlePath(
+              candidate.path,
+              getConfigDir(this.scanner.vault),
+            )?.pluginId === bundle.pluginId);
+          if (!alreadyPending) {
+            const pending: SyncPlanItem = {
+              ...item,
+              type: SyncActionType.Conflict,
+              reason: "reason.pluginDowngradeRemote",
+              decisionToken: this.createDecisionToken(item),
+            };
+            await this.state.addPendingConflict(pending);
+          }
+          result.conflicts++;
+          this.diag?.log(
+            "execute",
+            "manual plugin upload recovery downgrade deferred to user review",
+            { schemaVersion: 1, pluginId: bundle.pluginId },
+          );
+          throw new MutationNotAppliedError(
+            new Error(
+              `Plugin upload recovery downgrade deferred to review: ${intent.path}`,
+            ),
+          );
+        }
+        throw new MutationNotAppliedError(
+          preflightError instanceof Error
+            ? preflightError
+            : new Error(
+              typeof preflightError === "string"
+                ? preflightError
+                : Object.prototype.toString.call(preflightError),
+            ),
+        );
+      }
+    }
+  }
+
+  // ---- 10. 通用工具 — 临时文件/父链/父目录 ----
   private async removePathIfExists(path: string): Promise<void> {
     try { await this.scanner.vault.adapter.remove(path); } catch { /* noop */ }
   }
@@ -8536,8 +9949,11 @@ export class SyncExecutor {
     /** 远端条目的修改时间。是否真的还原由 `restorableLocalMtime` 按平台裁决；
      *  缺席／移动端一律保持宿主默认盖章。 */
     remoteMtime?: number,
+    /** 透传给 `restorableLocalMtime`；只有「取回已释放文件」会带
+     *  `allowMobile`（见该函数的例外说明）。 */
+    mtimeOptions?: RestoreMtimeOptions,
   ): Promise<{ size: number; mtime?: number } | null> {
-    const mtime = restorableLocalMtime(remoteMtime, this.platform);
+    const mtime = restorableLocalMtime(remoteMtime, this.platform, mtimeOptions);
     const recoveryPath = `${targetPath}${EASY_SYNC_RECOVERY_SUFFIX}`;
     const existing = await adapter.stat(targetPath);
     let originalBytes: ArrayBuffer | null = null;
@@ -8675,27 +10091,22 @@ export class SyncExecutor {
     }
   }
 
+  // ---- 11. 29 步与步骤内规划辅助 ----
   /** Step 1: scan local files, then clear orphaned recovery copies the scan
    *  collected (Step 0 already reconciled every copy with an intent).
    *  Returns the terminated result when the round must stop, otherwise the
    *  scan outputs consumed by later steps. */
-  private async runStep1ScanLocalFiles(args: {
-    result: SyncResult;
-    operationEpoch: number;
-    callbacks: SyncCallbacks;
-    enterPhase: (nextPhase: SyncRunPhase) => void;
-  }): Promise<
+  private async runStep01ScanLocalFiles(args: { round: ExecutorRound; callbacks: SyncCallbacks; enterPhase: (nextPhase: SyncRunPhase) => void }): Promise<
     | { terminated: SyncResult }
     | {
         terminated: null;
-        localEntries: LocalFileEntry[];
-        localFolders: LocalFolderEntry[];
-        localFolderScanComplete: boolean;
         skippedLarge: string[];
-        folderScanFailures: string[];
       }
   > {
-    const { result, operationEpoch, callbacks, enterPhase } = args;
+    const { round } = args;
+    let { result } = round.output;
+    let { operationEpoch } = round.runtime;
+    const { callbacks, enterPhase } = args;
     enterPhase("scan");
     this.progressStore?.setPhase("scanning");
     callbacks.onProgress?.(0, 1, this.t("progress.scanningLocal"));
@@ -8722,7 +10133,7 @@ export class SyncExecutor {
       this.cancelController?.signal,
     );
     const { skippedLarge, failedPaths } = scanResult;
-    this.lastScanMetrics = scanResult.metrics;
+    round.local.lastScanMetrics = scanResult.metrics;
     const localEntries = scanResult.entries;
     const localFolders = scanResult.folders ?? [];
     const localFolderScanComplete = scanResult.folderScanComplete === true;
@@ -8759,46 +10170,31 @@ export class SyncExecutor {
         { mutations: 0 },
       );
     }
-    return {
-      terminated: null,
-      localEntries,
-      localFolders,
-      localFolderScanComplete,
-      skippedLarge,
-      folderScanFailures: scanResult.folderScanFailures,
-    };
+    round.local.localEntries = localEntries;
+    round.local.localFolders = localFolders;
+    round.local.localFolderScanComplete = localFolderScanComplete;
+    round.local.folderScanFailures = scanResult.folderScanFailures;
+    return { terminated: null, skippedLarge };
   }
 
   /** Step 2: load a non-authoritative cloud recovery hint when the local
    *  base still needs reconstruction. Returns the terminated result when the
    *  round must stop, otherwise the baseline-hint outputs consumed by later
    *  steps. */
-  private async runStep2LoadCloudRecoveryHint(args: {
-    result: SyncResult;
-    operationEpoch: number;
-    callbacks: SyncCallbacks;
-    enterPhase: (nextPhase: SyncRunPhase) => void;
-    prepareV2MigrationCandidate: boolean;
-    public113MigrationInput: Awaited<
+  private async runStep06LoadCloudRecoveryHint(args: { round: ExecutorRound; callbacks: SyncCallbacks; enterPhase: (nextPhase: SyncRunPhase) => void; prepareV2MigrationCandidate: boolean; public113MigrationInput: Awaited<
       ReturnType<StateManager["readPublic113MigrationInput"]>
-    > | null;
-  }): Promise<
+    > | null }): Promise<
     | { terminated: SyncResult }
     | {
         terminated: null;
         cloudBootstrapV2Json: string | null;
-        cloudBaselineJson: string | null;
         baselineReconstructionIncomplete: boolean;
       }
   > {
-    const {
-      result,
-      operationEpoch,
-      callbacks,
-      enterPhase,
-      prepareV2MigrationCandidate,
-      public113MigrationInput,
-    } = args;
+    const { round } = args;
+    let { result } = round.output;
+    let { operationEpoch } = round.runtime;
+    const { callbacks, enterPhase, prepareV2MigrationCandidate, public113MigrationInput } = args;
     // The legacy baseline is a read-only public-1.1.3 migration input only;
     // once V2 is authoritative it must never re-enter runtime planning as a
     // fallback.
@@ -8832,14 +10228,12 @@ export class SyncExecutor {
     let cloudBootstrapV2Json: string | null = null;
     let cloudBaselineJson: string | null = null;
     if (shouldReadCloudBootstrapV2) {
-      const cloudBootstrapClient = this.provider as OneDriveClient & {
-        readCloudBootstrapV2?: OneDriveClient["readCloudBootstrapV2"];
-      };
-      if (typeof cloudBootstrapClient.readCloudBootstrapV2 === "function") {
+      const bootstrap = this.provider.bootstrap;
+      if (bootstrap) {
         try {
           cloudBootstrapV2Json = (
             await this.readCloudBootstrapV2WithRetry(
-              cloudBootstrapClient,
+              bootstrap,
               this.vaultName,
             )
           )?.content ?? null;
@@ -8864,10 +10258,10 @@ export class SyncExecutor {
       }
     }
     if (this.shouldStop(result, operationEpoch)) return { terminated: result };
+    round.remote.cloudBaselineJson = cloudBaselineJson;
     return {
       terminated: null,
       cloudBootstrapV2Json,
-      cloudBaselineJson,
       baselineReconstructionIncomplete,
     };
   }
@@ -8876,71 +10270,28 @@ export class SyncExecutor {
    *  per-round shared-protocol gate, and accept prepared scope expansions.
    *  Returns the terminated result when the round must stop, otherwise the
    *  remote-side outputs consumed by later steps. */
-  private async runStep3GetRemoteFileList(args: {
-    result: SyncResult;
-    operationEpoch: number;
-    callbacks: SyncCallbacks;
-    enterPhase: (nextPhase: SyncRunPhase) => void;
-    mode: SyncMode;
-    options: SyncRunOptions;
-    syncScope: SyncScope;
-    localEntries: LocalFileEntry[];
-    localFolders: LocalFolderEntry[];
-    localFolderScanComplete: boolean;
-    skipConfirmation: boolean;
-    reviewedAuthorization: PlanReviewAuthorization | undefined;
-    prepareV2MigrationCandidate: boolean;
-    public113MigrationInput: Awaited<
+  private async runStep07GetRemoteFileList(args: { round: ExecutorRound; callbacks: SyncCallbacks; enterPhase: (nextPhase: SyncRunPhase) => void; mode: SyncMode; options: SyncRunOptions; skipConfirmation: boolean; reviewedAuthorization: PlanReviewAuthorization | undefined; prepareV2MigrationCandidate: boolean; public113MigrationInput: Awaited<
       ReturnType<StateManager["readPublic113MigrationInput"]>
-    > | null;
-    forceCompleteRemoteIdentitySnapshot: boolean;
-    perRoundProtocolGate: boolean;
-    perRoundProtocolBinding: SharedSyncProtocolBinding | null;
-    prestartedProtocolObservation:
+    > | null; forceCompleteRemoteIdentitySnapshot: boolean; perRoundProtocolGate: boolean; perRoundProtocolBinding: SharedSyncProtocolBinding | null; prestartedProtocolObservation:
       | Promise<SharedSyncProtocolObservationSettled>
-      | null;
-    restoredCommittedScopeFromDeltaCache: boolean;
-    committedScope: StateManager["remoteScope"];
-    scopeExpansionPreparation:
+      | null; scopeExpansionPreparation:
       | Awaited<ReturnType<StateManager["prepareSyncScopeExpansion"]>>
-      | { status: "none" };
-    automaticHandlingPolicy: AutomaticHandlingPolicy;
-    communityPluginSyncPolicy: ReturnType<typeof cloneCommunityPluginSyncPolicy>;
-  }): Promise<
+      | { status: "none" } }): Promise<
     | { terminated: SyncResult }
     | {
         terminated: null;
-        remoteEntries: RemoteFileEntry[];
-        syncScope: SyncScope;
         migrationSourceRemoteEntries: RemoteFileEntry[];
-        migrationRemoteItems: DriveItem[] | null;
       }
   > {
-    const {
-      result,
-      operationEpoch,
-      callbacks,
-      enterPhase,
-      mode,
-      options,
-      localEntries,
-      localFolders,
-      localFolderScanComplete,
-      skipConfirmation,
-      reviewedAuthorization,
-      prepareV2MigrationCandidate,
-      public113MigrationInput,
-      forceCompleteRemoteIdentitySnapshot,
-      perRoundProtocolGate,
-      perRoundProtocolBinding,
-      prestartedProtocolObservation,
-      restoredCommittedScopeFromDeltaCache,
-      committedScope,
-      scopeExpansionPreparation,
-      automaticHandlingPolicy,
-      communityPluginSyncPolicy,
-    } = args;
-    let { syncScope } = args;
+    const { round } = args;
+    let { result } = round.output;
+    let { operationEpoch, automaticHandlingPolicy } = round.runtime;
+    let communityPluginSyncPolicy = round.execution.communityPluginSyncPolicy!;
+    let { localEntries, localFolders, localFolderScanComplete } = round.local;
+    let syncScope = round.scope.syncScope!;
+    let { restoredCommittedScopeFromDeltaCache, committedScope } = round.scope;
+    const { callbacks, enterPhase, mode, options, skipConfirmation, reviewedAuthorization, prepareV2MigrationCandidate, public113MigrationInput, forceCompleteRemoteIdentitySnapshot, perRoundProtocolGate, perRoundProtocolBinding, prestartedProtocolObservation, scopeExpansionPreparation } = args;
+
     enterPhase("remoteChanges");
     this.progressStore?.setPhase("checking");
     callbacks.onProgress?.(0, 1, this.t("progress.checkingRemote"));
@@ -9027,16 +10378,13 @@ export class SyncExecutor {
       localFolderScanComplete,
       scopeExpansionPreparation,
     });
-    return {
-      terminated: null,
-      remoteEntries,
-      syncScope,
-      migrationSourceRemoteEntries,
-      migrationRemoteItems,
-    };
+    round.remote.remoteEntries = remoteEntries;
+    round.scope.syncScope = syncScope;
+    round.remote.migrationRemoteItems = migrationRemoteItems;
+    return { terminated: null, migrationSourceRemoteEntries };
   }
 
-  /** Per-round shared-protocol gate of runStep3GetRemoteFileList — moved
+  /** Per-round shared-protocol gate of runStep07GetRemoteFileList — moved
    *  verbatim; an exit that leaves the gate returns the terminated round. */
   private async ensurePerRoundSharedProtocolGateReady(args: EnsurePerRoundSharedProtocolGateReadyArgs): Promise<EnsurePerRoundSharedProtocolGateReadyOutcome> {
     const {
@@ -9059,7 +10407,6 @@ export class SyncExecutor {
         && protocol.reason === "control-directory-not-found"
         && restoredCommittedScopeFromDeltaCache
         && committedScope
-        && typeof this.provider.restoreVaultScopeByIdentity === "function"
       ) {
         try {
           const restored = await this.provider.restoreVaultScopeByIdentity(
@@ -9155,7 +10502,7 @@ export class SyncExecutor {
   }
 
   /** Source-bound acceptance of a prepared sync-scope expansion from
-   *  runStep3GetRemoteFileList — moved verbatim; the pass produces no
+   *  runStep07GetRemoteFileList — moved verbatim; the pass produces no
    *  output of its own. */
   private async acceptPreparedSyncScopeExpansion(args: AcceptPreparedSyncScopeExpansionArgs): Promise<void> {
     const {
@@ -9235,38 +10582,22 @@ export class SyncExecutor {
    *  baseline hints (V2 bootstrap seeds, legacy cloud baseline) into it.
    *  Returns the terminated result when the round must stop, otherwise the
    *  base entries consumed by planning. */
-  private async runStep4LoadBaseSnapshot(args: {
-    result: SyncResult;
-    operationEpoch: number;
-    syncScope: SyncScope;
-    localEntries: LocalFileEntry[];
-    remoteEntries: RemoteFileEntry[];
-    cloudBootstrapV2Json: string | null;
-    cloudBaselineJson: string | null;
-    public113MigrationInput: Awaited<
+  private async runStep08LoadBaseSnapshot(args: { round: ExecutorRound; cloudBootstrapV2Json: string | null; public113MigrationInput: Awaited<
       ReturnType<StateManager["readPublic113MigrationInput"]>
-    > | null;
-    rsAdoptionPending: boolean;
-  }): Promise<
+    > | null; rsAdoptionPending: boolean }): Promise<
     | { terminated: SyncResult }
     | {
         terminated: null;
-        baseEntries: BaseFileEntry[];
-        seededBaseEntries: BaseFileEntry[];
         seededBaseEntriesPersisted: boolean;
-        cloudBaselineJson: string | null;
       }
   > {
-    const {
-      result,
-      operationEpoch,
-      syncScope,
-      localEntries,
-      remoteEntries,
-      cloudBootstrapV2Json,
-      public113MigrationInput,
-    } = args;
-    let cloudBaselineJson = args.cloudBaselineJson;
+    const { round } = args;
+    let { result } = round.output;
+    let { operationEpoch } = round.runtime;
+    let { localEntries } = round.local;
+    let { remoteEntries, cloudBaselineJson } = round.remote;
+    let syncScope = round.scope.syncScope!;
+    const { cloudBootstrapV2Json, public113MigrationInput } = args;
     let baseEntries = (
       public113MigrationInput?.baseEntries
       ?? this.state.baseSnapshot
@@ -9358,34 +10689,24 @@ export class SyncExecutor {
       await this.persistSeededBaseEntries(seededBaseEntries);
       seededBaseEntriesPersisted = true;
     }
-    return {
-      terminated: null,
-      baseEntries,
-      seededBaseEntries,
-      seededBaseEntriesPersisted,
-      cloudBaselineJson,
-    };
+    round.remote.baseEntries = baseEntries;
+    round.remote.seededBaseEntries = seededBaseEntries;
+    round.remote.cloudBaselineJson = cloudBaselineJson;
+    return { terminated: null, seededBaseEntriesPersisted };
   }
 
   /** Step 4 (cont.): reconcile unchanged remote eTags into the local base —
    *  a read-only hint projection for the migration candidate, a persisted
    *  base update otherwise. */
-  private async runStep4ReconcileBaseETags(args: {
-    result: SyncResult;
-    operationEpoch: number;
-    remoteEntries: RemoteFileEntry[];
-    prepareV2MigrationCandidate: boolean;
-    baseEntries: BaseFileEntry[];
-  }): Promise<
+  private async runStep09ReconcileBaseETags(args: { round: ExecutorRound; prepareV2MigrationCandidate: boolean }): Promise<
     | { terminated: SyncResult }
-    | {
-        terminated: null;
-        baseEntries: BaseFileEntry[];
-        eTagUpdates: BaseFileEntry[];
-      }
+    | { terminated: null }
   > {
-    const { result, operationEpoch, remoteEntries, prepareV2MigrationCandidate } = args;
-    let baseEntries = args.baseEntries;
+    const { round } = args;
+    let { result } = round.output;
+    let { operationEpoch } = round.runtime;
+    let { remoteEntries, baseEntries } = round.remote;
+    const { prepareV2MigrationCandidate } = args;
     const remoteByPath = new Map(remoteEntries.map((entry) => [entry.path, entry]));
     const eTagUpdates = baseEntries.flatMap((base) => {
       const remote = remoteByPath.get(base.path);
@@ -9409,7 +10730,9 @@ export class SyncExecutor {
       );
     }
     if (this.shouldStop(result, operationEpoch)) return { terminated: result };
-    return { terminated: null, baseEntries, eTagUpdates };
+    round.remote.baseEntries = baseEntries;
+    round.remote.eTagUpdates = eTagUpdates;
+    return { terminated: null };
   }
 
   /** Step 4 (cont.): prepare community-plugin join/identity evidence, detect
@@ -9417,46 +10740,21 @@ export class SyncExecutor {
    *  entry sets. Returns the terminated result when the round must stop,
    *  otherwise the policy-filtered entries plus the post-authority publisher
    *  consumed by later steps. */
-  private async runStep4PrepareCommunityPluginPlanInputs(args: {
-    result: SyncResult;
-    operationEpoch: number;
-    options: SyncRunOptions;
-    prepareV2MigrationCandidate: boolean;
-    communityPluginSyncPolicy: ReturnType<typeof cloneCommunityPluginSyncPolicy>;
-    localEntries: LocalFileEntry[];
-    remoteEntries: RemoteFileEntry[];
-    baseEntries: BaseFileEntry[];
-    syncScope: SyncScope;
-  }): Promise<
+  private async runStep10PrepareCommunityPluginPlanInputs(args: { round: ExecutorRound; options: SyncRunOptions; prepareV2MigrationCandidate: boolean }): Promise<
     | { terminated: SyncResult }
     | {
         terminated: null;
-        communityPluginSyncPolicy: ReturnType<typeof cloneCommunityPluginSyncPolicy>;
-        localEntries: LocalFileEntry[];
-        remoteEntries: RemoteFileEntry[];
-        baseEntries: BaseFileEntry[];
-        joinAuthorizationsByPluginId: Map<
-          string,
-          Readonly<CommunityPluginJoinAuthorization>
-        >;
         publishCommunityPluginPostAuthorityState: () => Promise<void>;
-        configDir: string;
       }
   > {
-    const {
-      result,
-      operationEpoch,
-      options,
-      prepareV2MigrationCandidate,
-      localEntries: scannedLocalEntries,
-      remoteEntries: scannedRemoteEntries,
-      baseEntries: scannedBaseEntries,
-      syncScope,
-    } = args;
-    let communityPluginSyncPolicy = args.communityPluginSyncPolicy;
-    let localEntries = scannedLocalEntries;
-    let remoteEntries = scannedRemoteEntries;
-    let baseEntries = scannedBaseEntries;
+    const { round } = args;
+    let { result } = round.output;
+    let { operationEpoch } = round.runtime;
+    let communityPluginSyncPolicy = round.execution.communityPluginSyncPolicy!;
+    let { localEntries } = round.local;
+    let { remoteEntries, baseEntries } = round.remote;
+    let syncScope = round.scope.syncScope!;
+    const { options, prepareV2MigrationCandidate } = args;
     const configDir = getConfigDir(this.scanner.vault);
     const communityPluginJoinBlocks: CommunityPluginJoinBlock[] = [];
     const joinAuthorizationsByPluginId = new Map(
@@ -9675,16 +10973,14 @@ export class SyncExecutor {
         configDir,
       )
     );
-    return {
-      terminated: null,
-      communityPluginSyncPolicy,
-      localEntries,
-      remoteEntries,
-      baseEntries,
-      joinAuthorizationsByPluginId,
-      publishCommunityPluginPostAuthorityState,
-      configDir,
-    };
+    round.execution.communityPluginSyncPolicy = communityPluginSyncPolicy;
+    round.local.localEntries = localEntries;
+    round.local.planningLocalEntries = localEntries;
+    round.remote.remoteEntries = remoteEntries;
+    round.remote.baseEntries = baseEntries;
+    round.planning.joinAuthorizationsByPluginId = joinAuthorizationsByPluginId;
+    round.planning.configDir = configDir;
+    return { terminated: null, publishCommunityPluginPostAuthorityState };
   }
 
   /**
@@ -9785,7 +11081,7 @@ export class SyncExecutor {
     if (outcome.status === "accepted" && outcome.converged > 0) {
       this.diag?.log(
         "state",
-        "folder anchors converged to the spelling both sides use",
+        "folder anchors converged to the path both sides use",
         {
           converged: outcome.converged,
           folderAnchors: outcome.folderAnchors,
@@ -9802,6 +11098,213 @@ export class SyncExecutor {
         {
           reason: outcome.reason ?? "unknown",
           converged: outcome.converged,
+        },
+      );
+    }
+    return null;
+  }
+
+  /**
+   * Retire folder/file anchors and folder-deferred rows whose whole tracked
+   * lineage is provably gone on both sides before the plan runs. This is the
+   * automatic form of the stale-identity sidebar fallback: complete local scan
+   * plus complete remote index, no migration candidate, no reviewed plan, no
+   * scope expansion. State-only; a cleanup or CAS failure is logged and the
+   * next round retries from fresh facts (the sidebar chip remains available).
+   */
+  private async retireDeadFolderFactsBeforePlan(args: {
+    syncScope: SyncScope;
+    committedV2Envelope: SyncStateEnvelopeV2 | null;
+    prepareV2MigrationCandidate: boolean;
+    reviewedAuthorization: PlanReviewAuthorization | undefined;
+    scopeExpansionActive: boolean;
+    localEntries: readonly LocalFileEntry[];
+    localFolders: readonly LocalFolderEntry[];
+    localFolderScanComplete: boolean;
+    includeFilePath: (path: string) => boolean;
+    includeFolderPath: (path: string) => boolean;
+    preserveFolderPath: (path: string) => boolean;
+  }): Promise<SyncStateEnvelopeV2 | null> {
+    if (args.prepareV2MigrationCandidate) return null;
+    if (args.reviewedAuthorization) return null;
+    const envelope = args.committedV2Envelope;
+    if (!envelope || !args.localFolderScanComplete) return null;
+    if (envelope.remoteIndex.complete !== true) return null;
+    if (args.scopeExpansionActive) return null;
+    // Partial state mocks in older tests omit this state-only step; the real
+    // StateManager always implements it.
+    if (typeof this.state.retireDeadFolderFacts !== "function") return null;
+    const issuePaths = collectDeadFolderIssuePaths(this.state.pendingIssues);
+    try {
+      const outcome = await this.state.retireDeadFolderFacts({
+        scope: args.syncScope,
+        issuePaths,
+        localFiles: args.localEntries,
+        localFolders: args.localFolders,
+        localFolderScanComplete: args.localFolderScanComplete,
+        includeFilePath: args.includeFilePath,
+        includeFolderPath: args.includeFolderPath,
+        preserveFolderPath: args.preserveFolderPath,
+      });
+      if (outcome.status === "accepted") {
+        this.diag?.log(
+          "state",
+          "dead folder lineage retired from complete facts",
+          {
+            issuePaths: issuePaths.length,
+            folderAnchors: outcome.retiredFolderAnchors,
+            fileAnchors: outcome.retiredFileAnchors,
+            retiredIssuePaths: outcome.retiredIssuePaths.length,
+            mutations: 0,
+          },
+        );
+        return this.state.getCommittedV2Envelope();
+      }
+      if (outcome.status === "blocked") {
+        this.diag?.warn(
+          "state",
+          "dead folder retirement was not committed",
+          {
+            reason: outcome.reason ?? "unknown",
+            issuePaths: issuePaths.length,
+            mutations: 0,
+          },
+        );
+      }
+    } catch (error) {
+      // Cleanup failure must not fail the round; the rows and anchors are
+      // still there for the next attempt and the sidebar chip still works.
+      this.diag?.warn(
+        "state",
+        "dead folder retirement failed",
+        {
+          issuePaths: issuePaths.length,
+          detail: error instanceof Error ? error.message : String(error),
+          mutations: 0,
+        },
+      );
+    }
+    return null;
+  }
+
+  /**
+   * Finish the equal-read binding of path-only file anchors before planning.
+   * The state commit is state-only: it either adds the remote identity proven
+   * by the current same-path remote file, or retires a record whose path no
+   * longer exists on either side. No Vault or provider write happens here.
+   */
+  private async convergePathOnlyFileAnchors(args: {
+    syncScope: SyncScope;
+    committedV2Envelope: SyncStateEnvelopeV2 | null;
+    prepareV2MigrationCandidate: boolean;
+    localEntries: readonly LocalFileEntry[];
+    localFolders: readonly LocalFolderEntry[];
+    localFolderScanComplete: boolean;
+    includeFilePath: (path: string) => boolean;
+  }): Promise<SyncStateEnvelopeV2 | null> {
+    if (args.prepareV2MigrationCandidate) return null;
+    if (!args.committedV2Envelope || !args.localFolderScanComplete) return null;
+    if (!this.state.hasCompleteRemoteFolderIndex) return null;
+    if (typeof this.state.convergePathOnlyFileAnchors !== "function") {
+      return null;
+    }
+    const outcome = await this.state.convergePathOnlyFileAnchors({
+      scope: args.syncScope,
+      localFiles: args.localEntries,
+      localFolders: args.localFolders,
+      localFolderScanComplete: args.localFolderScanComplete,
+      includeFilePath: args.includeFilePath,
+      stableRemoteIdentity: this.providerKeepsStableIdentity(),
+    });
+    if (
+      outcome.status === "accepted"
+      && (outcome.rebound > 0 || outcome.retired > 0)
+    ) {
+      this.diag?.log(
+        "state",
+        "path-only file anchors converged to remote identities",
+        {
+          rebound: outcome.rebound,
+          retired: outcome.retired,
+          mutations: 0,
+        },
+      );
+      return this.state.getCommittedV2Envelope();
+    }
+    if (outcome.status === "blocked") {
+      this.diag?.warn(
+        "state",
+        "path-only file anchors were not converged",
+        {
+          reason: outcome.reason ?? "unknown",
+          rebound: outcome.rebound,
+          retired: outcome.retired,
+          mutations: 0,
+        },
+      );
+    }
+    return null;
+  }
+
+  /**
+   * Fuse a local folder with the live cloud folder at the same path when the
+   * committed folder anchor is provably dead. State-only; stable-id providers
+   * only. Few same-path file differences are handed to the ordinary planner;
+   * many differences stay for the future manual "keep both sides' files" exit.
+   */
+  private async convergeSamePathFolderFusions(args: {
+    syncScope: SyncScope;
+    committedV2Envelope: SyncStateEnvelopeV2 | null;
+    prepareV2MigrationCandidate: boolean;
+    localEntries: readonly LocalFileEntry[];
+    localFolders: readonly LocalFolderEntry[];
+    localFolderScanComplete: boolean;
+    includeFilePath: (path: string) => boolean;
+    includeFolderPath: (path: string) => boolean;
+    preserveFolderPath: (path: string) => boolean;
+    scopeExpansionActive: boolean;
+  }): Promise<SyncStateEnvelopeV2 | null> {
+    if (args.prepareV2MigrationCandidate) return null;
+    if (!this.providerKeepsStableIdentity()) return null;
+    if (!args.committedV2Envelope || !args.localFolderScanComplete) return null;
+    if (!this.state.hasCompleteRemoteFolderIndex) return null;
+    // A folder re-entering scope may sit at the same path as a replaced remote
+    // id; that shape is owned by the scope-expansion/delete-confirmation flow
+    // (pinned by tests/state-v2-scope-exit-and-plugins). Never fuse it here.
+    if (args.scopeExpansionActive || this.state.activeSyncScopeExpansion) {
+      return null;
+    }
+    if (typeof this.state.convergeSamePathFolderFusions !== "function") {
+      return null;
+    }
+    const outcome = await this.state.convergeSamePathFolderFusions({
+      scope: args.syncScope,
+      localFiles: args.localEntries,
+      localFolders: args.localFolders,
+      localFolderScanComplete: args.localFolderScanComplete,
+      includeFilePath: args.includeFilePath,
+      includeFolderPath: args.includeFolderPath,
+      preserveFolderPath: args.preserveFolderPath,
+    });
+    if (outcome.status === "accepted" && outcome.fused > 0) {
+      this.diag?.log(
+        "state",
+        "same-path folder lineages fused",
+        {
+          fused: outcome.fused,
+          mutations: 0,
+        },
+      );
+      return this.state.getCommittedV2Envelope();
+    }
+    if (outcome.status === "blocked") {
+      this.diag?.warn(
+        "state",
+        "same-path folder fusion was not committed",
+        {
+          reason: outcome.reason ?? "unknown",
+          fused: 0,
+          mutations: 0,
         },
       );
     }
@@ -9872,57 +11375,28 @@ export class SyncExecutor {
    *  and prepare the source-bound IndexedDB planner state. Returns the
    *  terminated result when the round must stop, otherwise the candidate
    *  outputs consumed by the canonical planning branches. */
-  private async runStep5PrepareMigrationCandidate(args: {
-    result: SyncResult;
-    callbacks: SyncCallbacks;
-    prepareV2MigrationCandidate: boolean;
-    migrationRemoteItems: DriveItem[] | null;
-    public113MigrationInput: Awaited<
+  private async runStep11PrepareMigrationCandidate(args: { round: ExecutorRound; callbacks: SyncCallbacks; prepareV2MigrationCandidate: boolean; public113MigrationInput: Awaited<
       ReturnType<StateManager["readPublic113MigrationInput"]>
-    > | null;
-    communityPluginSyncPolicy: ReturnType<typeof cloneCommunityPluginSyncPolicy>;
-    configDir: string;
-    seededBaseEntries: BaseFileEntry[];
-    eTagUpdates: BaseFileEntry[];
-    attemptV2Activation: boolean;
-    syncScope: SyncScope;
-    localFolderScanComplete: boolean;
-    planningLocalEntries: LocalFileEntry[];
-    localFolders: LocalFolderEntry[];
-    migrationSourceRemoteEntries: RemoteFileEntry[];
-    folderScanFailures: string[];
-  }): Promise<
+    > | null; migrationSourceRemoteEntries: RemoteFileEntry[] }): Promise<
     | { terminated: SyncResult }
-    | {
-        terminated: null;
-        migrationCandidateEnvelope: SyncStateEnvelopeV2 | null;
-        migrationPlannerState: CanonicalPlannerStateV2 | null;
-      }
+    | { terminated: null }
   > {
-    const {
-      result,
-      callbacks,
-      prepareV2MigrationCandidate,
-      migrationRemoteItems,
-      public113MigrationInput,
-      communityPluginSyncPolicy,
-      configDir,
-      seededBaseEntries,
-      eTagUpdates,
-      attemptV2Activation,
-      syncScope,
-      localFolderScanComplete,
-      planningLocalEntries,
-      localFolders,
-      migrationSourceRemoteEntries,
-      folderScanFailures,
-    } = args;
+    const { round } = args;
+    let { result } = round.output;
+    let communityPluginSyncPolicy = round.execution.communityPluginSyncPolicy!;
+    let { attemptV2Activation } = round.facts;
+    let { configDir } = round.planning;
+    let { migrationRemoteItems, seededBaseEntries, eTagUpdates } = round.remote;
+    let { localFolderScanComplete, planningLocalEntries, localFolders, folderScanFailures } = round.local;
+    let syncScope = round.scope.syncScope!;
+    const { callbacks, prepareV2MigrationCandidate, public113MigrationInput, migrationSourceRemoteEntries } = args;
+    round.planning.canonicalPlanCandidate = null;
+    round.planning.migrationCandidateEnvelope = null;
+    round.planning.migrationPlannerState = null;
     if (!prepareV2MigrationCandidate) {
-      return {
-        terminated: null,
-        migrationCandidateEnvelope: null,
-        migrationPlannerState: null,
-      };
+      round.planning.migrationCandidateEnvelope = null;
+      round.planning.migrationPlannerState = null;
+      return { terminated: null };
     }
     let migrationPlannerState: CanonicalPlannerStateV2 | null = null;
     if (!migrationRemoteItems) {
@@ -10066,34 +11540,24 @@ export class SyncExecutor {
         );
       }
     }
-    return { terminated: null, migrationCandidateEnvelope, migrationPlannerState };
+    round.planning.migrationCandidateEnvelope = migrationCandidateEnvelope;
+    round.planning.migrationPlannerState = migrationPlannerState;
+    return { terminated: null };
   }
 
   /** Step 5: open the version-bound first-sync verification evidence session
    *  and reuse any valid cached receipts. Falls back to empty evidence on
    *  failure (the canonical verification closures handle the null operation
    *  id as "verify everything"). */
-  private async runStep5PrepareFirstSyncVerificationEvidence(args: {
-    syncScope: SyncScope;
-    public113MigrationEvidence: boolean;
-    public113MigrationInput: Awaited<
+  private async runStep12PrepareFirstSyncVerificationEvidence(args: { round: ExecutorRound; public113MigrationInput: Awaited<
       ReturnType<StateManager["readPublic113MigrationInput"]>
-    > | null;
-    firstSyncVerificationProtocolBinding: unknown;
-    remoteEntries: RemoteFileEntry[];
-    prepareV2MigrationCandidate: boolean;
-  }): Promise<{
-    firstSyncVerificationOperationId: string | null;
-    verifiedFirstSyncRemoteHashesById: ReadonlyMap<string, string>;
-  }> {
-    const {
-      syncScope,
-      public113MigrationEvidence,
-      public113MigrationInput,
-      firstSyncVerificationProtocolBinding,
-      remoteEntries,
-      prepareV2MigrationCandidate,
-    } = args;
+    > | null; prepareV2MigrationCandidate: boolean }): Promise<void> {
+    const { round } = args;
+    let { public113MigrationEvidence } = round.facts;
+    let { firstSyncVerificationProtocolBinding } = round.protocol;
+    let { remoteEntries } = round.remote;
+    let syncScope = round.scope.syncScope!;
+    const { public113MigrationInput, prepareV2MigrationCandidate } = args;
     let firstSyncVerificationOperationId: string | null = null;
     let verifiedFirstSyncRemoteHashesById: ReadonlyMap<string, string> =
       new Map();
@@ -10149,10 +11613,10 @@ export class SyncExecutor {
         );
       }
     }
-    return {
-      firstSyncVerificationOperationId,
-      verifiedFirstSyncRemoteHashesById,
-    };
+    round.verification.firstSyncVerificationOperationId =
+      firstSyncVerificationOperationId;
+    round.verification.verifiedFirstSyncRemoteHashesById =
+      verifiedFirstSyncRemoteHashesById;
   }
 
   /**
@@ -10171,13 +11635,11 @@ export class SyncExecutor {
     localFiles: readonly LocalFileEntry[];
     remoteEntries: readonly RemoteFileEntry[];
   }): Promise<Map<string, { remoteId: string; path: string }> | undefined> {
-    const provider = this.provider as {
-      readVerifiedIdentityLedger?: () => Promise<Record<string, string> | null>;
-    };
-    if (typeof provider.readVerifiedIdentityLedger !== "function") return undefined;
+    const identityLedger = this.provider.identityLedger;
+    if (!identityLedger) return undefined;
     let current: Record<string, string> | null;
     try {
-      current = await provider.readVerifiedIdentityLedger();
+      current = await identityLedger.readVerifiedIdentityLedger();
     } catch {
       return undefined;
     }
@@ -10217,72 +11679,30 @@ export class SyncExecutor {
     return moves.size > 0 ? moves : undefined;
   }
 
-  private async runStep5PrepareCanonicalPlanCandidate(args: {
-    result: SyncResult;
-    operationEpoch: number;
-    callbacks: SyncCallbacks;
-    migrationPlannerState: CanonicalPlannerStateV2 | null;
-    migrationCandidateEnvelope: SyncStateEnvelopeV2 | null;
-    canonicalSourceEnvelope: SyncStateEnvelopeV2 | null;
-    committedV2Envelope: SyncStateEnvelopeV2 | null;
-    v2PlanState: StateManager & {
+  private async runStep13PrepareCanonicalPlanCandidate(args: { round: ExecutorRound; callbacks: SyncCallbacks; migrationPlannerState: CanonicalPlannerStateV2 | null; migrationCandidateEnvelope: SyncStateEnvelopeV2 | null; canonicalSourceEnvelope: SyncStateEnvelopeV2 | null; committedV2Envelope: SyncStateEnvelopeV2 | null; v2PlanState: StateManager & {
       getCommittedV2Envelope?: StateManager["getCommittedV2Envelope"];
-    };
-    syncScope: SyncScope;
-    localFolders: LocalFolderEntry[];
-    localFolderScanComplete: boolean;
-    skippedLarge: string[];
-    planningLocalEntries: LocalFileEntry[];
-    configDir: string;
-    automaticHandlingPolicy: AutomaticHandlingPolicy;
-    baselineReconstructionIncomplete: boolean;
-    prepareV2MigrationCandidate: boolean;
-    remoteEntries: readonly RemoteFileEntry[];
-    /** Fresh planning rounds may auto-retire a provably replaced stale file
-     *  identity before the plan exists. A reviewed plan must never be
-     *  invalidated by a planning-time state commit. */
-    allowAutomaticStaleIdentityRetirement: boolean;
-    includeCanonicalFilePath: (path: string) => boolean;
-    includeCanonicalFolderPath: (path: string) => boolean;
-    preserveCanonicalFolderPath: (path: string) => boolean;
-    resolveCanonicalRemoteContentHash: (
+    }; skippedLarge: string[]; baselineReconstructionIncomplete: boolean; prepareV2MigrationCandidate: boolean; allowAutomaticStaleIdentityRetirement: boolean; includeCanonicalFilePath: (path: string) => boolean; includeCanonicalFolderPath: (path: string) => boolean; preserveCanonicalFolderPath: (path: string) => boolean; resolveCanonicalRemoteContentHash: (
       item: Readonly<SyncPlanItem>,
       progress: { current: number; total: number },
       resetProgressPhase?: boolean,
-    ) => Promise<string>;
-  }): Promise<
+      options?: { deferRemoteVersionVerify?: boolean },
+    ) => Promise<string>; refreshVerificationDownloadUrls?: (
+      items: ReadonlyArray<SyncPlanItem>,
+    ) => Promise<void>; deferRemoteVersionVerify?: boolean }): Promise<
     | { terminated: SyncResult }
     | {
         terminated: null;
-        canonicalPlanCandidate: CanonicalPlanCandidateV2 | null;
-        canonicalSourceEnvelope: SyncStateEnvelopeV2 | null;
-        committedV2Envelope: SyncStateEnvelopeV2 | null;
         retiredReplacementPaths: string[];
       }
   > {
-    const {
-      result,
-      operationEpoch,
-      callbacks,
-      migrationPlannerState,
-      migrationCandidateEnvelope,
-      v2PlanState,
-      syncScope,
-      localFolders,
-      localFolderScanComplete,
-      skippedLarge,
-      planningLocalEntries,
-      configDir,
-      automaticHandlingPolicy,
-      baselineReconstructionIncomplete,
-      prepareV2MigrationCandidate,
-      remoteEntries,
-      allowAutomaticStaleIdentityRetirement,
-      includeCanonicalFilePath,
-      includeCanonicalFolderPath,
-      preserveCanonicalFolderPath,
-      resolveCanonicalRemoteContentHash,
-    } = args;
+    const { round } = args;
+    let { result } = round.output;
+    let { operationEpoch, automaticHandlingPolicy } = round.runtime;
+    let { configDir } = round.planning;
+    let { localFolders, localFolderScanComplete, planningLocalEntries } = round.local;
+    let { remoteEntries } = round.remote;
+    let syncScope = round.scope.syncScope!;
+    const { callbacks, migrationPlannerState, migrationCandidateEnvelope, v2PlanState, skippedLarge, baselineReconstructionIncomplete, prepareV2MigrationCandidate, allowAutomaticStaleIdentityRetirement, includeCanonicalFilePath, includeCanonicalFolderPath, preserveCanonicalFolderPath, resolveCanonicalRemoteContentHash, refreshVerificationDownloadUrls, deferRemoteVersionVerify } = args;
     this.progressStore?.setPhase("planning");
     callbacks.onProgress?.(0, 1, this.t("progress.generatingPlan"));
     const remoteIdentityMoves = await this.captureRemoteIdentityMoves({
@@ -10290,10 +11710,18 @@ export class SyncExecutor {
       localFiles: planningLocalEntries,
       remoteEntries,
     });
+    // Released files are absent locally on purpose. Read them once per plan
+    // build so a released path can never be read as a local deletion, and pass
+    // the identities as well so the rename planner follows the file instead of
+    // claiming it for a same-content local copy. Fetching one back is a side
+    // action, not a plan input: it never reaches this planner.
+    const cloudOnlyPaths = this.state.cloudOnlyPaths;
+    const cloudOnlyRemoteIds = this.state.cloudOnlyRemoteIds;
     const rebuildCanonicalPlanCandidate = (
       envelope: SyncStateEnvelopeV2,
     ): CanonicalPlanCandidateV2 =>
       buildCanonicalPlanCandidateV2({
+        namingPolicy: this.providerNamingPolicy,
         envelope,
         localFiles: planningLocalEntries,
         localFolders,
@@ -10306,6 +11734,8 @@ export class SyncExecutor {
         localFolderDeleteHints: this.state.localFolderDeleteHints,
         localFileMoveHints: this.state.localFileMoveHints,
         remoteIdentityMoves,
+        cloudOnlyPaths,
+        cloudOnlyRemoteIds,
         includeFilePath: includeCanonicalFilePath,
         includeFolderPath: includeCanonicalFolderPath,
         preserveFolderPath: preserveCanonicalFolderPath,
@@ -10316,12 +11746,14 @@ export class SyncExecutor {
         pathIdentityFolderMoveDecomposition:
           this.pathIdentityFolderMoveDecompositionInput(),
         allowCaseOnlyFolderRename: this.providerKeepsStableIdentity(),
+        allowSamePathSharedFolderReview: this.allowSamePathSharedFolderReview(),
       });
     let canonicalSourceEnvelope = args.canonicalSourceEnvelope;
     let committedV2Envelope = args.committedV2Envelope;
     let canonicalPlanCandidate: CanonicalPlanCandidateV2 | null = null;
     if (migrationPlannerState) {
       canonicalPlanCandidate = buildCanonicalPlanCandidateFromStateV2({
+        namingPolicy: this.providerNamingPolicy,
         state: migrationPlannerState,
         localFiles: planningLocalEntries,
         localFolders,
@@ -10343,6 +11775,11 @@ export class SyncExecutor {
         syncDirection: this.syncDirection,
         // A migration candidate has no committed scope yet; a device-local
         // continuation from the active authority must not shape it.
+        // Released paths are nevertheless this device's own fact: migration
+        // reads the same local scan, so it would plan a remote delete for
+        // every released file without them.
+        cloudOnlyPaths,
+        cloudOnlyRemoteIds,
       });
     } else if (canonicalSourceEnvelope) {
       canonicalPlanCandidate = rebuildCanonicalPlanCandidate(canonicalSourceEnvelope);
@@ -10445,6 +11882,8 @@ export class SyncExecutor {
         automaticHandlingPolicy,
         prepareV2MigrationCandidate,
         resolveCanonicalRemoteContentHash,
+        refreshVerificationDownloadUrls,
+        deferRemoteVersionVerify,
         rebuildCanonicalPlanCandidate,
       });
     if (fileReconstruction.terminated) {
@@ -10453,13 +11892,10 @@ export class SyncExecutor {
     canonicalPlanCandidate = fileReconstruction.canonicalPlanCandidate;
     canonicalSourceEnvelope = fileReconstruction.canonicalSourceEnvelope;
     committedV2Envelope = fileReconstruction.committedV2Envelope;
-    return {
-      terminated: null,
-      canonicalPlanCandidate,
-      canonicalSourceEnvelope,
-      committedV2Envelope,
-      retiredReplacementPaths,
-    };
+    round.planning.canonicalPlanCandidate = canonicalPlanCandidate;
+    round.planning.canonicalSourceEnvelope = canonicalSourceEnvelope;
+    round.planning.committedV2Envelope = committedV2Envelope;
+    return { terminated: null, retiredReplacementPaths };
   }
 
   /**
@@ -10773,15 +12209,25 @@ export class SyncExecutor {
         ),
       );
       const currentEvidence: BaseFileEntry[] = [];
-      for (const entry of evidence.baseUpserts) {
+      const expectedEvidence = evidence.baseUpserts.flatMap((entry) => {
         const sourceItem = evidenceItemsByPath.get(entry.path);
         const expectedLocal = sourceItem?.local;
         const expectedRemote = sourceItem?.remote;
-        if (!expectedLocal || !expectedRemote) continue;
-        const [currentLocal, currentRemote] = await Promise.all([
-          this.inspectLocalPath(entry.path),
-          this.inspectRemotePath(entry.path),
-        ]);
+        return expectedLocal && expectedRemote
+          ? [{ entry, expectedLocal, expectedRemote }]
+          : [];
+      });
+      const [localInspections, remoteInspections] = await Promise.all([
+        Promise.all(expectedEvidence.map(({ entry }) =>
+          this.inspectLocalPath(entry.path))),
+        this.inspectRemoteEvidenceVersions(
+          expectedEvidence.map(({ entry }) => entry.path),
+        ),
+      ]);
+      for (let index = 0; index < expectedEvidence.length; index++) {
+        const { entry, expectedLocal, expectedRemote } = expectedEvidence[index];
+        const currentLocal = localInspections[index];
+        const currentRemote = remoteInspections.get(entry.path);
         if (
           currentLocal?.status !== "present"
           || !this.inspectionMatchesVersion(
@@ -10884,7 +12330,12 @@ export class SyncExecutor {
       item: Readonly<SyncPlanItem>,
       progress: { current: number; total: number },
       resetProgressPhase?: boolean,
+      options?: { deferRemoteVersionVerify?: boolean },
     ) => Promise<string>;
+    refreshVerificationDownloadUrls?: (
+      items: ReadonlyArray<SyncPlanItem>,
+    ) => Promise<void>;
+    deferRemoteVersionVerify?: boolean;
     rebuildCanonicalPlanCandidate: (
       envelope: SyncStateEnvelopeV2,
     ) => CanonicalPlanCandidateV2;
@@ -10908,6 +12359,8 @@ export class SyncExecutor {
       automaticHandlingPolicy,
       prepareV2MigrationCandidate,
       resolveCanonicalRemoteContentHash,
+      refreshVerificationDownloadUrls,
+      deferRemoteVersionVerify,
       rebuildCanonicalPlanCandidate,
     } = args;
     let { canonicalPlanCandidate, canonicalSourceEnvelope, committedV2Envelope } = args;
@@ -10944,6 +12397,8 @@ export class SyncExecutor {
           v2PlanState,
           migrationCandidateEnvelope,
           resolveCanonicalRemoteContentHash,
+          refreshVerificationDownloadUrls,
+          deferRemoteVersionVerify,
           rebuildCanonicalPlanCandidate,
         });
       if (reconstructionOutcome.terminated) {
@@ -10987,7 +12442,12 @@ export class SyncExecutor {
       item: Readonly<SyncPlanItem>,
       progress: { current: number; total: number },
       resetProgressPhase?: boolean,
+      options?: { deferRemoteVersionVerify?: boolean },
     ) => Promise<string>;
+    refreshVerificationDownloadUrls?: (
+      items: ReadonlyArray<SyncPlanItem>,
+    ) => Promise<void>;
+    deferRemoteVersionVerify?: boolean;
     rebuildCanonicalPlanCandidate: (
       envelope: SyncStateEnvelopeV2,
     ) => CanonicalPlanCandidateV2;
@@ -11010,6 +12470,8 @@ export class SyncExecutor {
       v2PlanState,
       migrationCandidateEnvelope,
       resolveCanonicalRemoteContentHash,
+      refreshVerificationDownloadUrls,
+      deferRemoteVersionVerify,
       rebuildCanonicalPlanCandidate,
     } = args;
     let {
@@ -11072,20 +12534,68 @@ export class SyncExecutor {
       }
       return left.path.localeCompare(right.path);
     });
+    const metadataBatchClient = resolveBatchMetadataClient(this.provider);
+    const canBatchMetadata = metadataBatchClient !== null;
+    // Only a reconstruction that owns the batch identity re-read may defer the
+    // per-file version check. First-sync evidence writes still depend on the
+    // per-file order, so they keep the old path.
+    const deferVersionVerify =
+      canBatchMetadata && deferRemoteVersionVerify === true;
+    const initialDownloadCandidates = initialCandidates.filter(
+      (item) => reconstructionEvidenceStatus(item) === "unknown",
+    );
+    const downloadUrlLookahead = metadataBatchClient
+      && initialDownloadCandidates.length > 0
+      ? this.startDownloadUrlLookahead({
+          downloads: initialDownloadCandidates,
+          batchMetadataClient: metadataBatchClient,
+          result,
+          operationEpoch,
+        })
+      : null;
+    const initialRemoteByPath = new Map(
+      initialDownloadCandidates.map((item) => [item.path, item.remote]),
+    );
+    // The lookahead mints URLs for every candidate that will need content, but
+    // the plan candidate is rebuilt after each batch. Copy a published URL onto
+    // the current batch item only while the remote identity still matches; a
+    // missing or drifted entry falls back to the per-batch refresh below.
+    const applyLookaheadDownloadUrls = (
+      items: readonly SyncPlanItem[],
+    ): void => {
+      for (const item of items) {
+        if (!item.remote || item.remote.downloadUrl) continue;
+        const initial = initialRemoteByPath.get(item.path);
+        if (
+          initial?.downloadUrl
+          && initial.driveId === item.remote.driveId
+          && initial.eTag === item.remote.eTag
+        ) {
+          item.remote.downloadUrl = initial.downloadUrl;
+        }
+      }
+    };
+    const prepareDownloadUrls = async (
+      items: readonly SyncPlanItem[],
+    ): Promise<void> => {
+      if (downloadUrlLookahead) {
+        await downloadUrlLookahead.awaitCoverage(items);
+        applyLookaheadDownloadUrls(items);
+      }
+      await refreshVerificationDownloadUrls?.(items);
+    };
     let batches = 0;
     let verified = 0;
     let downloads = 0;
     let verifiedBytes = 0;
     let downloadBytes = 0;
-    const pauseReconstructionForRetry = (
-      message: string,
-    ): SyncResult => {
+    const pauseReconstructionForRetry = (): SyncResult => {
       result.success = false;
       result.deferred++;
       result.continueAfterConfirmedDescendantFileReconstruction = true;
       result.descendantFileReconstructionRetryableFailure = true;
       result.errors = Math.max(1, result.errors);
-      result.message = this.t("result.syncFailed", { message });
+      result.message = this.t("result.descendantBaselineInterrupted");
       return result;
     };
     this.diag?.log(
@@ -11122,45 +12632,53 @@ export class SyncExecutor {
         }),
       );
     }
-    while (true) {
-      const batchOutcome =
-        await this.settleConfirmedDescendantFileReconstructionBatch({
-          result,
-          operationEpoch,
-          callbacks,
-          canonicalPlanCandidate,
-          canonicalSourceEnvelope,
-          committedV2Envelope,
-          automaticHandlingPolicy,
-          v2PlanState,
-          migrationCandidateEnvelope,
-          rebuildCanonicalPlanCandidate,
-          resolveCanonicalRemoteContentHash,
-          reconstructionComparisons,
-          initialCandidates,
-          reconstructionEvidenceStatus,
-          isReconstructionCandidate,
-          pendingComparisonFor,
-          pauseReconstructionForRetry,
-          syncScope,
-          batches,
-          verified,
-          downloads,
-          verifiedBytes,
-          downloadBytes,
-        });
-      if (batchOutcome.terminated) {
-        return { terminated: batchOutcome.terminated };
+    try {
+      while (true) {
+        const batchOutcome =
+          await this.settleConfirmedDescendantFileReconstructionBatch({
+            result,
+            operationEpoch,
+            callbacks,
+            canonicalPlanCandidate,
+            canonicalSourceEnvelope,
+            committedV2Envelope,
+            automaticHandlingPolicy,
+            v2PlanState,
+            migrationCandidateEnvelope,
+            rebuildCanonicalPlanCandidate,
+            resolveCanonicalRemoteContentHash,
+            prepareDownloadUrls,
+            metadataBatchClient,
+            canBatchMetadata,
+            deferRemoteVersionVerify: deferVersionVerify,
+            reconstructionComparisons,
+            initialCandidates,
+            reconstructionEvidenceStatus,
+            isReconstructionCandidate,
+            pendingComparisonFor,
+            pauseReconstructionForRetry,
+            syncScope,
+            batches,
+            verified,
+            downloads,
+            verifiedBytes,
+            downloadBytes,
+          });
+        if (batchOutcome.terminated) {
+          return { terminated: batchOutcome.terminated };
+        }
+        batches = batchOutcome.batches;
+        verified = batchOutcome.verified;
+        downloads = batchOutcome.downloads;
+        verifiedBytes = batchOutcome.verifiedBytes;
+        downloadBytes = batchOutcome.downloadBytes;
+        canonicalPlanCandidate = batchOutcome.canonicalPlanCandidate;
+        canonicalSourceEnvelope = batchOutcome.canonicalSourceEnvelope;
+        committedV2Envelope = batchOutcome.committedV2Envelope;
+        if (batchOutcome.done) break;
       }
-      batches = batchOutcome.batches;
-      verified = batchOutcome.verified;
-      downloads = batchOutcome.downloads;
-      verifiedBytes = batchOutcome.verifiedBytes;
-      downloadBytes = batchOutcome.downloadBytes;
-      canonicalPlanCandidate = batchOutcome.canonicalPlanCandidate;
-      canonicalSourceEnvelope = batchOutcome.canonicalSourceEnvelope;
-      committedV2Envelope = batchOutcome.committedV2Envelope;
-      if (batchOutcome.done) break;
+    } finally {
+      await downloadUrlLookahead?.drain();
     }
     await this.state.completeConfirmedDescendantFileReconstruction?.(
       syncScope,
@@ -11210,7 +12728,12 @@ export class SyncExecutor {
       item: Readonly<SyncPlanItem>,
       progress: { current: number; total: number },
       resetProgressPhase?: boolean,
+      options?: { deferRemoteVersionVerify?: boolean },
     ) => Promise<string>;
+    prepareDownloadUrls: (items: readonly SyncPlanItem[]) => Promise<void>;
+    metadataBatchClient: ReturnType<typeof resolveBatchMetadataClient>;
+    canBatchMetadata: boolean;
+    deferRemoteVersionVerify: boolean;
     reconstructionComparisons: Map<string, SyncPlanItem>;
     initialCandidates: SyncPlanItem[];
     isReconstructionCandidate: (item: Readonly<SyncPlanItem>) => boolean;
@@ -11220,7 +12743,7 @@ export class SyncExecutor {
     pendingComparisonFor: (
       item: Readonly<SyncPlanItem>,
     ) => SyncPlanItem | undefined;
-    pauseReconstructionForRetry: (message: string) => SyncResult;
+    pauseReconstructionForRetry: () => SyncResult;
     syncScope: SyncScope;
     batches: number;
     verified: number;
@@ -11251,6 +12774,10 @@ export class SyncExecutor {
       migrationCandidateEnvelope,
       rebuildCanonicalPlanCandidate,
       resolveCanonicalRemoteContentHash,
+      prepareDownloadUrls,
+      metadataBatchClient,
+      canBatchMetadata,
+      deferRemoteVersionVerify,
       reconstructionComparisons,
       initialCandidates,
       isReconstructionCandidate,
@@ -11351,6 +12878,15 @@ export class SyncExecutor {
         "Descendant file reconstruction lost V2 authority",
       );
     }
+    // Mint one fresh pre-signed URL per download candidate before the content
+    // reads. The lookahead fills most of them beside the previous batch; the
+    // per-batch refresh below is the fallback for a failed or missing chunk.
+    // Without either the canonical plan's remote index (which never persists
+    // URLs) forces every file through the per-file item-metadata tier first;
+    // on a slow metadata link that alone cost 15–25 s per small file.
+    if (downloadCandidates.length > 0) {
+      await prepareDownloadUrls(downloadCandidates);
+    }
     const prefetchedRemoteHashes = new Map<
       string,
       { hash?: string; error?: unknown }
@@ -11364,12 +12900,49 @@ export class SyncExecutor {
             total: initialCandidates.length,
           },
           false,
+          { deferRemoteVersionVerify },
         );
         prefetchedRemoteHashes.set(item.path, { hash });
       } catch (error) {
         prefetchedRemoteHashes.set(item.path, { error });
       }
     }));
+    if (deferRemoteVersionVerify) {
+      // One identity re-read for the whole wave's hashless downloads, exactly
+      // like the execution download window's verify group. The payload gate
+      // (size + remote SHA when present) runs per file afterwards; any failed
+      // slot keeps its error and pauses the round through the normal failure
+      // path, so a failed batch is still never partially published.
+      const verifyMs = await this.verifyHashlessDownloadedGroup({
+        items: downloadCandidates,
+        downloaded: downloadCandidates.map((item) => {
+          const prefetched = prefetchedRemoteHashes.get(item.path);
+          return prefetched?.hash !== undefined
+            ? { size: item.remote?.size ?? 0, hash: prefetched.hash }
+            : undefined;
+        }),
+        metadataBatchClient,
+        canBatchMetadata,
+        onFailure: (index, error) => {
+          const item = downloadCandidates[index];
+          if (item) prefetchedRemoteHashes.set(item.path, { error });
+        },
+      });
+      this.diag?.log(
+        "state",
+        "descendant file baseline version verify batch",
+        {
+          batch: batches,
+          files: downloadCandidates.length,
+          verifyMs: Math.max(0, Math.round(verifyMs)),
+          failed: downloadCandidates.some(
+            (item) =>
+              prefetchedRemoteHashes.get(item.path)?.error !== undefined,
+          ),
+          mutations: 0,
+        },
+      );
+    }
     const finalizedBatch =
       await finalizeCanonicalPlanCandidateV2({
         candidate: {
@@ -11385,6 +12958,7 @@ export class SyncExecutor {
         automaticHandlingPolicy,
         identityConfirmed: this.providerConfirmsIdentity(),
         syncDirection: this.syncDirection,
+        pathIdentityRemoteDeletesNeedConfirmation: this.providerUsesPathIdentity(),
         baselineReconstructionIncomplete: false,
         pendingContentComparisons:
           [...reconstructionComparisons.values()].map((item) => ({
@@ -11406,7 +12980,7 @@ export class SyncExecutor {
           );
         },
         resolveSelfSyncBundleConflict: (items) =>
-          this.resolveEasySyncBundleConflict(items),
+          this.selfSyncBundleOrdering.resolveEasySyncBundleConflict(items),
       });
     downloads += finalizedBatch.contentVerification.downloads;
     const failures =
@@ -11425,9 +12999,7 @@ export class SyncExecutor {
         },
       );
       return {
-        terminated: pauseReconstructionForRetry(
-          "descendant file baseline verification failed",
-        ),
+        terminated: pauseReconstructionForRetry(),
       };
     }
     const differences = finalizedBatch.items.filter((item) =>
@@ -11470,9 +13042,7 @@ export class SyncExecutor {
         },
       );
       return {
-        terminated: pauseReconstructionForRetry(
-          "descendant file baseline batch did not settle",
-        ),
+        terminated: pauseReconstructionForRetry(),
       };
     }
     verified += settled;
@@ -11503,7 +13073,7 @@ export class SyncExecutor {
     batches: number;
     syncScope: SyncScope;
     sourceEnvelope: SyncStateEnvelopeV2;
-    pauseReconstructionForRetry: (message: string) => SyncResult;
+    pauseReconstructionForRetry: () => SyncResult;
   }): Promise<{ terminated: SyncResult } | { terminated: null }> {
     const {
       finalizedBatch,
@@ -11517,15 +13087,29 @@ export class SyncExecutor {
     const batchByPath = new Map(
       batch.map((item) => [item.path, item]),
     );
-    for (const entry of finalizedBatch.baseUpserts) {
+    const expectedEvidence = finalizedBatch.baseUpserts.flatMap((entry) => {
       const sourceItem = batchByPath.get(entry.path);
       const expectedLocal = sourceItem?.local;
       const expectedRemote = sourceItem?.remote;
-      if (!expectedLocal || !expectedRemote) continue;
-      const [currentLocal, currentRemote] = await Promise.all([
-        this.inspectLocalPath(entry.path),
-        this.inspectRemotePath(entry.path),
-      ]);
+      return expectedLocal && expectedRemote
+        ? [{ entry, expectedLocal, expectedRemote }]
+        : [];
+    });
+    // One read-only wave: local versions plus one path-batch remote read. The
+    // exact-version gate below is unchanged; the batch only removes the
+    // per-entry metadata round trip that made a four-file commit cost four
+    // serial waits on a slow link.
+    const [localInspections, remoteInspections] = await Promise.all([
+      Promise.all(expectedEvidence.map(({ entry }) =>
+        this.inspectLocalPath(entry.path))),
+      this.inspectRemoteEvidenceVersions(
+        expectedEvidence.map(({ entry }) => entry.path),
+      ),
+    ]);
+    for (let index = 0; index < expectedEvidence.length; index++) {
+      const { entry, expectedLocal, expectedRemote } = expectedEvidence[index];
+      const currentLocal = localInspections[index];
+      const currentRemote = remoteInspections.get(entry.path);
       if (
         currentLocal?.status !== "present"
         || !this.inspectionMatchesVersion(
@@ -11554,9 +13138,7 @@ export class SyncExecutor {
         },
       );
       return {
-        terminated: pauseReconstructionForRetry(
-          "descendant file baseline evidence changed",
-        ),
+        terminated: pauseReconstructionForRetry(),
       };
     }
     await this.stageVerifiedLocalAncestorContent(currentEvidence);
@@ -11581,9 +13163,7 @@ export class SyncExecutor {
         },
       );
       return {
-        terminated: pauseReconstructionForRetry(
-          "descendant file baseline publication was blocked",
-        ),
+        terminated: pauseReconstructionForRetry(),
       };
     }
     return { terminated: null };
@@ -11593,46 +13173,21 @@ export class SyncExecutor {
    *  candidate, reject a fail-closed candidate before any mutation, apply
    *  self/community plugin protection and recovery-intersecting deferrals,
    *  then arm the M17 circuit breaker and log the config-prefix uploads. */
-  private runStep5PrepareExecutablePlan(args: {
-    result: SyncResult;
-    operationEpoch: number;
-    mode: SyncMode;
-    canonicalPlanCandidate: CanonicalPlanCandidateV2 | null;
-    migrationPlannerState: CanonicalPlannerStateV2 | null;
-    canonicalSourceEnvelope: SyncStateEnvelopeV2 | null;
-    communityPluginSyncPolicy: ReturnType<typeof cloneCommunityPluginSyncPolicy>;
-    configDir: string;
-    planningLocalEntries: LocalFileEntry[];
-    remoteEntries: RemoteFileEntry[];
-    joinAuthorizationsByPluginId: Map<
-      string,
-      Readonly<CommunityPluginJoinAuthorization>
-    >;
-    protectedMutationRecoveryRecords: readonly Readonly<MutationLedgerEntryV1>[];
-    folderScanFailures: string[];
-    syncScope: SyncScope;
-  }): {
+  private runStep14PrepareExecutablePlan(args: { round: ExecutorRound; mode: SyncMode; canonicalPlanCandidate: CanonicalPlanCandidateV2 | null; migrationPlannerState: CanonicalPlannerStateV2 | null; canonicalSourceEnvelope: SyncStateEnvelopeV2 | null }): {
     terminated: SyncResult;
   } | {
     terminated: null;
-    plan: SyncPlan & { scope: SyncScope };
   } {
-    const {
-      result,
-      operationEpoch,
-      mode,
-      canonicalPlanCandidate,
-      migrationPlannerState,
-      canonicalSourceEnvelope,
-      communityPluginSyncPolicy,
-      configDir,
-      planningLocalEntries,
-      remoteEntries,
-      joinAuthorizationsByPluginId,
-      protectedMutationRecoveryRecords,
-      folderScanFailures,
-      syncScope,
-    } = args;
+    const { round } = args;
+    let { result } = round.output;
+    let { operationEpoch } = round.runtime;
+    let communityPluginSyncPolicy = round.execution.communityPluginSyncPolicy!;
+    let { protectedMutationRecoveryRecords } = round.recovery;
+    let { configDir, joinAuthorizationsByPluginId } = round.planning;
+    let { planningLocalEntries, folderScanFailures } = round.local;
+    let { remoteEntries } = round.remote;
+    let syncScope = round.scope.syncScope!;
+    const { mode, canonicalPlanCandidate, migrationPlannerState, canonicalSourceEnvelope } = args;
     let plan: SyncPlan;
     if (canonicalPlanCandidate) {
       plan = {
@@ -11797,69 +13352,32 @@ export class SyncExecutor {
       const obsidianLocal = planningLocalEntries.filter((e) => e.path.startsWith(configPrefix));
       this.diag?.log("plan", `NO ${configPrefix} uploads in plan. localEntries with ${configPrefix}: ${obsidianLocal.map((e) => e.path).join(', ') || '(none)'}`);
     }
-    return {
-      terminated: null,
-      plan: plan as SyncPlan & { scope: SyncScope },
-    };
+    round.planning.plan = plan as SyncPlan & { scope: SyncScope };
+    return { terminated: null };
   }
 
   /** Step 5.5: finalize the canonical plan with content-hash dedup — the
    *  bounded download cap and the fresh-install cap lift are documented in
    *  the in-body step comment. The verification closures stay in run() and
    *  arrive here by reference. */
-  private async runStep5_5FinalizeCanonicalContent(args: {
-    result: SyncResult;
-    operationEpoch: number;
-    plan: SyncPlan;
-    canonicalPlanCandidate: CanonicalPlanCandidateV2 | null;
-    migrationCandidateEnvelope: SyncStateEnvelopeV2 | null;
-    v2PlanState: StateManager & {
+  private async runStep15FinalizeCanonicalContent(args: { round: ExecutorRound; canonicalPlanCandidate: CanonicalPlanCandidateV2 | null; migrationCandidateEnvelope: SyncStateEnvelopeV2 | null; v2PlanState: StateManager & {
       getCommittedV2Envelope?: StateManager["getCommittedV2Envelope"];
-    };
-    verifiedFirstSyncRemoteHashesById: ReadonlyMap<string, string>;
-    automaticHandlingPolicy: AutomaticHandlingPolicy;
-    baselineReconstructionIncomplete: boolean;
-    prepareV2MigrationCandidate: boolean;
-    resolveCanonicalRemoteContentHash: (
+    }; baselineReconstructionIncomplete: boolean; prepareV2MigrationCandidate: boolean; resolveCanonicalRemoteContentHash: (
       item: Readonly<SyncPlanItem>,
       progress: { current: number; total: number },
       resetProgressPhase?: boolean,
-    ) => Promise<string>;
-    refreshVerificationDownloadUrls: (
+    ) => Promise<string>; refreshVerificationDownloadUrls: (
       items: ReadonlyArray<SyncPlanItem>,
-    ) => Promise<void>;
-    /** Raw local scan paths; only used to prune already-consumed decision
-     *  records, never to plan or authorize anything. */
-    localPathsPresent: ReadonlySet<string>;
-    /** Raw local folder scan paths; same prune-only contract. Undefined when
-     *  the folder scan is incomplete. */
-    localFolderPathsPresent?: ReadonlySet<string>;
-    /** Bound scope for folder decision facts (also used by the review gate). */
-    decisionScope: LocalDeleteDecisionScopeV1;
-  }): Promise<
+    ) => Promise<void>; localPathsPresent: ReadonlySet<string>; localFolderPathsPresent?: ReadonlySet<string>; decisionScope: LocalDeleteDecisionScopeV1 }): Promise<
     | { terminated: SyncResult }
-    | {
-        terminated: null;
-        finalizedCanonicalPlan: FinalizedCanonicalPlanV2 | null;
-        canonicalPlanCandidate: CanonicalPlanCandidateV2 | null;
-        migrationCandidateEnvelope: SyncStateEnvelopeV2 | null;
-      }
+    | { terminated: null }
   > {
-    const {
-      result,
-      operationEpoch,
-      plan,
-      v2PlanState,
-      verifiedFirstSyncRemoteHashesById,
-      automaticHandlingPolicy,
-      baselineReconstructionIncomplete,
-      prepareV2MigrationCandidate,
-      resolveCanonicalRemoteContentHash,
-      refreshVerificationDownloadUrls,
-      localPathsPresent,
-      localFolderPathsPresent,
-      decisionScope,
-    } = args;
+    const { round } = args;
+    let { result } = round.output;
+    let { operationEpoch, automaticHandlingPolicy } = round.runtime;
+    let { plan } = round.planning;
+    let { verifiedFirstSyncRemoteHashesById } = round.verification;
+    const { v2PlanState, baselineReconstructionIncomplete, prepareV2MigrationCandidate, resolveCanonicalRemoteContentHash, refreshVerificationDownloadUrls, localPathsPresent, localFolderPathsPresent, decisionScope } = args;
     let { canonicalPlanCandidate, migrationCandidateEnvelope } = args;
     // Step 5.5: Content hash dedup — for files that appear on both sides
     // without a base entry, compare actual content hashes to avoid false
@@ -11894,7 +13412,7 @@ export class SyncExecutor {
       resolveCanonicalRemoteContentHash,
       refreshVerificationDownloadUrls,
       resolveSelfSyncBundleConflict: (items) =>
-        this.resolveEasySyncBundleConflict(items),
+        this.selfSyncBundleOrdering.resolveEasySyncBundleConflict(items),
     });
     finalizedCanonicalPlan = canonicalContentVerification.finalizedCanonicalPlan;
     canonicalPlanCandidate = canonicalContentVerification.canonicalPlanCandidate;
@@ -11915,6 +13433,7 @@ export class SyncExecutor {
           migrationCandidateEnvelope,
           contentEqualityBaseUpserts,
           unpublishedCandidateMeta.committedAt,
+          { advanceHistory: false },
         );
         // Content verification is still part of constructing the first
         // unpublished migration candidate. The general V2 controller
@@ -12022,16 +13541,14 @@ export class SyncExecutor {
         },
       );
     }
-    return {
-      terminated: null,
-      finalizedCanonicalPlan,
-      canonicalPlanCandidate,
-      migrationCandidateEnvelope,
-    };
+    round.planning.finalizedCanonicalPlan = finalizedCanonicalPlan;
+    round.planning.canonicalPlanCandidate = canonicalPlanCandidate;
+    round.planning.migrationCandidateEnvelope = migrationCandidateEnvelope;
+    return { terminated: null };
   }
 
   /** Canonical content verification and candidate rebinding of
-   *  runStep5_5FinalizeCanonicalContent — moved verbatim; the rebound
+   *  runStep15FinalizeCanonicalContent — moved verbatim; the rebound
    *  canonical state returns to the caller in the outcome. */
   private async finalizeCanonicalContentVerification(args: FinalizeCanonicalContentVerificationArgs): Promise<FinalizeCanonicalContentVerificationOutcome> {
     const {
@@ -12069,6 +13586,7 @@ export class SyncExecutor {
         automaticHandlingPolicy,
         identityConfirmed: this.providerConfirmsIdentity(),
         syncDirection: this.syncDirection,
+        pathIdentityRemoteDeletesNeedConfirmation: this.providerUsesPathIdentity(),
         baselineReconstructionIncomplete,
         pendingContentComparisons: this.state.pendingConflicts.map(
           (item) => ({
@@ -12126,31 +13644,12 @@ export class SyncExecutor {
   /** Step 6: Threshold check — automatic runs record a structured run-fact
    *  instead of pausing; interactive runs confirm through the callback. The
    *  review closure stays in run() and arrives here by reference. */
-  private async runStep6CheckThreshold(args: {
-    result: SyncResult;
-    operationEpoch: number;
-    plan: SyncPlan;
-    skipConfirmation: boolean;
-    mode: SyncMode;
-    callbacks: SyncCallbacks;
-    finalizedCanonicalPlan: FinalizedCanonicalPlanV2 | null;
-    joinAuthorizationsByPluginId: Map<
-      string,
-      Readonly<CommunityPluginJoinAuthorization>
-    >;
-    waitForReview: (review: () => Promise<boolean>) => Promise<boolean>;
-  }): Promise<{ terminated: SyncResult } | { terminated: null }> {
-    const {
-      result,
-      operationEpoch,
-      plan,
-      skipConfirmation,
-      mode,
-      callbacks,
-      finalizedCanonicalPlan,
-      joinAuthorizationsByPluginId,
-      waitForReview,
-    } = args;
+  private async runStep23CheckThreshold(args: { round: ExecutorRound; skipConfirmation: boolean; mode: SyncMode; callbacks: SyncCallbacks; finalizedCanonicalPlan: FinalizedCanonicalPlanV2 | null; waitForReview: (review: () => Promise<boolean>) => Promise<boolean> }): Promise<{ terminated: SyncResult } | { terminated: null }> {
+    const { round } = args;
+    let { result } = round.output;
+    let { operationEpoch } = round.runtime;
+    let { plan, joinAuthorizationsByPluginId } = round.planning;
+    const { skipConfirmation, mode, callbacks, finalizedCanonicalPlan, waitForReview } = args;
     // Step 6: Threshold check (skip if user is confirming a reviewed plan)
     if (!finalizedCanonicalPlan) {
       throw new Error("V2 canonical plan was not finalized");
@@ -12198,24 +13697,12 @@ export class SyncExecutor {
   /** Step 7: First sync preview gate — interactive first runs confirm the
    *  previewed plan before any mutation. The review closure stays in run()
    *  and arrives here by reference. */
-  private async runStep7FirstSyncPreview(args: {
-    result: SyncResult;
-    operationEpoch: number;
-    plan: SyncPlan;
-    skipConfirmation: boolean;
-    mode: SyncMode;
-    callbacks: SyncCallbacks;
-    waitForReview: (review: () => Promise<boolean>) => Promise<boolean>;
-  }): Promise<{ terminated: SyncResult } | { terminated: null }> {
-    const {
-      result,
-      operationEpoch,
-      plan,
-      skipConfirmation,
-      mode,
-      callbacks,
-      waitForReview,
-    } = args;
+  private async runStep24FirstSyncPreview(args: { round: ExecutorRound; skipConfirmation: boolean; mode: SyncMode; callbacks: SyncCallbacks; waitForReview: (review: () => Promise<boolean>) => Promise<boolean> }): Promise<{ terminated: SyncResult } | { terminated: null }> {
+    const { round } = args;
+    let { result } = round.output;
+    let { operationEpoch } = round.runtime;
+    let { plan } = round.planning;
+    const { skipConfirmation, mode, callbacks, waitForReview } = args;
     // Step 7: First sync preview (skip if user is confirming a reviewed plan)
     if (!skipConfirmation && mode === "first") {
       if (callbacks.onFirstSyncPreview) {
@@ -12235,32 +13722,17 @@ export class SyncExecutor {
   /** Between Steps 7 and 8: V2 authority may change only after every
    *  mandatory review gate has authorized this exact zero-plan round. The
    *  retire/publish closures stay in run() and arrive here by reference. */
-  private async runStep7_5ActivateV2Authority(args: {
-    result: SyncResult;
-    plan: SyncPlan;
-    attemptV2Activation: boolean;
-    migrationAuthorityCommittedThisRun: boolean;
-    localFolderScanComplete: boolean;
-    migrationRemoteItems: DriveItem[] | null;
-    migrationCandidateEnvelope: SyncStateEnvelopeV2 | null;
-    public113MigrationInput: Awaited<
+  private async runStep25ActivateV2Authority(args: { round: ExecutorRound; migrationCandidateEnvelope: SyncStateEnvelopeV2 | null; public113MigrationInput: Awaited<
       ReturnType<StateManager["readPublic113MigrationInput"]>
-    > | null;
-    retireFirstSyncVerificationEvidence: () => Promise<void>;
-    publishCommunityPluginPostAuthorityState: () => Promise<void>;
-  }): Promise<{ terminated: SyncResult } | { terminated: null }> {
-    const {
-      result,
-      plan,
-      attemptV2Activation,
-      migrationAuthorityCommittedThisRun,
-      localFolderScanComplete,
-      migrationRemoteItems,
-      migrationCandidateEnvelope,
-      public113MigrationInput,
-      retireFirstSyncVerificationEvidence,
-      publishCommunityPluginPostAuthorityState,
-    } = args;
+    > | null; retireFirstSyncVerificationEvidence: () => Promise<void>; publishCommunityPluginPostAuthorityState: () => Promise<void> }): Promise<{ terminated: SyncResult } | { terminated: null }> {
+    const { round } = args;
+    let { result } = round.output;
+    let { attemptV2Activation } = round.facts;
+    let { migrationAuthorityCommittedThisRun } = round.execution;
+    let { plan } = round.planning;
+    let { localFolderScanComplete } = round.local;
+    let { migrationRemoteItems } = round.remote;
+    const { migrationCandidateEnvelope, public113MigrationInput, retireFirstSyncVerificationEvidence, publishCommunityPluginPostAuthorityState } = args;
     // Authority may change only after every mandatory review gate has
     // authorized this exact zero-plan round. A declined first-sync preview
     // or a forced recovery preview must leave V1 authoritative.
@@ -12324,18 +13796,13 @@ export class SyncExecutor {
   /** Between Steps 7 and 8: pending decisions are ancillary UI state, not
    *  planning authority — pruned only after every review/activation gate
    *  has passed. */
-  private async runStep7_6PrunePendingDecisions(args: {
-    result: SyncResult;
-    operationEpoch: number;
-    plan: SyncPlan;
-    protectedMutationRecoveryRecords: readonly Readonly<MutationLedgerEntryV1>[];
-  }): Promise<{ terminated: SyncResult } | { terminated: null }> {
-    const {
-      result,
-      operationEpoch,
-      plan,
-      protectedMutationRecoveryRecords,
-    } = args;
+  private async runStep26PrunePendingDecisions(args: { round: ExecutorRound }): Promise<{ terminated: SyncResult } | { terminated: null }> {
+    const { round } = args;
+    let { result } = round.output;
+    let { operationEpoch } = round.runtime;
+    let { protectedMutationRecoveryRecords } = round.recovery;
+    let { plan } = round.planning;
+
     // Pending decisions are ancillary UI state, not planning authority.
     // Prune them only after every review/activation gate has passed so a
     // preview never rewrites legacy state and a zero-plan migration can
@@ -12484,60 +13951,26 @@ export class SyncExecutor {
    *  continuation transaction, the migration-hold completion, the commit
    *  phase gate and the community-plugin restore checkpoint. The canonical
    *  include/resolve closures stay in run() and arrive here by reference. */
-  private async runStep8ExecutePlanItems(args: {
-    result: SyncResult;
-    plan: SyncPlan & { scope: SyncScope };
-    callbacks: SyncCallbacks;
-    operationEpoch: number;
-    automaticHandlingPolicy: AutomaticHandlingPolicy;
-    automaticHandlingMetrics: ReturnType<typeof createAutomaticHandlingMetrics>;
-    communityPluginSyncPolicy: ReturnType<typeof cloneCommunityPluginSyncPolicy>;
-    protectedMutationRecoveryRecords: MutationLedgerEntryV1[];
-    canonicalPlanCandidate: CanonicalPlanCandidateV2 | null;
-    remoteEntries: RemoteFileEntry[];
-    configDir: string;
-    joinAuthorizationsByPluginId: Map<
-      string,
-      Readonly<CommunityPluginJoinAuthorization>
-    >;
-    syncScope: SyncScope;
-    localFolderScanComplete: boolean;
-    enterPhase: (nextPhase: SyncRunPhase) => void;
-    includeCanonicalFilePath: (path: string) => boolean;
-    includeCanonicalFolderPath: (path: string) => boolean;
-    preserveCanonicalFolderPath: (path: string) => boolean;
-    resolveCanonicalRemoteContentHash: (
+  private async runStep27ExecutePlanItems(args: { round: ExecutorRound; callbacks: SyncCallbacks; canonicalPlanCandidate: CanonicalPlanCandidateV2 | null; enterPhase: (nextPhase: SyncRunPhase) => void; includeCanonicalFilePath: (path: string) => boolean; includeCanonicalFolderPath: (path: string) => boolean; preserveCanonicalFolderPath: (path: string) => boolean; resolveCanonicalRemoteContentHash: (
       item: Readonly<SyncPlanItem>,
       progress: { current: number; total: number },
       resetProgressPhase?: boolean,
-    ) => Promise<string>;
-    migrationExecutionHold: MigrationHoldV2 | null;
-  }): Promise<
+    ) => Promise<string> }): Promise<
     | { terminated: SyncResult }
-    | { terminated: null; migrationExecutionHold: MigrationHoldV2 | null }
+    | { terminated: null }
   > {
-    const {
-      result,
-      plan,
-      callbacks,
-      operationEpoch,
-      automaticHandlingPolicy,
-      automaticHandlingMetrics,
-      communityPluginSyncPolicy,
-      protectedMutationRecoveryRecords,
-      canonicalPlanCandidate,
-      remoteEntries,
-      configDir,
-      joinAuthorizationsByPluginId,
-      syncScope,
-      localFolderScanComplete,
-      enterPhase,
-      includeCanonicalFilePath,
-      includeCanonicalFolderPath,
-      preserveCanonicalFolderPath,
-      resolveCanonicalRemoteContentHash,
-    } = args;
-    let { migrationExecutionHold } = args;
+    const { round } = args;
+    let { result } = round.output;
+    let { operationEpoch, automaticHandlingPolicy, automaticHandlingMetrics } = round.runtime;
+    let communityPluginSyncPolicy = round.execution.communityPluginSyncPolicy!;
+    let { protectedMutationRecoveryRecords } = round.recovery;
+    let { migrationExecutionHold } = round.execution;
+    let { plan, configDir, joinAuthorizationsByPluginId } = round.planning;
+    let { remoteEntries } = round.remote;
+    let { localFolderScanComplete } = round.local;
+    let syncScope = round.scope.syncScope!;
+    const { callbacks, canonicalPlanCandidate, enterPhase, includeCanonicalFilePath, includeCanonicalFolderPath, preserveCanonicalFolderPath, resolveCanonicalRemoteContentHash } = args;
+
     // Step 8: Execute plan items
     enterPhase("transfer");
     this.progressStore?.setPhase("executing");
@@ -12690,10 +14123,8 @@ export class SyncExecutor {
       result.communityPluginRestoresCompleted =
         completedCommunityPluginRestores;
     }
-    return {
-      terminated: null,
-      migrationExecutionHold,
-    };
+    round.execution.migrationExecutionHold = migrationExecutionHold;
+    return { terminated: null };
   }
 
   /**
@@ -12791,6 +14222,7 @@ export class SyncExecutor {
       const includeRootFilePath = (path: string): boolean =>
         includeCanonicalFilePath(path) && isAtOrBelowPath(path, root);
       let candidate = buildCanonicalPlanCandidateV2({
+        namingPolicy: this.providerNamingPolicy,
         envelope: sourceEnvelope,
         localFiles: scan.entries,
         localFolders: scan.folders ?? [],
@@ -12802,6 +14234,8 @@ export class SyncExecutor {
         localMoveHints: this.state.localFolderMoveHints,
         localFolderDeleteHints: this.state.localFolderDeleteHints,
         localFileMoveHints: this.state.localFileMoveHints,
+        cloudOnlyPaths: this.state.cloudOnlyPaths,
+        cloudOnlyRemoteIds: this.state.cloudOnlyRemoteIds,
         includeFilePath: includeRootFilePath,
         // Folder anchors live at the OLD paths, so the folder scope must stay
         // complete; only the ordinary file actions are narrowed to the new
@@ -12855,6 +14289,7 @@ export class SyncExecutor {
         automaticHandlingPolicy,
         identityConfirmed: this.providerConfirmsIdentity(),
         syncDirection: this.syncDirection,
+        pathIdentityRemoteDeletesNeedConfirmation: this.providerUsesPathIdentity(),
         baselineReconstructionIncomplete: false,
         pendingContentComparisons: this.state.pendingConflicts.map(
           (item) => ({
@@ -12864,7 +14299,7 @@ export class SyncExecutor {
         ),
         resolveRemoteContentHash: resolveCanonicalRemoteContentHash,
         resolveSelfSyncBundleConflict: (items) =>
-          this.resolveEasySyncBundleConflict(items),
+          this.selfSyncBundleOrdering.resolveEasySyncBundleConflict(items),
       });
       const latestEnvelope = this.state.getCommittedV2Envelope();
       if (
@@ -13161,6 +14596,7 @@ export class SyncExecutor {
       );
     let continuationCandidate = continuationEnvelope
       ? buildCanonicalPlanCandidateV2({
+        namingPolicy: this.providerNamingPolicy,
           envelope: continuationEnvelope,
           localFiles: continuationScan.entries,
           localFolders: continuationScan.folders ?? [],
@@ -13172,6 +14608,8 @@ export class SyncExecutor {
           localMoveHints: this.state.localFolderMoveHints,
           localFolderDeleteHints: this.state.localFolderDeleteHints,
           localFileMoveHints: this.state.localFileMoveHints,
+          cloudOnlyPaths: this.state.cloudOnlyPaths,
+          cloudOnlyRemoteIds: this.state.cloudOnlyRemoteIds,
           includeFilePath: includeContinuationFilePath,
           includeFolderPath: includeCanonicalFolderPath,
           preserveFolderPath: preserveCanonicalFolderPath,
@@ -13269,6 +14707,7 @@ export class SyncExecutor {
         automaticHandlingPolicy,
         identityConfirmed: this.providerConfirmsIdentity(),
         syncDirection: this.syncDirection,
+        pathIdentityRemoteDeletesNeedConfirmation: this.providerUsesPathIdentity(),
         baselineReconstructionIncomplete: false,
         pendingContentComparisons: this.state.pendingConflicts.map(
           (item) => ({
@@ -13278,7 +14717,7 @@ export class SyncExecutor {
         ),
         resolveRemoteContentHash: resolveCanonicalRemoteContentHash,
         resolveSelfSyncBundleConflict: (items) =>
-          this.resolveEasySyncBundleConflict(items),
+          this.selfSyncBundleOrdering.resolveEasySyncBundleConflict(items),
       });
     const latestEnvelope = this.state.getCommittedV2Envelope();
     if (
@@ -13333,18 +14772,12 @@ export class SyncExecutor {
   /** Step 9: Mark a healthy sync — persist seeded base entries, advance the
    *  last-sync time and remote generation, and publish the healthy cloud
    *  bootstrap, only when no conflicts, deletes, errors or deferrals remain. */
-  private async runStep9MarkHealthySync(args: {
-    result: SyncResult;
-    operationEpoch: number;
-    seededBaseEntries: BaseFileEntry[];
-    seededBaseEntriesPersisted: boolean;
-  }): Promise<{ terminated: SyncResult } | { terminated: null }> {
-    const {
-      result,
-      operationEpoch,
-      seededBaseEntries,
-      seededBaseEntriesPersisted,
-    } = args;
+  private async runStep28MarkHealthySync(args: { round: ExecutorRound; seededBaseEntriesPersisted: boolean }): Promise<{ terminated: SyncResult } | { terminated: null }> {
+    const { round } = args;
+    let { result } = round.output;
+    let { operationEpoch } = round.runtime;
+    let { seededBaseEntries } = round.remote;
+    const { seededBaseEntriesPersisted } = args;
     // Step 9: Mark healthy sync — only when no conflicts, pending deletes,
     // errors, deferrals, or auth issues remain. Skips produced by the
     // user's own configuration (size exclusion, ignored paths) are expected
@@ -13375,6 +14808,19 @@ export class SyncExecutor {
       // authority. `settleBackgroundTasks()` closes the window before the next
       // authority transition.
       this.scheduleHealthyCloudBootstrapPublication(operationEpoch);
+      // A fast-path round with no remote mutation already validated the
+      // manifest; publishing again would spend a second manifest GET and
+      // defeat the fast path. Mutating rounds and full scans still publish.
+      const hasRemoteMutation = result.uploaded > 0
+        || result.downloaded > 0
+        || result.deleted > 0
+        || (result.filesMoved ?? 0) > 0;
+      if (!this.remoteSnapshotFastPathHit || hasRemoteMutation) {
+        this.scheduleWebDavRemoteSnapshotPublication(
+          operationEpoch,
+          !this.remoteSnapshotFastPathHit,
+        );
+      }
       // Older test doubles and pre-migration state holders do not expose
       // the optional local layout cleanup hook; sync correctness must not
       // depend on this housekeeping step.
@@ -13391,11 +14837,11 @@ export class SyncExecutor {
 
   /** Step 9 tail: finalize the run result — success flag, user-change facts
    *  and the localised summary message (executePlan-set messages win). */
-  private runStep9FinalizeResultSummary(args: {
-    result: SyncResult;
-    mutationRecordsAtRunStart: number;
-  }): void {
-    const { result, mutationRecordsAtRunStart } = args;
+  private runStep29FinalizeResultSummary(args: { round: ExecutorRound;  }): void {
+    const { round } = args;
+    let { result } = round.output;
+    let { mutationRecordsAtRunStart } = round.facts;
+
     result.success = !result.authExpired
       && !this.cancelled
       && result.errors === 0;
@@ -13450,36 +14896,16 @@ export class SyncExecutor {
    *  committed scope (delta cache, then identity read-back), recover a lost
    *  committed scope, or initialize a fresh one. The phase closure stays in
    *  run() and arrives here by reference. */
-  private async runStep1_5PrepareRemoteVaultScope(args: {
-    result: SyncResult;
-    callbacks: SyncCallbacks;
-    operationEpoch: number;
-    mode: SyncMode;
-    options: SyncRunOptions;
-    automaticHandlingPolicy: AutomaticHandlingPolicy;
-    communityPluginSyncPolicy: ReturnType<typeof cloneCommunityPluginSyncPolicy>;
-    recoveryOnly: boolean;
-    enterPhase: (nextPhase: SyncRunPhase) => void;
-  }): Promise<
+  private async runStep02PrepareRemoteVaultScope(args: { round: ExecutorRound; callbacks: SyncCallbacks; mode: SyncMode; options: SyncRunOptions; prepareV2MigrationCandidate: boolean; reviewedAuthorization: PlanReviewAuthorization | undefined; enterPhase: (nextPhase: SyncRunPhase) => void }): Promise<
     | { terminated: SyncResult }
-    | {
-        terminated: null;
-        committedScope: StateManager["remoteScope"];
-        restoredCommittedScopeFromDeltaCache: boolean;
-        syncScope: SyncScope;
-      }
+    | { terminated: null }
   > {
-    const {
-      result,
-      callbacks,
-      operationEpoch,
-      mode,
-      options,
-      automaticHandlingPolicy,
-      communityPluginSyncPolicy,
-      recoveryOnly,
-      enterPhase,
-    } = args;
+    const { round } = args;
+    let { result } = round.output;
+    let { operationEpoch, automaticHandlingPolicy } = round.runtime;
+    let communityPluginSyncPolicy = round.execution.communityPluginSyncPolicy!;
+    let { recoveryOnly } = round.facts;
+    const { callbacks, mode, options, prepareV2MigrationCandidate, reviewedAuthorization, enterPhase } = args;
     // Step 1.5: Resolve and initialize the remote vault directory.
     enterPhase("remotePrepare");
     this.progressStore?.setPhase("preparing");
@@ -13489,22 +14915,83 @@ export class SyncExecutor {
     const canRestoreCommittedScope = Boolean(this.state.boundAccountId)
       && committedScope?.accountId === this.state.boundAccountId
       && Boolean(committedScope);
+    const committedRemoteScope = committedScope
+      ? {
+          driveId: committedScope.driveId,
+          vaultFolderId: committedScope.vaultFolderId,
+          filesRootId: committedScope.filesRootId,
+        }
+      : null;
+    const composeSyncScope = (
+      remoteVaultScope: NonNullable<typeof committedRemoteScope>,
+    ): SyncScope => {
+      let composed: SyncScope = {
+        accountId: this.state.boundAccountId,
+        ...remoteVaultScope,
+      };
+      const committedEnvelopeScope =
+        this.state.getCommittedV2Envelope()?.scope ?? null;
+      if (this.providerScope && !committedEnvelopeScope) {
+        composed = mergeCommittedProviderScopeFields(composed, this.providerScope);
+      }
+      return mergeCommittedProviderScopeFields(
+        composed,
+        committedEnvelopeScope ?? this.state.remoteScope,
+      );
+    };
+    // The manifest fast path runs before the root stat it replaces. A
+    // successful conditional read proves both the manifest token and the
+    // root collection (the file lives under it); a miss falls through to the
+    // ordinary `restoreVaultScopeByIdentity` check below. This is the only
+    // way to reach one request on a zero-change round without giving up a
+    // root-existence check.
+    let webDavFastPathHit = false;
+    if (
+      canRestoreCommittedScope
+      && committedRemoteScope !== null
+      && !prepareV2MigrationCandidate
+      && reviewedAuthorization === undefined
+      && options.readOnlyPreview !== true
+      && !recoveryOnly
+      && (this.state.activeSyncScopeExpansion ?? null) === null
+      && (this.state.activeV2MigrationHold ?? null) === null
+      && (options.communityPluginJoinAuthorizations?.length ?? 0) === 0
+      && this.provider.fastPath !== undefined
+      && typeof this.state.getWebDavRemoteSnapshotCache === "function"
+    ) {
+      const reused = await this.tryReuseWebDavRemoteSnapshot(
+        composeSyncScope(committedRemoteScope),
+        {
+          operationEpoch,
+          result,
+          forceCompleteIdentitySnapshot: false,
+          persistPreparedState: true,
+        },
+      );
+      if (reused !== null) {
+        round.webDav.fastPathEntries = reused;
+        round.webDav.rootCheckDeferredByFastPath = true;
+        webDavFastPathHit = true;
+      } else if (this.webDavIncrementalCandidate !== null) {
+        // The manifest read proved the root exists even though the snapshot
+        // changed; skip the redundant root stat and let Step 3 either merge
+        // the changed folders or perform the deferred check before a full scan.
+        round.webDav.rootCheckDeferredByFastPath = true;
+        webDavFastPathHit = true;
+      }
+    }
     const restoredCommittedScopeFromDeltaCache = canRestoreCommittedScope
       && Boolean(committedDeltaLink)
       && this.provider.restoreVaultScope(
         this.vaultName,
-        {
-          driveId: committedScope.driveId,
-          vaultFolderId: committedScope.vaultFolderId,
-          filesRootId: committedScope.filesRootId,
-        },
+        committedRemoteScope!,
         committedDeltaLink!,
       );
-    let restoredCommittedScope = restoredCommittedScopeFromDeltaCache;
+    let restoredCommittedScope = restoredCommittedScopeFromDeltaCache
+      || webDavFastPathHit;
     if (
       canRestoreCommittedScope
       && !restoredCommittedScope
-      && typeof this.provider.restoreVaultScopeByIdentity === "function"
     ) {
       try {
         const restored = await this.provider.restoreVaultScopeByIdentity(
@@ -13558,80 +15045,43 @@ export class SyncExecutor {
       : options.readOnlyPreview || recoveryOnly
         ? await this.provider.initVaultScope(this.vaultName, { createMissing: false })
         : await this.provider.initVaultScope(this.vaultName);
-    let syncScope: SyncScope = {
-      accountId: this.state.boundAccountId,
-      ...remoteVaultScope,
-    };
-    const committedEnvelopeScope =
-      this.state.getCommittedV2Envelope()?.scope ?? null;
     // W2b2b2：首同步还没有已提交 envelope 时，调用方可提供本次连接的
     // provider scope。只有四元相同才合并 provider 字段；不按 provider 类型
     // 猜字段。已有已提交 envelope 时不应用，避免把旧的四元 envelope 静默
     // 升级成五字段后与 authority 不一致。
-    if (this.providerScope && !committedEnvelopeScope) {
-      syncScope = mergeCommittedProviderScopeFields(
-        syncScope,
-        this.providerScope,
-      );
-    }
     // W2b2a：四元重建必须继承已提交 envelope 的 S0 provider 字段，否则
     // WebDAV 的 full scope 会在第一次 setRemoteState 时被判为不一致。
     // 已提交 envelope 是权威，四元相同时它的 provider 字段优先。
-    syncScope = mergeCommittedProviderScopeFields(
-      syncScope,
-      committedEnvelopeScope ?? this.state.remoteScope,
-    );
+    const syncScope = composeSyncScope(remoteVaultScope);
     this.activeSyncScope = syncScope;
     if (this.shouldStop(result, operationEpoch)) return { terminated: result };
-    return {
-      terminated: null,
-      committedScope,
-      restoredCommittedScopeFromDeltaCache,
-      syncScope,
-    };
+    round.scope.committedScope = committedScope;
+    round.scope.restoredCommittedScopeFromDeltaCache =
+      restoredCommittedScopeFromDeltaCache;
+    round.scope.syncScope = syncScope;
+    return { terminated: null };
   }
 
   /** Between Steps 1.5 and 2: classify a fresh V2 activation by observing the
    *  shared sync protocol profile — first device, legacy V2 join, healthy
    *  join, or blocked. Non-migration rounds fall through unchanged. */
-  private async runStep1_6ClassifyFreshV2Activation(args: {
-    result: SyncResult;
-    operationEpoch: number;
-    prepareV2MigrationCandidate: boolean;
-    activationReviewKind: V2ActivationReviewKind | null;
-    syncScope: SyncScope;
-    pendingFirstSyncProtocolBinding: SharedSyncProtocolBindingV2 | null;
-    firstSyncVerificationProtocolBinding: unknown;
-    freshSharedProtocolBinding: SharedSyncProtocolBindingV3 | null;
-    rsAdoptionPending: boolean;
-  }): Promise<
+  private async runStep03ClassifyFreshV2Activation(args: { round: ExecutorRound; prepareV2MigrationCandidate: boolean; pendingFirstSyncProtocolBinding: SharedSyncProtocolBindingV2 | null; rsAdoptionPending: boolean }): Promise<
     | { terminated: SyncResult }
-    | {
-        terminated: null;
-        activationReviewKind: V2ActivationReviewKind | null;
-        firstSyncVerificationProtocolBinding: unknown;
-        freshSharedProtocolBinding: SharedSyncProtocolBindingV3 | null;
-      }
+    | { terminated: null }
   > {
-    const {
-      result,
-      operationEpoch,
-      prepareV2MigrationCandidate,
-      syncScope,
-      pendingFirstSyncProtocolBinding,
-    } = args;
-    let {
-      activationReviewKind,
-      firstSyncVerificationProtocolBinding,
-      freshSharedProtocolBinding,
-    } = args;
+    const { round } = args;
+    let { result } = round.output;
+    let { operationEpoch } = round.runtime;
+    let { activationReviewKind, firstSyncVerificationProtocolBinding, freshSharedProtocolBinding } = round.protocol;
+    let syncScope = round.scope.syncScope!;
+    const { prepareV2MigrationCandidate, pendingFirstSyncProtocolBinding } = args;
+
     if (!prepareV2MigrationCandidate || activationReviewKind !== null) {
-      return {
-        terminated: null,
-        activationReviewKind,
-        firstSyncVerificationProtocolBinding,
-        freshSharedProtocolBinding,
-      };
+      round.protocol.activationReviewKind = activationReviewKind;
+      round.protocol.firstSyncVerificationProtocolBinding =
+        firstSyncVerificationProtocolBinding;
+      round.protocol.freshSharedProtocolBinding = freshSharedProtocolBinding;
+      return { terminated: null };
     }
     const protocolObservation =
       await this.readFreshSharedProtocolProfile(syncScope);
@@ -13768,16 +15218,15 @@ export class SyncExecutor {
       );
       return { terminated: result };
     }
-    return {
-      terminated: null,
-      activationReviewKind,
-      firstSyncVerificationProtocolBinding,
-      freshSharedProtocolBinding,
-    };
+    round.protocol.activationReviewKind = activationReviewKind;
+    round.protocol.firstSyncVerificationProtocolBinding =
+      firstSyncVerificationProtocolBinding;
+    round.protocol.freshSharedProtocolBinding = freshSharedProtocolBinding;
+    return { terminated: null };
   }
 
   /** Legacy-V2 fresh-activation classification branch of
-   *  runStep1_6ClassifyFreshV2Activation — moved verbatim. */
+   *  runStep03ClassifyFreshV2Activation — moved verbatim. */
   private async classifyLegacyV2FreshActivation(
     args: FreshV2LegacyV2ClassificationArgs,
   ): Promise<FreshV2LegacyV2ClassificationOutcome> {
@@ -13882,61 +15331,26 @@ export class SyncExecutor {
    *  records, refresh the local scan after an interrupted merge, and stop
    *  before baseline/planning in recovery-only rounds. Skipped when the
    *  public-1.1.3 ledger takeover already owns the round. */
-  private async runStep1_7RecoverMutationLedger(args: {
-    result: SyncResult;
-    operationEpoch: number;
-    callbacks: SyncCallbacks;
-    syncScope: SyncScope;
-    localEntries: LocalFileEntry[];
-    localFolders: LocalFolderEntry[];
-    localFolderScanComplete: boolean;
-    protectedMutationRecoveryRecords: MutationLedgerEntryV1[];
-    takeOverPublic113MutationLedger: boolean;
-    options: SyncRunOptions;
-    skipConfirmation: boolean;
-    reviewedAuthorization: PlanReviewAuthorization | undefined;
-    automaticHandlingMetrics: ReturnType<typeof createAutomaticHandlingMetrics>;
-    recoveryOnly: boolean;
-    recoveryRecordsAtStart: number;
-    mutationRecordsAtRunStart: number;
-  }): Promise<
+  private async runStep04RecoverMutationLedger(args: { round: ExecutorRound; callbacks: SyncCallbacks; options: SyncRunOptions; skipConfirmation: boolean; reviewedAuthorization: PlanReviewAuthorization | undefined }): Promise<
     | { terminated: SyncResult }
-    | {
-        terminated: null;
-        protectedMutationRecoveryRecords: MutationLedgerEntryV1[];
-        localEntries: LocalFileEntry[];
-        localFolders: LocalFolderEntry[];
-        localFolderScanComplete: boolean;
-      }
+    | { terminated: null }
   > {
-    const {
-      result,
-      operationEpoch,
-      callbacks,
-      syncScope,
-      takeOverPublic113MutationLedger,
-      options,
-      skipConfirmation,
-      reviewedAuthorization,
-      automaticHandlingMetrics,
-      recoveryOnly,
-      recoveryRecordsAtStart,
-      mutationRecordsAtRunStart,
-    } = args;
-    let {
-      protectedMutationRecoveryRecords,
-      localEntries,
-      localFolders,
-      localFolderScanComplete,
-    } = args;
+    const { round } = args;
+    let { result } = round.output;
+    let { operationEpoch, automaticHandlingMetrics } = round.runtime;
+    let { protectedMutationRecoveryRecords } = round.recovery;
+    let { takeOverPublic113MutationLedger, recoveryOnly, recoveryRecordsAtStart, mutationRecordsAtRunStart } = round.facts;
+    let { localEntries, localFolders, localFolderScanComplete } = round.local;
+    let syncScope = round.scope.syncScope!;
+    const { callbacks, options, skipConfirmation, reviewedAuthorization } = args;
+
     if (takeOverPublic113MutationLedger) {
-      return {
-        terminated: null,
-        protectedMutationRecoveryRecords,
-        localEntries,
-        localFolders,
-        localFolderScanComplete,
-      };
+      round.recovery.protectedMutationRecoveryRecords =
+        protectedMutationRecoveryRecords;
+      round.local.localEntries = localEntries;
+      round.local.localFolders = localFolders;
+      round.local.localFolderScanComplete = localFolderScanComplete;
+      return { terminated: null };
     }
     const recoveryRecordsForUi = this.state.mutationLedger.length;
     if (recoveryOnly || recoveryRecordsForUi > 0) {
@@ -14136,26 +15550,19 @@ export class SyncExecutor {
       );
       return { terminated: result };
     }
-    return {
-      terminated: null,
-      protectedMutationRecoveryRecords,
-      localEntries,
-      localFolders,
-      localFolderScanComplete,
-    };
+    round.recovery.protectedMutationRecoveryRecords =
+      protectedMutationRecoveryRecords;
+    round.local.localEntries = localEntries;
+    round.local.localFolders = localFolders;
+    round.local.localFolderScanComplete = localFolderScanComplete;
+    return { terminated: null };
   }
 
   /** Between Steps 1.7 and 2: start the per-round shared protocol
    *  observation (its network round trips overlap the delta), prepare the
    *  device-local scope expansion, and validate the remote delta cache
    *  against this vault identity before the remote scan. */
-  private async runStep1_8PreparePerRoundProtocolAndScope(args: {
-    result: SyncResult;
-    operationEpoch: number;
-    syncScope: SyncScope;
-    options: SyncRunOptions;
-    prepareV2MigrationCandidate: boolean;
-  }): Promise<
+  private async runStep05PreparePerRoundProtocolAndScope(args: { round: ExecutorRound; options: SyncRunOptions; prepareV2MigrationCandidate: boolean }): Promise<
     | { terminated: SyncResult }
     | {
         terminated: null;
@@ -14170,13 +15577,31 @@ export class SyncExecutor {
           | { status: "none" };
       }
   > {
-    const {
-      result,
-      operationEpoch,
-      syncScope,
-      options,
-      prepareV2MigrationCandidate,
-    } = args;
+    const { round } = args;
+    let { result } = round.output;
+    let { operationEpoch } = round.runtime;
+    let syncScope = round.scope.syncScope!;
+    const { options, prepareV2MigrationCandidate } = args;
+    // Step 1.5 already ran the same preflight before the root stat when it
+    // could; only pay a second manifest read when that earlier attempt missed
+    // or was ineligible.
+    if (
+      this.webDavFastPathEntries === null
+      && this.webDavIncrementalCandidate === null
+      && this.state.isV2StateActive
+      && !this.state.activeSyncScopeExpansion
+      && this.state.activeV2MigrationHold === null
+      && options.readOnlyPreview !== true
+      && !prepareV2MigrationCandidate
+    ) {
+      const reused = await this.tryReuseWebDavRemoteSnapshot(syncScope, {
+        operationEpoch,
+        result,
+        forceCompleteIdentitySnapshot: false,
+        persistPreparedState: true,
+      });
+      if (reused !== null) round.webDav.fastPathEntries = reused;
+    }
     // Per-round shared protocol convergence: start its (read-only)
     // observation before the remote scan so its network round trips overlap
     // the delta, and consume the settled observation after the scan. If the
@@ -14280,7 +15705,7 @@ export class SyncExecutor {
   }
 
   /** Step 5.6: log the executable folder plan joined into the main plan. */
-  private runStep5_6LogExecutableFolderPlan(args: {
+  private runStep16LogExecutableFolderPlan(args: {
     canonicalPlanCandidate: CanonicalPlanCandidateV2 | null;
   }): void {
     const { canonicalPlanCandidate } = args;
@@ -14303,43 +15728,22 @@ export class SyncExecutor {
    *  confirm the authority handoff, or settle/convert the hold when the
    *  reviewed facts no longer match. The review/publish closures stay in
    *  run() and arrive here by reference. */
-  private async runStep5_7ResumeCommittedV2Migration(args: {
-    result: SyncResult;
-    plan: SyncPlan;
-    callbacks: SyncCallbacks;
-    reviewedAuthorization: PlanReviewAuthorization | undefined;
-    resumeCommittedV2Migration: boolean;
-    migrationAuthorityCommittedThisRun: boolean;
-    migrationExecutionHold: MigrationHoldV2 | null;
-    waitForReview: (review: () => Promise<boolean>) => Promise<boolean>;
-    publishCommunityPluginPostAuthorityState: () => Promise<void>;
-  }): Promise<
+  private async runStep17ResumeCommittedV2Migration(args: { round: ExecutorRound; callbacks: SyncCallbacks; reviewedAuthorization: PlanReviewAuthorization | undefined; waitForReview: (review: () => Promise<boolean>) => Promise<boolean>; publishCommunityPluginPostAuthorityState: () => Promise<void> }): Promise<
     | { terminated: SyncResult }
-    | {
-        terminated: null;
-        migrationAuthorityCommittedThisRun: boolean;
-        migrationExecutionHold: MigrationHoldV2 | null;
-      }
+    | { terminated: null }
   > {
-    const {
-      result,
-      plan,
-      callbacks,
-      reviewedAuthorization,
-      resumeCommittedV2Migration,
-      waitForReview,
-      publishCommunityPluginPostAuthorityState,
-    } = args;
-    let {
-      migrationAuthorityCommittedThisRun,
-      migrationExecutionHold,
-    } = args;
+    const { round } = args;
+    let { result } = round.output;
+    let { resumeCommittedV2Migration } = round.facts;
+    let { migrationAuthorityCommittedThisRun, migrationExecutionHold } = round.execution;
+    let { plan } = round.planning;
+    const { callbacks, reviewedAuthorization, waitForReview, publishCommunityPluginPostAuthorityState } = args;
+
     if (!resumeCommittedV2Migration) {
-      return {
-        terminated: null,
-        migrationAuthorityCommittedThisRun,
-        migrationExecutionHold,
-      };
+      round.execution.migrationAuthorityCommittedThisRun =
+        migrationAuthorityCommittedThisRun;
+      round.execution.migrationExecutionHold = migrationExecutionHold;
+      return { terminated: null };
     }
       this.progressStore?.setPhase("establishingSync");
       callbacks.onProgress?.(0, 1, this.t("progress.establishingSync"));
@@ -14459,11 +15863,10 @@ export class SyncExecutor {
           return { terminated: this.markPlanReviewPaused(result) };
         }
       }
-    return {
-      terminated: null,
-      migrationAuthorityCommittedThisRun,
-      migrationExecutionHold,
-    };
+    round.execution.migrationAuthorityCommittedThisRun =
+      migrationAuthorityCommittedThisRun;
+    round.execution.migrationExecutionHold = migrationExecutionHold;
+    return { terminated: null };
   }
 
   /** Step 5.8: run the durable V2 review transaction for a fresh
@@ -14471,67 +15874,27 @@ export class SyncExecutor {
    *  the authority handoff, or stage/refresh the migration hold. The
    *  retire/publish/review closures stay in run() and arrive here by
    *  reference. */
-  private async runStep5_8RunV2ReviewTransaction(args: {
-    result: SyncResult;
-    operationEpoch: number;
-    plan: SyncPlan;
-    callbacks: SyncCallbacks;
-    reviewedAuthorization: PlanReviewAuthorization | undefined;
-    skipConfirmation: boolean;
-    options: SyncRunOptions;
-    attemptV2Activation: boolean;
-    activationReviewKind: V2ActivationReviewKind | null;
-    freshSharedProtocolBinding: SharedSyncProtocolBindingV3 | null;
-    migrationCandidateEnvelope: SyncStateEnvelopeV2 | null;
-    public113MigrationInput: Awaited<
+  private async runStep18RunV2ReviewTransaction(args: { round: ExecutorRound; callbacks: SyncCallbacks; reviewedAuthorization: PlanReviewAuthorization | undefined; skipConfirmation: boolean; options: SyncRunOptions; migrationCandidateEnvelope: SyncStateEnvelopeV2 | null; public113MigrationInput: Awaited<
       ReturnType<StateManager["readPublic113MigrationInput"]>
-    > | null;
-    takeOverPublic113MutationLedger: boolean;
-    syncScope: SyncScope;
-    automaticHandlingMetrics: ReturnType<typeof createAutomaticHandlingMetrics>;
-    retireFirstSyncVerificationEvidence: () => Promise<void>;
-    publishCommunityPluginPostAuthorityState: () => Promise<void>;
-    waitForReview: (review: () => Promise<boolean>) => Promise<boolean>;
-    migrationAuthorityCommittedThisRun: boolean;
-    migrationExecutionHold: MigrationHoldV2 | null;
-  }): Promise<
+    > | null; retireFirstSyncVerificationEvidence: () => Promise<void>; publishCommunityPluginPostAuthorityState: () => Promise<void>; waitForReview: (review: () => Promise<boolean>) => Promise<boolean> }): Promise<
     | { terminated: SyncResult }
-    | {
-        terminated: null;
-        migrationAuthorityCommittedThisRun: boolean;
-        migrationExecutionHold: MigrationHoldV2 | null;
-      }
+    | { terminated: null }
   > {
-    const {
-      result,
-      operationEpoch,
-      plan,
-      callbacks,
-      reviewedAuthorization,
-      skipConfirmation,
-      options,
-      attemptV2Activation,
-      activationReviewKind,
-      freshSharedProtocolBinding,
-      migrationCandidateEnvelope,
-      public113MigrationInput,
-      takeOverPublic113MutationLedger,
-      syncScope,
-      automaticHandlingMetrics,
-      retireFirstSyncVerificationEvidence,
-      publishCommunityPluginPostAuthorityState,
-      waitForReview,
-    } = args;
-    let {
-      migrationAuthorityCommittedThisRun,
-      migrationExecutionHold,
-    } = args;
+    const { round } = args;
+    let { result } = round.output;
+    let { operationEpoch, automaticHandlingMetrics } = round.runtime;
+    let { attemptV2Activation, takeOverPublic113MutationLedger } = round.facts;
+    let { migrationAuthorityCommittedThisRun, migrationExecutionHold } = round.execution;
+    let { plan } = round.planning;
+    let { activationReviewKind, freshSharedProtocolBinding } = round.protocol;
+    let syncScope = round.scope.syncScope!;
+    const { callbacks, reviewedAuthorization, skipConfirmation, options, migrationCandidateEnvelope, public113MigrationInput, retireFirstSyncVerificationEvidence, publishCommunityPluginPostAuthorityState, waitForReview } = args;
+
     if (!attemptV2Activation) {
-      return {
-        terminated: null,
-        migrationAuthorityCommittedThisRun,
-        migrationExecutionHold,
-      };
+      round.execution.migrationAuthorityCommittedThisRun =
+        migrationAuthorityCommittedThisRun;
+      round.execution.migrationExecutionHold = migrationExecutionHold;
+      return { terminated: null };
     }
     // Every pre-authority V2 entry path enters the same durable review
     // transaction. The review kind preserves whether this is a public
@@ -14614,11 +15977,10 @@ export class SyncExecutor {
       }
       return { terminated: this.markPlanReviewPaused(result) };
     }
-    return {
-      terminated: null,
-      migrationAuthorityCommittedThisRun,
-      migrationExecutionHold,
-    };
+    round.execution.migrationAuthorityCommittedThisRun =
+      migrationAuthorityCommittedThisRun;
+    round.execution.migrationExecutionHold = migrationExecutionHold;
+    return { terminated: null };
   }
 
   /** Adopt the reviewed authorization for a fresh V2 activation: revalidate
@@ -15160,15 +16522,12 @@ export class SyncExecutor {
   /** Step 5.10: enforce an explicit read-only preview — publish the plan
    *  to the review callback and stop before any mutation. The review closure
    *  stays in run() and arrives here by reference. */
-  private async runStep5_10PublishReadOnlyPreview(args: {
-    result: SyncResult;
-    plan: SyncPlan;
-    callbacks: SyncCallbacks;
-    options: SyncRunOptions;
-    syncScope: SyncScope;
-    waitForReview: (review: () => Promise<boolean>) => Promise<boolean>;
-  }): Promise<{ terminated: SyncResult } | { terminated: null }> {
-    const { result, plan, callbacks, options, syncScope, waitForReview } = args;
+  private async runStep19PublishReadOnlyPreview(args: { round: ExecutorRound; callbacks: SyncCallbacks; options: SyncRunOptions; waitForReview: (review: () => Promise<boolean>) => Promise<boolean> }): Promise<{ terminated: SyncResult } | { terminated: null }> {
+    const { round } = args;
+    let { result } = round.output;
+    let { plan } = round.planning;
+    let syncScope = round.scope.syncScope!;
+    const { callbacks, options, waitForReview } = args;
     if (!options.readOnlyPreview) {
       return { terminated: null };
     }
@@ -15199,15 +16558,13 @@ export class SyncExecutor {
   /** Step 5.11: a legacy namespace recovery is never executable in the same
    *  round — publish the corrected plan once and stop. The review closure
    *  stays in run() and arrives here by reference. */
-  private async runStep5_11PublishRecoveryPreview(args: {
-    result: SyncResult;
-    plan: SyncPlan;
-    callbacks: SyncCallbacks;
-    syncScope: SyncScope;
-    baseEntries: BaseFileEntry[];
-    waitForReview: (review: () => Promise<boolean>) => Promise<boolean>;
-  }): Promise<{ terminated: SyncResult } | { terminated: null }> {
-    const { result, plan, callbacks, syncScope, baseEntries, waitForReview } = args;
+  private async runStep20PublishRecoveryPreview(args: { round: ExecutorRound; callbacks: SyncCallbacks; waitForReview: (review: () => Promise<boolean>) => Promise<boolean> }): Promise<{ terminated: SyncResult } | { terminated: null }> {
+    const { round } = args;
+    let { result } = round.output;
+    let { plan } = round.planning;
+    let { baseEntries } = round.remote;
+    let syncScope = round.scope.syncScope!;
+    const { callbacks, waitForReview } = args;
     if (!this.remoteRecoveryPreviewRequired) {
       return { terminated: null };
     }
@@ -15248,13 +16605,13 @@ export class SyncExecutor {
 
   /** Step 5.12: retire planner-derived issue rows the fresh plan no longer
    *  produces — pure UI state, pruned after the review gates. */
-  private async runStep5_12PrunePlannerDerivedIssues(args: {
-    result: SyncResult;
-    operationEpoch: number;
-    plan: SyncPlan;
-    protectedMutationRecoveryRecords: MutationLedgerEntryV1[];
-  }): Promise<{ terminated: SyncResult } | { terminated: null }> {
-    const { result, operationEpoch, plan, protectedMutationRecoveryRecords } = args;
+  private async runStep21PrunePlannerDerivedIssues(args: { round: ExecutorRound }): Promise<{ terminated: SyncResult } | { terminated: null }> {
+    const { round } = args;
+    let { result } = round.output;
+    let { operationEpoch } = round.runtime;
+    let { protectedMutationRecoveryRecords } = round.recovery;
+    let { plan } = round.planning;
+
     // Planner-derived issue rows are pure UI state. Retire the rows the
     // fresh plan no longer produces even when a review gate is about to
     // hold this round, so stale "核对文件夹"-style rows cannot outlive the
@@ -15271,30 +16628,15 @@ export class SyncExecutor {
   /** Step 5.13: verify the reviewed plan digest after every pre-execution
    *  rewrite; a changed plan re-pauses for confirmation. The review closure
    *  stays in run() and arrives here by reference. */
-  private async runStep5_13VerifyReviewedPlanDigest(args: {
-    result: SyncResult;
-    operationEpoch: number;
-    plan: SyncPlan;
-    callbacks: SyncCallbacks;
-    reviewedAuthorization: PlanReviewAuthorization | undefined;
-    skipConfirmation: boolean;
-    syncScope: SyncScope;
-    attemptV2Activation: boolean;
-    migrationAuthorityCommittedThisRun: boolean;
-    waitForReview: (review: () => Promise<boolean>) => Promise<boolean>;
-  }): Promise<{ terminated: SyncResult } | { terminated: null }> {
-    const {
-      result,
-      operationEpoch,
-      plan,
-      callbacks,
-      reviewedAuthorization,
-      skipConfirmation,
-      syncScope,
-      attemptV2Activation,
-      migrationAuthorityCommittedThisRun,
-      waitForReview,
-    } = args;
+  private async runStep22VerifyReviewedPlanDigest(args: { round: ExecutorRound; callbacks: SyncCallbacks; reviewedAuthorization: PlanReviewAuthorization | undefined; skipConfirmation: boolean; waitForReview: (review: () => Promise<boolean>) => Promise<boolean> }): Promise<{ terminated: SyncResult } | { terminated: null }> {
+    const { round } = args;
+    let { result } = round.output;
+    let { operationEpoch } = round.runtime;
+    let { attemptV2Activation } = round.facts;
+    let { migrationAuthorityCommittedThisRun } = round.execution;
+    let { plan } = round.planning;
+    let syncScope = round.scope.syncScope!;
+    const { callbacks, reviewedAuthorization, skipConfirmation, waitForReview } = args;
     if (
       !skipConfirmation
       || !this.state.planReviewActive
@@ -15394,113 +16736,323 @@ export class SyncExecutor {
     return { terminated: null };
   }
 
-  /**
-   * Execute a sync round.
-   *
-   * @param mode  "first" for initial sync, "manual" or "auto" for subsequent
-   * @param callbacks  UI callbacks for progress and confirmations
-   * @param skipConfirmation  skip threshold/first-sync checks (user confirmed from sidebar)
-   */
-  async run(
-    mode: SyncMode,
-    callbacks: SyncCallbacks = {},
-    skipConfirmation = false,
-    reviewedAuthorization?: PlanReviewAuthorization,
-    options: SyncRunOptions = {},
-  ): Promise<SyncResult> {
-    if (this.running || this.sideActionRunning || this.queuedSideActionPaths.size > 0) {
-      return { success: false, uploaded: 0, downloaded: 0, deleted: 0, conflicts: 0, remoteDeletePending: 0, deferred: 0, skippedLarge: 0, skippedIgnored: 0, skippedInvalidName: 0, errors: 0, authExpired: false, message: this.t("result.alreadyRunning") };
-    }
+  // ---- 12. 轮次上下文与轮次控制 — 访问器/控制原语已连片 ----
+  /** The round context installed by `beginRound`. Production clears it in
+   *  `finishRound`; tests that call private helpers directly must install one
+   *  explicitly (see tests/helpers/round-context.ts). */
+  private get currentRound() {
+    if (!this.round) throw new Error("round context is not installed");
+    return this.round;
+  }
 
-    if (options.recoveryOnly === true && !this.state.isV2StateActive) {
-      return {
-        success: false,
-        uploaded: 0,
-        downloaded: 0,
-        deleted: 0,
-        conflicts: 0,
-        remoteDeletePending: 0,
-        deferred: 0,
-        skippedLarge: 0,
-        skippedIgnored: 0,
-        skippedInvalidName: 0,
-        errors: 1,
-        authExpired: false,
-        message: this.t("result.v2RecoveryBlocked"),
-      };
+  private get activeSyncScope(): SyncScope | null { return this.round?.scope.activeSyncScope ?? this.sideActionScope; }
+
+  private set activeSyncScope(value: SyncScope | null) {
+    if (this.round) this.round.scope.activeSyncScope = value;
+    else this.sideActionScope = value;
+  }
+
+  private get lastScanMetrics(): LocalScanMetrics | undefined { return this.round?.local.lastScanMetrics; }
+  private get startGeneration(): number { return this.round?.remote.startGeneration ?? 0; }
+  private get completeRemoteItems(): DriveItem[] | null { return this.round?.remote.completeRemoteItems ?? null; }
+  private get remoteRecoveryPreviewRequired(): boolean { return this.round?.recovery.remotePreviewRequired ?? false; }
+  private get localVersionRecoveredDuringLedger(): boolean { return this.round?.recovery.localVersionRecoveredDuringLedger ?? false; }
+
+  private set localVersionRecoveredDuringLedger(value: boolean) {
+    if (this.round) this.round.recovery.localVersionRecoveredDuringLedger = value;
+  }
+
+  private get convergencesThisRound(): number { return this.round?.execution.convergences ?? 0; }
+
+  private set convergencesThisRound(value: number) {
+    if (this.round) this.round.execution.convergences = value;
+  }
+
+  private get deferrableUnconfirmedUploadOperationIds(): Set<string> {
+    return this.round?.execution.deferrableUnconfirmedUploadOperationIds ?? new Set<string>();
+  }
+  private get fastPathProtocolObjects(): SharedSyncProtocolObjects | null { return this.round?.protocol.fastPathObjects ?? null; }
+  private get roundProtocolObservation(): SharedSyncProtocolObservationResult | null { return this.round?.protocol.observation ?? null; }
+  private get lastObservedProtocolObjects(): SharedSyncProtocolObjects | null { return this.round?.protocol.lastObservedObjects ?? null; }
+  private get remoteSnapshotFastPathHit(): boolean { return this.round?.webDav.remoteSnapshotFastPathHit ?? false; }
+  private get webDavFastPathEntries(): { entries: RemoteFileEntry[]; scope: SyncScope } | null { return this.round?.webDav.fastPathEntries ?? null; }
+  private get webDavRootCheckDeferredByFastPath(): boolean { return this.round?.webDav.rootCheckDeferredByFastPath ?? false; }
+  private get webDavIncrementalCandidate(): WebDavIncrementalCandidateV1 | null { return this.round?.webDav.incrementalCandidate ?? null; }
+
+  get isRunning(): boolean {
+    return this.running;
+  }
+
+  get hasSideActionsInFlight(): boolean {
+    return this.sideActionRunning || this.queuedSideActionPaths.size > 0;
+  }
+
+  /** Side-action rows registered but not settled yet. While a round runs this
+   *  is exactly the confirmed-delete batch waiting behind it, so the panel can
+   *  fold the queued work into the round's own XX/XX counter. */
+  get queuedSideActionCount(): number {
+    return this.queuedSideActionPaths.size;
+  }
+
+  isSideActionQueued(path: string): boolean {
+    return this.queuedSideActionPaths.has(path);
+  }
+
+  cancel(): void {
+    this.invalidateLifecycle("cancel");
+  }
+
+  invalidateLifecycle(reason: string): void {
+    this.cancelled = true;
+    this.lifecycle.invalidate(reason);
+    this.cancelController?.abort();
+    this.sideActionAbortController?.abort();
+  }
+
+  get hasActivityInFlight(): boolean {
+    return this.running || this.hasSideActionsInFlight;
+  }
+
+  private markCancelled(result: SyncResult): void {
+    result.message = this.t("result.cancelled");
+    if (result.runFacts) result.runFacts.termination = "cancelled";
+  }
+
+  /** Record that this run paused with a durable plan held for review.
+   * Structured replacement for the pausedForReview localised-message sniff
+   * (review 2026-09-02, C9/C13 cross-cluster finding 6): consumers read
+   * `runFacts.planReviewPaused` instead of comparing translated text. */
+  private markPlanReviewPaused(result: SyncResult): SyncResult {
+    result.message = this.t("result.pausedForReview");
+    const prior = result.runFacts;
+    result.runFacts = {
+      termination: prior?.termination ?? "normal",
+      ordinaryPlanning: prior?.ordinaryPlanning ?? "not-entered",
+      userFileChanges: prior?.userFileChanges ?? "unknown",
+      planReviewPaused: true,
+    };
+    return result;
+  }
+
+  private canContinue(epoch: number, result?: SyncResult): boolean {
+    return !this.cancelled
+      && this.lifecycle.isCurrent(epoch)
+      && !result?.authExpired;
+  }
+
+  private shouldStop(result: SyncResult, epoch: number): boolean {
+    if (this.canContinue(epoch, result)) return false;
+    this.markCancelled(result);
+    return true;
+  }
+
+  /** V2 状态／范围前置短路。返回非空即本轮提前结束；五个分支次序不变。 */
+  private async stepResolveV2Preflight(args: {
+    result: SyncResult; callbacks: SyncCallbacks; options: SyncRunOptions;
+    mode: SyncMode; skipConfirmation: boolean;
+    reviewedAuthorization?: PlanReviewAuthorization; operationEpoch: number;
+    automaticHandlingPolicy: AutomaticHandlingPolicy;
+    communityPluginSyncPolicy: CommunityPluginSyncPolicyV1;
+    prepareV2MigrationCandidate: boolean;
+    enterPhase: (nextPhase: SyncRunPhase) => void;
+  }): Promise<SyncResult | null> {
+    const {
+      result, callbacks, options, mode, skipConfirmation, reviewedAuthorization,
+      operationEpoch, automaticHandlingPolicy, communityPluginSyncPolicy,
+      prepareV2MigrationCandidate, enterPhase,
+    } = args;
+    if (this.state.hasV2StateLoadRecoveryBlock
+      && options.recoverV2CorruptState === true && mode !== "auto"
+      && this.state.v2CorruptStateRecoveryEvidence) {
+      return await this.runV2CorruptStateEvidenceCollection({
+        result, callbacks, operationEpoch, automaticHandlingPolicy,
+        communityPluginSyncPolicy, enterPhase,
+        reviewedAuthorization: skipConfirmation ? reviewedAuthorization : undefined,
+      });
     }
-    if (
-      options.mutationRecoveryObservationOnly === true
-      && options.recoveryOnly !== true
-    ) {
-      throw new Error(
-        "Mutation recovery observation-only mode requires recovery-only",
+    if (this.state.hasV2StateLoadRecoveryBlock) {
+      result.errors = 1;
+      result.message = this.t("result.v2StateLoadBlocked");
+      this.diag?.error(
+        "state",
+        "V2 state authority could not be loaded safely; stopped before scan and Graph preparation",
+        this.state.v2StateLoadRecoveryBlock,
       );
+      return result;
     }
+    if (this.state.hasV2RemoteScopeRecovery) {
+      if (options.recoverV2RemoteScope === true && mode !== "auto") {
+        const recoveryResult = await this.runV2RemoteScopeRecovery({
+          result, callbacks, operationEpoch, automaticHandlingPolicy,
+          communityPluginSyncPolicy, enterPhase,
+          reviewedAuthorization: skipConfirmation ? reviewedAuthorization : undefined,
+        });
+        if (recoveryResult) return recoveryResult;
+      }
+      if (this.state.hasV2RemoteScopeRecovery) {
+        result.deferred = 0;
+        result.message = this.t("result.v2ScopeRecoveryPending");
+        this.diag?.warn(
+          "state",
+          "V2 remote scope recovery is pending; ordinary sync stopped before scan and Graph preparation",
+          {
+            reason: this.state.activeV2RemoteScopeRecovery?.reason ?? null,
+            observedScopeAvailable:
+              this.state.activeV2RemoteScopeRecovery?.observedScope !== null,
+            mutations: 0,
+          },
+        );
+        return result;
+      }
+    }
+    if (this.state.isV2StateActive
+      && this.state.hasMutationRecoveryQuarantineCorruption) {
+      const remaining = Math.max(
+        1,
+        this.state.mutationLedger.length + this.state.mutationRecoveryQuarantine.length,
+      );
+      result.mutationRecovery = {
+        state: "blocked", total: remaining, settled: 0, remaining,
+        retryAfterSeconds: null, blockReason: "evidence-corrupt",
+      };
+      result.errors = 1;
+      result.message = this.t("result.v2RecoveryBlocked");
+      this.diag?.error(
+        "state",
+        "V2 mutation recovery quarantine is corrupt; stopped before scan and Graph preparation",
+      );
+      return result;
+    }
+    if (prepareV2MigrationCandidate
+      && (this.state.hasMutationLedgerCorruption
+        || (options.readOnlyPreview === true && this.state.mutationLedger.length > 0))) {
+      result.errors = 1;
+      result.message = this.t("result.legacyRecoveryNeedsMigration");
+      this.diag?.warn(
+        "state",
+        "public 1.1.3 mutation recovery requires an explicit V2 migration policy; stopped before scan and Graph preparation",
+        {
+          ledgerRecords: this.state.mutationLedger.length,
+          ledgerCorrupt: this.state.hasMutationLedgerCorruption,
+          mutations: 0,
+        },
+      );
+      return result;
+    }
+    return null;
+  }
 
+  /** Step 0：完成上次中断的本地替换回滚。返回非空即本轮提前结束。 */
+  private async stepRecoverLocalJournal(args: {
+    result: SyncResult; options: SyncRunOptions; operationEpoch: number;
+  }): Promise<SyncResult | null> {
+    const { result, options, operationEpoch } = args;
+    try {
+      const journal = this.getRecoveryJournal();
+      if (options.mutationRecoveryObservationOnly === true
+        && await journal.hasPendingRecovery()) {
+        result.errors = 1;
+        result.message = this.t("result.localRecoveryFailed");
+        this.diag?.warn(
+          "execute",
+          "reset observation kept a pending local recovery journal",
+          { mutations: 0 },
+        );
+        return result;
+      }
+      const recoveryOutcome = options.mutationRecoveryObservationOnly === true
+        ? "none"
+        : await journal.recover();
+      if (recoveryOutcome !== "none") {
+        this.diag?.warn("execute", `interrupted local write recovery completed — ${recoveryOutcome}`);
+      }
+    } catch (error) {
+      result.errors = 1;
+      result.message = this.t("result.localRecoveryFailed");
+      this.diag?.error(
+        "execute",
+        "local recovery failed — stopping before scan and remote preparation",
+        describeError(error),
+      );
+      return result;
+    }
+    if (this.shouldStop(result, operationEpoch)) return result;
+    return null;
+  }
+
+  /** 轮次结果骨架；字段与旧 `run()` 内联初始化逐项相同。 */
+  private createRoundResult(): SyncResult {
+    return {
+      success: false, uploaded: 0, downloaded: 0, foldersCreated: 0,
+      foldersMoved: 0, foldersDeleted: 0, filesMoved: 0, deleted: 0,
+      conflicts: 0, remoteDeletePending: 0, deferred: 0, skippedLarge: 0,
+      skippedIgnored: 0, skippedInvalidName: 0, errors: 0, authExpired: false,
+      message: "",
+      runFacts: {
+        termination: "normal", ordinaryPlanning: "not-entered",
+        userFileChanges: "unknown",
+      },
+    };
+  }
+
+  /** 前导段：轮次复位、策略派生、阶段计时与轮级派生事实。 */
+  private async beginRound(args: {
+    spec: SyncRoundSpec; result: SyncResult; mode: SyncMode;
+    skipConfirmation: boolean; reviewedAuthorization?: PlanReviewAuthorization;
+    options: SyncRunOptions;
+  }): Promise<SyncRoundContext<
+    SharedSyncProtocolObjects,
+    SharedSyncProtocolObservationResult,
+    WebDavIncrementalCandidateV1
+  >> {
+    const { spec, reviewedAuthorization, options } = args;
     this.running = true;
     this.cancelled = false;
-    this.remoteRecoveryPreviewRequired = false;
-    this.localVersionRecoveredDuringLedger = false;
-    this.completeRemoteItems = null;
+    this.provider.fastPath?.applyIdentityObservation(null);
     this.isolatedMutationRecoveryPathCache = null;
     this.communityPluginIdentityBlockedErrors.clear();
     this.communityPluginDirectorySpellingConflicts.clear();
     this.cancelController = new AbortController();
-    this.lastScanMetrics = undefined;
     const operationEpoch = this.lifecycle.capture();
-    // 片⑥ 收口：本轮的生效策略。单向模式下"将云端删除同步到本机"强制恒开
-    // （与 finalize 挂点的强制跟随同义）——执行计数（candidates/failed/
-    // completed）、`pendingDeleteRemovals`、以及建计划期的事实（目录删除的
-    // requiresConfirmation）都按这一份生效策略走，不再读设置值。
-    //
-    // W2b-2：提供方明确表示「身份账本未获本机确认」时，无论设置如何都关掉
-    // 自动删除——账本重建后 uuid 全换，跨设备删除/改名识别失去依据，此时
-    // 「跟随云端删除本机」就是在无证据地删用户文件。OneDrive 没有这个读数，
-    // 行为与旧版逐字节相同。
     const identityConfirmed = this.providerConfirmsIdentity();
-    // 2026-11-28 B：路径身份云端（WebDAV）的单向同步保留云端删除确认行，
-    // 不把 ConfirmLocalDelete 翻成自动删除；指标与待确认删除移除同口径。
     const oneWayForceDeleteFollow = identityConfirmed
       && !this.providerUsesPathIdentity();
     const automaticHandlingPolicy: AutomaticHandlingPolicy =
       this.syncDirection === "one-way"
-        ? {
-          ...this.automaticHandlingPolicy,
-          // 单向模式的强制跟随同样受身份闸限制：没有确认就只剩确认行。
-          autoDeleteLocalFiles: oneWayForceDeleteFollow,
-        }
+        ? { ...this.automaticHandlingPolicy, autoDeleteLocalFiles: oneWayForceDeleteFollow }
         : identityConfirmed
           ? { ...this.automaticHandlingPolicy }
           : { ...this.automaticHandlingPolicy, autoDeleteLocalFiles: false };
-    let communityPluginSyncPolicy = cloneCommunityPluginSyncPolicy(
+    const communityPluginSyncPolicy = cloneCommunityPluginSyncPolicy(
       this.communityPluginSyncPolicy,
     );
     const automaticHandlingMetrics = createAutomaticHandlingMetrics(
       automaticHandlingPolicy,
     );
+    const collectNetworkMetrics = this.diag?.isEnabled?.("onedrive") === true;
+    const round = new SyncRoundContext<
+      SharedSyncProtocolObjects,
+      SharedSyncProtocolObservationResult,
+      WebDavIncrementalCandidateV1
+    >(spec, {
+      result: args.result,
+      operationEpoch, automaticHandlingPolicy, automaticHandlingMetrics,
+      collectNetworkMetrics,
+    });
+    this.round = round;
     const reviewedActivationRequested =
       reviewedAuthorization?.reviewKind !== undefined;
     const prepareV2MigrationCandidate =
-      this.state.legacyAutoSyncAllowed
-      && !this.state.isV2StateActive;
-    if (
-      this.state.isV2StateActive
-      && !this.staleFirstSyncEvidenceChecked
-    ) {
+      this.state.legacyAutoSyncAllowed && !this.state.isV2StateActive;
+    if (this.state.isV2StateActive && !this.staleFirstSyncEvidenceChecked) {
       try {
-        const retired =
-          await this.state.retireAllFirstSyncVerificationEvidence();
+        const retired = await this.state.retireAllFirstSyncVerificationEvidence();
         this.staleFirstSyncEvidenceChecked = true;
         if (retired > 0) {
           this.diag?.log(
             "state",
             "retired stale first-sync evidence after V2 authority recovery",
-            {
-              operationKind: "first-sync-verification",
-              retired,
-              mutations: 0,
-            },
+            { operationKind: "first-sync-verification", retired, mutations: 0 },
           );
         }
       } catch (error) {
@@ -15522,21 +17074,17 @@ export class SyncExecutor {
       public113MigrationInput
       && this.state.hasPublic113MigrationEvidence(public113MigrationInput),
     );
-    let activationReviewKind: V2ActivationReviewKind | null =
+    const activationReviewKind: V2ActivationReviewKind | null =
       prepareV2MigrationCandidate && public113MigrationEvidence
         ? "v2-migration"
         : null;
     const pendingActivationHold = this.state.activeV2MigrationHold;
     const pendingFirstSyncProtocolBinding: SharedSyncProtocolBindingV2 | null =
-      (
-        reviewedAuthorization?.reviewKind === "v2-first-sync"
-        || reviewedAuthorization?.reviewKind === "v2-rs-adoption"
-      )
+      (reviewedAuthorization?.reviewKind === "v2-first-sync"
+        || reviewedAuthorization?.reviewKind === "v2-rs-adoption")
       && pendingActivationHold?.phase === "pending"
-      && (
-        migrationHoldReviewKindV2(pendingActivationHold) === "v2-first-sync"
-        || migrationHoldReviewKindV2(pendingActivationHold) === "v2-rs-adoption"
-      )
+      && (migrationHoldReviewKindV2(pendingActivationHold) === "v2-first-sync"
+        || migrationHoldReviewKindV2(pendingActivationHold) === "v2-rs-adoption")
       && pendingActivationHold.protocolBinding?.protocolVersion === 2
       && reviewedAuthorization.revision === pendingActivationHold.revision
       && sameSyncScope(reviewedAuthorization.scope, pendingActivationHold.scope)
@@ -15546,1169 +17094,874 @@ export class SyncExecutor {
       )
         ? pendingActivationHold.protocolBinding
         : null;
-    let freshSharedProtocolBinding: SharedSyncProtocolBindingV3 | null =
-      null;
-    let firstSyncVerificationProtocolBinding: unknown = null;
+    const freshSharedProtocolBinding: SharedSyncProtocolBindingV3 | null = null;
+    const firstSyncVerificationProtocolBinding: unknown = null;
     const takeOverPublic113MutationLedger =
-      prepareV2MigrationCandidate
-      && public113MigrationEvidence
+      prepareV2MigrationCandidate && public113MigrationEvidence
       && this.state.mutationLedger.length > 0;
     const attemptV2Activation =
-      prepareV2MigrationCandidate
-      && options.readOnlyPreview !== true;
+      prepareV2MigrationCandidate && options.readOnlyPreview !== true;
     const resumeCommittedV2Migration =
-      reviewedActivationRequested
-      && options.readOnlyPreview !== true
+      reviewedActivationRequested && options.readOnlyPreview !== true
       && this.state.isV2StateActive
       && this.state.activeV2MigrationHold !== null;
     const recoveryOnly =
-      options.recoveryOnly === true
-      && this.state.isV2StateActive
+      options.recoveryOnly === true && this.state.isV2StateActive
       && !prepareV2MigrationCandidate;
     const mutationRecordsAtRunStart = this.state.mutationLedger.length;
-    const recoveryRecordsAtStart = recoveryOnly
-      ? mutationRecordsAtRunStart
-      : 0;
-    let migrationAuthorityCommittedThisRun = false;
-    let migrationExecutionHold: MigrationHoldV2 | null = null;
-    let protectedMutationRecoveryRecords: MutationLedgerEntryV1[] = [];
-    this.startGeneration = this.state.remoteGeneration;
+    const recoveryRecordsAtStart = recoveryOnly ? mutationRecordsAtRunStart : 0;
+    const migrationAuthorityCommittedThisRun = false;
+    const migrationExecutionHold: MigrationHoldV2 | null = null;
+    const protectedMutationRecoveryRecords: MutationLedgerEntryV1[] = [];
+    round.remote.startGeneration = this.state.remoteGeneration;
     this.provider.resetDownloadStrategy();
     this.provider.setAbortSignal(this.cancelController.signal);
-    const collectNetworkMetrics = this.diag?.isEnabled?.("onedrive") === true;
-    if (collectNetworkMetrics) this.provider.beginRunMetrics();
-
-    const result: SyncResult = {
-      success: false,
-      uploaded: 0,
-      downloaded: 0,
-      foldersCreated: 0,
-      foldersMoved: 0,
-      foldersDeleted: 0,
-      filesMoved: 0,
-      deleted: 0,
-      conflicts: 0,
-      remoteDeletePending: 0,
-      deferred: 0,
-      skippedLarge: 0,
-      skippedIgnored: 0,
-      skippedInvalidName: 0,
-      errors: 0,
-      authExpired: false,
-      message: "",
-      runFacts: {
-        termination: "normal",
-        ordinaryPlanning: "not-entered",
-        userFileChanges: "unknown",
-      },
-    };
-    this.convergencesThisRound = 0;
+    if (collectNetworkMetrics) {
+      round.flags.runMetricsStarted = true;
+      this.provider.beginRunMetrics();
+    }
     this.mutationRecoveryHierarchyRebuiltThisRound = false;
-    this.deferrableUnconfirmedUploadOperationIds = new Set();
     queueWaitObservation.startWindow();
     const runStartedAt = Date.now();
-    const phasesMs: SyncRunPhaseDurations = {
-      recovery: 0,
-      scan: 0,
-      remotePrepare: 0,
-      baseline: 0,
-      remoteChanges: 0,
-      planning: 0,
-      reviewWait: 0,
-      transfer: 0,
-      commit: 0,
-    };
-    let activePhase: SyncRunPhase | null = "recovery";
-    let activePhaseStartedAt = runStartedAt;
-    let unexpectedFailure = false;
-    const finishActivePhase = (): void => {
-      if (!activePhase) return;
-      phasesMs[activePhase] += Math.max(0, Date.now() - activePhaseStartedAt);
-      activePhase = null;
-    };
-    const enterPhase = (nextPhase: SyncRunPhase): void => {
-      finishActivePhase();
-      activePhase = nextPhase;
-      activePhaseStartedAt = Date.now();
-    };
-    const waitForReview = async (review: () => Promise<boolean>): Promise<boolean> => {
-      const priorPhase = activePhase;
-      enterPhase("reviewWait");
-      try {
-        return await review();
-      } finally {
-        if (priorPhase) enterPhase(priorPhase);
-      }
-    };
+    round.startPhaseTracking(runStartedAt);
+    round.execution.communityPluginSyncPolicy =
+      communityPluginSyncPolicy;
+    round.protocol.activationReviewKind = activationReviewKind;
+    round.protocol.freshSharedProtocolBinding =
+      freshSharedProtocolBinding;
+    round.protocol.firstSyncVerificationProtocolBinding =
+      firstSyncVerificationProtocolBinding;
+    round.execution.migrationAuthorityCommittedThisRun =
+      migrationAuthorityCommittedThisRun;
+    round.execution.migrationExecutionHold = migrationExecutionHold;
+    round.recovery.protectedMutationRecoveryRecords =
+      protectedMutationRecoveryRecords;
+    round.facts.prepareV2MigrationCandidate =
+      prepareV2MigrationCandidate;
+    round.facts.public113MigrationInput = public113MigrationInput;
+    round.facts.public113MigrationEvidence =
+      public113MigrationEvidence;
+    round.facts.takeOverPublic113MutationLedger =
+      takeOverPublic113MutationLedger;
+    round.facts.attemptV2Activation = attemptV2Activation;
+    round.facts.resumeCommittedV2Migration =
+      resumeCommittedV2Migration;
+    round.facts.recoveryOnly = recoveryOnly;
+    round.facts.mutationRecordsAtRunStart = mutationRecordsAtRunStart;
+    round.facts.recoveryRecordsAtStart = recoveryRecordsAtStart;
+    round.facts.pendingFirstSyncProtocolBinding =
+      pendingFirstSyncProtocolBinding;
+    return round;
+  }
 
-    try {
-      // Step 0: finish rollback from any interrupted local replacement before
-      // scanning. This journal is independent of sync/base/remote state.
-      try {
-        const journal = this.getRecoveryJournal();
-        if (
-          options.mutationRecoveryObservationOnly === true
-          && await journal.hasPendingRecovery()
-        ) {
-          result.errors = 1;
-          result.message = this.t("result.localRecoveryFailed");
-          this.diag?.warn(
-            "execute",
-            "reset observation kept a pending local recovery journal",
-            { mutations: 0 },
-          );
-          return result;
-        }
-        const recoveryOutcome = options.mutationRecoveryObservationOnly === true
-          ? "none"
-          : await journal.recover();
-        if (recoveryOutcome !== "none") {
-          this.diag?.warn("execute", `interrupted local write recovery completed — ${recoveryOutcome}`);
-        }
-      } catch (error) {
-        result.errors = 1;
-        result.message = this.t("result.localRecoveryFailed");
-        this.diag?.error(
-          "execute",
-          "local recovery failed — stopping before scan and remote preparation",
-          describeError(error),
-        );
-        return result;
-      }
-      if (this.shouldStop(result, operationEpoch)) return result;
-      if (
-        this.state.hasV2StateLoadRecoveryBlock
-        && options.recoverV2CorruptState === true
-        && mode !== "auto"
-        && this.state.v2CorruptStateRecoveryEvidence
-      ) {
-        return await this.runV2CorruptStateEvidenceCollection({
-          result,
-          callbacks,
-          operationEpoch,
-          automaticHandlingPolicy,
-          communityPluginSyncPolicy,
-          enterPhase,
-          reviewedAuthorization:
-            skipConfirmation ? reviewedAuthorization : undefined,
-        });
-      }
-      if (this.state.hasV2StateLoadRecoveryBlock) {
-        result.errors = 1;
-        result.message = this.t("result.v2StateLoadBlocked");
-        this.diag?.error(
-          "state",
-          "V2 state authority could not be loaded safely; stopped before scan and Graph preparation",
-          this.state.v2StateLoadRecoveryBlock,
-        );
-        return result;
-      }
-      if (this.state.hasV2RemoteScopeRecovery) {
-        if (
-          options.recoverV2RemoteScope === true
-          && mode !== "auto"
-        ) {
-          const recoveryResult = await this.runV2RemoteScopeRecovery({
-            result,
-            callbacks,
-            operationEpoch,
-            automaticHandlingPolicy,
-            communityPluginSyncPolicy,
-            enterPhase,
-            reviewedAuthorization:
-              skipConfirmation ? reviewedAuthorization : undefined,
-          });
-          if (recoveryResult) return recoveryResult;
-        }
-        if (this.state.hasV2RemoteScopeRecovery) {
-          // Whole-round stop, not a file deferral: the history counter must
-          // not read "1 file deferred" (2026-09-08 review P2-1 — same policy
-          // as the folder-rejection sites).
-          result.deferred = 0;
-          result.message = this.t("result.v2ScopeRecoveryPending");
-          this.diag?.warn(
-            "state",
-            "V2 remote scope recovery is pending; ordinary sync stopped before scan and Graph preparation",
-            {
-              reason: this.state.activeV2RemoteScopeRecovery?.reason ?? null,
-              observedScopeAvailable:
-                this.state.activeV2RemoteScopeRecovery?.observedScope !== null,
-              mutations: 0,
-            },
-          );
-          return result;
-        }
-      }
-      if (
-        this.state.isV2StateActive
-        && this.state.hasMutationRecoveryQuarantineCorruption
-      ) {
-        const remaining = Math.max(
-          1,
-          this.state.mutationLedger.length
-            + this.state.mutationRecoveryQuarantine.length,
-        );
-        result.mutationRecovery = {
-          state: "blocked",
-          total: remaining,
-          settled: 0,
-          remaining,
-          retryAfterSeconds: null,
-          blockReason: "evidence-corrupt",
-        };
-        result.errors = 1;
-        result.message = this.t("result.v2RecoveryBlocked");
-        this.diag?.error(
-          "state",
-          "V2 mutation recovery quarantine is corrupt; stopped before scan and Graph preparation",
-        );
-        return result;
-      }
-      if (
-        prepareV2MigrationCandidate
-        && (
-          this.state.hasMutationLedgerCorruption
-          || (
-            options.readOnlyPreview === true
-            && this.state.mutationLedger.length > 0
-          )
-        )
-      ) {
-        result.errors = 1;
-        result.message = this.t("result.legacyRecoveryNeedsMigration");
-        this.diag?.warn(
-          "state",
-          "public 1.1.3 mutation recovery requires an explicit V2 migration policy; stopped before scan and Graph preparation",
-          {
-            ledgerRecords: this.state.mutationLedger.length,
-            ledgerCorrupt: this.state.hasMutationLedgerCorruption,
-            mutations: 0,
-          },
-        );
-        return result;
-      }
-
-      // Step 1: Scan local files (+ Step 1b: clear orphaned recovery copies
-      // collected during the scan — safety rationale in runStep1ScanLocalFiles).
-      const step1 = await this.runStep1ScanLocalFiles({
-        result,
-        operationEpoch,
-        callbacks,
-        enterPhase,
-      });
-      if (step1.terminated) return step1.terminated;
-      let localEntries = step1.localEntries;
-      let localFolders = step1.localFolders;
-      let localFolderScanComplete = step1.localFolderScanComplete;
-      const { skippedLarge, folderScanFailures } = step1;
-      // Raw scan presence for the decision sealer's already-consumed prune.
-      // Kept separate from the later planning filter so identity retirement
-      // cannot make an existing local file look absent.
-      const scannedLocalPaths = new Set(
-        step1.localEntries.map((entry) => entry.path),
+  /** 5a 后的信封归一化：六个 state-only 调用与三个 include/preserve 谓词。 */
+  private async stepNormalizeEnvelopeFacts(args: {
+    syncScope: SyncScope; committedV2Envelope: SyncStateEnvelopeV2 | null;
+    prepareV2MigrationCandidate: boolean;
+    reviewedAuthorization?: PlanReviewAuthorization;
+    planningLocalEntries: LocalFileEntry[]; localFolders: LocalFolderEntry[];
+    localFolderScanComplete: boolean;
+    protectedMutationRecoveryRecords: MutationLedgerEntryV1[];
+    communityPluginSyncPolicy: CommunityPluginSyncPolicyV1;
+    joinAuthorizationsByPluginId: Map<string, unknown>; configDir: string;
+    scopeExpansionPreparation:
+      | Awaited<ReturnType<StateManager["prepareSyncScopeExpansion"]>>
+      | { status: "none" };
+  }): Promise<{
+    committedV2Envelope: SyncStateEnvelopeV2 | null;
+    includeCanonicalFilePath: (path: string) => boolean;
+    includeCanonicalFolderPath: (path: string) => boolean;
+    preserveCanonicalFolderPath: (path: string) => boolean;
+  }> {
+    let { committedV2Envelope } = args;
+    const {
+      syncScope, prepareV2MigrationCandidate, reviewedAuthorization,
+      planningLocalEntries, localFolders, localFolderScanComplete,
+      protectedMutationRecoveryRecords, communityPluginSyncPolicy,
+      joinAuthorizationsByPluginId, configDir, scopeExpansionPreparation,
+    } = args;
+    const includeDerivedFolderPath = (path: string): boolean =>
+      this.scanner.shouldSyncFolderPath(path);
+    const preserveDerivedFolderPath = (path: string): boolean =>
+      !includeDerivedFolderPath(path)
+      || this.isFolderProtectedByIsolatedRecovery(
+        path, protectedMutationRecoveryRecords,
+      )
+      || isCommunityPluginFolderPreservedByPolicy(
+        path, communityPluginSyncPolicy, configDir, "easy-sync",
+        [...joinAuthorizationsByPluginId.keys()],
       );
-      // Folder counterpart for the same already-consumed prune. The folder
-      // scan is complete only when `localFolderScanComplete` is true; an
-      // incomplete scan leaves this set undefined at the seal call below so a
-      // folder decision can never be pruned from partial evidence.
-      const scannedLocalFolderPaths = step1.localFolderScanComplete
-        ? new Set(step1.localFolders.map((entry) => entry.path))
-        : undefined;
+    const includeCanonicalFilePath = (path: string): boolean =>
+      this.shouldIncludeRemotePath(path)
+      && !this.isPathProtectedByIsolatedRecovery(
+        path, protectedMutationRecoveryRecords,
+      )
+      && isCommunityPluginPathSelectedByPolicy(
+        path, communityPluginSyncPolicy, configDir,
+      );
+    const scopeExpansionActive = scopeExpansionPreparation.status !== "none"
+      || (this.state as StateManager & {
+        hadScopeExpansionMarker?: boolean;
+      }).hadScopeExpansionMarker === true;
+    committedV2Envelope = await this.retireDeadFolderFactsBeforePlan({
+      syncScope, committedV2Envelope, prepareV2MigrationCandidate,
+      reviewedAuthorization, scopeExpansionActive,
+      localEntries: planningLocalEntries, localFolders,
+      localFolderScanComplete, includeFilePath: includeCanonicalFilePath,
+      includeFolderPath: includeDerivedFolderPath,
+      preserveFolderPath: preserveDerivedFolderPath,
+    }) ?? committedV2Envelope;
+    committedV2Envelope = await this.convergePathOnlyFileAnchors({
+      syncScope, committedV2Envelope, prepareV2MigrationCandidate,
+      localEntries: planningLocalEntries, localFolders,
+      localFolderScanComplete, includeFilePath: includeCanonicalFilePath,
+    }) ?? committedV2Envelope;
+    committedV2Envelope = await this.convergeSamePathFolderFusions({
+      syncScope, committedV2Envelope, prepareV2MigrationCandidate,
+      localEntries: planningLocalEntries, localFolders,
+      localFolderScanComplete, includeFilePath: includeCanonicalFilePath,
+      includeFolderPath: includeDerivedFolderPath,
+      preserveFolderPath: preserveDerivedFolderPath, scopeExpansionActive,
+    }) ?? committedV2Envelope;
+    committedV2Envelope = await this.convergeFolderAnchorSpellings({
+      syncScope, committedV2Envelope, prepareV2MigrationCandidate,
+      localEntries: planningLocalEntries, localFolders,
+      localFolderScanComplete, includeFolderPath: includeDerivedFolderPath,
+      preserveFolderPath: preserveDerivedFolderPath,
+    }) ?? committedV2Envelope;
+    committedV2Envelope = await this.convergePathIdentityFolderSpellings({
+      syncScope, committedV2Envelope, prepareV2MigrationCandidate,
+      localEntries: planningLocalEntries, localFolders,
+      localFolderScanComplete, includeFolderPath: includeDerivedFolderPath,
+      preserveFolderPath: preserveDerivedFolderPath,
+    }) ?? committedV2Envelope;
+    committedV2Envelope = await this.deriveMissingFolderMappings({
+      syncScope, committedV2Envelope, prepareV2MigrationCandidate,
+      localEntries: planningLocalEntries, localFolders,
+      localFolderScanComplete, includeFolderPath: includeDerivedFolderPath,
+      preserveFolderPath: preserveDerivedFolderPath,
+    }) ?? committedV2Envelope;
+    return {
+      committedV2Envelope,
+      includeCanonicalFilePath,
+      includeCanonicalFolderPath: includeDerivedFolderPath,
+      preserveCanonicalFolderPath: preserveDerivedFolderPath,
+    };
+  }
 
-      const step1_5 = await this.runStep1_5PrepareRemoteVaultScope({
-        result,
-        callbacks,
-        operationEpoch,
-        mode,
-        options,
-        automaticHandlingPolicy,
-        communityPluginSyncPolicy,
-        recoveryOnly,
-        enterPhase,
-      });
-      if (step1_5.terminated) return step1_5.terminated;
-      const committedScope = step1_5.committedScope;
-      const restoredCommittedScopeFromDeltaCache =
-        step1_5.restoredCommittedScopeFromDeltaCache;
-      let syncScope: SyncScope = step1_5.syncScope;
-      const step1_6 = await this.runStep1_6ClassifyFreshV2Activation({
-        result,
-        operationEpoch,
-        prepareV2MigrationCandidate,
-        activationReviewKind,
-        syncScope,
-        pendingFirstSyncProtocolBinding,
-        firstSyncVerificationProtocolBinding,
-        freshSharedProtocolBinding,
-        rsAdoptionPending: options.rsAdoptionPending === true,
-      });
-      if (step1_6.terminated) return step1_6.terminated;
-      activationReviewKind = step1_6.activationReviewKind;
-      firstSyncVerificationProtocolBinding =
-        step1_6.firstSyncVerificationProtocolBinding;
-      freshSharedProtocolBinding = step1_6.freshSharedProtocolBinding;
-      const step1_7 = await this.runStep1_7RecoverMutationLedger({
-        result,
-        operationEpoch,
-        callbacks,
-        syncScope,
-        localEntries,
-        localFolders,
-        localFolderScanComplete,
-        protectedMutationRecoveryRecords,
-        takeOverPublic113MutationLedger,
-        options,
-        skipConfirmation,
-        reviewedAuthorization,
-        automaticHandlingMetrics,
-        recoveryOnly,
-        recoveryRecordsAtStart,
-        mutationRecordsAtRunStart,
-      });
-      if (step1_7.terminated) return step1_7.terminated;
-      protectedMutationRecoveryRecords =
-        step1_7.protectedMutationRecoveryRecords;
-      localEntries = step1_7.localEntries;
-      localFolders = step1_7.localFolders;
-      localFolderScanComplete = step1_7.localFolderScanComplete;
-      const step1_8 = await this.runStep1_8PreparePerRoundProtocolAndScope({
-        result,
-        operationEpoch,
-        syncScope,
-        options,
-        prepareV2MigrationCandidate,
-      });
-      if (step1_8.terminated) return step1_8.terminated;
-      const perRoundProtocolGate = step1_8.perRoundProtocolGate;
-      const perRoundProtocolBinding = step1_8.perRoundProtocolBinding;
-      const prestartedProtocolObservation =
-        step1_8.prestartedProtocolObservation;
-      const forceCompleteRemoteIdentitySnapshot =
-        step1_8.forceCompleteRemoteIdentitySnapshot;
-      const scopeExpansionPreparation = step1_8.scopeExpansionPreparation;
-
-      // Step 2: Load a non-authoritative cloud recovery hint when the local
-      // base still needs reconstruction (boundary notes in
-      // runStep2LoadCloudRecoveryHint).
-      const step2 = await this.runStep2LoadCloudRecoveryHint({
-        result,
-        operationEpoch,
-        callbacks,
-        enterPhase,
-        prepareV2MigrationCandidate,
-        public113MigrationInput,
-      });
-      if (step2.terminated) return step2.terminated;
-      const cloudBootstrapV2Json = step2.cloudBootstrapV2Json;
-      let cloudBaselineJson = step2.cloudBaselineJson;
-      const baselineReconstructionIncomplete =
-        step2.baselineReconstructionIncomplete;
-
-      // Step 3: Get remote file list (delta or full scan) — per-round protocol
-      // gate and scope-expansion acceptance live in runStep3GetRemoteFileList.
-      const step3 = await this.runStep3GetRemoteFileList({
-        result,
-        operationEpoch,
-        callbacks,
-        enterPhase,
-        mode,
-        options,
-        syncScope,
-        localEntries,
-        localFolders,
-        localFolderScanComplete,
-        skipConfirmation,
-        reviewedAuthorization,
-        prepareV2MigrationCandidate,
-        public113MigrationInput,
-        forceCompleteRemoteIdentitySnapshot,
-        perRoundProtocolGate,
-        perRoundProtocolBinding,
-        prestartedProtocolObservation,
-        restoredCommittedScopeFromDeltaCache,
-        committedScope,
-        scopeExpansionPreparation,
-        automaticHandlingPolicy,
-        communityPluginSyncPolicy,
-      });
-      if (step3.terminated) return step3.terminated;
-      let remoteEntries = step3.remoteEntries;
-      syncScope = step3.syncScope;
-      const migrationSourceRemoteEntries = step3.migrationSourceRemoteEntries;
-      const migrationRemoteItems = step3.migrationRemoteItems;
-
-      // Step 4: Load base snapshot (+ non-authoritative cloud baseline hint
-      // projection — see runStep4LoadBaseSnapshot).
-      const step4 = await this.runStep4LoadBaseSnapshot({
-        result,
-        operationEpoch,
-        syncScope,
-        localEntries,
-        remoteEntries,
-        cloudBootstrapV2Json,
-        cloudBaselineJson,
-        public113MigrationInput,
-        rsAdoptionPending: options.rsAdoptionPending === true,
-      });
-      if (step4.terminated) return step4.terminated;
-      let baseEntries = step4.baseEntries;
-      const seededBaseEntries = step4.seededBaseEntries;
-      const seededBaseEntriesPersisted = step4.seededBaseEntriesPersisted;
-      cloudBaselineJson = step4.cloudBaselineJson;
-
-      // Step 4 (cont.): reconcile unchanged remote eTags into the base, then
-      // prepare community-plugin join/identity evidence and project the
-      // resulting policy onto the entry sets (see
-      // runStep4ReconcileBaseETags / runStep4PrepareCommunityPluginPlanInputs).
-      const step4b = await this.runStep4ReconcileBaseETags({
-        result,
-        operationEpoch,
-        remoteEntries,
-        prepareV2MigrationCandidate,
-        baseEntries,
-      });
-      if (step4b.terminated) return step4b.terminated;
-      baseEntries = step4b.baseEntries;
-      const eTagUpdates = step4b.eTagUpdates;
-      const step4c = await this.runStep4PrepareCommunityPluginPlanInputs({
-        result,
-        operationEpoch,
-        options,
-        prepareV2MigrationCandidate,
-        communityPluginSyncPolicy,
-        localEntries,
-        remoteEntries,
-        baseEntries,
-        syncScope,
-      });
-      if (step4c.terminated) return step4c.terminated;
-      communityPluginSyncPolicy = step4c.communityPluginSyncPolicy;
-      localEntries = step4c.localEntries;
-      remoteEntries = step4c.remoteEntries;
-      baseEntries = step4c.baseEntries;
-      const joinAuthorizationsByPluginId = step4c.joinAuthorizationsByPluginId;
-      const publishCommunityPluginPostAuthorityState =
-        step4c.publishCommunityPluginPostAuthorityState;
-      const configDir = step4c.configDir;
-
-      const planningLocalEntries = localEntries;
-      // Step 5: Generate sync plan
-      result.runFacts!.ordinaryPlanning = "entered";
-      enterPhase("planning");
-      this.progressStore?.setPhase("planningRecords");
-      callbacks.onProgress?.(0, 1, this.t("progress.preparingRecords"));
-      const v2PlanState = this.state as StateManager & {
-        getCommittedV2Envelope?: StateManager["getCommittedV2Envelope"];
-      };
-      let canonicalPlanCandidate: CanonicalPlanCandidateV2 | null = null;
-      let migrationCandidateEnvelope: SyncStateEnvelopeV2 | null = null;
-      let migrationPlannerState: CanonicalPlannerStateV2 | null = null;
-      let committedV2Envelope =
-        typeof v2PlanState.getCommittedV2Envelope === "function"
-          ? v2PlanState.getCommittedV2Envelope()
-          : null;
-      const step5a = await this.runStep5PrepareMigrationCandidate({
-        result,
-        callbacks,
-        prepareV2MigrationCandidate,
-        migrationRemoteItems,
-        public113MigrationInput,
-        communityPluginSyncPolicy,
-        configDir,
-        seededBaseEntries,
-        eTagUpdates,
-        attemptV2Activation,
-        syncScope,
-        localFolderScanComplete,
-        planningLocalEntries,
-        localFolders,
-        migrationSourceRemoteEntries,
-        folderScanFailures,
-      });
-      if (step5a.terminated) return step5a.terminated;
-      migrationCandidateEnvelope = step5a.migrationCandidateEnvelope;
-      migrationPlannerState = step5a.migrationPlannerState;
-      // A missing folder mapping that complete facts already determine is
-      // authority only for a state-only anchor commit. It runs before the plan
-      // so the same round plans those branches as ordinary content work.
-      const includeDerivedFolderPath = (path: string): boolean =>
-        this.scanner.shouldSyncFolderPath(path);
-      const preserveDerivedFolderPath = (path: string): boolean =>
-        !includeDerivedFolderPath(path)
-        || this.isFolderProtectedByIsolatedRecovery(
-          path,
-          protectedMutationRecoveryRecords,
-        )
-        || isCommunityPluginFolderPreservedByPolicy(
-          path,
-          communityPluginSyncPolicy,
-          configDir,
-          "easy-sync",
-          [...joinAuthorizationsByPluginId.keys()],
+  /** 首同步验证闭包：URL 刷新、远端内容核验与证据退役。 */
+  private createFirstSyncVerificationTools(args: {
+    round: SyncRoundContext<
+      SharedSyncProtocolObjects,
+      SharedSyncProtocolObservationResult,
+      WebDavIncrementalCandidateV1
+    >;
+    callbacks: SyncCallbacks;
+  }): {
+    resolveCanonicalRemoteContentHash: (
+      item: Readonly<SyncPlanItem>,
+      progress: { current: number; total: number },
+      resetProgressPhase?: boolean,
+      options?: { deferRemoteVersionVerify?: boolean },
+    ) => Promise<string>;
+    retireFirstSyncVerificationEvidence: () => Promise<void>;
+    refreshVerificationDownloadUrls: (
+      items: ReadonlyArray<SyncPlanItem>,
+    ) => Promise<void>;
+    readonly firstSyncVerificationOperationId: string | null;
+  } {
+    const { callbacks, round } = args;
+    const resolveCanonicalRemoteContentHash = async (
+      item: Readonly<SyncPlanItem>,
+      progress: { current: number; total: number },
+      resetProgressPhase = true,
+      options?: { deferRemoteVersionVerify?: boolean },
+    ): Promise<string> => {
+      const remote = item.remote!;
+      const verificationSize = item.local?.size ?? remote.size;
+      if (resetProgressPhase) this.progressStore?.setPhase("verifying");
+      this.progressStore?.setProgress(
+        progress.current, progress.total, item.path,
+      );
+      callbacks.onProgress?.(
+        progress.current, progress.total,
+        this.t("progress.verifyingFiles", progress),
+      );
+      this.diag?.log(
+        "plan",
+        `canonical content verification [${progress.current}/${progress.total}] checking ${item.path} (${verificationSize} bytes)`,
+      );
+      const remoteContent = await this.provider.downloadFile(
+        this.vaultName, item.path, remote.downloadUrl, remote.driveId, remote.size,
+      );
+      const downloadedHash = await sha256Hex(remoteContent);
+      const deferRemoteVersionVerify =
+        options?.deferRemoteVersionVerify === true && round.verification.firstSyncVerificationOperationId === null;
+      if (deferRemoteVersionVerify) {
+        await this.verifyDownloadedPayload(
+          item.path, remote,
+          { size: remoteContent.byteLength, hash: downloadedHash }, true,
         );
-      // A case-only folder rename can leave the committed spelling behind
-      // after both sides already agree. Rebind that state-only fact before any
-      // planning so the conflict row and its unreceiptable file move never
-      // reappear.
-      committedV2Envelope = await this.convergeFolderAnchorSpellings({
-        syncScope,
-        committedV2Envelope,
-        prepareV2MigrationCandidate,
-        localEntries: planningLocalEntries,
-        localFolders,
-        localFolderScanComplete,
-        includeFolderPath: includeDerivedFolderPath,
-        preserveFolderPath: preserveDerivedFolderPath,
-      }) ?? committedV2Envelope;
-      committedV2Envelope = await this.convergePathIdentityFolderSpellings({
-        syncScope,
-        committedV2Envelope,
-        prepareV2MigrationCandidate,
-        localEntries: planningLocalEntries,
-        localFolders,
-        localFolderScanComplete,
-        includeFolderPath: includeDerivedFolderPath,
-        preserveFolderPath: preserveDerivedFolderPath,
-      }) ?? committedV2Envelope;
-      committedV2Envelope = await this.deriveMissingFolderMappings({
-        syncScope,
-        committedV2Envelope,
-        prepareV2MigrationCandidate,
-        localEntries: planningLocalEntries,
-        localFolders,
-        localFolderScanComplete,
-        includeFolderPath: includeDerivedFolderPath,
-        preserveFolderPath: preserveDerivedFolderPath,
-      }) ?? committedV2Envelope;
-      let canonicalSourceEnvelope =
-        committedV2Envelope ?? migrationCandidateEnvelope;
-      const includeCanonicalFilePath = (path: string): boolean =>
-        this.shouldIncludeRemotePath(path)
-        && !this.isPathProtectedByIsolatedRecovery(
-          path,
-          protectedMutationRecoveryRecords,
-        )
-        && isCommunityPluginPathSelectedByPolicy(
-          path,
-          communityPluginSyncPolicy,
-          configDir,
-        );
-      const includeCanonicalFolderPath = includeDerivedFolderPath;
-      const preserveCanonicalFolderPath = preserveDerivedFolderPath;
-      // Step 5: first-sync verification evidence session (see
-      // runStep5PrepareFirstSyncVerificationEvidence; the canonical
-      // verification closures below capture these bindings and may null the
-      // operation id after a persist failure).
-      const firstSyncVerification =
-        await this.runStep5PrepareFirstSyncVerificationEvidence({
-          syncScope,
-          public113MigrationEvidence,
-          public113MigrationInput,
-          firstSyncVerificationProtocolBinding,
-          remoteEntries,
-          prepareV2MigrationCandidate,
-        });
-      let firstSyncVerificationOperationId =
-        firstSyncVerification.firstSyncVerificationOperationId;
-      let verifiedFirstSyncRemoteHashesById =
-        firstSyncVerification.verifiedFirstSyncRemoteHashesById;
-      const resolveCanonicalRemoteContentHash = async (
-        item: Readonly<SyncPlanItem>,
-        progress: { current: number; total: number },
-        resetProgressPhase = true,
-      ): Promise<string> => {
-        const remote = item.remote!;
-        const verificationSize = item.local?.size ?? remote.size;
-        if (resetProgressPhase) this.progressStore?.setPhase("verifying");
-        this.progressStore?.setProgress(
-          progress.current,
-          progress.total,
-          item.path,
-        );
-        callbacks.onProgress?.(
-          progress.current,
-          progress.total,
-          this.t("progress.verifyingFiles", progress),
-        );
-        this.diag?.log(
-          "plan",
-          `canonical content verification [${progress.current}/${progress.total}] checking ${item.path} (${verificationSize} bytes)`,
-        );
-        const remoteContent = await this.provider.downloadFile(
-          this.vaultName,
-          item.path,
-          remote.downloadUrl,
-          remote.driveId,
-          remote.size,
-        );
-        const downloadedHash = await sha256Hex(remoteContent);
-        await this.verifyDownloadedPayload(item.path, remote, {
-          size: remoteContent.byteLength,
-          hash: downloadedHash,
-        });
-        if (firstSyncVerificationOperationId) {
-          try {
-            await this.state.putVerifiedFirstSyncVerificationEvidence({
-              schemaVersion: 1,
-              operationId: firstSyncVerificationOperationId,
-              remoteId: remote.driveId,
-              size: remote.size,
-              eTag: remote.eTag,
-              ...(remote.cTag ? { cTag: remote.cTag } : {}),
-              sha256: downloadedHash,
-              verifiedAt: Date.now(),
-            });
-          } catch (error) {
-            firstSyncVerificationOperationId = null;
-            this.diag?.warn(
-              "plan",
-              "first-sync content evidence could not be persisted; continuing with verified bytes",
-              describeError(error),
-            );
-          }
-        }
         return downloadedHash;
-      };
-      const retireFirstSyncVerificationEvidence = async (): Promise<void> => {
-        const operationId = firstSyncVerificationOperationId;
-        if (!operationId) return;
-        firstSyncVerificationOperationId = null;
+      }
+      await this.verifyDownloadedPayload(item.path, remote, {
+        size: remoteContent.byteLength, hash: downloadedHash,
+      });
+      if (round.verification.firstSyncVerificationOperationId) {
         try {
-          await this.state.retireFirstSyncVerificationEvidence(operationId);
-        } catch (error) {
-          this.diag?.warn(
-            "state",
-            "committed V2 authority left disposable first-sync evidence for later pruning",
-            {
-              operationKind: "first-sync-verification",
-              error: describeError(error),
-              mutations: 0,
-            },
-          );
-        }
-      };
-      // Knife-1 (2026-09-08, carrier `20260908-1331`): planner-stage
-      // downloadUrl refresh for the exact budgeted content-verification
-      // download set. The canonical planner hands over the candidates it will
-      // download; we fill a fresh URL on each planner-owned clone through one
-      // Graph $batch (≤20 ids per request, self-chunked in the client) so the
-      // verification content GET below skips the per-file `downloadUrlRefresh`
-      // metadata round trip. Fail-open by contract: a missing batch capability
-      // or a failed batch leaves URLs unset and the per-file waterfall refresh
-      // handles each download exactly as before batching.
-      const refreshVerificationDownloadUrls = async (
-        items: ReadonlyArray<SyncPlanItem>,
-      ): Promise<void> => {
-        const batchMetadataClient = resolveBatchMetadataClient(this.provider);
-        if (!batchMetadataClient) {
-          // Fail-open: no batch capability — per-file waterfall stays.
-          return;
-        }
-        const missingUrl = items.filter(
-          (item) =>
-            item.remote
-            && !item.remote.downloadUrl
-            && Boolean(item.remote.driveId),
-        );
-        if (missingUrl.length === 0) return;
-        const batchStartedAt = Date.now();
-        try {
-          const refreshed = await batchMetadataClient(
-            missingUrl.map((item) => item.remote!.driveId),
-            "contentVerificationRefresh",
-          );
-          let filled = 0;
-          for (const item of missingUrl) {
-            const driveId = item.remote!.driveId;
-            const current = refreshed.get(driveId);
-            if (refreshedMetadataMatchesIdentity(current, driveId, item.remote!.eTag)) {
-              const downloadUrl = current["@microsoft.graph.downloadUrl"];
-              if (downloadUrl) {
-                item.remote!.downloadUrl = downloadUrl;
-                filled++;
-              }
-            }
-            // No URL / identity mismatch / missing item: leave downloadUrl
-            // unset so the existing per-file waterfall refresh (or error
-            // path) handles it exactly as before.
-          }
-          this.diag?.log("plan", "batch content-verification downloadUrl refresh", {
-            schemaVersion: 1,
-            candidates: missingUrl.length,
-            filled,
-            batchRequests: Math.ceil(missingUrl.length / 20),
-            elapsedMs: Math.max(0, Date.now() - batchStartedAt),
+          await this.state.putVerifiedFirstSyncVerificationEvidence({
+            schemaVersion: 1, operationId: round.verification.firstSyncVerificationOperationId, remoteId: remote.driveId,
+            size: remote.size, eTag: remote.eTag,
+            ...(remote.cTag ? { cTag: remote.cTag } : {}),
+            sha256: downloadedHash, verifiedAt: Date.now(),
           });
         } catch (error) {
+          round.verification.firstSyncVerificationOperationId = null;
           this.diag?.warn(
             "plan",
-            `batch content-verification downloadUrl refresh failed, falling back to per-file waterfall`,
+            "first-sync content evidence could not be persisted; continuing with verified bytes",
             describeError(error),
           );
         }
-      };
-      const step5c = await this.runStep5PrepareCanonicalPlanCandidate({
-        result,
-        operationEpoch,
-        callbacks,
-        migrationPlannerState,
-        migrationCandidateEnvelope,
-        canonicalSourceEnvelope,
-        committedV2Envelope,
-        v2PlanState,
-        syncScope,
-        localFolders,
-        localFolderScanComplete,
-        skippedLarge,
-        planningLocalEntries,
-        configDir,
-        automaticHandlingPolicy,
-        baselineReconstructionIncomplete,
-        prepareV2MigrationCandidate,
-        remoteEntries,
-        allowAutomaticStaleIdentityRetirement:
-          reviewedAuthorization === undefined,
-        includeCanonicalFilePath,
-        includeCanonicalFolderPath,
-        preserveCanonicalFolderPath,
-        resolveCanonicalRemoteContentHash,
-      });
-      if (step5c.terminated) return step5c.terminated;
-      canonicalPlanCandidate = step5c.canonicalPlanCandidate;
-      canonicalSourceEnvelope = step5c.canonicalSourceEnvelope;
-      committedV2Envelope = step5c.committedV2Envelope;
-      if (step5c.retiredReplacementPaths.length > 0) {
-        const retired = new Set(step5c.retiredReplacementPaths);
-        baseEntries = baseEntries.filter((entry) => !retired.has(entry.path));
       }
-      const step5d = this.runStep5PrepareExecutablePlan({
-        result,
-        operationEpoch,
-        mode,
-        canonicalPlanCandidate,
-        migrationPlannerState,
-        canonicalSourceEnvelope,
-        communityPluginSyncPolicy,
-        configDir,
-        planningLocalEntries,
-        remoteEntries,
-        joinAuthorizationsByPluginId,
-        protectedMutationRecoveryRecords,
-        folderScanFailures,
-        syncScope,
-      });
-      if (step5d.terminated) return step5d.terminated;
-      const plan = step5d.plan;
-
-      const step5_5 = await this.runStep5_5FinalizeCanonicalContent({
-        result,
-        operationEpoch,
-        plan,
-        canonicalPlanCandidate,
-        migrationCandidateEnvelope,
-        v2PlanState,
-        verifiedFirstSyncRemoteHashesById,
-        automaticHandlingPolicy,
-        baselineReconstructionIncomplete,
-        prepareV2MigrationCandidate,
-        resolveCanonicalRemoteContentHash,
-        refreshVerificationDownloadUrls,
-        localPathsPresent: scannedLocalPaths,
-        localFolderPathsPresent: scannedLocalFolderPaths,
-        decisionScope: {
-          vaultName: this.vaultName,
-          accountId: this.state.boundAccountId,
-          scope: syncScope,
-        },
-      });
-      if (step5_5.terminated) return step5_5.terminated;
-      canonicalPlanCandidate = step5_5.canonicalPlanCandidate;
-      migrationCandidateEnvelope = step5_5.migrationCandidateEnvelope;
-      let finalizedCanonicalPlan = step5_5.finalizedCanonicalPlan;
-
-      this.runStep5_6LogExecutableFolderPlan({
-        canonicalPlanCandidate,
-      });
-
-      const step5_7 = await this.runStep5_7ResumeCommittedV2Migration({
-        result,
-        plan,
-        callbacks,
-        reviewedAuthorization,
-        resumeCommittedV2Migration,
-        migrationAuthorityCommittedThisRun,
-        migrationExecutionHold,
-        waitForReview,
-        publishCommunityPluginPostAuthorityState,
-      });
-      if (step5_7.terminated) return step5_7.terminated;
-      migrationAuthorityCommittedThisRun =
-        step5_7.migrationAuthorityCommittedThisRun;
-      migrationExecutionHold = step5_7.migrationExecutionHold;
-
-      const step5_8 = await this.runStep5_8RunV2ReviewTransaction({
-        result,
-        operationEpoch,
-        plan,
-        callbacks,
-        reviewedAuthorization,
-        skipConfirmation,
-        options,
-        attemptV2Activation,
-        activationReviewKind,
-        freshSharedProtocolBinding,
-        migrationCandidateEnvelope,
-        public113MigrationInput,
-        takeOverPublic113MutationLedger,
-        syncScope,
-        automaticHandlingMetrics,
-        retireFirstSyncVerificationEvidence,
-        publishCommunityPluginPostAuthorityState,
-        waitForReview,
-        migrationAuthorityCommittedThisRun,
-        migrationExecutionHold,
-      });
-      if (step5_8.terminated) return step5_8.terminated;
-      migrationAuthorityCommittedThisRun =
-        step5_8.migrationAuthorityCommittedThisRun;
-      migrationExecutionHold = step5_8.migrationExecutionHold;
-
-      const step5_10 = await this.runStep5_10PublishReadOnlyPreview({
-        result,
-        plan,
-        callbacks,
-        options,
-        syncScope,
-        waitForReview,
-      });
-      if (step5_10.terminated) return step5_10.terminated;
-
-      const step5_11 = await this.runStep5_11PublishRecoveryPreview({
-        result,
-        plan,
-        callbacks,
-        syncScope,
-        baseEntries,
-        waitForReview,
-      });
-      if (step5_11.terminated) return step5_11.terminated;
-
-      const step5_12 = await this.runStep5_12PrunePlannerDerivedIssues({
-        result,
-        operationEpoch,
-        plan,
-        protectedMutationRecoveryRecords,
-      });
-      if (step5_12.terminated) return step5_12.terminated;
-
-      const step5_13 = await this.runStep5_13VerifyReviewedPlanDigest({
-        result,
-        operationEpoch,
-        plan,
-        callbacks,
-        reviewedAuthorization,
-        skipConfirmation,
-        syncScope,
-        attemptV2Activation,
-        migrationAuthorityCommittedThisRun,
-        waitForReview,
-      });
-      if (step5_13.terminated) return step5_13.terminated;
-
-      const step6 = await this.runStep6CheckThreshold({
-        result,
-        operationEpoch,
-        plan,
-        skipConfirmation,
-        mode,
-        callbacks,
-        finalizedCanonicalPlan,
-        joinAuthorizationsByPluginId,
-        waitForReview,
-      });
-      if (step6.terminated) return step6.terminated;
-
-      const step7 = await this.runStep7FirstSyncPreview({
-        result,
-        operationEpoch,
-        plan,
-        skipConfirmation,
-        mode,
-        callbacks,
-        waitForReview,
-      });
-      if (step7.terminated) return step7.terminated;
-
-      const step7_5 = await this.runStep7_5ActivateV2Authority({
-        result,
-        plan,
-        attemptV2Activation,
-        migrationAuthorityCommittedThisRun,
-        localFolderScanComplete,
-        migrationRemoteItems,
-        migrationCandidateEnvelope,
-        public113MigrationInput,
-        retireFirstSyncVerificationEvidence,
-        publishCommunityPluginPostAuthorityState,
-      });
-      if (step7_5.terminated) return step7_5.terminated;
-
-      const step7_6 = await this.runStep7_6PrunePendingDecisions({
-        result,
-        operationEpoch,
-        plan,
-        protectedMutationRecoveryRecords,
-      });
-      if (step7_6.terminated) return step7_6.terminated;
-
-      const step8 = await this.runStep8ExecutePlanItems({
-        result,
-        plan,
-        callbacks,
-        operationEpoch,
-        automaticHandlingPolicy,
-        automaticHandlingMetrics,
-        communityPluginSyncPolicy,
-        protectedMutationRecoveryRecords,
-        canonicalPlanCandidate,
-        remoteEntries,
-        configDir,
-        joinAuthorizationsByPluginId,
-        syncScope,
-        localFolderScanComplete,
-        enterPhase,
-        includeCanonicalFilePath,
-        includeCanonicalFolderPath,
-        preserveCanonicalFolderPath,
-        resolveCanonicalRemoteContentHash,
-        migrationExecutionHold,
-      });
-      if (step8.terminated) return step8.terminated;
-
-      const step9 = await this.runStep9MarkHealthySync({
-        result,
-        operationEpoch,
-        seededBaseEntries,
-        seededBaseEntriesPersisted,
-      });
-      if (step9.terminated) return step9.terminated;
-
-      this.runStep9FinalizeResultSummary({
-        result,
-        mutationRecordsAtRunStart,
-      });
-
-    } catch (e) {
-      if (isAuthFailure(e)) {
-        this.invalidateLifecycle("auth-expired");
-        result.authExpired = true;
-        result.message = this.t("result.authExpired");
-        result.success = false;
-      } else if (!this.canContinue(operationEpoch, result)) {
-        // An aborted Graph observation can surface as the same status-0
-        // NetworkError used for a genuine outage. Lifecycle invalidation is
-        // authoritative: cancellation must never arm cross-round retries.
-        this.markCancelled(result);
-        result.success = false;
-      } else {
-        let recoveryOwnedFailure = false;
-        if (e instanceof MutationRecoveryBlockedError) {
-          recoveryOwnedFailure = true;
-          result.mutationRecovery = e.summary;
-        } else if (
-          this.state.isV2StateActive
-          && this.state.mutationLedger.length > 0
-          && isRetryableMutationRecoveryObservationError(e)
-        ) {
-          recoveryOwnedFailure = true;
-          const remaining = this.state.mutationLedger.length;
-          const total = Math.max(recoveryRecordsAtStart, remaining);
-          result.mutationRecovery = {
-            state: "network-unavailable",
-            total,
-            settled: Math.max(0, total - remaining),
-            remaining,
-            retryAfterSeconds: e.retryAfterSeconds,
-          };
-        } else if (
-          this.state.isV2StateActive
-          && this.state.mutationLedger.length > 0
-          && result.mutationRecovery === undefined
-        ) {
-          recoveryOwnedFailure = true;
-          const remaining = this.state.mutationLedger.length;
-          const total = Math.max(recoveryRecordsAtStart, remaining);
-          result.mutationRecovery = {
-            state: "blocked",
-            total,
-            settled: Math.max(0, total - remaining),
-            remaining,
-            retryAfterSeconds: null,
-            blockReason: this.state.hasMutationLedgerCorruption
-              ? "evidence-corrupt"
-              : "state-unavailable",
-          };
+      return downloadedHash;
+    };
+    const retireFirstSyncVerificationEvidence = async (): Promise<void> => {
+      const current = round.verification.firstSyncVerificationOperationId;
+      if (!current) return;
+      round.verification.firstSyncVerificationOperationId = null;
+      try {
+        await this.state.retireFirstSyncVerificationEvidence(current);
+      } catch (error) {
+        this.diag?.warn(
+          "state",
+          "committed V2 authority left disposable first-sync evidence for later pruning",
+          {
+            operationKind: "first-sync-verification",
+            error: describeError(error),
+            mutations: 0,
+          },
+        );
+      }
+    };
+    const refreshVerificationDownloadUrls = async (
+      items: ReadonlyArray<SyncPlanItem>,
+    ): Promise<void> => {
+      const batchMetadataClient = resolveBatchMetadataClient(this.provider);
+      if (!batchMetadataClient) return;
+      const missingUrl = items.filter(
+        (item) =>
+          item.remote && !item.remote.downloadUrl && Boolean(item.remote.driveId),
+      );
+      if (missingUrl.length === 0) return;
+      const batchStartedAt = Date.now();
+      try {
+        const refreshed = await batchMetadataClient(
+          missingUrl.map((item) => item.remote!.driveId),
+          "contentVerificationRefresh",
+        );
+        let filled = 0;
+        for (const item of missingUrl) {
+          const driveId = item.remote!.driveId;
+          const current = refreshed.get(driveId);
+          if (refreshedMetadataMatchesIdentity(current, driveId, item.remote!.eTag)) {
+            const downloadUrl = current["@microsoft.graph.downloadUrl"];
+            if (downloadUrl) {
+              item.remote!.downloadUrl = downloadUrl;
+              filled++;
+            }
+          }
         }
-        // A known provider failure already has one localized presentation;
-        // reuse it instead of showing the raw transport status (e.g. 507 ->
-        // "OneDrive storage is full"). Unknown errors keep their own message.
-        const runFailureMessage = e instanceof RemoteError
-          ? this.failureReason(e)
-          : e instanceof Error ? e.message : "unknown error";
-        if (!recoveryOwnedFailure && isNetworkClassFailure(e)) {
-          // A transient access-token refresh failure is an environmental
-          // network event, not an unknown result: the credential is kept and
-          // the session stays logged in. Count it in the network exempt family
-          // so the pause gate lets the next automatic round retry instead of
-          // stopping the vault until a manual sync (2026-11-11 field: a
-          // sleeping device woke, refresh hit ERR_NETWORK_IO_SUSPENDED, and
-          // auto sync stayed paused until the user resumed it hours later).
-          // Unresolved mutation/recovery evidence still owns its pause above;
-          // cancellation already won before this branch.
-          result.errors += 1;
-          result.networkFailureErrors =
-            (result.networkFailureErrors ?? 0) + 1;
-          result.message = this.t("result.syncFailed", { message: runFailureMessage });
-          this.diag?.warn(
-            "execute",
-            "sync run stopped by a transient network failure",
-            describeError(e),
-          );
+        this.diag?.log("plan", "batch content-verification downloadUrl refresh", {
+          schemaVersion: 1,
+          candidates: missingUrl.length,
+          filled,
+          batchRequests: Math.ceil(missingUrl.length / 20),
+          elapsedMs: Math.max(0, Date.now() - batchStartedAt),
+        });
+      } catch (error) {
+        this.diag?.warn(
+          "plan",
+          `batch content-verification downloadUrl refresh failed, falling back to per-file waterfall`,
+          describeError(error),
+        );
+      }
+    };
+    return {
+      resolveCanonicalRemoteContentHash,
+      retireFirstSyncVerificationEvidence,
+      refreshVerificationDownloadUrls,
+      get firstSyncVerificationOperationId() { return round.verification.firstSyncVerificationOperationId; },
+    };
+  }
+
+  /** 主 catch 的分类；与旧内联块逐 token 等价。 */
+  private classifyRoundFailure(args: {
+    error: unknown; result: SyncResult; operationEpoch: number;
+    recoveryRecordsAtStart: number;
+  }): void {
+    const { error: e, result, operationEpoch, recoveryRecordsAtStart } = args;
+        if (isAuthFailure(e)) {
+          this.invalidateLifecycle("auth-expired");
+          result.authExpired = true;
+          result.message = this.t("result.authExpired");
+          result.success = false;
+        } else if (!this.canContinue(operationEpoch, result)) {
+          // An aborted Graph observation can surface as the same status-0
+          // NetworkError used for a genuine outage. Lifecycle invalidation is
+          // authoritative: cancellation must never arm cross-round retries.
+          this.markCancelled(result);
+          result.success = false;
         } else {
-          unexpectedFailure = true;
-          result.errors = Math.max(1, result.errors);
-          // A run-level unexpected failure belongs to no exempt family, and the
-          // bump above can be a no-op when an item already failed this round —
-          // without this the pause gate could read the round as "network-class
-          // only" (or "breaker deferrals only", or "plan deferrals only") and
-          // keep retrying an unknown failure forever instead of stopping for
-          // diagnostics (2026-10-16 review; the plan-deferral family joined
-          // 2026-10-18). The families are dropped, never the error: `errors`
-          // keeps the round honest in history and diagnostics.
-          delete result.identityBlockedErrors;
-          delete result.breakerDeferredErrors;
-          delete result.networkFailureErrors;
-          delete result.planningDeferredErrors;
-          result.message = this.t("result.syncFailed", { message: runFailureMessage });
-          const dbFingerprint = fingerprintIndexedDbError(e);
-          // A failed V2 publication can leave a recovery tail that only the
-          // startup-style reconciliation can retire, and a post-transaction
-          // failure can leave the database ahead of this session's envelope.
-          // Either way the next round is unrecoverable until the state is
-          // reloaded; request that once here instead of making the user
-          // restart the app.
-          result.stateReloadRequired =
-            dbFingerprint !== null
-            || e instanceof StateV2IndexedDbActiveStateError
-            || isIndexedDbRecoveryRecordCollision(e);
-          this.diag?.error(
-            "execute",
-            "sync run failed unexpectedly",
-            dbFingerprint ?? describeError(e),
-          );
+          let recoveryOwnedFailure = false;
+          if (e instanceof MutationRecoveryBlockedError) {
+            recoveryOwnedFailure = true;
+            result.mutationRecovery = e.summary;
+          } else if (
+            this.state.isV2StateActive
+            && this.state.mutationLedger.length > 0
+            && isRetryableMutationRecoveryObservationError(e)
+          ) {
+            recoveryOwnedFailure = true;
+            const remaining = this.state.mutationLedger.length;
+            const total = Math.max(recoveryRecordsAtStart, remaining);
+            result.mutationRecovery = {
+              state: "network-unavailable",
+              total,
+              settled: Math.max(0, total - remaining),
+              remaining,
+              retryAfterSeconds: e.retryAfterSeconds,
+            };
+          } else if (
+            this.state.isV2StateActive
+            && this.state.mutationLedger.length > 0
+            && result.mutationRecovery === undefined
+          ) {
+            recoveryOwnedFailure = true;
+            const remaining = this.state.mutationLedger.length;
+            const total = Math.max(recoveryRecordsAtStart, remaining);
+            result.mutationRecovery = {
+              state: "blocked",
+              total,
+              settled: Math.max(0, total - remaining),
+              remaining,
+              retryAfterSeconds: null,
+              blockReason: this.state.hasMutationLedgerCorruption
+                ? "evidence-corrupt"
+                : "state-unavailable",
+            };
+          }
+          // A known provider failure already has one localized presentation;
+          // reuse it instead of showing the raw transport status (e.g. 507 ->
+          // "OneDrive storage is full"). Unknown errors keep their own message.
+          const runFailureMessage = e instanceof RemoteError
+            ? this.failureReason(e)
+            : e instanceof Error ? e.message : "unknown error";
+          if (!recoveryOwnedFailure && isNetworkClassFailure(e)) {
+            // A transient access-token refresh failure is an environmental
+            // network event, not an unknown result: the credential is kept and
+            // the session stays logged in. Count it in the network exempt family
+            // so the pause gate lets the next automatic round retry instead of
+            // stopping the vault until a manual sync (2026-11-11 field: a
+            // sleeping device woke, refresh hit ERR_NETWORK_IO_SUSPENDED, and
+            // auto sync stayed paused until the user resumed it hours later).
+            // Unresolved mutation/recovery evidence still owns its pause above;
+            // cancellation already won before this branch.
+            result.errors += 1;
+            result.networkFailureErrors =
+              (result.networkFailureErrors ?? 0) + 1;
+            result.message = this.t("result.syncFailed", { message: runFailureMessage });
+            this.diag?.warn(
+              "execute",
+              "sync run stopped by a transient network failure",
+              describeError(e),
+            );
+          } else {
+            // `run()` 内层 catch 必有本轮；另一工作线的临时探针仍以 `activeRound`
+            // 桩调用本方法，保留只读兜底；该探针更新后删除（3.5b2a 遗留）。
+            const unexpectedFailureFlags = this.round?.flags
+              ?? (this as unknown as {
+                activeRound?: { flags: { unexpectedFailure: boolean } };
+              }).activeRound?.flags;
+            if (unexpectedFailureFlags) {
+              unexpectedFailureFlags.unexpectedFailure = true;
+            }
+            result.errors = Math.max(1, result.errors);
+            // A run-level unexpected failure belongs to no exempt family, and the
+            // bump above can be a no-op when an item already failed this round —
+            // without this the pause gate could read the round as "network-class
+            // only" (or "breaker deferrals only", or "plan deferrals only") and
+            // keep retrying an unknown failure forever instead of stopping for
+            // diagnostics (2026-10-16 review; the plan-deferral family joined
+            // 2026-10-18). The families are dropped, never the error: `errors`
+            // keeps the round honest in history and diagnostics.
+            delete result.identityBlockedErrors;
+            delete result.breakerDeferredErrors;
+            delete result.networkFailureErrors;
+            delete result.planningDeferredErrors;
+            result.message = this.t("result.syncFailed", { message: runFailureMessage });
+            const dbFingerprint = fingerprintIndexedDbError(e);
+            // A failed V2 publication can leave a recovery tail that only the
+            // startup-style reconciliation can retire, and a post-transaction
+            // failure can leave the database ahead of this session's envelope.
+            // Either way the next round is unrecoverable until the state is
+            // reloaded; request that once here instead of making the user
+            // restart the app.
+            result.stateReloadRequired =
+              dbFingerprint !== null
+              || e instanceof StateV2IndexedDbActiveStateError
+              || isIndexedDbRecoveryRecordCollision(e);
+            this.diag?.error(
+              "execute",
+              "sync run failed unexpectedly",
+              dbFingerprint ?? describeError(e),
+            );
+          }
         }
-      }
-    } finally {
-      finishActivePhase();
-      const networkMetrics = collectNetworkMetrics
-        ? this.provider.finishRunMetrics()
-        : null;
-      if (networkMetrics) {
-        this.diag?.log("onedrive", "sync network summary", networkMetrics, { urgent: true });
-      }
-      if (result.metrics) {
-        this.diag?.log("execute", "sync file transfer summary", {
+  }
+
+  /** 主 finally 的收尾；与旧内联块逐 token 等价。 */
+  private finishRound(args: {
+    result: SyncResult; mode: SyncMode; options: SyncRunOptions;
+    callbacks: SyncCallbacks;
+  }): void {
+    const { result, mode, options, callbacks } = args;
+    // Capture everything the cleanup reads before the round slot is released.
+    const round = this.currentRound;
+    const lastScanMetrics = round.local.lastScanMetrics;
+    const cancelled = this.cancelled;
+    const {
+      collectNetworkMetrics, automaticHandlingMetrics, phasesMs, runStartedAt,
+    } = round.runtime;
+    // Release the gate first: a throwing diagnostics/metrics hook in the
+    // cleanup below must never leave every later round and side action
+    // rejected as "already running" until reload.
+    this.running = false;
+    this.cancelController = null;
+    this.round = null;
+    this.sideActionScope = null;
+    try {
+        round.finishActivePhase();
+        const networkMetrics = collectNetworkMetrics
+          ? this.provider.finishRunMetrics()
+          : null;
+        if (networkMetrics) {
+          this.diag?.log("onedrive", "sync network summary", networkMetrics, { urgent: true });
+        }
+        if (result.metrics) {
+          this.diag?.log("execute", "sync file transfer summary", {
+            schemaVersion: 3,
+            platform: this.platform.isMobileApp ? "mobile" : "desktop",
+            upload: result.metrics.fileTransfers.upload,
+            download: result.metrics.fileTransfers.download,
+            mutationPersistence: result.metrics.mutationPersistence,
+          }, { urgent: true });
+        }
+        automaticHandlingMetrics.recoveryPendingAtEnd = {
+          deleteLocal: this.state.mutationLedger.filter(
+            (entry) => entry.intent.action === "deleteLocal",
+          ).length,
+          merge: this.state.mutationLedger.filter(
+            (entry) => entry.intent.action === "merge",
+          ).length,
+        };
+        this.diag?.log(
+          "execute",
+          "sync automatic handling summary",
+          {
+            schemaVersion: 1,
+            ...automaticHandlingMetrics,
+          },
+          { urgent: true },
+        );
+        const webdavRoundDiagnostics = this.collectWebDavRoundDiagnostics();
+        this.diag?.log("lifecycle", "sync run phase summary", {
           schemaVersion: 3,
           platform: this.platform.isMobileApp ? "mobile" : "desktop",
-          upload: result.metrics.fileTransfers.upload,
-          download: result.metrics.fileTransfers.download,
-          mutationPersistence: result.metrics.mutationPersistence,
+          mode,
+          status: result.success
+            ? "success"
+            : result.authExpired
+              ? "authExpired"
+              : cancelled
+                ? "cancelled"
+                : round.flags.unexpectedFailure || result.errors > 0
+                  ? "failed"
+                  : "stopped",
+          readOnlyPreview: options.readOnlyPreview === true,
+          counts: projectSyncRunPhaseSummaryCounts(result),
+          phasesMs,
+          scan: lastScanMetrics ?? null,
+          queues: queueWaitObservation.snapshot(),
+          ...(webdavRoundDiagnostics ? { webdav: webdavRoundDiagnostics } : {}),
+          totalMs: Math.max(0, Date.now() - runStartedAt),
         }, { urgent: true });
-      }
-      automaticHandlingMetrics.recoveryPendingAtEnd = {
-        deleteLocal: this.state.mutationLedger.filter(
-          (entry) => entry.intent.action === "deleteLocal",
-        ).length,
-        merge: this.state.mutationLedger.filter(
-          (entry) => entry.intent.action === "merge",
-        ).length,
-      };
-      this.diag?.log(
+        this.syncRoundObservation.recordSyncIdleObservation(result);
+        this.syncRoundObservation.recordSyncItemTermination(result);
+        this.provider.setAbortSignal(null);
+        // Round-end guard: a preview row whose durable completion never arrived
+        // must not survive as a shown success (and must not reach history).
+        // Normal rounds replaced every preview, so this is a no-op then.
+        this.progressStore?.finish(
+          this.t(cancelled ? "result.cancelled" : "syncView.failure.unknown"),
+        );
+        callbacks.onStateChange?.();
+    } catch (error) {
+      this.diag?.error(
         "execute",
-        "sync automatic handling summary",
-        {
-          schemaVersion: 1,
-          ...automaticHandlingMetrics,
-        },
-        { urgent: true },
+        "round cleanup failed after release",
+        describeError(error),
       );
-      const webdavRoundDiagnostics = this.collectWebDavRoundDiagnostics();
-      this.diag?.log("lifecycle", "sync run phase summary", {
-        schemaVersion: 3,
-        platform: this.platform.isMobileApp ? "mobile" : "desktop",
-        mode,
-        status: result.success
-          ? "success"
-          : result.authExpired
-            ? "authExpired"
-            : this.cancelled
-              ? "cancelled"
-              : unexpectedFailure || result.errors > 0
-                ? "failed"
-                : "stopped",
-        readOnlyPreview: options.readOnlyPreview === true,
-        counts: projectSyncRunPhaseSummaryCounts(result),
-        phasesMs,
-        scan: this.lastScanMetrics ?? null,
-        queues: queueWaitObservation.snapshot(),
-        ...(webdavRoundDiagnostics ? { webdav: webdavRoundDiagnostics } : {}),
-        totalMs: Math.max(0, Date.now() - runStartedAt),
-      }, { urgent: true });
-      this.recordSyncIdleObservation(result);
-      this.recordSyncItemTermination(result);
-      this.provider.setAbortSignal(null);
-      this.cancelController = null;
-      this.activeSyncScope = null;
-      this.running = false;
-      // Round-end guard: a preview row whose durable completion never arrived
-      // must not survive as a shown success (and must not reach history).
-      // Normal rounds replaced every preview, so this is a no-op then.
-      this.progressStore?.finish(
-        this.t(this.cancelled ? "result.cancelled" : "syncView.failure.unknown"),
-      );
-      callbacks.onStateChange?.();
     }
+  }
 
+  /** 前导段失败收尾：与旧 outer catch 逐 token 等价。 */
+  private finishFailedRoundStart(args: {
+    error: unknown; result: SyncResult; runMetricsStarted: boolean;
+    callbacks: SyncCallbacks;
+  }): SyncResult {
+    const { error, result, runMetricsStarted, callbacks } = args;
+    const metricsStarted = runMetricsStarted || this.round?.flags.runMetricsStarted === true;
+    this.running = false;
+    this.cancelController = null;
+    this.round = null;
+    this.sideActionScope = null;
+    this.provider.setAbortSignal(null);
+    if (metricsStarted) this.provider.finishRunMetrics();
+    this.progressStore?.finish(this.t("syncView.failure.unknown"));
+    callbacks.onStateChange?.();
+    const runFailureMessage = error instanceof RemoteError ? this.failureReason(error) : error instanceof Error ? error.message : "unknown error";
+    result.errors = 1;
+    result.message = this.t("result.syncFailed", { message: runFailureMessage });
+    const dbFingerprint = fingerprintIndexedDbError(error);
+    result.stateReloadRequired = dbFingerprint !== null || error instanceof StateV2IndexedDbActiveStateError || isIndexedDbRecoveryRecordCollision(error);
+    this.diag?.error("execute", "sync run failed before start",
+      dbFingerprint ?? describeError(error));
     return result;
   }
 
-  /**
-   * S1 observation blade (docs 2026-10-16 §六 S1; user decision 2026-10-17):
-   * after every completed round, emit a fact fingerprint + blocked-item
-   * classification counts and a consecutive-identical-round "idle spin"
-   * verdict — diagnostic-logger only, computed once at round end over
-   * round-existing facts (never inside a per-file loop), strictly read-only,
-   * zero control-flow influence and no new user-visible surface.
-   *
-   * Guarded by the `execute` category so diagnostics-off vaults pay nothing;
-   * a disabled round also clears the comparison state so a resumed streak
-   * can never span an unobserved round. Failures are swallowed: the
-   * observation must never propagate into the round result.
-   */
-  private recordSyncIdleObservation(result: SyncResult): void {
-    if (this.diag?.isEnabled?.("execute") !== true) {
-      this.syncIdleObservation = { previousFingerprint: null, streak: 0 };
-      return;
+  async run(
+    mode: SyncMode,
+    callbacks: SyncCallbacks = {},
+    skipConfirmation = false,
+    reviewedAuthorization?: PlanReviewAuthorization,
+    options: SyncRunOptions = {},
+  ): Promise<SyncResult> {
+    const preflight = classifyRoundPreflight({
+      running: this.running,
+      sideActionRunning: this.sideActionRunning,
+      queuedSideActionCount: this.queuedSideActionPaths.size,
+      isV2StateActive: this.state.isV2StateActive,
+      options,
+    });
+    if (preflight.status !== "ready") {
+      return roundPreflightResult(preflight, this.t(preflight.messageKey));
     }
+    const spec = legacyRunArgsToRoundSpec(
+      mode,
+      skipConfirmation,
+      reviewedAuthorization,
+      options,
+    );
+    options = { ...options, ...roundSpecToLegacyOptions(spec) };
+
+    const initialResult = this.createRoundResult();
+    let runMetricsStarted = false;
+    let mainTryEntered = false;
     try {
-      observeSyncRoundEnd(
-        this.syncIdleObservation,
-        this.buildSyncRoundObservationInput(result),
-        (message, data) =>
-          this.diag!.log("execute", message, data, { urgent: true }),
-      );
-    } catch {
-      // Observation output is not allowed to alter anything else.
+      const round = await this.beginRound({
+        spec, result: initialResult, mode, skipConfirmation,
+        reviewedAuthorization, options,
+      });
+      const result = round.output.result;
+      runMetricsStarted = round.flags.runMetricsStarted;
+      const enterPhase = round.enterPhase.bind(round);
+      const waitForReview = round.waitForReview.bind(round);
+      const operationEpoch = round.runtime.operationEpoch;
+      const automaticHandlingPolicy = round.runtime.automaticHandlingPolicy;
+      const v2PlanState = this.state as StateManager & {
+        getCommittedV2Envelope?: StateManager["getCommittedV2Envelope"];
+      };
+      mainTryEntered = true;
+      try {
+        // Step 0: finish rollback from any interrupted local replacement before
+        // scanning. This journal is independent of sync/base/remote state.
+        const localJournalStop = await this.stepRecoverLocalJournal({
+result, options, operationEpoch,
+        });
+        if (localJournalStop) return localJournalStop;
+        const v2PreflightStop = await this.stepResolveV2Preflight({
+result, callbacks, options,
+mode, skipConfirmation, reviewedAuthorization,
+operationEpoch, automaticHandlingPolicy, communityPluginSyncPolicy: round.execution.communityPluginSyncPolicy!,
+prepareV2MigrationCandidate: round.facts.prepareV2MigrationCandidate, enterPhase,
+        });
+        if (v2PreflightStop) return v2PreflightStop;
+
+        // Step 1: Scan local files (+ Step 1b: clear orphaned recovery copies
+        // collected during the scan — safety rationale in runStep01ScanLocalFiles).
+        const step1 = await this.runStep01ScanLocalFiles({
+round, callbacks, enterPhase,
+        });
+        if (step1.terminated) return step1.terminated;
+        const { skippedLarge } = step1;
+        // Raw scan presence for the decision sealer's already-consumed prune.
+        // Kept separate from the later planning filter so identity retirement
+        // cannot make an existing local file look absent.
+        const scannedLocalPaths = new Set(
+          round.local.localEntries.map((entry) => entry.path),
+        );
+        // Folder counterpart for the same already-consumed prune. The folder
+        // scan is complete only when `round.local.localFolderScanComplete` is true; an
+        // incomplete scan leaves this set undefined at the seal call below so a
+        // folder decision can never be pruned from partial evidence.
+        const scannedLocalFolderPaths = round.local.localFolderScanComplete
+          ? new Set(round.local.localFolders.map((entry) => entry.path))
+          : undefined;
+
+        const step1_5 = await this.runStep02PrepareRemoteVaultScope({
+round, callbacks, mode,
+options, prepareV2MigrationCandidate: round.facts.prepareV2MigrationCandidate, reviewedAuthorization,
+enterPhase,
+        });
+        if (step1_5.terminated) return step1_5.terminated;
+        const step1_6 = await this.runStep03ClassifyFreshV2Activation({
+round, prepareV2MigrationCandidate: round.facts.prepareV2MigrationCandidate, pendingFirstSyncProtocolBinding: round.facts.pendingFirstSyncProtocolBinding,
+rsAdoptionPending: options.rsAdoptionPending === true,
+        });
+        if (step1_6.terminated) return step1_6.terminated;
+        const step1_7 = await this.runStep04RecoverMutationLedger({
+round, callbacks, options,
+skipConfirmation, reviewedAuthorization,
+        });
+        if (step1_7.terminated) return step1_7.terminated;
+        const step1_8 = await this.runStep05PreparePerRoundProtocolAndScope({
+round, options, prepareV2MigrationCandidate: round.facts.prepareV2MigrationCandidate,
+        });
+        if (step1_8.terminated) return step1_8.terminated;
+        const perRoundProtocolGate = step1_8.perRoundProtocolGate;
+        const perRoundProtocolBinding = step1_8.perRoundProtocolBinding;
+        const prestartedProtocolObservation =
+          step1_8.prestartedProtocolObservation;
+        const forceCompleteRemoteIdentitySnapshot =
+          step1_8.forceCompleteRemoteIdentitySnapshot;
+        const scopeExpansionPreparation = step1_8.scopeExpansionPreparation;
+
+        // Step 2: Load a non-authoritative cloud recovery hint when the local
+        // base still needs reconstruction (boundary notes in
+        // runStep06LoadCloudRecoveryHint).
+        const step2 = await this.runStep06LoadCloudRecoveryHint({
+round, callbacks, enterPhase,
+prepareV2MigrationCandidate: round.facts.prepareV2MigrationCandidate, public113MigrationInput: round.facts.public113MigrationInput,
+        });
+        if (step2.terminated) return step2.terminated;
+        const cloudBootstrapV2Json = step2.cloudBootstrapV2Json;
+        const baselineReconstructionIncomplete =
+          step2.baselineReconstructionIncomplete;
+
+        // Step 3: Get remote file list (delta or full scan) — per-round protocol
+        // gate and scope-expansion acceptance live in runStep07GetRemoteFileList.
+        const step3 = await this.runStep07GetRemoteFileList({
+round, callbacks, enterPhase,
+mode, options, skipConfirmation,
+reviewedAuthorization, prepareV2MigrationCandidate: round.facts.prepareV2MigrationCandidate, public113MigrationInput: round.facts.public113MigrationInput,
+forceCompleteRemoteIdentitySnapshot, perRoundProtocolGate, perRoundProtocolBinding,
+prestartedProtocolObservation, scopeExpansionPreparation,
+        });
+        if (step3.terminated) return step3.terminated;
+        const migrationSourceRemoteEntries = step3.migrationSourceRemoteEntries;
+
+        // Step 4: Load base snapshot (+ non-authoritative cloud baseline hint
+        // projection — see runStep08LoadBaseSnapshot).
+        const step4 = await this.runStep08LoadBaseSnapshot({
+round, cloudBootstrapV2Json, public113MigrationInput: round.facts.public113MigrationInput,
+rsAdoptionPending: options.rsAdoptionPending === true,
+        });
+        if (step4.terminated) return step4.terminated;
+        const seededBaseEntriesPersisted = step4.seededBaseEntriesPersisted;
+
+        // Step 4 (cont.): reconcile unchanged remote eTags into the base, then
+        // prepare community-plugin join/identity evidence and project the
+        // resulting policy onto the entry sets (see
+        // runStep09ReconcileBaseETags / runStep10PrepareCommunityPluginPlanInputs).
+        const step4b = await this.runStep09ReconcileBaseETags({
+round, prepareV2MigrationCandidate: round.facts.prepareV2MigrationCandidate,
+        });
+        if (step4b.terminated) return step4b.terminated;
+        const step4c = await this.runStep10PrepareCommunityPluginPlanInputs({
+round, options, prepareV2MigrationCandidate: round.facts.prepareV2MigrationCandidate,
+        });
+        if (step4c.terminated) return step4c.terminated;
+        const publishCommunityPluginPostAuthorityState =
+          step4c.publishCommunityPluginPostAuthorityState;
+        // Step 5: Generate sync plan
+        result.runFacts!.ordinaryPlanning = "entered";
+        enterPhase("planning");
+        this.progressStore?.setPhase("planningRecords");
+        callbacks.onProgress?.(0, 1, this.t("progress.preparingRecords"));
+        round.planning.committedV2Envelope =
+          typeof v2PlanState.getCommittedV2Envelope === "function"
+            ? v2PlanState.getCommittedV2Envelope()
+            : null;
+        const step5a = await this.runStep11PrepareMigrationCandidate({
+round, callbacks, prepareV2MigrationCandidate: round.facts.prepareV2MigrationCandidate,
+public113MigrationInput: round.facts.public113MigrationInput, migrationSourceRemoteEntries,
+        });
+        if (step5a.terminated) return step5a.terminated;
+        const normalizedEnvelope = await this.stepNormalizeEnvelopeFacts({
+syncScope: round.scope.syncScope!, committedV2Envelope: round.planning.committedV2Envelope, prepareV2MigrationCandidate: round.facts.prepareV2MigrationCandidate,
+reviewedAuthorization, planningLocalEntries: round.local.planningLocalEntries, localFolders: round.local.localFolders,
+localFolderScanComplete: round.local.localFolderScanComplete, protectedMutationRecoveryRecords: round.recovery.protectedMutationRecoveryRecords, communityPluginSyncPolicy: round.execution.communityPluginSyncPolicy!,
+joinAuthorizationsByPluginId: round.planning.joinAuthorizationsByPluginId, configDir: round.planning.configDir, scopeExpansionPreparation,
+        });
+        round.planning.committedV2Envelope = normalizedEnvelope.committedV2Envelope;
+        round.planning.canonicalSourceEnvelope =
+          round.planning.committedV2Envelope ?? round.planning.migrationCandidateEnvelope;
+        const { includeCanonicalFilePath, includeCanonicalFolderPath, preserveCanonicalFolderPath } = normalizedEnvelope;
+        // Step 5: first-sync verification evidence session (see
+        // runStep12PrepareFirstSyncVerificationEvidence; the canonical
+        // verification closures below capture these bindings and may null the
+        // operation id after a persist failure).
+        await this.runStep12PrepareFirstSyncVerificationEvidence({
+round, public113MigrationInput: round.facts.public113MigrationInput, prepareV2MigrationCandidate: round.facts.prepareV2MigrationCandidate,
+        });
+        const firstSyncVerificationTools = this.createFirstSyncVerificationTools({
+          round, callbacks,
+        });
+        const resolveCanonicalRemoteContentHash =
+          firstSyncVerificationTools.resolveCanonicalRemoteContentHash;
+        const retireFirstSyncVerificationEvidence =
+          firstSyncVerificationTools.retireFirstSyncVerificationEvidence;
+        const refreshVerificationDownloadUrls =
+          firstSyncVerificationTools.refreshVerificationDownloadUrls;
+        const step5c = await this.runStep13PrepareCanonicalPlanCandidate({
+round, callbacks, migrationPlannerState: round.planning.migrationPlannerState,
+migrationCandidateEnvelope: round.planning.migrationCandidateEnvelope, canonicalSourceEnvelope: round.planning.canonicalSourceEnvelope, committedV2Envelope: round.planning.committedV2Envelope,
+v2PlanState, skippedLarge, baselineReconstructionIncomplete,
+prepareV2MigrationCandidate: round.facts.prepareV2MigrationCandidate, includeCanonicalFilePath, includeCanonicalFolderPath,
+preserveCanonicalFolderPath, resolveCanonicalRemoteContentHash, refreshVerificationDownloadUrls,
+allowAutomaticStaleIdentityRetirement:
+            reviewedAuthorization === undefined,
+deferRemoteVersionVerify:
+            firstSyncVerificationTools.firstSyncVerificationOperationId === null,
+        });
+        if (step5c.terminated) return step5c.terminated;
+        if (step5c.retiredReplacementPaths.length > 0) {
+          const retired = new Set(step5c.retiredReplacementPaths);
+          round.remote.baseEntries = round.remote.baseEntries.filter((entry) => !retired.has(entry.path));
+        }
+        const step5d = this.runStep14PrepareExecutablePlan({
+round, mode, canonicalPlanCandidate: round.planning.canonicalPlanCandidate,
+migrationPlannerState: round.planning.migrationPlannerState, canonicalSourceEnvelope: round.planning.canonicalSourceEnvelope,
+        });
+        if (step5d.terminated) return step5d.terminated;
+
+        const step5_5 = await this.runStep15FinalizeCanonicalContent({
+round, canonicalPlanCandidate: round.planning.canonicalPlanCandidate, migrationCandidateEnvelope: round.planning.migrationCandidateEnvelope,
+v2PlanState, baselineReconstructionIncomplete, prepareV2MigrationCandidate: round.facts.prepareV2MigrationCandidate,
+resolveCanonicalRemoteContentHash, refreshVerificationDownloadUrls, localPathsPresent: scannedLocalPaths,
+localFolderPathsPresent: scannedLocalFolderPaths,
+decisionScope: {
+            vaultName: this.vaultName,
+            accountId: this.state.boundAccountId,
+            scope: round.scope.syncScope!,
+          },
+        });
+        if (step5_5.terminated) return step5_5.terminated;
+
+        this.runStep16LogExecutableFolderPlan({
+canonicalPlanCandidate: round.planning.canonicalPlanCandidate,
+        });
+
+        const step5_7 = await this.runStep17ResumeCommittedV2Migration({
+round, callbacks, reviewedAuthorization,
+waitForReview, publishCommunityPluginPostAuthorityState,
+        });
+        if (step5_7.terminated) return step5_7.terminated;
+
+        const step5_8 = await this.runStep18RunV2ReviewTransaction({
+round, callbacks, reviewedAuthorization,
+skipConfirmation, options, migrationCandidateEnvelope: round.planning.migrationCandidateEnvelope,
+public113MigrationInput: round.facts.public113MigrationInput, retireFirstSyncVerificationEvidence, publishCommunityPluginPostAuthorityState,
+waitForReview,
+        });
+        if (step5_8.terminated) return step5_8.terminated;
+
+        const step5_10 = await this.runStep19PublishReadOnlyPreview({
+round, callbacks, options,
+waitForReview,
+        });
+        if (step5_10.terminated) return step5_10.terminated;
+
+        const step5_11 = await this.runStep20PublishRecoveryPreview({
+round, callbacks, waitForReview,
+        });
+        if (step5_11.terminated) return step5_11.terminated;
+
+        const step5_12 = await this.runStep21PrunePlannerDerivedIssues({
+round,
+        });
+        if (step5_12.terminated) return step5_12.terminated;
+
+        const step5_13 = await this.runStep22VerifyReviewedPlanDigest({
+round, callbacks, reviewedAuthorization,
+skipConfirmation, waitForReview,
+        });
+        if (step5_13.terminated) return step5_13.terminated;
+
+        const step6 = await this.runStep23CheckThreshold({
+round, skipConfirmation, mode,
+callbacks, finalizedCanonicalPlan: round.planning.finalizedCanonicalPlan, waitForReview,
+        });
+        if (step6.terminated) return step6.terminated;
+
+        const step7 = await this.runStep24FirstSyncPreview({
+round, skipConfirmation, mode,
+callbacks, waitForReview,
+        });
+        if (step7.terminated) return step7.terminated;
+
+        const step7_5 = await this.runStep25ActivateV2Authority({
+round, migrationCandidateEnvelope: round.planning.migrationCandidateEnvelope, public113MigrationInput: round.facts.public113MigrationInput,
+retireFirstSyncVerificationEvidence, publishCommunityPluginPostAuthorityState,
+        });
+        if (step7_5.terminated) return step7_5.terminated;
+
+        const step7_6 = await this.runStep26PrunePendingDecisions({
+round,
+        });
+        if (step7_6.terminated) return step7_6.terminated;
+
+        const step8 = await this.runStep27ExecutePlanItems({
+round, callbacks, canonicalPlanCandidate: round.planning.canonicalPlanCandidate,
+enterPhase, includeCanonicalFilePath, includeCanonicalFolderPath,
+preserveCanonicalFolderPath, resolveCanonicalRemoteContentHash,
+        });
+        if (step8.terminated) return step8.terminated;
+
+        const step9 = await this.runStep28MarkHealthySync({
+round, seededBaseEntriesPersisted,
+        });
+        if (step9.terminated) return step9.terminated;
+
+        this.runStep29FinalizeResultSummary({
+round,
+        });
+
+      } catch (e) {
+        this.classifyRoundFailure({
+error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRecordsAtStart,
+        });
+      } finally {
+        this.finishRound({ result, mode, options, callbacks });
+      }
+
+      return result;
+    } catch (error) {
+      if (mainTryEntered) throw error;
+      return this.finishFailedRoundStart({
+        error, result: initialResult, runMetricsStarted, callbacks,
+      });
     }
   }
 
@@ -16759,35 +18012,6 @@ export class SyncExecutor {
     };
   }
 
-  /**
-   * S4 termination-criterion blade (docs 2026-10-16 §五 D3／§六 S4, user
-   * decision 2026-10-17): after every completed round, answer per blocked
-   * item whether it is spinning (identical facts across two consecutive
-   * observed rounds and no explicit external dependency) and remember the
-   * ending it reached — one user decision when a real manual exit exists, an
-   * explicit non-retryable diagnosis when none does.
-   *
-   * Presentation state only: zero data actions, zero control-flow influence
-   * (the round result is not read back by anything here beyond the facts it
-   * already carries), no new persistence (instance memory), and failures are
-   * swallowed so the blade can never alter a round. Unlike the S1 diagnostic
-   * blade this runs with diagnostics disabled too — the sidebar consumes it.
-   */
-  private recordSyncItemTermination(result: SyncResult): void {
-    try {
-      this.syncItemTermination.observe(
-        {
-          ...this.buildSyncRoundObservationInput(result),
-          items: this.collectBlockedItemRoundFacts(result),
-        },
-        (message, data) =>
-          this.diag?.log("execute", message, data, { urgent: true }),
-      );
-    } catch {
-      // Presentation state is not allowed to alter anything else.
-    }
-  }
-
   /** Every blocked item of the round with the ending it can reach right now.
    *  The dispositions only read live eligibility (the renderer's own exit
    *  rule and the executor's recovery eligibility), never a new gate. */
@@ -16806,6 +18030,9 @@ export class SyncExecutor {
           issueCode: issue.issueCode,
           actionType: issue.actionType,
           reason: issue.reason,
+          // Structured, because `reason` here is the rendered sentence and the
+          // prefix test cannot recognise a breaker row through it.
+          ...(issue.breakerDeferral === true ? { breakerDeferral: true } : {}),
           hasRenderableExit:
             pendingIssueExitKind(issue.issueCode, exitKind) !== null,
         }),
@@ -16838,187 +18065,11 @@ export class SyncExecutor {
    * item actually has; nothing in the sync engine consumes it.
    */
   getSyncItemTerminationSnapshot(): readonly SyncItemTerminationVerdict[] {
-    return this.syncItemTermination.snapshot();
+    return this.syncRoundObservation.getSyncItemTerminationSnapshot();
   }
 
-  private async detectCompletedCommunityPluginRestores(
-    policy: Readonly<CommunityPluginSyncPolicyV1>,
-    remoteEntries: readonly RemoteFileEntry[],
-    configDir: string,
-    restoringFilePluginIds: readonly string[],
-  ): Promise<{ files: string[]; data: string[] }> {
-    const restoringFiles = new Set(restoringFilePluginIds);
-    const restoringData = new Set(getRestoringPluginIds(policy.data));
-    if (restoringFiles.size === 0 && restoringData.size === 0) {
-      return { files: [], data: [] };
-    }
 
-    const remoteFiles = new Map<string, RemoteFileEntry[]>();
-    const remoteData = new Map<string, RemoteFileEntry>();
-    for (const entry of remoteEntries) {
-      const classified = classifyCommunityPluginManagedPath(
-        entry.path,
-        configDir,
-      );
-      if (!classified || classified.kind === "enablement") continue;
-      if (classified.kind === "data") {
-        if (restoringData.has(classified.pluginId)) {
-          remoteData.set(classified.pluginId, entry);
-        }
-        continue;
-      }
-      if (!restoringFiles.has(classified.pluginId)) continue;
-      const entries = remoteFiles.get(classified.pluginId) ?? [];
-      entries.push(entry);
-      remoteFiles.set(classified.pluginId, entries);
-    }
-
-    const locallyMatchesCommittedRemote = async (
-      remote: RemoteFileEntry,
-    ): Promise<boolean> => {
-      const base = this.state.getBaseEntry(remote.path);
-      if (!base || base.size !== remote.size) return false;
-      const remoteVersionMatches = remote.sha256Hash
-        ? remoteContentMatchesBase(remote, base)
-        : base.eTag === remote.eTag;
-      if (!remoteVersionMatches) return false;
-      try {
-        const content = await this.scanner.vault.adapter.readBinary(
-          remote.path,
-        );
-        return content.byteLength === base.size
-          && await sha256Hex(content) === base.hash;
-      } catch {
-        return false;
-      }
-    };
-
-    const files: string[] = [];
-    for (const pluginId of [...restoringFiles].sort()) {
-      const entries = remoteFiles.get(pluginId) ?? [];
-      if (entries.length === 0) continue;
-      const names = new Set(entries.map((entry) =>
-        parseCommunityPluginBundlePath(entry.path, configDir)?.fileName));
-      if (!names.has("main.js") || !names.has("manifest.json")) continue;
-      if ((await Promise.all(
-        entries.map(locallyMatchesCommittedRemote),
-      )).every(Boolean)) {
-        files.push(pluginId);
-      }
-    }
-
-    const data: string[] = [];
-    for (const pluginId of [...restoringData].sort()) {
-      const remote = remoteData.get(pluginId);
-      if (remote && await locallyMatchesCommittedRemote(remote)) {
-        data.push(pluginId);
-      }
-    }
-    return { files, data };
-  }
-
-  /**
-   * Close the identity gap between an explicit remote-only bundle download and
-   * the next ordinary sync. The completed file receipts already prove the
-   * current bundle bytes; re-read those exact members, then reuse the existing
-   * confirmed-descendant reducer to bind only their authorized folder chain.
-   * Participation is not completed unless the plugin root is durably anchored.
-   */
-  private async checkpointCompletedCommunityPluginJoinRoots(input: Readonly<{
-    pluginIds: readonly string[];
-    authorizationsByPluginId: ReadonlyMap<
-      string,
-      Readonly<CommunityPluginJoinAuthorization>
-    >;
-    remoteEntries: readonly RemoteFileEntry[];
-    scope: Readonly<SyncScope>;
-    localFolderScanComplete: boolean;
-  }>): Promise<string[]> {
-    if (input.pluginIds.length === 0 || !input.localFolderScanComplete) return [];
-    const completed: string[] = [];
-    for (const pluginId of [...input.pluginIds].sort()) {
-      const authorization = input.authorizationsByPluginId.get(pluginId);
-      if (
-        !authorization
-        || validateCommunityPluginJoinAuthorization(
-          authorization,
-          input.remoteEntries,
-          input.scope,
-        ).status !== "valid"
-      ) continue;
-      const pluginRoot = parentFolderPath(authorization.members[0]?.path ?? "");
-      const remoteRoot = this.state.remoteFolders.find(
-        (folder) => folder.path === pluginRoot,
-      );
-      if (
-        !pluginRoot
-        || !remoteRoot
-        || authorization.members.some((member) =>
-          parentFolderPath(member.path) !== pluginRoot
-          || member.parentId !== remoteRoot.driveId
-        )
-      ) continue;
-
-      const memberPaths = new Set(
-        authorization.members.map((member) => member.path),
-      );
-      const localFiles: LocalFileEntry[] = [];
-      for (const member of authorization.members) {
-        const local = await this.inspectLocalPath(member.path);
-        if (local?.status !== "present" || !local.entry) break;
-        localFiles.push(local.entry);
-      }
-      if (localFiles.length !== authorization.members.length) continue;
-
-      const folderPaths = new Set<string>();
-      let current = pluginRoot;
-      while (current) {
-        folderPaths.add(current);
-        current = parentFolderPath(current);
-      }
-      const accepted = await this.state.acceptConfirmedDescendantFolderAnchors({
-        scope: input.scope,
-        localFiles,
-        localFolders: [...folderPaths].map((path) => ({ path })),
-        localFolderScanComplete: true,
-        remoteIdentityComplete: this.state.hasCompleteRemoteFolderIndex,
-        includeFilePath: (path) => memberPaths.has(path),
-        includeFolderPath: (path) => folderPaths.has(path),
-        recordReconstructionCheckpoint: false,
-      });
-      const anchored = Object.values(
-        this.state.getCommittedV2Envelope()?.folderAnchors?.byAnchorId ?? {},
-      ).some((anchor) =>
-        anchor.lastPath === pluginRoot
-        && anchor.remoteId === remoteRoot.driveId
-        && anchor.parentRemoteId === remoteRoot.parentId
-      );
-      if (anchored) {
-        completed.push(pluginId);
-        this.diag?.log(
-          "state",
-          "explicit community plugin join committed its root identity",
-          {
-            pluginId,
-            status: accepted.status,
-            mutations: 0,
-          },
-        );
-      } else {
-        this.diag?.warn(
-          "state",
-          "explicit community plugin join root identity remained unconfirmed",
-          {
-            pluginId,
-            status: accepted.status,
-            mutations: 0,
-          },
-        );
-      }
-    }
-    return completed;
-  }
-
+  // ---- 13. 执行计划/池/阶段 ----
   /** Execute plan items with per-file persistence */
   private async executePlan(
     plan: SyncPlan,
@@ -17205,6 +18256,7 @@ export class SyncExecutor {
       // P1-a: collect base entry updates for batch persistence after pools drain
       baseUpserts: [],
       baseRemovals: [],
+      isolatedNewRecoveryOperationIds: [],
       metrics: {
         uploadBytes: 0,
         uploadReadMs: 0,
@@ -17329,12 +18381,11 @@ export class SyncExecutor {
     run: ExecutionPhaseState,
   ): Promise<void> {
     // Step 1 — create folders parent-first so every later file mutation has a
-    // committed destination parent identity on both sides.
-    if (
-      run.folderCreates.length > 0
-      && !this.providerKeepsStableIdentity()
-    ) {
-      await this.runPathIdentityFolderCreateWaves(
+    // committed destination parent identity on both sides. Independent
+    // creates (same dependency depth) share a bounded pool for every provider
+    // family; a child never starts before its parent's receipt committed.
+    if (run.folderCreates.length > 0) {
+      await this.runFolderCreateWaves(
         plan,
         result,
         callbacks,
@@ -17342,11 +18393,6 @@ export class SyncExecutor {
         automaticHandlingPolicy,
         run,
       );
-    } else {
-      for (const item of run.folderCreates) {
-        if (!this.canContinue(operationEpoch, result)) break;
-        await this.executeSinglePlanItem(plan, result, callbacks, operationEpoch, automaticHandlingPolicy, run, item);
-      }
     }
 
     // Step 1b — identity moves run after creates, before file mutations. A
@@ -17364,16 +18410,16 @@ export class SyncExecutor {
   }
 
   /**
-   * Step 1 for path-identity providers only (WebDAV/S3, `stableIdentity ===
-   * false`): independent folder creates share a small bounded pool, chain by
-   * chain.
+   * Step 1 for every provider family: independent folder creates share a
+   * small bounded pool, chain by chain.
    *
    * Field evidence (2026-11-29, phone → Tailscale → OpenList/Quark): one
    * remote folder create costs ~2–3 s, six MKCOLs serialized took ~11 s while
-   * the same six concurrent finished in ~1.7 s. A stable-id provider
-   * (OneDrive) keeps the historical serial loop untouched: there the create
-   * response carries server-assigned identity and its commit order is part of
-   * the receipt contract.
+   * the same six concurrent finished in ~1.7 s. Stable-id providers
+   * (OneDrive) pay four serial round trips per create — target probe, parent
+   * ownership, POST and exact-ID read-back — so a folder-heavy first sync
+   * spends most of its setup window waiting on them; the same wave bound
+   * applies there (2026-12-04).
    *
    * Safety shape is unchanged — every item still runs through the same
    * persisted mutation intent, the same `executeCreateRemoteFolderItem`
@@ -17382,9 +18428,10 @@ export class SyncExecutor {
    * whose parent chain is entirely outside this phase (or already settled in
    * an earlier wave), and a wave starts only after every earlier wave
    * finished, receipt commit included. A child therefore always sees its
-   * parent's committed identity, exactly like the serial loop.
+   * parent's committed identity, exactly like the serial loop; sibling
+   * commit order carries no identity contract.
    */
-  private async runPathIdentityFolderCreateWaves(
+  private async runFolderCreateWaves(
     plan: SyncPlan,
     result: SyncResult,
     callbacks: SyncCallbacks,
@@ -17395,7 +18442,7 @@ export class SyncExecutor {
     for (const wave of folderCreateDependencyWaves(run.folderCreates)) {
       await forEachWithConcurrency(
         wave,
-        PATH_IDENTITY_FOLDER_CREATE_CONCURRENCY,
+        FOLDER_CREATE_CONCURRENCY,
         async (item) => {
           await this.executeSinglePlanItem(
             plan,
@@ -17953,7 +19000,7 @@ export class SyncExecutor {
           && activeIntent.stateEffect === undefined
           && isTransientFailedUploadError(e)
         ) {
-          this.deferrableUnconfirmedUploadOperationIds.add(
+          this.currentRound.execution.deferrableUnconfirmedUploadOperationIds.add(
             activeIntent.operationId,
           );
         }
@@ -18185,6 +19232,155 @@ export class SyncExecutor {
     }
   }
 
+  /**
+   * Persist one small-upload batch's receipts without letting a single
+   * record-local evidence refusal poison the whole batch.
+   *
+   * The ordinary write stays one durable commit. Only when the evidence gate
+   * refuses the batch does this split the write: every receipt is retried on
+   * its own, so the valid ones stay durable, and a refused upload record is
+   * offered the same state-only identity rebind the recovery loop uses. A
+   * refusal with no safe rebind keeps the historical fail-closed rethrow.
+   *
+   * Returns the operation ids whose completion must stay out of the shared
+   * checkpoint: a rebind-settled record already committed its own base effect,
+   * so replaying the batch checkpoint would duplicate it. Every other
+   * completion keeps the historical checkpoint contract.
+   */
+  private async recordUploadBatchReceiptsWithIdentityRebind(args: {
+    receipts: readonly MutationReceiptV1[];
+    operationEpoch: number;
+    run: ExecutionPhaseState;
+    result: SyncResult;
+    syncScope: Readonly<SyncScope> | undefined;
+  }): Promise<ReadonlySet<string>> {
+    const { receipts, operationEpoch, run, result, syncScope } = args;
+    try {
+      await this.state.recordMutationReceipts(receipts);
+      return new Set();
+    } catch (error) {
+      if (!(error instanceof MutationReceiptEvidenceError)) throw error;
+      const refused = await this.state.recordMutationReceiptsResilient(receipts);
+      const detached = new Set<string>();
+      const detachedRecords: MutationLedgerEntryV1[] = [];
+      const rejected: MutationLedgerEntryV1[] = [];
+      for (const receipt of receipts) {
+        if (!refused.has(receipt.operationId)) continue;
+        const record = this.state.mutationLedger.find(
+          (candidate) => candidate.intent.operationId === receipt.operationId,
+        );
+        if (!record) throw error;
+        let settled = false;
+        try {
+          settled = await this.trySettleReplacedIdentityUpload(
+            record,
+            record,
+            operationEpoch,
+            { publishRemoteFirst: true },
+          );
+        } catch (settleError) {
+          this.diag?.warn(
+            "execute",
+            "rejected upload receipt could not settle through the identity rebind",
+            {
+              operationId: receipt.operationId,
+              path: record.intent.path,
+              error: describeError(settleError),
+              mutations: 0,
+            },
+          );
+          throw error;
+        }
+        if (!settled) {
+          rejected.push(record);
+          continue;
+        }
+        detached.add(receipt.operationId);
+        detachedRecords.push(record);
+        this.diag?.warn(
+          "execute",
+          "rejected upload receipt settled through the identity rebind",
+          {
+            operationId: receipt.operationId,
+            path: record.intent.path,
+            mutations: 0,
+          },
+        );
+      }
+      if (rejected.length > 0) {
+        if (!syncScope) throw error;
+        const summary: MutationRecoveryRunSummary = {
+          state: "blocked",
+          total: this.state.mutationLedger.length,
+          settled: 0,
+          remaining: this.state.mutationLedger.length,
+          retryAfterSeconds: null,
+          blockReason: "state-unavailable",
+          blockedOperationId: rejected[0].intent.operationId,
+        };
+        const isolated = this.isolatableMutationRecoveryRecords(
+          summary,
+          syncScope,
+          { allowManagedConfigPaths: false, allowStateUnavailable: true },
+        );
+        if (!isolated) throw error;
+        for (const record of rejected) {
+          detached.add(record.intent.operationId);
+          detachedRecords.push(record);
+          run.isolatedNewRecoveryOperationIds.push(record.intent.operationId);
+        }
+        if (result.mutationRecovery === undefined) {
+          result.mutationRecovery = { ...summary, isolated: true };
+        } else if (result.mutationRecovery.state === "blocked") {
+          result.mutationRecovery = {
+            ...result.mutationRecovery,
+            total: Math.max(
+              result.mutationRecovery.total,
+              summary.total,
+            ),
+            remaining: Math.max(
+              result.mutationRecovery.remaining,
+              summary.remaining,
+            ),
+            isolated: true,
+          };
+        }
+        this.diag?.warn(
+          "execute",
+          "rejected upload receipts isolated; ordinary work continues",
+          {
+            operationIds: rejected.map((record) => record.intent.operationId),
+            paths: rejected.map((record) => record.intent.path),
+            capsules: isolated.capsuleCounts,
+            mutations: 0,
+          },
+        );
+      }
+      this.detachUploadEffects(run, detachedRecords);
+      return detached;
+    }
+  }
+
+  /** Keep a detached record's staged effects out of the shared checkpoint and
+   *  the round-end base/remote publication. Its state was either already
+   *  published by the identity rebind or deliberately left to the next
+   *  recovery pass. */
+  private detachUploadEffects(
+    run: ExecutionPhaseState,
+    records: readonly Readonly<MutationLedgerEntryV1>[],
+  ): void {
+    if (records.length === 0) return;
+    const paths = new Set(records.map((record) => record.intent.path));
+    run.remoteUpserts = run.remoteUpserts.filter(
+      (entry) => !paths.has(entry.path),
+    );
+    run.baseUpserts = run.baseUpserts.filter(
+      (entry) => !paths.has(entry.path),
+    );
+    run.baseRemovals = run.baseRemovals.filter((path) => !paths.has(path));
+    run.remoteDeletes = run.remoteDeletes.filter((path) => !paths.has(path));
+  }
+
   /** Commit one deferred batch's shared checkpoint (single operation or
    *  several), with one hierarchy-refresh rebase retry for parent-mismatch
    *  refusals; on final failure flip the batch's already-shown rows and
@@ -18261,9 +19457,8 @@ export class SyncExecutor {
       // rows instead of showing a second, duplicate failure row.
       this.revertDeferredCompletions(completions, reason, callbacks);
       // Rethrown fail-closed on purpose: the round-end shared checkpoint
-      // refuses to publish while net-new unresolved ledger records exist
-      // (sameRetainedMutationRecovery), so a degraded "keep going" would
-      // crash at round end anyway. The rebuild-rebase-retry above settles
+      // refuses to publish while net-new unresolved ledger records exist,
+      // so a degraded "keep going" would crash at round end anyway. The rebuild-rebase-retry above settles
       // the reachable parent-drift shape; the stranded receipts of a still
       // failing batch settle through the next round's mutation recovery,
       // which runs the same refresh (uploadReceiptParentDriftedFromIndex).
@@ -18525,6 +19720,7 @@ export class SyncExecutor {
       let checkpointedOperations = 0;
       let checkpointBreakdown: V2CommitBreakdown | undefined;
       let cancelled = false;
+      let detachedOperationIds: ReadonlySet<string> | null = null;
       try {
         // Receipts stay durable even when the round was cancelled inside the
         // batch: the per-item path also wrote them before checking the epoch,
@@ -18534,7 +19730,14 @@ export class SyncExecutor {
         if (receipts.length > 0) {
           const receiptStartedAt = Date.now();
           const receiptPerfStartedAt = performance.now();
-          await this.state.recordMutationReceipts(receipts);
+          detachedOperationIds =
+            await this.recordUploadBatchReceiptsWithIdentityRebind({
+              receipts,
+              operationEpoch,
+              run,
+              result,
+              syncScope: plan.scope,
+            });
           run.metrics.mutationPersistence.stagesMs.receiptPersist +=
             Date.now() - receiptStartedAt;
           ctx.receiptMs = performance.now() - receiptPerfStartedAt;
@@ -18543,16 +19746,21 @@ export class SyncExecutor {
           // The shared checkpoint owns the row flip on failure (it reverts
           // every completion before rethrowing).
           ctx.rowsSettled = true;
+          const detachedIds = detachedOperationIds;
+          const checkpointCompletions = detachedIds === null
+            ? ctx.completions
+            : ctx.completions.filter((completion) =>
+              !detachedIds.has(completion.operationId));
           const checkpointStartedAt = performance.now();
           checkpointBreakdown = await this.commitDeferredCheckpointBatch(
-            ctx.completions,
+            checkpointCompletions,
             run,
             callbacks,
             operationEpoch,
             result,
           );
           ctx.checkpointMs = performance.now() - checkpointStartedAt;
-          checkpointedOperations = ctx.completions.length;
+          checkpointedOperations = checkpointCompletions.length;
         } else {
           cancelled = true;
           this.revertDeferredCompletions(
@@ -19068,6 +20276,33 @@ export class SyncExecutor {
     }
   }
 
+  /**
+   * Best-effort local-history backfill at the round settlement. A failure is a
+   * diagnostic warning, never a sync failure: the next healthy round retries.
+   */
+  private async backfillAncestorHashesBestEffort(): Promise<void> {
+    // Narrow test doubles predate this tail phase; production always has it.
+    if (typeof this.state.backfillVerifiedAncestors !== "function") return;
+    try {
+      const outcome = await this.state.backfillVerifiedAncestors();
+      if (
+        outcome.published > 0
+        || outcome.candidates > 0
+        || outcome.skippedReason !== null
+      ) {
+        this.diag?.log("state", "ancestor backfill", {
+          ...outcome,
+          mutations: 0,
+        });
+      }
+    } catch (error) {
+      this.diag?.warn("state", "ancestor backfill failed", {
+        error: describeError(error),
+        mutations: 0,
+      });
+    }
+  }
+
   /** Step 5 — folder shells are removed child-first only after every file
    *  action settled, then the round finalizes: cancellation accounting, the
    *  unresolved-checkpoint stop, remote-mutation and base-entry persistence,
@@ -19120,80 +20355,85 @@ export class SyncExecutor {
       this.markCancelled(result);
       return;
     }
-    if (
-      (this.state.mutationLedger?.length ?? 0) > 0
-      && !this.sameRetainedMutationRecovery(
-        this.state.mutationLedger,
-        retainedMutationRecovery,
-      )
-    ) {
-      // The run is about to stop on a net-new unresolved checkpoint (for
-      // example a folder receipt whose reducer precondition refused the
-      // committed state). Name the records here so the diagnostic report
-      // answers "which mutation is unsettled" instead of only the generic
-      // round-level sentence, and state the recovery action the next ordinary
-      // round performs. Observation only: no counter or decision below reads
-      // this back.
+    const ledger = this.state.mutationLedger ?? [];
+    if (ledger.length > 0) {
       const retainedIds = new Set(
         retainedMutationRecovery.map((record) => record.intent.operationId),
       );
-      const newRecords = this.state.mutationLedger.filter(
+      const isolatedIds = new Set(run.isolatedNewRecoveryOperationIds);
+      const retainedCurrent = ledger.filter((record) =>
+        retainedIds.has(record.intent.operationId));
+      const newRecords = ledger.filter(
         (record) => !retainedIds.has(record.intent.operationId),
       );
-      const unresolved = newRecords.map((record) => ({
-        operationId: record.intent.operationId,
-        action: record.intent.action,
-        path: record.intent.path,
-        receipted: record.receipt !== null,
-      }));
-      // Availability, not data safety: an intent-only upload record authorizes
-      // no local or remote delete, so leaving it pending must never stop the
-      // shared checkpoint of the actions that did settle. The field incident
-      // (2026-11-28, WebDAV/OpenList) left ten such records after a
-      // flaky-tunnel upload run and every later round stopped here, freezing
-      // the whole vault. Defer them to the next round's read-only recovery
-      // (which drops an absent or partial object and confirms a proven one) and
-      // publish what this round actually committed. Stable-identity providers
-      // (OneDrive) keep their historical fail-closed stop, and any receipted /
-      // non-upload / permanently-failed record keeps it for every provider.
-      if (
-        newRecords.length === 0
-        || this.providerKeepsStableIdentity()
-        || !newRecords.every((record) =>
-          isDeferrableUnconfirmedUploadRecord(
-            record,
-            this.deferrableUnconfirmedUploadOperationIds,
-          ))
-      ) {
+      const unresolvedNewRecords = newRecords.filter(
+        (record) => !isolatedIds.has(record.intent.operationId),
+      );
+      const retainedUnchanged = JSON.stringify(retainedCurrent)
+        === JSON.stringify(retainedMutationRecovery);
+      if (!retainedUnchanged || unresolvedNewRecords.length > 0) {
+        // The run is about to stop on a net-new unresolved checkpoint (for
+        // example a folder receipt whose reducer precondition refused the
+        // committed state). Name the records here so the diagnostic report
+        // answers "which mutation is unsettled" instead of only the generic
+        // round-level sentence, and state the recovery action the next ordinary
+        // round performs. Observation only: no counter or decision below reads
+        // this back.
+        const unresolved = unresolvedNewRecords.map((record) => ({
+          operationId: record.intent.operationId,
+          action: record.intent.action,
+          path: record.intent.path,
+          receipted: record.receipt !== null,
+        }));
+        // Availability, not data safety: an intent-only upload record authorizes
+        // no local or remote delete, so leaving it pending must never stop the
+        // shared checkpoint of the actions that did settle. The field incident
+        // (2026-11-28, WebDAV/OpenList) left ten such records after a
+        // flaky-tunnel upload run and every later round stopped here, freezing
+        // the whole vault. Defer them to the next round's read-only recovery
+        // (which drops an absent or partial object and confirms a proven one) and
+        // publish what this round actually committed. Stable-identity providers
+        // (OneDrive) keep their historical fail-closed stop, and any receipted /
+        // non-upload / permanently-failed record keeps it for every provider.
+        if (
+          unresolvedNewRecords.length === 0
+          || this.providerKeepsStableIdentity()
+          || !unresolvedNewRecords.every((record) =>
+            isDeferrableUnconfirmedUploadRecord(
+              record,
+              this.deferrableUnconfirmedUploadOperationIds,
+            ))
+        ) {
+          this.diag?.warn(
+            "execute",
+            "round stopped with unresolved mutation checkpoints",
+            {
+              remaining: unresolved.length,
+              records: unresolved,
+              nextAction:
+                "run one ordinary sync so the remote delta can absorb the applied change and the receipted checkpoint is replayed; if the same record remains unresolved, generate a diagnostic report before resetting state",
+            },
+          );
+          throw new Error("Mutation recovery is unresolved; shared state checkpoint stopped");
+        }
         this.diag?.warn(
           "execute",
-          "round stopped with unresolved mutation checkpoints",
+          "unconfirmed upload intents deferred; the round's settled actions keep their checkpoint",
           {
             remaining: unresolved.length,
             records: unresolved,
             nextAction:
-              "run one ordinary sync so the remote delta can absorb the applied change and the receipted checkpoint is replayed; if the same record remains unresolved, generate a diagnostic report before resetting state",
+              "the next round verifies each deferred upload read-only: an absent or partial remote object drops the intent and an identical remote version is confirmed",
           },
         );
-        throw new Error("Mutation recovery is unresolved; shared state checkpoint stopped");
+        result.mutationRecovery ??= {
+          state: "network-unavailable",
+          total: this.state.mutationLedger.length,
+          settled: 0,
+          remaining: unresolvedNewRecords.length,
+          retryAfterSeconds: null,
+        };
       }
-      this.diag?.warn(
-        "execute",
-        "unconfirmed upload intents deferred; the round's settled actions keep their checkpoint",
-        {
-          remaining: unresolved.length,
-          records: unresolved,
-          nextAction:
-            "the next round verifies each deferred upload read-only: an absent or partial remote object drops the intent and an identical remote version is confirmed",
-        },
-      );
-      result.mutationRecovery ??= {
-        state: "network-unavailable",
-        total: this.state.mutationLedger.length,
-        settled: 0,
-        remaining: newRecords.length,
-        retryAfterSeconds: null,
-      };
     }
 
     // State-only convergence can observe a newer remote version without
@@ -19215,6 +20455,13 @@ export class SyncExecutor {
       await this.state.removeBaseEntries(run.baseRemovals);
     }
 
+    // Local-history backfill: after every checkpoint settles, fill ancestors
+    // for anchors whose local bytes still match the committed version. This
+    // closes publication gaps that never stage content (migration, eTag
+    // reconcile, path-only convergence, recovery, fusion, released fetch).
+    if (!this.canContinue(operationEpoch, result)) return;
+    await this.backfillAncestorHashesBestEffort();
+
     if (run.pendingConflicts.length > 0) {
       if (!this.canContinue(operationEpoch, result)) return;
       await this.state.upsertPendingConflicts(run.pendingConflicts);
@@ -19224,6 +20471,16 @@ export class SyncExecutor {
       await this.state.upsertPendingDeletes(run.pendingDeletes);
     }
     if (!this.canContinue(operationEpoch, result)) return;
+    // Surface (or clear) the device-level row about the release records. It is
+    // written here, at the settle point, so the row always describes the state
+    // the round actually ran under. A fixed empty path keeps it distinct from
+    // every per-file row; the prune filter never touches codes outside its
+    // planner-derived set, so this row lives until a round clears it.
+    const cloudOnlyRow = this.buildCloudOnlyRecordsIssueRow();
+    await this.state.reconcilePendingIssues(
+      cloudOnlyRow ? [cloudOnlyRow] : [],
+      cloudOnlyRow ? [] : [CLOUD_ONLY_RECORDS_ISSUE_PATH],
+    );
     await this.state.reconcilePendingIssues(run.pendingIssues, run.resolvedIssuePaths);
     // 镜像覆写：基准=本轮结算全集（文件改名/回线/删除自动掉出）。失败轮
     // 走不到这里，基准保留；取消/鉴权过期同样跳过覆写，下轮自愈。
@@ -19247,249 +20504,8 @@ export class SyncExecutor {
     );
   }
 
-  /** Retry the recorded mutation checkpoint in the same action when the
-   *  failed intent already has a receipt: the receipt proves the target
-   *  change landed, so only the checkpoint commit is replayed, with one
-   *  read-only remote-hierarchy rebase for the upload-parent mismatch or the
-   *  rename destination-spelling alias, and one spelling convergence when the
-   *  live service still projects the identity under another case/Unicode
-   *  spelling (the reducer's three path refusals). */
-  private async recoverReceiptedMutationFailure(args: RecoverReceiptedMutationFailureArgs): Promise<SideMutationRecoveryOutcome> {
-    const { error, activeIntent, activeRecord, operationEpoch, result, metrics } = args;
-    try {
-      if (isV2StatePathRefusalError(error)) {
-        // The hierarchy may have changed after this run's initial
-        // scan. Refresh the committed identity tree once per round, then
-        // retry the exact receipt against that new tree. This is read-only
-        // recovery; it never rewrites the plan or relaxes the reducer.
-        //
-        // The base-upsert class joined this lane for the 2026-11-05 field
-        // case: a download receipt at `科研大神/meta分析.md` could never
-        // commit while the committed index projected the same identity at
-        // `科研大神/Meta分析.md`, so the round stopped and every conflict
-        // click failed until another ordinary sync rebuilt the tree. The
-        // cross-round lane already repaired this class; the same-round lane
-        // did not.
-        if (
-          this.activeSyncScope
-          && !this.mutationRecoveryHierarchyRebuiltThisRound
-        ) {
-          this.mutationRecoveryHierarchyRebuiltThisRound = true;
-          await this.rebuildRemoteStateFromIdentitySnapshot(
-            operationEpoch,
-            result,
-            this.activeSyncScope,
-          );
-        }
-        const refreshedRecord = this.state.mutationLedger.find(
-          (entry) => entry.intent.operationId === activeIntent.operationId,
-        ) ?? activeRecord;
-        const rebasedReceipt = await this.rebaseReceiptedUploadParent(refreshedRecord);
-        if (rebasedReceipt) {
-          const receiptStartedAt = Date.now();
-          await this.state.recordMutationReceipt(rebasedReceipt);
-          metrics.mutationPersistence.receiptWrites++;
-          metrics.mutationPersistence.stagesMs.receiptPersist +=
-            Date.now() - receiptStartedAt;
-          this.diag?.log(
-            "state",
-            `rebound same-action upload receipt after remote hierarchy refresh — ${activeIntent.path}`,
-            { operationId: activeIntent.operationId, mutations: 0 },
-          );
-        } else {
-          // renameRemote sibling: re-spell the receipt's destination paths to
-          // the refreshed index spelling when the read-back proves the move
-          // effect already exists there. Zero remote writes; every missing
-          // fact leaves the receipt fail-closed.
-          await this.rebaseReceiptedRenameSpelling(refreshedRecord);
-        }
-      }
-      const checkpointStartedAt = Date.now();
-      try {
-        const checkpointMetrics = await this.commitCheckpointWithSpellingConvergence(
-          activeIntent.operationId,
-        );
-        recordCheckpointMetrics(
-          metrics.mutationPersistence,
-          checkpointMetrics,
-          Date.now() - checkpointStartedAt,
-        );
-      } catch (checkpointError) {
-        metrics.mutationPersistence.checkpointFailures++;
-        metrics.mutationPersistence.stagesMs.checkpointTotal +=
-          Date.now() - checkpointStartedAt;
-        throw checkpointError;
-      }
-      this.diag?.warn(
-        "execute",
-        `recorded mutation checkpoint retried in the same action — ${activeIntent.path}`,
-      );
-      return "applied";
-    } catch (checkpointError) {
-      const checkpointDetail = describeError(checkpointError);
-      const dbFingerprint = fingerprintIndexedDbError(checkpointError);
-      this.diag?.warn(
-        "execute",
-        `recorded mutation checkpoint retry failed — ${activeIntent.path}`,
-        dbFingerprint ?? checkpointDetail,
-      );
-      return "unresolved";
-    }
-  }
 
-  /** Settle the recovery-shape side effects of an applied mutation whose
-   *  checkpoint was replayed: count the item, keep the automatic-delete and
-   *  resolved-issue ledgers in step, and return the transfer outcome the
-   *  caller's finally has to publish. The success callbacks stay with the
-   *  caller, which owns the item's completion row. */
-  private async settleAppliedMutationRecovery(args: SettleAppliedMutationRecoveryArgs): Promise<SettleAppliedMutationRecoveryOutcome> {
-    const {
-      operationEpoch, result, transferMetrics, item,
-      metrics, fileSize, completedBefore, deletedBefore,
-      foldersCreatedBefore, foldersMovedBefore, foldersDeletedBefore, filesMovedBefore,
-      automaticHandlingPolicy, isFolderCreate, isFolderMove,
-      isFolderDelete, resolvedIssuePaths,
-    } = args;
-    let transferOutcome = args.transferOutcome;
-    let automaticDeleteCompleted = args.automaticDeleteCompleted;
-    if (!this.canContinue(operationEpoch, result)) {
-      transferOutcome = transferMetrics ? "cancelled" : null;
-      return { cancelled: true, transferOutcome };
-    }
-    if (item.type === SyncActionType.Upload && result.uploaded === completedBefore) {
-      result.uploaded++;
-      metrics.uploadBytes += Math.max(0, fileSize ?? 0);
-    } else if (item.type === SyncActionType.Download && result.downloaded === completedBefore) {
-      result.downloaded++;
-    } else if (
-      (item.type === SyncActionType.DeleteLocal || item.type === SyncActionType.DeleteRemote)
-      && result.deleted === deletedBefore
-    ) {
-      result.deleted++;
-    } else if (isFolderCreate(item)
-      && (result.foldersCreated ?? 0) === foldersCreatedBefore) {
-      result.foldersCreated = foldersCreatedBefore + 1;
-    } else if (isFolderMove(item)
-      && (result.foldersMoved ?? 0) === foldersMovedBefore) {
-      result.foldersMoved = foldersMovedBefore + 1;
-    } else if (isFolderDelete(item)
-      && (result.foldersDeleted ?? 0) === foldersDeletedBefore) {
-      result.foldersDeleted = foldersDeletedBefore + 1;
-    } else if (
-      (item.type === SyncActionType.MoveLocalFile
-        || (item.type === SyncActionType.RenameRemote
-          && Boolean(item.targetParentRemoteId)))
-      && (result.filesMoved ?? 0) === filesMovedBefore) {
-      result.filesMoved = filesMovedBefore + 1;
-    }
-    if (automaticHandlingPolicy.autoDeleteLocalFiles
-      && item.type === SyncActionType.DeleteLocal
-      && !automaticDeleteCompleted) {
-      metrics.automaticHandling.deleteLocal.completed++;
-      automaticDeleteCompleted = true;
-    }
-    if (transferMetrics) {
-      transferOutcome = "succeeded";
-      transferMetrics.logicalBytes += Math.max(0, fileSize ?? 0);
-    }
-    if (isResolvedIssueAction(item.type)) {
-      resolvedIssuePaths.add(item.path);
-      if (item.renameFrom) resolvedIssuePaths.add(item.renameFrom);
-    }
-    return { cancelled: false, transferOutcome };
-  }
-
-  /** Build the mutation checkpoint from the item's committed effects and
-   *  persist the applied mutation's receipt before the checkpoint commit is
-   *  decided; every input is read-only. */
-  private async persistPlanItemMutationReceipt(
-    args: PlanItemMutationReceiptArgs,
-  ): Promise<void> {
-    const { mutationIntent, metrics } = args;
-    const receiptStartedAt = Date.now();
-    const receipt = this.buildPlanItemMutationReceipt(args);
-    await this.state.recordMutationReceipt(receipt);
-    this.diag?.log(
-      "state",
-      "mutation receipt persisted after execution",
-      {
-        operationId: mutationIntent.operationId,
-        action: mutationIntent.action,
-        path: mutationIntent.path,
-        completedAt: receipt.completedAt,
-        mutations: 0,
-      },
-    );
-    metrics.mutationPersistence.receiptWrites++;
-    metrics.mutationPersistence.stagesMs.receiptPersist +=
-      Date.now() - receiptStartedAt;
-  }
-
-  /** Receipt construction half of `persistPlanItemMutationReceipt`; the
-   *  cleanup wave collects these and writes them in one device-local commit
-   *  together with its cloud-deletion clues. */
-  private buildPlanItemMutationReceipt(
-    args: PlanItemMutationReceiptArgs,
-  ): MutationReceiptV1 {
-    const {
-      item,
-      itemResult,
-      itemRemoteUpserts,
-      itemRemoteDeletes,
-      mutationIntent,
-      automaticHandlingPolicy,
-      isFolderMove,
-      isFolderDelete,
-    } = args;
-    const checkpoint = emptyMutationCheckpoint();
-    checkpoint.remoteUpserts.push(...itemRemoteUpserts.splice(0));
-    checkpoint.remoteDeletes.push(...itemRemoteDeletes.splice(0));
-    if (itemResult.baseUpsert) checkpoint.baseUpserts.push(itemResult.baseUpsert);
-    if (itemResult.baseRemoval) checkpoint.baseRemovals.push(itemResult.baseRemoval);
-    if (itemResult.folderUpsert) checkpoint.folderUpserts = [itemResult.folderUpsert];
-    if (itemResult.folderDelete) checkpoint.folderDeletes = [itemResult.folderDelete];
-    if (
-      isFolderMove(item)
-      || isFolderDelete(item)
-    ) {
-      const remoteId = item.folder?.remoteId;
-      if (remoteId) {
-        checkpoint.folderMoveHintRemovals = isFolderMove(item) && item.renameFrom
-          ? this.folderIdentityIdsAtOrBelow(item.renameFrom)
-          : [remoteId];
-      }
-    }
-    // A committed file move consumes the host rename evidence that proved it
-    // (and any stale hint for the same identity). Both file move directions
-    // share the same identity, so either one settles the hint.
-    if (
-      (item.type === SyncActionType.RenameRemote
-        || item.type === SyncActionType.MoveLocalFile)
-      && item.remote?.driveId
-    ) {
-      checkpoint.fileMoveHintRemovals = [item.remote.driveId];
-    }
-    if (itemResult.contentAlignedFromRemote) {
-      checkpoint.contentAlignedFromRemote = true;
-    }
-    // A folder delete settles its own confirmation row here. Without this the
-    // row would outlive the checkpoint, and once the decision is consumed the
-    // UI would show it as pending again until the next plan pruned it.
-    if (isFolderDelete(item)) {
-      checkpoint.pendingDeleteRemovals.push(item.path);
-    }
-    if (automaticHandlingPolicy.autoDeleteLocalFiles
-      && item.type === SyncActionType.DeleteLocal) {
-      checkpoint.pendingDeleteRemovals.push(item.path);
-    }
-    return {
-      version: 1,
-      operationId: mutationIntent.operationId,
-      completedAt: Date.now(),
-      checkpoint,
-    };
-  }
-
+  // ---- 14. 下载窗口/核验/提交 — 预览守卫已归位 ----
   /** Fill fresh pre-signed download URLs from one batched metadata read into
    *  the plan items it was read for. Acceptance is the shared identity gate and
    *  nothing else: an entry fills its item only while it still carries the
@@ -20045,7 +21061,7 @@ export class SyncExecutor {
           let content: ArrayBuffer;
           const transferStartedAt = Date.now();
           try {
-            const lanHint = this.provider.shouldAttemptLan?.(item.remote!.size) === true
+            const lanHint = this.provider.lanTransfer?.shouldAttempt(item.remote!.size) === true
               ? {
                 path: item.path,
                 eTag: item.remote!.eTag,
@@ -20055,7 +21071,7 @@ export class SyncExecutor {
               : null;
             const downloadWithLan = lanHint === null
               ? undefined
-              : this.provider.downloadFileWithLan?.bind(this.provider);
+              : this.provider.lanTransfer?.downloadWithLan.bind(this.provider.lanTransfer);
           content = await this.trackTransfer(
               "download",
               callbacks.onFileProgress,
@@ -20461,6 +21477,70 @@ export class SyncExecutor {
     });
   }
 
+  /** One `$batch` identity re-read for a read-only group's hashless
+   *  downloads, then the per-file payload gate. A missing item or eTag drift
+   *  fails that file; a failed batch call fails every hashless member.
+   *  Nothing here writes durable state. Returns the check's own wall clock so
+   *  the caller can attribute it. Shared by the execution download window and
+   *  the plan-time descendant baseline reconstruction — both are read-only
+   *  verify groups and must keep the same rule. */
+  private async verifyHashlessDownloadedGroup(args: {
+    items: readonly SyncPlanItem[];
+    downloaded: ReadonlyArray<{ size: number; hash: string } | undefined>;
+    metadataBatchClient: ReturnType<typeof resolveBatchMetadataClient>;
+    canBatchMetadata: boolean;
+    onFailure: (index: number, error: unknown) => void;
+  }): Promise<number> {
+    const {
+      items,
+      downloaded,
+      metadataBatchClient,
+      canBatchMetadata,
+      onFailure,
+    } = args;
+    const hashlessVerificationIndexes = items.flatMap((item, index) =>
+      downloaded[index] !== undefined
+      && item.remote
+      && !item.remote.sha256Hash
+        ? [index]
+        : [],
+    );
+    if (
+      !metadataBatchClient
+      || !canBatchMetadata
+      || hashlessVerificationIndexes.length === 0
+    ) return 0;
+    const remoteVerifyStartedAt = Date.now();
+    try {
+      const currentById = await metadataBatchClient(
+        hashlessVerificationIndexes.map(
+          (index) => items[index].remote!.driveId,
+        ),
+        "downloadVersionVerify",
+      );
+      for (const index of hashlessVerificationIndexes) {
+        const item = items[index];
+        const current = currentById.get(item.remote!.driveId);
+        try {
+          if (!refreshedMetadataMatchesIdentity(current, item.remote!.driveId, item.remote!.eTag)) {
+            throw new DownloadRemoteVersionChangedError(item.path);
+          }
+          await this.verifyDownloadedPayload(
+            item.path,
+            item.remote!,
+            downloaded[index]!,
+            true,
+          );
+        } catch (error) {
+          onFailure(index, error);
+        }
+      }
+    } catch (error) {
+      for (const index of hashlessVerificationIndexes) onFailure(index, error);
+    }
+    return Date.now() - remoteVerifyStartedAt;
+  }
+
   /** One `$batch` identity re-read for the whole commit group's hashless
    *  files, then the per-file payload gate. A missing item or eTag drift
    *  marks that file's prepared slot failed with
@@ -20476,61 +21556,64 @@ export class SyncExecutor {
     canBatchMetadata: boolean;
     metrics: ExecutionMetrics;
   }): Promise<number> {
-    const { group, metadataBatchClient, canBatchMetadata, metrics } = args;
+    const {
+      group,
+      metadataBatchClient,
+      canBatchMetadata,
+      metrics,
+    } = args;
     const prepared = group.prepared;
-    const hashlessVerificationIndexes = prepared.flatMap(
-      (preparedItem, index) =>
+    const remoteVerifyMs = await this.verifyHashlessDownloadedGroup({
+      items: group.items,
+      downloaded: prepared.map((preparedItem) =>
         preparedItem.error === undefined
-          && preparedItem.downloaded
-          && !group.items[index].remote?.sha256Hash
-          ? [index]
-          : [],
-    );
-    let remoteVerifyMs = 0;
-    if (
-      metadataBatchClient
-      && canBatchMetadata
-      && hashlessVerificationIndexes.length > 0
-    ) {
-      const remoteVerifyStartedAt = Date.now();
-      try {
-        const currentById = await metadataBatchClient(
-          hashlessVerificationIndexes.map(
-            (index) => group.items[index].remote!.driveId,
-          ),
-          "downloadVersionVerify",
-        );
-        for (const index of hashlessVerificationIndexes) {
-          const item = group.items[index];
-          const current = currentById.get(item.remote!.driveId);
-          try {
-            if (!refreshedMetadataMatchesIdentity(current, item.remote!.driveId, item.remote!.eTag)) {
-              throw new DownloadRemoteVersionChangedError(item.path);
-            }
-            await this.verifyDownloadedPayload(
-              item.path,
-              item.remote!,
-              prepared[index].downloaded!,
-              true,
-            );
-          } catch (error) {
-            // Mutate the existing slot instead of replacing it: the same
-            // object is referenced by the group's source transfer batch, and
-            // that batch's failure flag is what the adaptive policy reads.
-            prepared[index].error = error;
-          }
-        }
-      } catch (error) {
-        for (const index of hashlessVerificationIndexes) {
-          prepared[index].error = error;
-        }
-      } finally {
-        remoteVerifyMs = Date.now() - remoteVerifyStartedAt;
-        metrics.fileTransfers.download.stagesMs.remoteVersionVerify +=
-          remoteVerifyMs;
-      }
-    }
+          ? preparedItem.downloaded
+          : undefined),
+      metadataBatchClient,
+      canBatchMetadata,
+      onFailure: (index, error) => {
+        // Mutate the existing slot instead of replacing it: the same object is
+        // referenced by the group's source transfer batch, and that batch's
+        // failure flag is what the adaptive policy reads.
+        prepared[index].error = error;
+      },
+    });
+    metrics.fileTransfers.download.stagesMs.remoteVersionVerify +=
+      remoteVerifyMs;
     return remoteVerifyMs;
+  }
+
+  /** Presentation-only preview for a download whose payload bytes are
+   *  complete but whose local commit/checkpoint has not run yet.
+   *
+   *  The prefetch pipeline raises the visible `x/y` and shows the row at the
+   *  same beat (2026-11-20 / 2026-11-27); files above the prefetch ceiling
+   *  (> 8 MiB), rename/move members and every other non-prefetchable download
+   *  run through the single-item lane, where the counter only moved once the
+   *  whole item settled — a 94.7 MB transfer kept the sidebar at `0/1` for its
+   *  whole duration (2026-12-02 field report, S3j lane). The community-plugin
+   *  bundle pre-download runs even earlier, before the window, with the same
+   *  gap. Both call here: bytes local → counter +1 → row visible. The durable
+   *  completion still replaces the preview in place and owns the final count;
+   *  an abort flips the row instead of leaving a false success.
+   *
+   *  Only a full-sync round owns the round counter here; a side action keeps
+   *  its own batch accounting (its downloads do not pass this method, and the
+   *  guard keeps a shared store safe if a future call site ever does). */
+  private previewDownloadContentLanded(item: SyncPlanItem): void {
+    const store = this.progressStore;
+    if (!store || store.state.activityKind === "sideAction") return;
+    const visible = Math.max(
+      store.state.current,
+      store.state.processedCurrent ?? 0,
+    );
+    store.setProcessedCurrent(visible + 1);
+    store.addProvisionalCompletedFile({
+      path: item.path,
+      status: SyncProgressStore.actionToStatus(item.type),
+      actionType: item.type,
+      fileSize: fileSizeForAction(item, item.type),
+    });
   }
 
   /** Resolve the folder's parent identity from the committed V2 envelope and
@@ -20647,6 +21730,72 @@ export class SyncExecutor {
     );
   }
 
+  // ---- 15. 配置 setter 与提供方门面 — 门面连续 ----
+  /**
+   * 切换本轮及后续轮次使用的远端 provider（W2b 接线）。
+   *
+   * 只在没有轮次在跑时允许；调用方负责保证已拿到同步锁。切换是**整实例**的：
+   * 执行器里 176 处 `this.provider` 全部经这一个字段读取，所以换 provider 不需要
+   * 逐处改签名。OneDrive 与 WebDAV 的 scope、能力位、身份语义都不同，因此调用方
+   * （`main.ts` 的云端分流）必须同时提供匹配的 `providerScope`。
+   *
+   * 返回 false 表示当前有同步在跑，调用方应按「稍后重试」处理，不要强切。
+   */
+  setProvider(provider: SyncProviderV2, providerScope?: SyncScope): boolean {
+    if (this.running || this.sideActionRunning) return false;
+    this.provider = provider;
+    this.providerScope = providerScope;
+    return true;
+  }
+
+  setAutomaticHandlingPolicy(policy: Readonly<AutomaticHandlingPolicy>): void {
+    this.automaticHandlingPolicy = { ...policy };
+  }
+
+  setSyncDirection(direction: SyncDirection): void {
+    this.syncDirection = readSyncDirection(direction);
+  }
+
+  /**
+   * 建计划时喂给 `buildCanonicalPlanCandidateV2` 的目录级确认标记输入＝**设备设置
+   * 本身**，不是本轮的模式生效策略。
+   *
+   * 单向模式把文件级删除跟随强制恒开（见 run() 里的模式生效策略与 finalize 挂点），
+   * 但排除块（配置白名单含 `themes/`／`snippets/`、社区插件、自身构筑物）保留双向
+   * 裁决：标记必须按设置值先建出来，再由 finalize 对模式自己的范围清掉。若这里直接
+   * 喂强制值，排除块的非空目录会被静默跟随删除，用户拿不到双向该有的确认行
+   * （2026-10-12 review）。
+   *
+   * W2b-2：提供方报告身份账本尚未确认时强制 false——目录级删除的
+   * `requiresConfirmation=false` 正是在这里定下来的，执行器的策略收口管不到
+   * 已经建好的标记，所以必须在建计划期就关掉。
+   */
+  private planBuildAutomaticDeleteLocalFiles(): boolean {
+    if (!this.providerConfirmsIdentity()) return false;
+    // 2026-11-28 B：路径身份云端的单向同步不自动跟随云端删除——建计划期就
+    // 保留目录删除的确认标记，避免它们在 finalize 前被标成自动动作。
+    if (this.syncDirection === "one-way" && this.providerUsesPathIdentity()) {
+      return false;
+    }
+    return this.automaticHandlingPolicy.autoDeleteLocalFiles;
+  }
+
+  setCommunityPluginSyncPolicy(
+    policy: Readonly<CommunityPluginSyncPolicyV1>,
+  ): void {
+    this.communityPluginSyncPolicy = cloneCommunityPluginSyncPolicy(policy);
+  }
+
+  getMobileDesktopOnlyCommunityPluginIds(): string[] {
+    return [...this.mobileDesktopOnlyPluginIds].sort((left, right) =>
+      left.localeCompare(right));
+  }
+
+  /** 本轮履约的命名策略；缺省为 OneDrive 历史口径。 */
+  private get providerNamingPolicy(): RemoteNamingPolicy {
+    return this.provider.profile.naming ?? DEFAULT_REMOTE_NAMING_POLICY;
+  }
+
   /**
    * Hard single-upload limit for the active provider, or undefined when the
    * provider can split large writes (resumable upload). OneDrive's
@@ -20654,28 +21803,36 @@ export class SyncExecutor {
    * not become a planning skip.
    */
   private get providerUploadLimitBytes(): number | undefined {
-    const capabilities = this.provider.capabilities;
-    if (!capabilities || capabilities.resumableUpload) return undefined;
-    return capabilities.maxSinglePutBytes;
+    return this.provider.profile.singlePutLimitBytes;
   }
 
   /**
-   * Stable-id contract; missing capabilities (partial mocks) keep the
-   * historical OneDrive default.
+   * Stable-id contract; `profile.identity` is the single source.
    */
   private providerKeepsStableIdentity(): boolean {
-    const capabilities = this.provider.capabilities as
-      | { readonly stableIdentity?: boolean }
-      | undefined;
-    return capabilities?.stableIdentity !== false;
+    return this.provider.profile.identity === "stable-id";
   }
 
-  /** Missing capabilities (partial mocks) keep the historical OneDrive default. */
+  /**
+   * Whether the ordinary planner may hand a no-descendant same-path pair to
+   * the shared-folder review. The review snapshot re-plans the same facts, so
+   * both entry points read this one decision; a mismatch makes a row that the
+   * plan produced but the dialog cannot reproduce.
+   */
+  private allowSamePathSharedFolderReview(): boolean {
+    return this.providerKeepsStableIdentity()
+      && this.syncDirection !== "one-way"
+      && (this.state as StateManager & {
+        activeSyncScopeExpansion?: unknown;
+      }).activeSyncScopeExpansion == null
+      && (this.state as StateManager & {
+        hadScopeExpansionMarker?: boolean;
+      }).hadScopeExpansionMarker !== true;
+  }
+
+  /** Conditional delete is a static fact of the active provider. */
   private providerSupportsConditionalDelete(): boolean {
-    const capabilities = this.provider.capabilities as
-      | { readonly conditionalDelete?: boolean }
-      | undefined;
-    return capabilities?.conditionalDelete !== false;
+    return this.provider.profile.conditionalDelete;
   }
 
   /**
@@ -20685,48 +21842,22 @@ export class SyncExecutor {
    * here feeds planning, retries or user-visible copy.
    */
   private collectWebDavRoundDiagnostics(): Record<string, unknown> | null {
-    const provider = this.provider as {
-      webDavRoundStats?: () => {
-        requests: { total: number; byMethod: Record<string, number> };
-        listings: { calls: number; maxPages: number };
-        retries: number;
-        status: {
-          network: number;
-          rateLimited: number;
-          server: number;
-          locked: number;
-        };
-      };
-      capabilities?: Readonly<{
-        stableIdentity?: boolean;
-        conditionalCreate?: boolean;
-        conditionalUpdate?: boolean;
-        conditionalDelete?: boolean;
-        serverSideMove?: boolean;
-        rangeDownload?: boolean;
-        resumableUpload?: boolean;
-        maxSinglePutBytes?: number;
-      }>;
-    };
-    if (typeof provider.webDavRoundStats !== "function") return null;
-    const stats = provider.webDavRoundStats();
-    const capabilities = provider.capabilities;
+    const diagnostics = this.provider.diagnostics;
+    if (!diagnostics) return null;
+    const stats = diagnostics.roundStats();
+    const capabilities = diagnostics.capabilities;
     return {
       ...stats,
-      ...(capabilities
-        ? {
-            capabilities: {
-              maxSinglePutBytes: capabilities.maxSinglePutBytes,
-              stableIdentity: capabilities.stableIdentity,
-              conditionalCreate: capabilities.conditionalCreate,
-              conditionalUpdate: capabilities.conditionalUpdate,
-              conditionalDelete: capabilities.conditionalDelete,
-              serverSideMove: capabilities.serverSideMove,
-              rangeDownload: capabilities.rangeDownload,
-              resumableUpload: capabilities.resumableUpload,
-            },
-          }
-        : {}),
+      capabilities: {
+        maxSinglePutBytes: capabilities.maxSinglePutBytes,
+        stableIdentity: capabilities.stableIdentity,
+        conditionalCreate: capabilities.conditionalCreate,
+        conditionalUpdate: capabilities.conditionalUpdate,
+        conditionalDelete: capabilities.conditionalDelete,
+        serverSideMove: capabilities.serverSideMove,
+        rangeDownload: capabilities.rangeDownload,
+        resumableUpload: capabilities.resumableUpload,
+      },
     };
   }
 
@@ -20744,17 +21875,6 @@ export class SyncExecutor {
       }
     | undefined {
     if (this.providerKeepsStableIdentity()) return undefined;
-    // Path identity alone is not enough: the decomposition leans on a real
-    // server-side file MOVE. S3 has no such primitive, so it must keep its
-    // current behaviour instead of planning RenameRemote items.
-    const provider = this.provider as {
-      moveItemById?: unknown;
-      renameItem?: unknown;
-    };
-    if (
-      typeof provider.moveItemById !== "function"
-      || typeof provider.renameItem !== "function"
-    ) return undefined;
     const state = this.state as {
       pendingPathIdentityFolderMoves?: readonly {
         sourcePath: string;
@@ -20779,10 +21899,7 @@ export class SyncExecutor {
    * 推断与自动删除全部关闭。
    */
   private providerConfirmsIdentity(): boolean {
-    const provider = this.provider as {
-      readonly identityLedgerConfirmed?: boolean;
-    };
-    return provider.identityLedgerConfirmed !== false;
+    return this.provider.identityLedger?.identityLedgerConfirmed !== false;
   }
 
   /**
@@ -20793,49 +21910,251 @@ export class SyncExecutor {
    * 返回 false，行为逐字节不变。
    */
   private providerUsesPathIdentity(): boolean {
-    const provider = this.provider as {
-      readonly usesPathIdentity?: boolean;
-    };
-    return provider.usesPathIdentity === true;
+    return this.provider.profile.identity === "path";
   }
 
-  /**
-   * 提供方的字节进度形状是否为整包（`transferByteSignal = "whole-body"`，
-   * WebDAV）：字节只在落地时上报，活体测速必须改读累计口径。OneDrive 与
-   * 旧 mock 没有这个属性，返回 false，逐 tick 差分行为不变。
-   */
-  providerReportsWholeBodyTransfers(): boolean {
-    const provider = this.provider as {
-      readonly transferByteSignal?: string;
-    };
-    return provider.transferByteSignal === "whole-body";
-  }
-
-  /** 本轮整包传输的累计读数事实（字节在落地时入账，忙碌取在飞并集）。 */
-  getWholeBodyTransferFacts(
-    now: number = Date.now(),
-  ): Record<"upload" | "download", { bytes: number; ms: number }> {
-    const window = this.activeRunMetrics
-      ? this.wholeBodyRateWindows.get(this.activeRunMetrics)
-      : undefined;
-    return window?.snapshot(now)
-      ?? {
-        upload: { bytes: 0, ms: 0 },
-        download: { bytes: 0, ms: 0 },
-      };
-  }
-
-  /** 当前运行账本的整包窗口；没有活跃轮次时返回 null。 */
-  private wholeBodyRateWindowFor(
-    metrics: ExecutionMetrics | null,
-  ): WholeBodyRateWindow | null {
-    if (metrics === null) return null;
-    let window = this.wholeBodyRateWindows.get(metrics);
-    if (window === undefined) {
-      window = new WholeBodyRateWindow();
-      this.wholeBodyRateWindows.set(metrics, window);
+  // ---- 16. 未回执结算与账本恢复 — 主块头 ----
+  /** Retry the recorded mutation checkpoint in the same action when the
+   *  failed intent already has a receipt: the receipt proves the target
+   *  change landed, so only the checkpoint commit is replayed, with one
+   *  read-only remote-hierarchy rebase for the upload-parent mismatch or the
+   *  rename destination-spelling alias, and one spelling convergence when the
+   *  live service still projects the identity under another case/Unicode
+   *  spelling (the reducer's three path refusals). */
+  private async recoverReceiptedMutationFailure(args: RecoverReceiptedMutationFailureArgs): Promise<SideMutationRecoveryOutcome> {
+    const { error, activeIntent, activeRecord, operationEpoch, result, metrics } = args;
+    try {
+      if (isV2StatePathRefusalError(error)) {
+        // The hierarchy may have changed after this run's initial
+        // scan. Refresh the committed identity tree once per round, then
+        // retry the exact receipt against that new tree. This is read-only
+        // recovery; it never rewrites the plan or relaxes the reducer.
+        //
+        // The base-upsert class joined this lane for the 2026-11-05 field
+        // case: a download receipt at `科研大神/meta分析.md` could never
+        // commit while the committed index projected the same identity at
+        // `科研大神/Meta分析.md`, so the round stopped and every conflict
+        // click failed until another ordinary sync rebuilt the tree. The
+        // cross-round lane already repaired this class; the same-round lane
+        // did not.
+        if (
+          this.activeSyncScope
+          && !this.mutationRecoveryHierarchyRebuiltThisRound
+        ) {
+          this.mutationRecoveryHierarchyRebuiltThisRound = true;
+          await this.rebuildRemoteStateFromIdentitySnapshot(
+            operationEpoch,
+            result,
+            this.activeSyncScope,
+          );
+        }
+        const refreshedRecord = this.state.mutationLedger.find(
+          (entry) => entry.intent.operationId === activeIntent.operationId,
+        ) ?? activeRecord;
+        const rebasedReceipt = await this.rebaseReceiptedUploadParent(refreshedRecord);
+        if (rebasedReceipt) {
+          const receiptStartedAt = Date.now();
+          await this.state.recordMutationReceipt(rebasedReceipt);
+          metrics.mutationPersistence.receiptWrites++;
+          metrics.mutationPersistence.stagesMs.receiptPersist +=
+            Date.now() - receiptStartedAt;
+          this.diag?.log(
+            "state",
+            `rebound same-action upload receipt after remote hierarchy refresh — ${activeIntent.path}`,
+            { operationId: activeIntent.operationId, mutations: 0 },
+          );
+        } else {
+          // renameRemote sibling: re-spell the receipt's destination paths to
+          // the refreshed index spelling when the read-back proves the move
+          // effect already exists there. Zero remote writes; every missing
+          // fact leaves the receipt fail-closed.
+          await this.rebaseReceiptedRenameSpelling(refreshedRecord);
+        }
+      }
+      const checkpointStartedAt = Date.now();
+      try {
+        const checkpointMetrics = await this.commitCheckpointWithSpellingConvergence(
+          activeIntent.operationId,
+        );
+        recordCheckpointMetrics(
+          metrics.mutationPersistence,
+          checkpointMetrics,
+          Date.now() - checkpointStartedAt,
+        );
+      } catch (checkpointError) {
+        metrics.mutationPersistence.checkpointFailures++;
+        metrics.mutationPersistence.stagesMs.checkpointTotal +=
+          Date.now() - checkpointStartedAt;
+        throw checkpointError;
+      }
+      this.diag?.warn(
+        "execute",
+        `recorded mutation checkpoint retried in the same action — ${activeIntent.path}`,
+      );
+      return "applied";
+    } catch (checkpointError) {
+      const checkpointDetail = describeError(checkpointError);
+      const dbFingerprint = fingerprintIndexedDbError(checkpointError);
+      this.diag?.warn(
+        "execute",
+        `recorded mutation checkpoint retry failed — ${activeIntent.path}`,
+        dbFingerprint ?? checkpointDetail,
+      );
+      return "unresolved";
     }
-    return window;
+  }
+
+  /** Settle the recovery-shape side effects of an applied mutation whose
+   *  checkpoint was replayed: count the item, keep the automatic-delete and
+   *  resolved-issue ledgers in step, and return the transfer outcome the
+   *  caller's finally has to publish. The success callbacks stay with the
+   *  caller, which owns the item's completion row. */
+  private async settleAppliedMutationRecovery(args: SettleAppliedMutationRecoveryArgs): Promise<SettleAppliedMutationRecoveryOutcome> {
+    const {
+      operationEpoch, result, transferMetrics, item,
+      metrics, fileSize, completedBefore, deletedBefore,
+      foldersCreatedBefore, foldersMovedBefore, foldersDeletedBefore, filesMovedBefore,
+      automaticHandlingPolicy, isFolderCreate, isFolderMove,
+      isFolderDelete, resolvedIssuePaths,
+    } = args;
+    let transferOutcome = args.transferOutcome;
+    let automaticDeleteCompleted = args.automaticDeleteCompleted;
+    if (!this.canContinue(operationEpoch, result)) {
+      transferOutcome = transferMetrics ? "cancelled" : null;
+      return { cancelled: true, transferOutcome };
+    }
+    if (item.type === SyncActionType.Upload && result.uploaded === completedBefore) {
+      result.uploaded++;
+      metrics.uploadBytes += Math.max(0, fileSize ?? 0);
+    } else if (item.type === SyncActionType.Download && result.downloaded === completedBefore) {
+      result.downloaded++;
+    } else if (
+      (item.type === SyncActionType.DeleteLocal || item.type === SyncActionType.DeleteRemote)
+      && result.deleted === deletedBefore
+    ) {
+      result.deleted++;
+    } else if (isFolderCreate(item)
+      && (result.foldersCreated ?? 0) === foldersCreatedBefore) {
+      result.foldersCreated = foldersCreatedBefore + 1;
+    } else if (isFolderMove(item)
+      && (result.foldersMoved ?? 0) === foldersMovedBefore) {
+      result.foldersMoved = foldersMovedBefore + 1;
+    } else if (isFolderDelete(item)
+      && (result.foldersDeleted ?? 0) === foldersDeletedBefore) {
+      result.foldersDeleted = foldersDeletedBefore + 1;
+    } else if (
+      (item.type === SyncActionType.MoveLocalFile
+        || (item.type === SyncActionType.RenameRemote
+          && Boolean(item.targetParentRemoteId)))
+      && (result.filesMoved ?? 0) === filesMovedBefore) {
+      result.filesMoved = filesMovedBefore + 1;
+    }
+    if (automaticHandlingPolicy.autoDeleteLocalFiles
+      && item.type === SyncActionType.DeleteLocal
+      && !automaticDeleteCompleted) {
+      metrics.automaticHandling.deleteLocal.completed++;
+      automaticDeleteCompleted = true;
+    }
+    if (transferMetrics) {
+      transferOutcome = "succeeded";
+      transferMetrics.logicalBytes += Math.max(0, fileSize ?? 0);
+    }
+    if (isResolvedIssueAction(item.type)) {
+      resolvedIssuePaths.add(item.path);
+      if (item.renameFrom) resolvedIssuePaths.add(item.renameFrom);
+    }
+    return { cancelled: false, transferOutcome };
+  }
+
+  /** Build the mutation checkpoint from the item's committed effects and
+   *  persist the applied mutation's receipt before the checkpoint commit is
+   *  decided; every input is read-only. */
+  private async persistPlanItemMutationReceipt(
+    args: PlanItemMutationReceiptArgs,
+  ): Promise<void> {
+    const { mutationIntent, metrics } = args;
+    const receiptStartedAt = Date.now();
+    const receipt = this.buildPlanItemMutationReceipt(args);
+    await this.state.recordMutationReceipt(receipt);
+    this.diag?.log(
+      "state",
+      "mutation receipt persisted after execution",
+      {
+        operationId: mutationIntent.operationId,
+        action: mutationIntent.action,
+        path: mutationIntent.path,
+        completedAt: receipt.completedAt,
+        mutations: 0,
+      },
+    );
+    metrics.mutationPersistence.receiptWrites++;
+    metrics.mutationPersistence.stagesMs.receiptPersist +=
+      Date.now() - receiptStartedAt;
+  }
+
+  /** Receipt construction half of `persistPlanItemMutationReceipt`; the
+   *  cleanup wave collects these and writes them in one device-local commit
+   *  together with its cloud-deletion clues. */
+  private buildPlanItemMutationReceipt(
+    args: PlanItemMutationReceiptArgs,
+  ): MutationReceiptV1 {
+    const {
+      item,
+      itemResult,
+      itemRemoteUpserts,
+      itemRemoteDeletes,
+      mutationIntent,
+      automaticHandlingPolicy,
+      isFolderMove,
+      isFolderDelete,
+    } = args;
+    const checkpoint = emptyMutationCheckpoint();
+    checkpoint.remoteUpserts.push(...itemRemoteUpserts.splice(0));
+    checkpoint.remoteDeletes.push(...itemRemoteDeletes.splice(0));
+    if (itemResult.baseUpsert) checkpoint.baseUpserts.push(itemResult.baseUpsert);
+    if (itemResult.baseRemoval) checkpoint.baseRemovals.push(itemResult.baseRemoval);
+    if (itemResult.folderUpsert) checkpoint.folderUpserts = [itemResult.folderUpsert];
+    if (itemResult.folderDelete) checkpoint.folderDeletes = [itemResult.folderDelete];
+    if (
+      isFolderMove(item)
+      || isFolderDelete(item)
+    ) {
+      const remoteId = item.folder?.remoteId;
+      if (remoteId) {
+        checkpoint.folderMoveHintRemovals = isFolderMove(item) && item.renameFrom
+          ? this.folderIdentityIdsAtOrBelow(item.renameFrom)
+          : [remoteId];
+      }
+    }
+    // A committed file move consumes the host rename evidence that proved it
+    // (and any stale hint for the same identity). Both file move directions
+    // share the same identity, so either one settles the hint.
+    if (
+      (item.type === SyncActionType.RenameRemote
+        || item.type === SyncActionType.MoveLocalFile)
+      && item.remote?.driveId
+    ) {
+      checkpoint.fileMoveHintRemovals = [item.remote.driveId];
+    }
+    if (itemResult.contentAlignedFromRemote) {
+      checkpoint.contentAlignedFromRemote = true;
+    }
+    // A folder delete settles its own confirmation row here. Without this the
+    // row would outlive the checkpoint, and once the decision is consumed the
+    // UI would show it as pending again until the next plan pruned it.
+    if (isFolderDelete(item)) {
+      checkpoint.pendingDeleteRemovals.push(item.path);
+    }
+    if (automaticHandlingPolicy.autoDeleteLocalFiles
+      && item.type === SyncActionType.DeleteLocal) {
+      checkpoint.pendingDeleteRemovals.push(item.path);
+    }
+    return {
+      version: 1,
+      operationId: mutationIntent.operationId,
+      completedAt: Date.now(),
+      checkpoint,
+    };
   }
 
   private createMutationIntent(item: SyncPlanItem, scope: SyncScope): MutationIntent {
@@ -21530,653 +22849,6 @@ export class SyncExecutor {
     );
   }
 
-  /**
-   * Advance the visible file-processing counter one bundle member at a time.
-   * A reviewed whole-plugin settlement runs inside one side action whose
-   * outer path is the plugin root, so without per-member updates the top
-   * status panel would show 1/1 while every member file is being written.
-   * `position` is the monotonic 1-based ordinal of the member being started
-   * (not its index in the members array: the keep-local commit order sorts
-   * manifest.json last, which would otherwise make the counter jump around).
-   */
-  private advanceBundleSettlementProgress(
-    settlement: Readonly<CommunityPluginBundleSettlementV2>,
-    position: number,
-    memberPath: string,
-    actionType: SyncActionType,
-  ): void {
-    const total = Math.max(1, settlement.members.length);
-    this.progressStore?.setProgress(
-      Math.min(Math.max(1, position), total),
-      total,
-      memberPath,
-      actionType,
-    );
-    this.onProgressUpdate?.();
-  }
-
-  /**
-   * Continue one reviewed whole-plugin choice without splitting its members
-   * into independent user decisions. Cloud-to-local replacement keeps its
-   * local rollback journal; local-to-cloud publication receipts each member
-   * before proceeding so an interruption resumes the same chosen direction.
-   */
-  private async resumeCommunityPluginBundleSettlement(
-    record: Readonly<MutationLedgerEntryV1>,
-    operationEpoch: number | undefined,
-    allowExternalMutation: boolean,
-    onExternalMutation?: () => void,
-  ): Promise<void> {
-    const settlement = record.manualResolution;
-    if (
-      !settlement
-      || settlement.version !== 2
-      || settlement.kind !== "community-plugin-bundle-settlement"
-      || isFolderMutationIntent(record.intent)
-    ) {
-      throw new Error(
-        `Community plugin bundle settlement is unavailable: ${record.intent.operationId}`,
-      );
-    }
-    const receipts = settlement.members.map((member) => member.receipt);
-    if (settlement.choice === "keep-local") {
-      await this.resumeCommunityPluginKeepLocalSettlement(
-        record,
-        settlement,
-        operationEpoch,
-        allowExternalMutation,
-        onExternalMutation,
-      );
-      return;
-    }
-    if (receipts.some(Boolean) && receipts.some((receipt) => !receipt)) {
-      throw new Error(
-        `Community plugin bundle receipts are incomplete: ${record.intent.operationId}`,
-      );
-    }
-
-    if (receipts.every(Boolean)) {
-      await this.verifyCommunityPluginBundleSettlementTarget(record);
-      await this.state.commitCommunityPluginBundleSettlementCheckpoint(record);
-      return;
-    }
-
-    const localByPath = new Map<string, LocalFileInspection>();
-    const remoteByPath = new Map<string, RemoteFileEntry | undefined>();
-    for (const member of settlement.members) {
-      const local = await this.inspectLocalPath(member.intent.path, {
-        allowExcludedForRecovery: true,
-      });
-      if (!local || local.status === "uncertain") {
-        throw new Error(
-          `Community plugin bundle local facts are unavailable: ${member.intent.path}`,
-        );
-      }
-      localByPath.set(member.intent.path, local);
-      remoteByPath.set(
-        member.intent.path,
-        await this.inspectCommunityPluginBundleRemote(member.intent),
-      );
-    }
-
-    const allOriginal = settlement.members.every((member) =>
-      this.inspectionMatchesExpectation(
-        localByPath.get(member.intent.path)!,
-        member.intent.expectedLocal,
-      ));
-    const allTarget = settlement.members.every((member) =>
-      this.communityPluginBundleLocalMatchesTarget(
-        localByPath.get(member.intent.path)!,
-        member.intent,
-      ));
-    if (!allOriginal && !allTarget) {
-      throw new Error(
-        `Community plugin bundle facts changed: ${record.intent.operationId}`,
-      );
-    }
-
-    if (!allTarget) {
-      await this.applyCommunityPluginBundleSettlementReplacement({
-        record,
-        settlement,
-        operationEpoch,
-        allowExternalMutation,
-        onExternalMutation,
-        localByPath,
-        remoteByPath,
-        allOriginal,
-      });
-    }
-
-    const nextReceipts = await this.buildCommunityPluginBundleSettlementReceipts(
-      settlement,
-    );
-    if (!await this.state.recordCommunityPluginBundleSettlementReceipts(
-      record,
-      nextReceipts,
-    )) {
-      throw new Error(
-        `Community plugin bundle receipts were not persisted: ${record.intent.operationId}`,
-      );
-    }
-    const updated = this.state.mutationLedger.find(
-      (candidate) => candidate.intent.operationId === record.intent.operationId,
-    );
-    if (
-      !updated?.manualResolution
-      || updated.manualResolution.version !== 2
-    ) {
-      throw new Error(
-        `Community plugin bundle settlement disappeared: ${record.intent.operationId}`,
-      );
-    }
-    await this.verifyCommunityPluginBundleSettlementTarget(updated);
-    await this.state.commitCommunityPluginBundleSettlementCheckpoint(updated);
-  }
-
-  /** Replace every member of a reviewed whole-plugin settlement from the
-   *  cloud: download and verify each member's remote bytes, snapshot the
-   *  local originals into the recovery journal, write the members in commit
-   *  order (manifest last), read the result back, then complete the journal
-   *  (rolling it back on any failure). The caller keeps the reviewed
-   *  direction; every collection is the caller's own object. */
-  private async applyCommunityPluginBundleSettlementReplacement(args: {
-    record: Readonly<MutationLedgerEntryV1>;
-    settlement: Readonly<CommunityPluginBundleSettlementV2>;
-    operationEpoch: number | undefined;
-    allowExternalMutation: boolean;
-    onExternalMutation?: () => void;
-    localByPath: Map<string, LocalFileInspection>;
-    remoteByPath: Map<string, RemoteFileEntry | undefined>;
-    allOriginal: boolean;
-  }): Promise<void> {
-    const {
-      record,
-      settlement,
-      operationEpoch,
-      allowExternalMutation,
-      onExternalMutation,
-      localByPath,
-      remoteByPath,
-      allOriginal,
-    } = args;
-    if (
-      !allOriginal
-      || !allowExternalMutation
-      || operationEpoch === undefined
-      || !this.canContinue(operationEpoch)
-    ) {
-      throw new Error(
-        `Community plugin bundle waits for its authorized continuation: ${record.intent.operationId}`,
-      );
-    }
-    const downloadedByPath = new Map<string, ArrayBuffer>();
-    for (const [memberIndex, member] of settlement.members.entries()) {
-      this.advanceBundleSettlementProgress(
-        settlement,
-        memberIndex + 1,
-        member.intent.path,
-        SyncActionType.Download,
-      );
-      const remote = remoteByPath.get(member.intent.path);
-      if (!remote) continue;
-      const expected = member.intent.expectedRemote;
-      if (!expected.exists || !expected.sha256Hash) {
-        throw new Error(
-          `Community plugin bundle remote proof is incomplete: ${member.intent.path}`,
-        );
-      }
-      const bytes = await this.provider.downloadFile(
-        this.vaultName,
-        member.intent.path,
-        remote.downloadUrl,
-        remote.driveId,
-        remote.size,
-      );
-      const hash = await sha256Hex(bytes);
-      if (bytes.byteLength !== expected.size || hash !== expected.sha256Hash) {
-        throw new Error(
-          `Community plugin bundle download verification failed: ${member.intent.path}`,
-        );
-      }
-      downloadedByPath.set(member.intent.path, bytes);
-    }
-
-    // The reviewed remote identities and every local source must still be
-    // exact after all network reads and immediately before the first write.
-    for (const member of settlement.members) {
-      await this.inspectCommunityPluginBundleRemote(member.intent);
-      const local = await this.inspectLocalPath(member.intent.path, {
-        allowExcludedForRecovery: true,
-      });
-      if (
-        !local
-        || local.status === "uncertain"
-        || !this.inspectionMatchesExpectation(local, member.intent.expectedLocal)
-      ) {
-        throw new Error(
-          `Community plugin bundle changed before replacement: ${member.intent.path}`,
-        );
-      }
-      localByPath.set(member.intent.path, local);
-    }
-    if (!this.canContinue(operationEpoch)) {
-      throw new Error(
-        `Community plugin bundle replacement was cancelled: ${record.intent.operationId}`,
-      );
-    }
-
-    const originalByPath = new Map<string, ArrayBuffer | null>();
-    for (const member of settlement.members) {
-      const local = localByPath.get(member.intent.path)!;
-      if (local.status !== "present") {
-        originalByPath.set(member.intent.path, null);
-        continue;
-      }
-      if (!local.entry) {
-        throw new Error(
-          `Community plugin bundle local proof is incomplete: ${member.intent.path}`,
-        );
-      }
-      const bytes = await this.scanner.vault.adapter.readBinary(member.intent.path);
-      if (
-        bytes.byteLength !== local.entry.size
-        || await sha256Hex(bytes) !== local.entry.hash
-      ) {
-        throw new Error(
-          `Community plugin bundle local source changed: ${member.intent.path}`,
-        );
-      }
-      originalByPath.set(member.intent.path, bytes);
-    }
-
-    const journal = this.getRecoveryJournal();
-    await journal.prepareCopiedBundleOriginals(settlement.members.map((member) => {
-      const local = localByPath.get(member.intent.path)!;
-      const expected = local.status === "present" ? local.entry : undefined;
-      const remote = member.intent.expectedRemote;
-      return {
-        targetPath: member.intent.path,
-        expected,
-        original: originalByPath.get(member.intent.path) ?? null,
-        downloaded: remote.exists
-          ? { hash: remote.sha256Hash!, size: remote.size }
-          : null,
-      };
-    }));
-    onExternalMutation?.();
-    try {
-      const membersInCommitOrder = [...settlement.members].sort((left, right) => {
-        const leftManifest = left.intent.path.endsWith("/manifest.json") ? 1 : 0;
-        const rightManifest = right.intent.path.endsWith("/manifest.json") ? 1 : 0;
-        return leftManifest - rightManifest
-          || left.intent.path.localeCompare(right.intent.path);
-      });
-      for (const member of membersInCommitOrder) {
-        const content = downloadedByPath.get(member.intent.path);
-        if (content) {
-          await this.ensureParentDirs(member.intent.path);
-          await this.writeBinaryTempFileWithAndroidZeroByteRetry(
-            member.intent.path,
-            member.intent.path,
-            content,
-          );
-        } else if (await this.scanner.vault.adapter.exists(member.intent.path)) {
-          await this.scanner.vault.adapter.remove(member.intent.path);
-        }
-      }
-      for (const member of settlement.members) {
-        const local = await this.inspectLocalPath(member.intent.path, {
-          allowExcludedForRecovery: true,
-        });
-        if (
-          !local
-          || local.status === "uncertain"
-          || !this.communityPluginBundleLocalMatchesTarget(local, member.intent)
-        ) {
-          throw new Error(
-            `Community plugin bundle local read-back failed: ${member.intent.path}`,
-          );
-        }
-      }
-      await journal.complete();
-    } catch (error) {
-      await journal.recover();
-      throw error;
-    }
-  }
-
-  private async resumeCommunityPluginKeepLocalSettlement(
-    initialRecord: Readonly<MutationLedgerEntryV1>,
-    settlement: Readonly<CommunityPluginBundleSettlementV2>,
-    operationEpoch: number | undefined,
-    allowExternalMutation: boolean,
-    onExternalMutation?: () => void,
-  ): Promise<void> {
-    let record = initialRecord;
-    const membersInCommitOrder = [...settlement.members].sort((left, right) => {
-      const leftManifest = left.intent.path.endsWith("/manifest.json") ? 1 : 0;
-      const rightManifest = right.intent.path.endsWith("/manifest.json") ? 1 : 0;
-      return leftManifest - rightManifest
-        || left.intent.path.localeCompare(right.intent.path);
-    });
-    for (const [ordinal, originalMember] of membersInCommitOrder.entries()) {
-      const currentSettlement = record.manualResolution;
-      if (
-        !currentSettlement
-        || currentSettlement.version !== 2
-        || currentSettlement.kind !== "community-plugin-bundle-settlement"
-      ) {
-        throw new Error(
-          `Community plugin bundle settlement disappeared: ${record.intent.operationId}`,
-        );
-      }
-      const member = currentSettlement.members.find(
-        (candidate) => candidate.intent.operationId
-          === originalMember.intent.operationId,
-      );
-      if (!member) {
-        throw new Error(
-          `Community plugin bundle member disappeared: ${originalMember.intent.path}`,
-        );
-      }
-      if (member.receipt) continue;
-      this.advanceBundleSettlementProgress(
-        settlement,
-        ordinal + 1,
-        member.intent.path,
-        member.intent.expectedLocal.exists
-          ? SyncActionType.Upload
-          : SyncActionType.DeleteRemote,
-      );
-
-      const recovered = await this.recoverCommunityPluginKeepLocalMemberReceipt(
-        member.intent,
-      );
-      let receipt = recovered;
-      if (!receipt) {
-        if (
-          !allowExternalMutation
-          || operationEpoch === undefined
-          || !this.canContinue(operationEpoch)
-        ) {
-          throw new Error(
-            `Community plugin bundle waits for its authorized continuation: ${record.intent.operationId}`,
-          );
-        }
-        onExternalMutation?.();
-        const checkpoint = await this.executeManualMutationIntentWithCanonicalExecutor(
-          member.intent,
-          operationEpoch,
-        );
-        receipt = {
-          version: 1,
-          operationId: member.intent.operationId,
-          completedAt: Date.now(),
-          checkpoint,
-        };
-        if (!await this.communityPluginKeepLocalTargetMatches(
-          member.intent,
-          await this.inspectRemotePath(member.intent.path),
-        )) {
-          throw new Error(
-            `Community plugin bundle remote read-back failed: ${member.intent.path}`,
-          );
-        }
-      }
-      if (!await this.state.recordCommunityPluginBundleSettlementReceipts(
-        record,
-        [receipt],
-      )) {
-        throw new Error(
-          `Community plugin bundle receipt was not persisted: ${member.intent.operationId}`,
-        );
-      }
-      const updated = this.state.mutationLedger.find(
-        (candidate) => candidate.intent.operationId === record.intent.operationId,
-      );
-      if (!updated?.manualResolution || updated.manualResolution.version !== 2) {
-        throw new Error(
-          `Community plugin bundle settlement disappeared: ${record.intent.operationId}`,
-        );
-      }
-      record = updated;
-    }
-    await this.verifyCommunityPluginBundleSettlementTarget(record);
-    await this.state.commitCommunityPluginBundleSettlementCheckpoint(record);
-  }
-
-  private async recoverCommunityPluginKeepLocalMemberReceipt(
-    intent: Readonly<MutationIntentV1>,
-  ): Promise<MutationReceiptV1 | null> {
-    const local = await this.inspectLocalPath(intent.path, {
-      allowExcludedForRecovery: true,
-    });
-    const remote = await this.inspectRemotePath(intent.path);
-    if (
-      !local
-      || local.status === "uncertain"
-      || !this.inspectionMatchesExpectation(local, intent.expectedLocal)
-    ) {
-      throw new Error(`Community plugin bundle local facts changed: ${intent.path}`);
-    }
-    if (await this.communityPluginKeepLocalTargetMatches(intent, remote)) {
-      return {
-        version: 1,
-        operationId: intent.operationId,
-        completedAt: Date.now(),
-        checkpoint: await this.buildCommunityPluginKeepLocalCheckpoint(
-          intent,
-          local,
-          remote,
-        ),
-      };
-    }
-    if (!this.remoteMatchesExpectation(remote, intent.expectedRemote)) {
-      throw new Error(`Community plugin bundle remote facts changed: ${intent.path}`);
-    }
-    return null;
-  }
-
-  private async communityPluginKeepLocalTargetMatches(
-    intent: Readonly<MutationIntentV1>,
-    remote: RemoteFileEntry | undefined,
-  ): Promise<boolean> {
-    if (!intent.expectedLocal.exists) return remote === undefined;
-    return Boolean(remote && await this.remoteMatchesTarget(
-      remote,
-      intent.expectedLocal,
-      true,
-    ));
-  }
-
-  private async buildCommunityPluginKeepLocalCheckpoint(
-    intent: Readonly<MutationIntentV1>,
-    local: LocalFileInspection,
-    remote: RemoteFileEntry | undefined,
-  ): Promise<MutationCheckpointV1> {
-    const checkpoint = emptyMutationCheckpoint();
-    if (!intent.expectedLocal.exists) {
-      checkpoint.baseRemovals.push(intent.path);
-      checkpoint.remoteDeletes.push(intent.path);
-      return checkpoint;
-    }
-    if (local.status !== "present" || !local.entry || !remote) {
-      throw new Error(
-        `Community plugin bundle target proof is incomplete: ${intent.path}`,
-      );
-    }
-    const bytes = await this.scanner.vault.adapter.readBinary(intent.path);
-    if (
-      bytes.byteLength !== intent.expectedLocal.size
-      || await sha256Hex(bytes) !== intent.expectedLocal.hash
-    ) {
-      throw new Error(`Community plugin bundle local source changed: ${intent.path}`);
-    }
-    const remoteEntry = { ...remote, sha256Hash: intent.expectedLocal.hash };
-    checkpoint.baseUpserts.push({
-      path: intent.path,
-      hash: intent.expectedLocal.hash,
-      size: intent.expectedLocal.size,
-      eTag: remote.eTag,
-    });
-    checkpoint.remoteUpserts.push(remoteEntry);
-    return checkpoint;
-  }
-
-  private communityPluginBundleLocalMatchesTarget(
-    local: LocalFileInspection,
-    intent: Readonly<MutationIntentV1>,
-  ): boolean {
-    if (!intent.expectedRemote.exists) return local.status === "missing";
-    return Boolean(
-      intent.expectedRemote.sha256Hash
-      && this.inspectionMatchesVersion(local, {
-        hash: intent.expectedRemote.sha256Hash,
-        size: intent.expectedRemote.size,
-      }),
-    );
-  }
-
-  private async inspectCommunityPluginBundleRemote(
-    intent: Readonly<MutationIntentV1>,
-  ): Promise<RemoteFileEntry | undefined> {
-    const current = await this.inspectRemotePath(intent.path);
-    if (!this.remoteMatchesExpectation(current, intent.expectedRemote)) {
-      throw new Error(`Community plugin bundle remote facts changed: ${intent.path}`);
-    }
-    if (!intent.expectedRemote.exists) return undefined;
-    if (
-      !current
-      || !intent.expectedRemote.sha256Hash
-      || current.size !== intent.expectedRemote.size
-    ) {
-      throw new Error(`Community plugin bundle remote proof is incomplete: ${intent.path}`);
-    }
-    return {
-      ...current,
-      parentId: this.requireKnownRemoteParentId(intent.path, current.parentId),
-      sha256Hash: intent.expectedRemote.sha256Hash,
-    };
-  }
-
-  private async buildCommunityPluginBundleSettlementReceipts(
-    settlement: Readonly<CommunityPluginBundleSettlementV2>,
-  ): Promise<MutationReceiptV1[]> {
-    const receipts: MutationReceiptV1[] = [];
-    for (const member of settlement.members) {
-      const local = await this.inspectLocalPath(member.intent.path, {
-        allowExcludedForRecovery: true,
-      });
-      const remote = await this.inspectCommunityPluginBundleRemote(member.intent);
-      if (
-        !local
-        || local.status === "uncertain"
-        || !this.communityPluginBundleLocalMatchesTarget(local, member.intent)
-      ) {
-        throw new Error(
-          `Community plugin bundle target changed: ${member.intent.path}`,
-        );
-      }
-      const checkpoint = emptyMutationCheckpoint();
-      if (member.intent.expectedRemote.exists && remote) {
-        const bytes = await this.scanner.vault.adapter.readBinary(member.intent.path);
-        const hash = await sha256Hex(bytes);
-        if (
-          bytes.byteLength !== member.intent.expectedRemote.size
-          || hash !== member.intent.expectedRemote.sha256Hash
-        ) {
-          throw new Error(
-            `Community plugin bundle target verification failed: ${member.intent.path}`,
-          );
-        }
-        checkpoint.baseUpserts.push({
-          path: member.intent.path,
-          hash,
-          size: bytes.byteLength,
-          eTag: remote.eTag,
-        });
-        checkpoint.remoteUpserts.push(remote);
-        this.state.cacheBaseContent(member.intent.path, bytes);
-      } else {
-        checkpoint.baseRemovals.push(member.intent.path);
-        checkpoint.remoteDeletes.push(member.intent.path);
-      }
-      receipts.push({
-        version: 1,
-        operationId: member.intent.operationId,
-        completedAt: Date.now(),
-        checkpoint,
-      });
-    }
-    return receipts;
-  }
-
-  private async verifyCommunityPluginBundleSettlementTarget(
-    record: Readonly<MutationLedgerEntryV1>,
-  ): Promise<void> {
-    const settlement = record.manualResolution;
-    if (
-      !settlement
-      || settlement.version !== 2
-      || settlement.kind !== "community-plugin-bundle-settlement"
-    ) {
-      throw new Error(
-        `Community plugin bundle settlement is unavailable: ${record.intent.operationId}`,
-      );
-    }
-    for (const member of settlement.members) {
-      if (!member.receipt) {
-        throw new Error(
-          `Community plugin bundle receipt is missing: ${member.intent.path}`,
-        );
-      }
-      const local = await this.inspectLocalPath(member.intent.path, {
-        allowExcludedForRecovery: true,
-      });
-      const remote = settlement.choice === "keep-local"
-        ? await this.inspectRemotePath(member.intent.path)
-        : await this.inspectCommunityPluginBundleRemote(member.intent);
-      if (
-        !local
-        || local.status === "uncertain"
-        || (settlement.choice === "keep-local"
-          ? !this.inspectionMatchesExpectation(local, member.intent.expectedLocal)
-            || !await this.communityPluginKeepLocalTargetMatches(
-              member.intent,
-              remote,
-            )
-          : !this.communityPluginBundleLocalMatchesTarget(local, member.intent))
-      ) {
-        throw new Error(
-          `Community plugin bundle receipt no longer matches: ${member.intent.path}`,
-        );
-      }
-      if (settlement.choice === "keep-local" && member.intent.expectedLocal.exists) {
-        const bytes = await this.scanner.vault.adapter.readBinary(member.intent.path);
-        if (
-          bytes.byteLength !== member.intent.expectedLocal.size
-          || await sha256Hex(bytes) !== member.intent.expectedLocal.hash
-        ) {
-          throw new Error(
-            `Community plugin bundle receipt content changed: ${member.intent.path}`,
-          );
-        }
-        this.state.cacheBaseContent(member.intent.path, bytes);
-      } else if (settlement.choice === "keep-remote" && member.intent.expectedRemote.exists) {
-        const bytes = await this.scanner.vault.adapter.readBinary(member.intent.path);
-        if (
-          bytes.byteLength !== member.intent.expectedRemote.size
-          || await sha256Hex(bytes) !== member.intent.expectedRemote.sha256Hash
-        ) {
-          throw new Error(
-            `Community plugin bundle receipt content changed: ${member.intent.path}`,
-          );
-        }
-        this.state.cacheBaseContent(member.intent.path, bytes);
-      }
-    }
-  }
 
   private async executeManualMutationIntentWithCanonicalExecutor(
     intent: MutationIntentV1,
@@ -22340,84 +23012,6 @@ export class SyncExecutor {
     return checkpoint;
   }
 
-  /** Persisted plugin-bundle upload recovery downgrade pass of
-   *  executeManualMutationIntentWithCanonicalExecutor — moved verbatim;
-   *  the pass only leaves a reviewable conflict row or throws. */
-  private async deferPersistedPluginUploadDowngradeToReview(args: DeferPersistedPluginUploadDowngradeToReviewArgs): Promise<void> {
-    const { intent, item, result, operationEpoch } = args;
-    if (this.isPersistedSelectedPluginCodeUploadRecovery(intent)) {
-      const bundle = parseCommunityPluginBundlePath(
-        intent.path,
-        getConfigDir(this.scanner.vault),
-      );
-      if (!bundle) {
-        throw new MutationNotAppliedError(
-          new Error("Manual plugin upload no longer has a bundle owner"),
-        );
-      }
-      const currentRemoteManifest = await this.inspectRemotePath(
-        `${getConfigDir(this.scanner.vault)}/plugins/${bundle.pluginId}/manifest.json`,
-      );
-      const preflightErrors = await this.prepareCommunityPluginBundleUploads(
-        [item],
-        this.communityPluginSyncPolicy,
-        result,
-        operationEpoch,
-        currentRemoteManifest ? [currentRemoteManifest] : [],
-      );
-      const preflightError = preflightErrors.get(intent.path);
-      if (preflightError !== undefined) {
-        // A plugin-version downgrade in a manual recovery is not a dead end:
-        // surface the whole bundle as a reviewable conflict so the user can
-        // inspect the diff and explicitly confirm (mirror of the plan-level
-        // downgrade guards). Anything else fails closed as before.
-        const downgradeError = preflightError instanceof MutationNotAppliedError
-          ? preflightError.original
-          : preflightError;
-        if (downgradeError instanceof CommunityPluginBundleDowngradeError) {
-          // Idempotency: keep an existing downgrade-review row of this bundle
-          // untouched so its decision token (and an already-open review
-          // dialog) survives recovery retries. The recovery still stays
-          // pending either way.
-          const alreadyPending = this.state.pendingConflicts.some((candidate) =>
-            candidate.reason === PLAN_REASON.pluginDowngradeRemote
-            && parseCommunityPluginBundlePath(
-              candidate.path,
-              getConfigDir(this.scanner.vault),
-            )?.pluginId === bundle.pluginId);
-          if (!alreadyPending) {
-            const pending: SyncPlanItem = {
-              ...item,
-              type: SyncActionType.Conflict,
-              reason: "reason.pluginDowngradeRemote",
-              decisionToken: this.createDecisionToken(item),
-            };
-            await this.state.addPendingConflict(pending);
-          }
-          result.conflicts++;
-          this.diag?.log(
-            "execute",
-            "manual plugin upload recovery downgrade deferred to user review",
-            { schemaVersion: 1, pluginId: bundle.pluginId },
-          );
-          throw new MutationNotAppliedError(
-            new Error(
-              `Plugin upload recovery downgrade deferred to review: ${intent.path}`,
-            ),
-          );
-        }
-        throw new MutationNotAppliedError(
-          preflightError instanceof Error
-            ? preflightError
-            : new Error(
-              typeof preflightError === "string"
-                ? preflightError
-                : Object.prototype.toString.call(preflightError),
-            ),
-        );
-      }
-    }
-  }
 
   private async runDurableSideMutation(
     intent: MutationIntent,
@@ -23414,13 +24008,35 @@ export class SyncExecutor {
       completedAt: Date.now(),
       checkpoint: outcome,
     };
-    await this.state.recordMutationReceipt(receipt);
-    await this.commitRecoveryCheckpointsWithRepair({
-      operationIds: [record.intent.operationId],
-      operationEpoch,
-      result,
-      preserveReviewedSourceCommitSeq,
-    });
+    try {
+      await this.state.recordMutationReceipt(receipt);
+      await this.commitRecoveryCheckpointsWithRepair({
+        operationIds: [record.intent.operationId],
+        operationEpoch,
+        result,
+        preserveReviewedSourceCommitSeq,
+      });
+    } catch (error) {
+      if (!(error instanceof MutationReceiptEvidenceError)) throw error;
+      // The classifier re-derived the record from live facts, yet the same
+      // evidence gate still refuses the fresh receipt. The facts are stable
+      // and path-bounded, so report a non-retryable outcome-unresolved block;
+      // the recovery summary then uses facts-changed and the ordinary
+      // isolation capsule can freeze this path instead of stopping the vault.
+      blocked.push({
+        operationId: record.intent.operationId,
+        reason: "outcome-unresolved",
+        error,
+        retryable: false,
+      });
+      blockedRecords.push({
+        record,
+        footprint: currentFootprint,
+        retryable: false,
+      });
+      if (isAutomaticMerge && mergeRecovery) mergeRecovery.unresolved++;
+      return accumulators();
+    }
     reflectedCheckpointRetirementCommitSeq = undefined;
     applied++;
     settled++;
@@ -23714,6 +24330,7 @@ export class SyncExecutor {
     if (!receiptMatches) {
       return this.settleUnmatchedMutationReceipt({
         record,
+        observationOnly,
         recoveryEnvelope,
         currentFootprint,
         isAutomaticMerge,
@@ -23764,6 +24381,15 @@ export class SyncExecutor {
         settled++;
         return accumulators();
       }
+      if (
+        await this.trySettleSelfSyncBundleMutationAsObserved(
+          record,
+          observationOnly,
+        )
+      ) {
+        settled++;
+        return accumulators();
+      }
       throw error;
     }
     reflectedCheckpointRetirementCommitSeq = undefined;
@@ -23782,6 +24408,7 @@ export class SyncExecutor {
    *  blocked outcome. Every exit returns the accumulator state. */
   private async settleUnmatchedMutationReceipt(args: {
     record: MutationLedgerEntryV1;
+    observationOnly: boolean;
     recoveryEnvelope: ReturnType<StateManager["getCommittedV2Envelope"]>;
     currentFootprint: ConservativeResetRecordFootprint;
     isAutomaticMerge: boolean;
@@ -23808,6 +24435,7 @@ export class SyncExecutor {
   }> {
     const {
       record,
+      observationOnly,
       recoveryEnvelope,
       currentFootprint,
       isAutomaticMerge,
@@ -23885,6 +24513,15 @@ export class SyncExecutor {
       settled++;
       return accumulators();
     }
+    if (
+      await this.trySettleSelfSyncBundleMutationAsObserved(
+        record,
+        observationOnly,
+      )
+    ) {
+      settled++;
+      return accumulators();
+    }
     this.logBlockedMutationEvidence(record);
     // The receipt-mismatch exit needs the same download evidence as the
     // unreceipted exit: a blocked download would otherwise leave nothing to
@@ -23932,11 +24569,7 @@ export class SyncExecutor {
     if (this.state.remoteSnapshot.some(
       (entry) => entry.path === record.intent.path || entry.driveId === upsert.driveId,
     )) return null;
-    const client = this.provider as OneDriveClient & {
-      getDriveItemMetadataById?: OneDriveClient["getDriveItemMetadataById"];
-    };
-    if (typeof client.getDriveItemMetadataById !== "function") return null;
-    return await client.getDriveItemMetadataById(upsert.driveId) === null
+    return await this.provider.getDriveItemMetadataById(upsert.driveId) === null
       ? { remoteId: upsert.driveId }
       : null;
   }
@@ -24438,6 +25071,7 @@ export class SyncExecutor {
     persistedRecord: Readonly<MutationLedgerEntryV1>,
     record: Readonly<MutationLedgerEntryV1>,
     operationEpoch: number | undefined,
+    options?: { publishRemoteFirst?: boolean },
   ): Promise<boolean> {
     const intent = record.intent;
     if (isFolderMutationIntent(intent) || intent.version !== 1) {
@@ -24524,6 +25158,7 @@ export class SyncExecutor {
       );
       return false;
     }
+    if (options?.publishRemoteFirst && !current.parentId) return false;
     const settled = await this.state.settleReplacedIdentityUploadResolved({
       expectedRecord: persistedRecord,
       entry: {
@@ -24533,8 +25168,8 @@ export class SyncExecutor {
         eTag: current.eTag,
       },
       oldRemoteId,
-    });
-    if (settled) {
+      ...(options?.publishRemoteFirst ? { remote: current } : {}),
+    });    if (settled) {
       this.diag?.log(
         "execute",
         "state-only identity rebind settled replaced-identity upload",
@@ -25027,7 +25662,7 @@ export class SyncExecutor {
     // while every Graph request for the path throws 400 and would block
     // mutation recovery forever. Settle the intent with zero requests (SC-15
     // permits abandoning an intent only when non-application is provable).
-    if (intent.action === "upload" && hasOneDriveInvalidNamePath(intent.path)) {
+    if (intent.action === "upload" && hasOneDriveInvalidNamePath(intent.path, this.providerNamingPolicy)) {
       return "not-applied";
     }
     const local = await this.inspectLocalPathForMutation(intent.path, intent);
@@ -26023,461 +26658,11 @@ export class SyncExecutor {
     return false;
   }
 
-  private async commitMergeLocally(
-    path: string,
-    expected: Extract<MutationIntentV1["expectedLocal"], { exists: true }>,
-    target: { hash: string; size: number },
-    payload: ArrayBuffer,
-  ): Promise<void> {
-    // rename 自宿主 1.12.3 起必有，minAppVersion 1.13.4 下不再探测。
-    const adapter = this.scanner.vault.adapter;
-    const readyPath = `${this.getDownloadTempPath(path)}.merge-ready`;
-    await this.ensureParentDirs(readyPath);
-    await this.removePathIfExists(readyPath);
-    try {
-      await this.writeBinaryTempFileWithAndroidZeroByteRetry(path, readyPath, payload);
-      await this.commitDownloadedTempFile(
-        adapter,
-        path,
-        readyPath,
-        {
-          path,
-          hash: expected.hash,
-          size: expected.size,
-          mtime: 0,
-          binary: false,
-        },
-        target,
-      );
-    } finally {
-      await this.removePathIfExists(readyPath);
-    }
-  }
 
-  private failureReason(error: unknown, path?: string): string {
-    if (error instanceof MutationNotAppliedError) {
-      return this.failureReason(error.original, path);
-    }
-    if (error instanceof LocalFolderCreateUnconfirmedError) {
-      return this.t("reason.folder.local-create-unconfirmed");
-    }
-    if (error instanceof LocalVersionChangedBeforeDeleteError) {
-      return this.t("syncView.failure.localChangedBeforeDelete");
-    }
-    if (
-      error instanceof DownloadRemoteVersionChangedError
-      || error instanceof DownloadedPayloadSizeMismatchError
-      || (isResponseByteBudgetError(error)
-        && (error.kind === "observed"
-          || error.kind === "declared-over-expected"))
-    ) {
-      // The same physical race ("the remote moved while we were reading it")
-      // has three detection points; they share one user-facing reason. The
-      // third one (2026-10-16) is the response header declaring more than the
-      // file's own metadata size — it used to share kind="declared" with the
-      // standing "this item can never transfer" fact and so failed the round.
-      return this.t("syncView.failure.remoteChangedDuringDownload");
-    }
-    const graphCode = error instanceof Error && "graphCode" in error
-      ? (error as { readonly graphCode?: unknown }).graphCode
-      : null;
-    if (typeof graphCode === "string") {
-      const webDavKey = webDavFailureReasonKey(graphCode);
-      if (webDavKey !== null) return this.t(webDavKey);
-    }
-    if (error instanceof RemoteError) {
-      // A Graph 400 on a file whose name contains characters OneDrive can never
-      // store (e.g. `?`) can never succeed, no matter how many times we retry or
-      // how correctly we encode the URL. Surface the exact offending character
-      // instead of the generic "remote request failed" so the user knows which
-      // part of the name to fix.
-      if (path && error.type === RemoteErrorType.Unknown && error.statusCode === 400) {
-        for (const segment of path.split("/")) {
-          const issue = findOneDriveInvalidNameIssue(segment);
-          if (!issue) continue;
-          switch (issue.kind) {
-            case "char":
-              return this.t("syncView.failure.remoteInvalidNameChar", { char: issue.char });
-            case "trailing-dot":
-              return this.t("syncView.failure.remoteInvalidNameTrailingDot");
-            case "trailing-space":
-              return this.t("syncView.failure.remoteInvalidNameTrailingSpace");
-            case "control-char":
-              return this.t("syncView.failure.remoteInvalidNameControlChar");
-          }
-        }
-      }
-      // 408 is classified as Unknown by HTTP status, but the pause gate and
-      // retry accounting already treat it as network-class; keep the visible
-      // reason consistent with them.
-      if (error.statusCode === 408) {
-        return this.t("syncView.failure.network");
-      }
-      switch (error.type) {
-        case RemoteErrorType.Unauthorized:
-        case RemoteErrorType.Forbidden:
-          return this.t("syncView.failure.contentUnavailable");
-        case RemoteErrorType.NetworkError:
-          return this.t("syncView.failure.network");
-        case RemoteErrorType.RateLimited:
-          return this.t("syncView.failure.rateLimited");
-        case RemoteErrorType.InsufficientStorage:
-          return this.t("syncView.failure.storageFull");
-        case RemoteErrorType.AuthExpired:
-          return this.t("syncView.failure.authExpired");
-        default:
-          return this.t("syncView.failure.remote");
-      }
-    }
-    if (error instanceof LocalWriteNotLandedError) {
-      // 本机写入的诚实结论：调用方（含手动/恢复链）一律给本地化的一句，绝不落到
-      // 英文内部串上；本机内容无法确认时用如实的那一句（`DECISIONS` 2026-09-23 第 9 点）。
-      return this.t(error.localStateUncertain
-        ? "notice.localWriteStateUncertain"
-        : "notice.localWriteNotLanded");
-    }
-    if (error instanceof Error) {
-      return presentKnownError(
-        error.message,
-        (key, params) => this.t(key, params),
-        (this.i18n?.language ?? "en") as "en" | "zh-cn",
-      )
-        ?? (error.message || this.t("syncView.failure.unknown"));
-    }
-    return this.t("syncView.failure.unknown");
-  }
 
-  private stopSideActionForAuthFailure(path: string, error: unknown): boolean {
-    if (!isAuthFailure(error)) return false;
-    this.invalidateLifecycle("auth-expired");
-    this.notice("result.authExpired", { path });
-    return true;
-  }
 
-  private async tryAutomaticTextMerge(
-    item: SyncPlanItem,
-    result: SyncResult,
-    metrics: ExecutionMetrics,
-    callbacks: SyncCallbacks,
-    operationEpoch: number,
-    automaticHandlingPolicy: Readonly<AutomaticHandlingPolicy>,
-  ): Promise<ItemExecutionResult | null> {
-    if (!automaticHandlingPolicy.mergeNonOverlappingText
-      || item.reason !== PLAN_REASON.bothSidesModified) return null;
 
-    const automaticMetrics = metrics.automaticHandling;
-    automaticMetrics.textMerge.candidates++;
-    if (!item.local || !item.remote) {
-      return recordAutomaticMergeManual(automaticMetrics, "missing-version");
-    }
-    if (item.local.binary) {
-      return recordAutomaticMergeManual(automaticMetrics, "binary-file");
-    }
-    if (isObsidianManagedConfigPath(item.path, getConfigDir(this.scanner.vault))) {
-      return recordAutomaticMergeManual(automaticMetrics, "protected-config");
-    }
-    if (!isAutomaticTextMergeCandidatePath(
-      item.path,
-      getConfigDir(this.scanner.vault),
-    )) {
-      return recordAutomaticMergeManual(automaticMetrics, "unsupported-text-path");
-    }
-
-    const base = this.state.getBaseEntry(item.path);
-    const activeScope = this.activeSyncScope ?? this.state.remoteScope;
-    const evidenceIdentity: TextMergeEvidenceIdentityV1 | null =
-      base && activeScope
-        ? {
-            scope: activeScope,
-            ancestor: base,
-            local: item.local,
-            remote: item.remote,
-          }
-        : null;
-    const previousConflict = this.state.pendingConflicts.find(
-      (pending) => pending.path === item.path,
-    );
-    const cachedManualEvidence = evidenceIdentity
-      ? matchingTextMergeManualEvidenceV1(
-          previousConflict?.textMergeEvidence,
-          evidenceIdentity,
-        )
-      : null;
-    if (cachedManualEvidence) {
-      item.textMergeEvidence = cachedManualEvidence;
-      this.diag?.log(
-        "execute",
-        `automatic merge kept manual from exact cached evidence — ${item.path}, reason=${cachedManualEvidence.reason}`,
-      );
-      return recordAutomaticMergeManual(
-        automaticMetrics,
-        cachedManualEvidence.reason,
-      );
-    }
-    delete item.textMergeEvidence;
-    const baseContent = await this.state.getBaseContent(item.path);
-    if (!base || baseContent === undefined) {
-      return recordAutomaticMergeManual(automaticMetrics, "ancestor-unavailable");
-    }
-
-    const ancestorBytes = new TextEncoder().encode(baseContent).buffer;
-    if (ancestorBytes.byteLength !== base.size || await sha256Hex(ancestorBytes) !== base.hash) {
-      this.diag?.warn("execute", `automatic merge skipped — cached ancestor is not the committed base: ${item.path}`);
-      return recordAutomaticMergeManual(automaticMetrics, "ancestor-unverified");
-    }
-
-    const inspectedBeforeRead = await this.inspectLocalPath(item.path);
-    if (!inspectedBeforeRead
-      || inspectedBeforeRead.status === "uncertain"
-      || !this.inspectionMatchesVersion(inspectedBeforeRead, item.local)) {
-      return recordAutomaticMergeManual(automaticMetrics, "local-version-changed");
-    }
-    const localBytes = await this.scanner.vault.adapter.readBinary(item.path);
-    if (localBytes.byteLength !== item.local.size || await sha256Hex(localBytes) !== item.local.hash) {
-      return recordAutomaticMergeManual(automaticMetrics, "local-version-changed");
-    }
-    if (!this.canContinue(operationEpoch, result)) {
-      automaticMetrics.textMerge.cancelled++;
-      return { executed: false };
-    }
-
-    const mergeRemote = item.remote;
-    const remoteBytes = await this.trackTransfer(
-      "download",
-      callbacks.onFileProgress,
-      (report) => this.provider.downloadFile(
-        this.vaultName,
-        item.path,
-        mergeRemote.downloadUrl,
-        mergeRemote.driveId,
-        mergeRemote.size,
-        report,
-      ),
-    );
-    const remoteHash = await sha256Hex(remoteBytes);
-    await this.verifyDownloadedPayload(item.path, item.remote, {
-      size: remoteBytes.byteLength,
-      hash: remoteHash,
-    });
-    const remoteCurrent = await this.inspectRemotePath(item.path);
-    if (!remoteCurrent
-      || remoteCurrent.driveId !== item.remote.driveId
-      || remoteCurrent.eTag !== item.remote.eTag) {
-      return recordAutomaticMergeManual(automaticMetrics, "remote-version-changed");
-    }
-
-    const merge = await evaluateConservativeMergeV2({
-      ancestor: { bytes: ancestorBytes, hash: base.hash },
-      local: { bytes: localBytes, hash: item.local.hash, size: item.local.size },
-      remote: {
-        bytes: remoteBytes,
-        hash: remoteHash,
-        size: item.remote.size,
-        remoteId: item.remote.driveId,
-        eTag: item.remote.eTag,
-      },
-      expectedRemoteId: item.remote.driveId,
-      expectedRemoteETag: item.remote.eTag,
-      lifecycleCurrent: this.canContinue(operationEpoch, result),
-      envelopeCommitCurrent: Boolean(this.activeSyncScope
-        && (!this.state.remoteScope || sameSyncScope(this.activeSyncScope, this.state.remoteScope))),
-      localVersionCurrent: true,
-      remoteVersionCurrent: true,
-      recoveryPending: this.state.mutationLedger.length > 0,
-    });
-    if (merge.status !== "ready") {
-      const evidence = evidenceIdentity
-        ? createTextMergeManualEvidenceV1(
-            evidenceIdentity,
-            merge.reason,
-            remoteHash,
-          )
-        : null;
-      if (evidence) item.textMergeEvidence = evidence;
-      this.diag?.log("execute", `automatic merge kept manual — ${item.path}, reason=${merge.reason}`);
-      return recordAutomaticMergeManual(automaticMetrics, merge.reason);
-    }
-
-    const target = { hash: merge.mergedHash, size: merge.mergedBytes.byteLength };
-    const intent = this.createMergeMutationIntent(item, target);
-    const readyStore = this.getMergeReadyStore();
-    await readyStore.prepare(intent.operationId, merge.mergedBytes, target);
-    try {
-      return await this.commitAutomaticTextMergeAttempt({
-        item,
-        metrics,
-        result,
-        callbacks,
-        automaticMetrics,
-        operationEpoch,
-        intent,
-        merge,
-        target,
-      });
-    } catch (error) {
-      const unresolved = this.state.mutationLedger.some(
-        (entry) => entry.intent.operationId === intent.operationId,
-      );
-      if (!unresolved) await readyStore.complete(intent.operationId);
-      if (unresolved || isAuthFailure(error)) throw error;
-      this.diag?.warn(
-        "execute",
-        `automatic merge degraded to manual review — ${item.path}`,
-        describeError(error),
-      );
-      return recordAutomaticMergeManual(automaticMetrics, "execution-failed");
-    } finally {
-      if (!this.state.mutationLedger.some(
-        (entry) => entry.intent.operationId === intent.operationId,
-      )) {
-        await readyStore.complete(intent.operationId);
-      }
-    }
-  }
-
-  /** Durable automatic text-merge commit and post-commit reconciliation,
-   *  moved verbatim from tryAutomaticTextMerge's try body. */
-  private async commitAutomaticTextMergeAttempt(args: {
-    item: SyncPlanItem;
-    metrics: ExecutionMetrics;
-    result: SyncResult;
-    callbacks: SyncCallbacks;
-    automaticMetrics: ExecutionMetrics["automaticHandling"];
-    operationEpoch: number;
-    intent: MutationIntentV1;
-    merge: Extract<Awaited<ReturnType<typeof evaluateConservativeMergeV2>>, { status: "ready" }>;
-    target: NonNullable<MutationIntentV1["target"]>;
-  }): Promise<ItemExecutionResult> {
-    const {
-      item,
-      metrics,
-      result,
-      callbacks,
-      automaticMetrics,
-      operationEpoch,
-      intent,
-      merge,
-      target,
-    } = args;
-    const committed = await this.runDurableSideMutation(intent, operationEpoch, async () => {
-      const localBeforeRemote = await this.inspectLocalPath(item.path);
-      if (!localBeforeRemote
-        || localBeforeRemote.status === "uncertain"
-        || !this.inspectionMatchesExpectation(localBeforeRemote, intent.expectedLocal)) {
-        throw new MutationNotAppliedError(`Local version changed before automatic merge: ${item.path}`);
-      }
-
-      await this.trackTransfer(
-        "upload",
-        callbacks.onFileProgress,
-        (report) => this.provider.uploadFile(
-          this.vaultName,
-          item.path,
-          merge.mergedBytes,
-          report,
-          item.remote!.eTag,
-          item.remote!.driveId,
-        ),
-      );
-      const uploadedRemote = await this.inspectRemotePath(item.path);
-      if (!uploadedRemote || !await this.remoteMatchesTarget(uploadedRemote, target, true)) {
-        throw new Error(`Automatic merge remote read-back failed: ${item.path}`);
-      }
-      const remoteEntry: RemoteFileEntry = {
-        ...uploadedRemote,
-        parentId: this.requireKnownRemoteParentId(
-          item.path,
-          uploadedRemote.parentId,
-          item.remote?.parentId,
-        ),
-        sha256Hash: target.hash,
-      };
-
-      let localAfterRemote = await this.inspectLocalPath(item.path);
-      if (!localAfterRemote || localAfterRemote.status === "uncertain") {
-        throw new Error(`Local version could not be verified after automatic merge: ${item.path}`);
-      }
-      if (this.inspectionMatchesExpectation(localAfterRemote, intent.expectedLocal)) {
-        await this.commitMergeLocally(
-          item.path,
-          intent.expectedLocal as Extract<MutationIntentV1["expectedLocal"], { exists: true }>,
-          target,
-          merge.mergedBytes,
-        );
-        localAfterRemote = await this.inspectLocalPath(item.path);
-        if (!localAfterRemote || localAfterRemote.status === "uncertain") {
-          throw new Error(`Merged local version could not be verified: ${item.path}`);
-        }
-      }
-
-      const checkpoint = emptyMutationCheckpoint();
-      checkpoint.remoteUpserts.push(remoteEntry);
-      if (this.inspectionMatchesVersion(localAfterRemote, target)) {
-        checkpoint.baseUpserts.push({
-          path: item.path,
-          hash: target.hash,
-          size: target.size,
-          eTag: remoteEntry.eTag,
-        });
-        this.state.cacheBaseContent(item.path, merge.mergedBytes);
-        checkpoint.pendingConflictRemovals.push(item.path);
-      }
-      return checkpoint;
-    });
-    if (!committed) {
-      automaticMetrics.textMerge.cancelled++;
-      return { executed: false };
-    }
-
-    const [localAfterCommit, remoteAfterCommit] = await Promise.all([
-      this.inspectLocalPath(item.path),
-      this.inspectRemotePath(item.path),
-    ]);
-    const fullyMerged = Boolean(localAfterCommit
-      && this.inspectionMatchesVersion(localAfterCommit, target));
-    if (localAfterCommit?.status === "present" && localAfterCommit.entry) {
-      item.local = localAfterCommit.entry;
-    } else if (localAfterCommit?.status === "missing") {
-      item.local = undefined;
-    }
-    if (remoteAfterCommit) item.remote = remoteAfterCommit;
-    result.uploaded++;
-    metrics.uploadBytes += target.size;
-    if (fullyMerged) {
-      automaticMetrics.textMerge.completed++;
-      return {
-        executed: true,
-        resolvedConflict: true,
-        completionActionType: SyncActionType.Upload,
-        completionReason: this.t("syncView.merge.autoMerged", { path: item.path }),
-      };
-    }
-    this.diag?.warn(
-      "execute",
-      `automatic merge preserved a newer local version after remote commit — ${item.path}`,
-    );
-    item.reason = item.local
-      ? "reason.bothSidesModified"
-      : "reason.localDeletedRemoteModified";
-    recordAutomaticMergeManual(
-      automaticMetrics,
-      "remote-committed-local-pending",
-    );
-    return { executed: true };
-  }
-
-  private async queuePendingConflict(
-    item: SyncPlanItem,
-    result: SyncResult,
-    operationEpoch: number,
-  ): Promise<ItemExecutionResult> {
-    if (!this.canContinue(operationEpoch, result)) return { executed: false };
-    await this.state.addPendingConflict(this.withDecisionToken(item));
-    if (!this.canContinue(operationEpoch, result)) return { executed: false };
-    result.conflicts++;
-    return { executed: true };
-  }
-
+  // ---- 17. 单项执行器与执行分派 ----
   private async executeItem(
     item: SyncPlanItem,
     result: SyncResult,
@@ -26752,9 +26937,7 @@ export class SyncExecutor {
    * fallback decision.
    */
   private async readCloudBootstrapV2WithRetry(
-    client: SyncProvider & {
-      readCloudBootstrapV2: OneDriveClient["readCloudBootstrapV2"];
-    },
+    client: ProviderBootstrapGroup,
     vaultName: string,
   ): Promise<{ id: string; eTag: string; content: string } | null> {
     const maxAttempts = 3;
@@ -27008,6 +27191,47 @@ export class SyncExecutor {
         completionReason: this.t("reason.folder.type-conflict"),
       };
     }
+    // The reducer retires this folder identity only when every committed
+    // descendant anchor is provably gone (or carries no remote identity).
+    // The local shell delete must not run before that same proof: deleting it
+    // first writes a receipt the committed state can never absorb and stops
+    // the whole round (the local-side sibling of the 2026-10-27 perf-share
+    // remote gate). Ask the reducer's own projection before any local write;
+    // a blocked descendant defers one round with zero writes. This also
+    // covers the already-missing local shell: a stuck receipt must not be
+    // re-created just because there is no local folder left to delete.
+    const committedEnvelope = this.state.peekCommittedV2Envelope();
+    const committedDescendants = committedEnvelope
+      ? scanFolderDeleteDescendantsV2(
+          committedEnvelope,
+          item.path,
+          item.folder.remoteId,
+        )
+      : null;
+    if (
+      committedDescendants
+      && (
+        committedDescendants.blockers.length > 0
+        || committedDescendants.remoteChildren.length > 0
+      )
+    ) {
+      this.diag?.log(
+        "execute",
+        "local folder delete deferred — committed descendants",
+        {
+          path: item.path,
+          blockers: committedDescendants.blockers.length,
+          remoteChildren: committedDescendants.remoteChildren.length,
+          firstBlocker: committedDescendants.blockers[0],
+        },
+      );
+      result.deferred++;
+      return {
+        executed: false,
+        completionActionType: SyncActionType.FolderDeferred,
+        completionReason: this.t("reason.folder.deferred"),
+      };
+    }
     if (local.status === "present") {
       if (!this.canContinue(operationEpoch, result)) return { executed: false };
       // One-way promise: local-only content is never lost. A cloud-deleted
@@ -27022,7 +27246,7 @@ export class SyncExecutor {
           item.path,
           getConfigDir(this.scanner.vault),
         )
-        && !await this.isLocalFolderEmpty(item.path)
+        && await this.inspectLocalFolderSubtree(item.path) !== "empty"
       ) {
         result.foldersRetained = (result.foldersRetained ?? 0) + 1;
         return {
@@ -27032,7 +27256,22 @@ export class SyncExecutor {
           completionReason: this.t("reason.oneWay.folderRetained"),
         };
       }
-      await this.deleteEmptyLocalFolder(item.path);
+      const shellOutcome = await this.deleteEmptyLocalFolder(item.path);
+      if (shellOutcome !== "deleted") {
+        result.deferred++;
+        return {
+          executed: false,
+          completionActionType: SyncActionType.FolderDeferred,
+          completionReason: this.t(
+            shellOutcome === "unknown"
+              ? "reason.folder.local-inspection-failed"
+              : "reason.folder.deferred",
+          ),
+          ...(shellOutcome === "unknown"
+            ? { pendingIssue: this.buildLocalFolderInspectionPendingIssue(item) }
+            : {}),
+        };
+      }
       // 跟随删除侧：删掉本机这份空壳之后补记一条，身份来自计划项携带的远端 id。
       await this.noteFollowedCloudDeletionLedger({
         remoteId: item.folder.remoteId,
@@ -27048,46 +27287,6 @@ export class SyncExecutor {
     };
   }
 
-  /**
-   * Consume the folder half of a one-shot delete authorization after its own
-   * checkpoint committed. The decision record is the only durable proof that
-   * this folder delete was the user's confirmed action; a failed write only
-   * leaves a stale path that the next plan prunes once both sides are absent.
-   */
-  private async settleAppliedFolderDeleteDecision(path: string): Promise<void> {
-    const token = this.activeLocalDeleteDecisionEntries?.get(path);
-    if (!token) return;
-    try {
-      await this.state.settleLocalDeleteDecisions([{ token, path }]);
-    } catch (error) {
-      this.diag?.warn(
-        "state",
-        "failed to consume local folder delete decision after settled checkpoint",
-        describeError(error),
-      );
-    }
-  }
-
-  /** One DELETE round trip for cleanup-wave members. When the wave installed
-   *  a request-timing sink, the pure request duration is appended there; the
-   *  call itself, its arguments, its ordering and its errors are unchanged. */
-  private async deleteItemTimed(
-    path: string,
-    matchTag?: string,
-    driveItemId?: string,
-  ): Promise<void> {
-    const sink = this.deleteRequestTimingSink;
-    if (!sink) {
-      await this.provider.deleteItem(this.vaultName, path, matchTag, driveItemId);
-      return;
-    }
-    const startedAt = performance.now();
-    try {
-      await this.provider.deleteItem(this.vaultName, path, matchTag, driveItemId);
-    } finally {
-      sink.push(performance.now() - startedAt);
-    }
-  }
 
   /** Extracted verbatim from the executeItem switch (case DeleteRemote). */
   private async executeDeleteRemoteItem(args: {
@@ -27107,6 +27306,18 @@ export class SyncExecutor {
       factsChangedPolicy,
     } = args;
     try {
+      const releaseBlock = this.cloudDeleteBlockedByReleaseRecords(item.path);
+      if (releaseBlock) {
+        // Not a sync failure: the round declines to act on this path until the
+        // records are readable (or permanently, for a released file), and
+        // reports it as deferred so the round still completes.
+        this.diag?.warn(
+          "execute",
+          `cloud delete refused — ${releaseBlock}`,
+          { path: item.path },
+        );
+        return { executed: false };
+      }
       if (!this.canContinue(operationEpoch, result)) return { executed: false };
       await this.deleteItemTimed(
         item.path,
@@ -27391,21 +27602,11 @@ export class SyncExecutor {
         anchorDigest,
       )
     ) return;
-    const client = this.provider as OneDriveClient & {
-      readCloudBootstrapV2?: OneDriveClient["readCloudBootstrapV2"];
-      createCloudBootstrapV2?: OneDriveClient["createCloudBootstrapV2"];
-      updateCloudBootstrapV2?: OneDriveClient["updateCloudBootstrapV2"];
-      readCloudBootstrapV2ById?: OneDriveClient["readCloudBootstrapV2ById"];
-    };
-    if (
-      typeof client.readCloudBootstrapV2 !== "function"
-      || typeof client.createCloudBootstrapV2 !== "function"
-      || typeof client.updateCloudBootstrapV2 !== "function"
-      || typeof client.readCloudBootstrapV2ById !== "function"
-    ) return;
+    const bootstrap = this.provider.bootstrap;
+    if (!bootstrap) return;
     try {
       const result = await publishCloudBootstrapV2(
-        createOneDriveCloudBootstrapTransportV2(client, this.vaultName),
+        createOneDriveCloudBootstrapTransportV2(bootstrap, this.vaultName),
         envelope,
         {
           envelopeCommitted: true,
@@ -27483,9 +27684,212 @@ export class SyncExecutor {
     this.backgroundTail = task.catch(() => undefined);
   }
 
+  /**
+   * Publish the WebDAV remote-snapshot manifest off the round's critical path.
+   *
+   * The manifest is a control-plane hint, not authority: a missed or failed
+   * publication only costs the next round a full scan. `backgroundTail`
+   * serialises it with the cloud bootstrap publication, so two background
+   * writers never race the same state snapshot.
+   */
+  private scheduleWebDavRemoteSnapshotPublication(
+    operationEpoch: number,
+    fullScan: boolean,
+  ): void {
+    if (!this.provider.fastPath) return;
+    const task = this.backgroundTail
+      .catch(() => undefined)
+      .then(() => this.publishWebDavRemoteSnapshot(operationEpoch, fullScan));
+    this.backgroundTail = task.catch(() => undefined);
+  }
+
+  private async publishWebDavRemoteSnapshot(
+    operationEpoch: number,
+    fullScan: boolean,
+  ): Promise<void> {
+    const fastPath = this.provider.fastPath;
+    if (!fastPath) return;
+    const readManifest = fastPath.readRemoteSnapshotManifest.bind(fastPath);
+    const writeManifest = fastPath.writeRemoteSnapshotManifest.bind(fastPath);
+    if (!this.lifecycle.isCurrent(operationEpoch)) return;
+    if (!this.state.isV2StateActive) return;
+    if (
+      typeof this.state.getCommittedRemoteIndex !== "function"
+      || typeof this.state.getWebDavRemoteSnapshotCache !== "function"
+      || typeof this.state.saveWebDavRemoteSnapshotCache !== "function"
+    ) {
+      return;
+    }
+    const index = this.state.getCommittedRemoteIndex();
+    const scope = this.state.remoteScope;
+    if (!index || !index.complete || !scope) return;
+
+    try {
+      // Re-read the control plane after the round: the prestarted observation
+      // may predate a protocol object created during this round. A manifest
+      // token built from stale eTags would make the next fast path reuse a
+      // stale binding. The reads run off the critical path.
+      let observed = this.lastObservedProtocolObjects;
+      try {
+        observed = await this.provider.readSharedSyncProtocolObjects(this.vaultName);
+      } catch {
+        // Use the round's last observation; if it is absent, skip publication.
+      }
+      if (!observed) return;
+      const v2 = cachedProtocolObject(observed.v2);
+      const v3 = cachedProtocolObject(observed.v3);
+      const protocol = v2 && v3 ? { v2, v3 } : null;
+      const now = Date.now();
+      const cache = await this.state.getWebDavRemoteSnapshotCache();
+      let identity = fastPath.lastIdentityObservation() ?? null;
+      const identityLedger = this.provider.identityLedger;
+      const readIdentity = identityLedger
+        ? () => identityLedger.readIdentityLedgerForTrust()
+        : null;
+      if (readIdentity) {
+        try {
+          identity = await readIdentity();
+        } catch {
+          // Keep the last in-round observation.
+        }
+      }
+      if (identity === null && cache?.identity) identity = cache.identity;
+      const control = {
+        protocolV2: v2?.eTag ?? null,
+        protocolV3: v3?.eTag ?? null,
+        identity: identity?.eTag ?? null,
+        cloudBootstrap: null,
+        scope: null,
+      };
+
+      let previous: WebDavRemoteManifestV1 | null = null;
+      let previousETag: string | null = null;
+      let cacheTokenUsable = false;
+      if (cache) {
+        const read = await readManifest(this.vaultName, cache.manifestETag);
+        if (read.status === "ok") {
+          previous = parseWebDavRemoteManifest(read.content);
+          previousETag = isStrongEtag(read.eTag) ? read.eTag : null;
+          cacheTokenUsable = previous !== null;
+          if (previous === null && previousETag === null) {
+            await this.state.clearWebDavRemoteSnapshotCache();
+            return;
+          }
+        } else if (read.status === "not-modified") {
+          previousETag = isStrongEtag(cache.manifestETag)
+            ? cache.manifestETag
+            : null;
+          cacheTokenUsable = previousETag !== null;
+          if (previousETag === null) {
+            await this.state.clearWebDavRemoteSnapshotCache();
+            return;
+          }
+        }
+      } else {
+        const read = await readManifest(this.vaultName);
+        if (read.status === "ok") {
+          previous = parseWebDavRemoteManifest(read.content);
+          previousETag = isStrongEtag(read.eTag) ? read.eTag : null;
+          if (previous === null && previousETag === null) return;
+        }
+      }
+
+      const manifest = await buildWebDavRemoteManifest({
+        previous: previous ?? (cache ? { revision: cache.manifestRevision } : null),
+        scope,
+        index,
+        control,
+        now,
+      });
+      const unchanged = previous !== null
+        && previous.snapshotDigest === manifest.snapshotDigest
+        && previous.control.protocolV2 === control.protocolV2
+        && previous.control.protocolV3 === control.protocolV3;
+      const unchangedFromCache = previous === null
+        && cacheTokenUsable
+        && cache !== null
+        && cache.protocol !== null
+        && cache.protocol.v2 !== null
+        && cache.protocol.v3 !== null
+        && cache.snapshotDigest === manifest.snapshotDigest
+        && cache.scopeFingerprint === manifest.scopeFingerprint
+        && cache.protocol.v2.eTag === control.protocolV2
+        && cache.protocol.v3.eTag === control.protocolV3;
+      const lastFullScanAt = fullScan ? now : cache?.lastFullScanAt ?? 0;
+
+      if (unchanged || unchangedFromCache) {
+        const manifestETag = previousETag
+          ?? (cacheTokenUsable ? cache?.manifestETag ?? null : null);
+        if (!isStrongEtag(manifestETag)) {
+          await this.state.clearWebDavRemoteSnapshotCache();
+          return;
+        }
+        await this.state.saveWebDavRemoteSnapshotCache({
+          schemaVersion: 1,
+          scopeFingerprint: manifest.scopeFingerprint,
+          manifestETag,
+          manifestRevision: previous?.revision
+            ?? cache?.manifestRevision
+            ?? manifest.revision,
+          snapshotDigest: manifest.snapshotDigest,
+          folders: manifest.folders,
+          remoteIndexCursorRevision: index.cursorRevision,
+          lastFullScanAt,
+          validatedAt: now,
+          protocol: protocol ?? cache?.protocol ?? null,
+          identity: identity ?? cache?.identity ?? null,
+        });
+        return;
+      }
+
+      if (previous !== null && previousETag === null) {
+        await this.state.clearWebDavRemoteSnapshotCache();
+        return;
+      }
+      const written = await writeManifest(
+        this.vaultName,
+        serializeWebDavRemoteManifest(manifest),
+        previousETag
+          ? { kind: "update", eTag: previousETag }
+          : { kind: "create" },
+      );
+      await this.state.saveWebDavRemoteSnapshotCache({
+        schemaVersion: 1,
+        scopeFingerprint: manifest.scopeFingerprint,
+        manifestETag: written.eTag,
+        manifestRevision: manifest.revision,
+        snapshotDigest: manifest.snapshotDigest,
+        folders: manifest.folders,
+        remoteIndexCursorRevision: index.cursorRevision,
+        lastFullScanAt,
+        validatedAt: now,
+        protocol: protocol ?? cache?.protocol ?? null,
+        identity: identity ?? cache?.identity ?? null,
+      });
+    } catch (error) {
+      this.diag?.warn(
+        "execute",
+        "WebDAV remote snapshot manifest publication failed",
+        describeError(error),
+      );
+      if (typeof this.state.clearWebDavRemoteSnapshotCache === "function") {
+        await this.state.clearWebDavRemoteSnapshotCache();
+      }
+    }
+  }
+
   /** Await work the previous round left off its critical path. */
   async settleBackgroundTasks(): Promise<void> {
     await this.backgroundTail;
+    try {
+      await this.state.settleIndexedDbWitness?.();
+    } catch (error) {
+      this.diag?.warn(
+        "state",
+        "queued recovery witness flush failed; the next load will repair it",
+        describeError(error),
+      );
+    }
   }
 
   private async persistSeededBaseEntries(entries: BaseFileEntry[]): Promise<void> {
@@ -27595,13 +27999,6 @@ export class SyncExecutor {
     enterPhase("remotePrepare");
     this.progressStore?.setPhase("preparing");
     callbacks.onProgress?.(0, 1, this.t("progress.preparingRemote"));
-    if (
-      typeof this.provider.restoreVaultScopeByIdentity !== "function"
-    ) {
-      result.errors = 1;
-      result.message = this.t("result.v2StateLoadBlocked");
-      return result;
-    }
     try {
       this.provider.invalidateVaultScope(this.vaultName);
       const restored = await this.provider.restoreVaultScopeByIdentity(
@@ -27923,6 +28320,7 @@ export class SyncExecutor {
         configDir,
       ));
     let canonical = buildCanonicalPlanCandidateV2({
+      namingPolicy: this.providerNamingPolicy,
       envelope: prepared.envelope,
       localFiles: planningLocalEntries,
       localFolders: scan.folders ?? [],
@@ -27932,6 +28330,8 @@ export class SyncExecutor {
       providerUploadLimitBytes: this.providerUploadLimitBytes,
       ownPluginDir: this.scanner.ownPluginDir,
       localMoveHints: [],
+      cloudOnlyPaths: this.state.cloudOnlyPaths,
+      cloudOnlyRemoteIds: this.state.cloudOnlyRemoteIds,
       includeFilePath: (path) =>
         this.shouldIncludeRemotePath(path)
         && isCommunityPluginPathSelectedByPolicy(
@@ -27985,6 +28385,7 @@ export class SyncExecutor {
       configDir: getConfigDir(this.scanner.vault),
       automaticHandlingPolicy,
       syncDirection: this.syncDirection,
+      pathIdentityRemoteDeletesNeedConfirmation: this.providerUsesPathIdentity(),
       baselineReconstructionIncomplete: false,
       pendingContentComparisons: [],
       resolveRemoteContentHash: async (item, progress) => {
@@ -28022,7 +28423,7 @@ export class SyncExecutor {
         return hash;
       },
       resolveSelfSyncBundleConflict: (items) =>
-        this.resolveEasySyncBundleConflict(items),
+        this.selfSyncBundleOrdering.resolveEasySyncBundleConflict(items),
     });
     if (finalized.baseUpserts.length > 0) {
       result.deferred = Math.max(1, finalized.baseUpserts.length);
@@ -28414,6 +28815,21 @@ export class SyncExecutor {
       result,
       operationEpoch,
     } = args;
+    // A folder delete takes its whole subtree with it, so an unreadable release
+    // list blocks it outright: any descendant could be a released file this
+    // device never re-downloaded. A readable list is fine here — the subtree
+    // scan downstream decides about the individual children.
+    if (
+      this.providerKeepsStableIdentity()
+      && this.state.cloudOnlyRecordsCorrupt
+    ) {
+      this.diag?.warn(
+        "execute",
+        "cloud folder delete refused — release records are unreadable this session",
+        { path: item.path },
+      );
+      return { executed: false };
+    }
     // Path-identity providers (WebDAV) have no folder object id or
     // collection ETag on some servers (Nutstore). Their delete proof is the
     // live id-by-path + parent + empty-children inspection below, not an
@@ -28475,11 +28891,12 @@ export class SyncExecutor {
         executed: false,
         completionActionType: SyncActionType.FolderDeferred,
         completionReason: this.t("reason.folder.remote-subtree-changed"),
+        ...(await this.releasedFilesFolderDecisionIssue(item.path)),
       };
     }
     const [byId, byPath] = await Promise.all([
       this.provider.getDriveItemMetadataById(item.folder.remoteId),
-      this.provider.getDriveItemMetadata(this.vaultName, item.path),
+      this.provider.getRemoteItemMetadata(this.vaultName, item.path),
     ]);
     if (!byId) {
       if (byPath !== null) {
@@ -28922,6 +29339,7 @@ export class SyncExecutor {
     return { executed: true, mutationApplied: true, baseUpsert };
   }
 
+  // ---- 18. 上传与仅云端上传 — 仅云端块已归位 ----
   /** Upload race/conflict recovery branch of executeUploadItem — moved verbatim. */
   private async runUploadRemoteConflictRecovery(
     args: UploadRemoteConflictRecoveryArgs,
@@ -29059,6 +29477,272 @@ export class SyncExecutor {
     return { terminated: null, uploadResult };
   }
 
+  /**
+   * 片④：上传前确保 targetPath 的远端父目录链存在（浅→深）。
+   *
+   * 为什么每一级都走一次现役目录 mutation：文件的基线与远端收据在提交时要求
+   * 父目录**已在 V2 远端索引里**（`assertParentMatchesPath`），而路径式 PUT 建完
+   * 目录不会进索引，文件收据会被拒。所以这里逐级复用与计划里
+   * `CreateRemoteFolder` 完全相同的形状（intent → create/read-back →
+   * `folderUpserts` 收据 → 提交），并落在文件自己的持久窗口**之前**：中断只会
+   * 留下已提交的目录（下一次按"已存在"放行），文件意图尚未存在、无需恢复；文件
+   * 收据形状保持不变。已在索引里的目录直接跳过；远端已存在但未提交的目录按现有
+   * 身份提交（幂等）。两道保险＝目录仍在同步范围内且不属于排除三块。
+   * 返回 false＝本轮被取消，调用方不得继续上传。
+   */
+  private async ensureRemoteParentChainForLocalOnlyUpload(
+    targetPath: string,
+    operationEpoch: number,
+  ): Promise<boolean> {
+    const configDir = getConfigDir(this.scanner.vault);
+    const scope = this.activeSyncScope;
+    if (!scope) {
+      throw new Error("Local-only upload has no current authorization scope");
+    }
+    const segments = targetPath.split("/");
+    segments.pop();
+    // 先整链校验（范围 + 排除三块），任何一级不合法就不做任何远端写入。
+    let checkedPath = "";
+    for (const segment of segments) {
+      checkedPath = checkedPath === "" ? segment : `${checkedPath}/${segment}`;
+      if (isExcludedFromOneWaySyncPath(checkedPath, configDir)) {
+        throw new Error(
+          `Local-only upload parent belongs to an excluded block: ${checkedPath}`,
+        );
+      }
+      if (!this.scanner.shouldSyncFolderPath(checkedPath)) {
+        throw new Error(
+          `Local-only upload parent is outside the sync scope: ${checkedPath}`,
+        );
+      }
+    }
+    let parentPath = "";
+    for (const segment of segments) {
+      const parentDir = parentPath;
+      parentPath = parentPath === "" ? segment : `${parentPath}/${segment}`;
+      if (!this.canContinue(operationEpoch)) return false;
+      // 已提交到 V2 远端索引的目录：文件收据的父校验已经满足。
+      if (this.committedRemoteFolderId(parentPath)) continue;
+      const existing = await this.inspectRemoteFolder(parentPath);
+      if (existing.status === "file") {
+        throw new Error(
+          `Local-only upload parent is a file in the cloud: ${parentPath}`,
+        );
+      }
+      const folderIntent = this.createFolderMutationIntent({
+        item: {
+          type: SyncActionType.CreateRemoteFolder,
+          path: parentPath,
+          folder: { parentPath: parentDir },
+        },
+        scope,
+      });
+      if (!folderIntent.terminated) {
+        throw new Error(
+          `Local-only upload parent is not a folder create: ${parentPath}`,
+        );
+      }
+      const intent = folderIntent.terminated;
+      const parentRemoteId = intent.expectedParent.driveId;
+      const committed = await this.runDurableSideMutation(
+        intent,
+        operationEpoch,
+        async () => folderMutationCheckpoint(
+          existing.status === "folder"
+            ? existing.entry
+            : await this.createRemoteFolderByPathWithReadback(
+                parentPath,
+                parentRemoteId,
+              ),
+        ),
+      );
+      if (!committed) return false;
+    }
+    return true;
+  }
+
+  /**
+   * 路径式建目录 + 精确身份回读（片④ 的父目录链专用；与上传用的路径形态
+   * 一致：`PUT ...:/<path>`）。`createFolderPath` 把 409（已存在）映射成
+   * null，这里按"再查一次现有身份"放行，因此重入安全。
+   */
+  private async createRemoteFolderByPathWithReadback(
+    path: string,
+    parentRemoteId: string,
+  ): Promise<RemoteFolderEntry> {
+    const created = await this.provider.createFolderPath(this.vaultName, path);
+    if (created) {
+      const readBack = await this.readRemoteFolderCreatedIdentity(
+        path,
+        created.id,
+        parentRemoteId,
+        created.eTag,
+      );
+      return toRemoteFolderEntry(path, readBack);
+    }
+    // 409＝目录已在云端（例如上一次尝试已建好）：取现有身份放行。
+    const existing = await this.inspectRemoteFolder(path);
+    if (existing.status !== "folder" || existing.entry.parentId !== parentRemoteId) {
+      throw new Error(`Remote folder appeared but its identity drifted: ${path}`);
+    }
+    return existing.entry;
+  }
+
+  /** 已提交 V2 远端索引里该路径的目录 id（null＝未提交/不存在）。 */
+  private committedRemoteFolderId(path: string): string | null {
+    const envelope = this.state.peekCommittedV2Envelope();
+    if (!envelope) return null;
+    const pathById = projectRemoteIndexV2(envelope.remoteIndex);
+    const node = Object.values(envelope.remoteIndex.itemsById).find(
+      (candidate) => candidate.kind === "folder"
+        && normalizeRemotePathKey(pathById.get(candidate.id) ?? "")
+          === normalizeRemotePathKey(path),
+    );
+    return node?.id ?? null;
+  }
+
+  /**
+   * 片④ 单向模式：把一条"本机独有"条目上传到云端（侧栏「上传到云端」）。
+   *
+   * 语义＝把这份本机文件**作为独立新文件**同步到云端：路径式上传（不带
+   * `eTag`／`driveItemId`），云端已有同名文件时由 `conflictBehavior=fail`
+   * 直接失败（409），绝不覆盖。成功＝该文件进入正常同步（基线与远端索引随
+   * 检查点一起提交），条目与记录一起退场。
+   */
+  async uploadLocalOnlyEntry(
+    targetPath: string,
+    showSuccessNotice = true,
+  ): Promise<void> {
+    if (this.syncDirection !== "one-way") return;
+    if (this.stopSideActionForStateRecovery()) return;
+    return this.enqueueSideAction(
+      targetPath,
+      SyncActionType.Upload,
+      async (operationEpoch) => {
+        if (!this.canContinue(operationEpoch)) return;
+        const inspection = await this.inspectLocalPath(targetPath);
+        if (!inspection || inspection.status !== "present" || !inspection.entry) {
+          await this.state.retireLocalOnlyEntries({ paths: [targetPath] });
+          this.notice("notice.delete.failed", {
+            path: targetPath,
+            reason: this.t("notice.localChangedSinceReview"),
+          });
+          return;
+        }
+        // 本机独有校验：一旦有基线或云端已有同名，这条动作就不再适用。
+        const tracked = this.state.baseSnapshot.some(
+          (entry) => entry.path === targetPath,
+        ) || this.state.remoteSnapshot.some(
+          (entry) => entry.path === targetPath,
+        );
+        if (tracked) {
+          await this.state.retireLocalOnlyEntries({ paths: [targetPath] });
+          this.notice("notice.delete.failed", {
+            path: targetPath,
+            reason: this.t("notice.decisionExpired"),
+          });
+          return;
+        }
+        try {
+          const content = await this.scanner.vault.adapter.readBinary(targetPath);
+          const entry = inspection.entry;
+          if (
+            content.byteLength !== entry.size
+            || await sha256Hex(content) !== entry.hash
+          ) {
+            this.notice("notice.delete.failed", {
+              path: targetPath,
+              reason: this.t("notice.localChangedSinceReview"),
+            });
+            return;
+          }
+          if (!this.canContinue(operationEpoch)) return;
+          const scope = this.activeSyncScope;
+          if (!scope) {
+            throw new Error(
+              "Local-only upload has no current authorization scope",
+            );
+          }
+          // 父目录链先落地（各自持久、可重入），文件自己的持久窗口随后开。
+          const parentsReady = await this.ensureRemoteParentChainForLocalOnlyUpload(
+            targetPath,
+            operationEpoch,
+          );
+          if (!parentsReady) return;
+          const intent: MutationIntentV1 = {
+            version: 1,
+            operationId: `${Date.now()}-${++this.mutationSequence}-localOnlyUpload`,
+            planRevision: this.state.planReviewRevision,
+            scope: { ...scope },
+            action: "upload",
+            path: targetPath,
+            expectedLocal: { exists: true, hash: entry.hash, size: entry.size },
+            expectedRemote: { exists: false },
+            createdAt: Date.now(),
+          };
+          const committed = await this.runDurableSideMutation(
+            intent,
+            operationEpoch,
+            async () => {
+              const uploadResult = await this.provider.uploadFile(
+                this.vaultName,
+                targetPath,
+                content,
+                (uploaded, total) =>
+                  this.updateSideActionProgress(uploaded, total),
+              );
+              const checkpoint = emptyMutationCheckpoint();
+              checkpoint.baseUpserts.push({
+                path: targetPath,
+                hash: entry.hash,
+                size: entry.size,
+                eTag: uploadResult.eTag ?? "",
+              });
+              this.state.cacheBaseContent(targetPath, content);
+              checkpoint.remoteUpserts.push(this.toUploadedRemoteEntry(
+                targetPath,
+                entry,
+                uploadResult,
+              ));
+              return checkpoint;
+            },
+          );
+          if (!committed) return;
+          await this.state.retireLocalOnlyEntries({
+            paths: [targetPath],
+            copyPaths: [targetPath],
+          });
+          if (showSuccessNotice) {
+            this.notice("notice.localOnly.uploaded", { path: targetPath });
+          }
+          return true;
+        } catch (error) {
+          if (this.stopSideActionForAuthFailure(targetPath, error)) return;
+          this.notice("notice.delete.failed", {
+            path: targetPath,
+            reason: this.failureReason(error),
+          });
+        }
+      },
+    );
+  }
+
+  /**
+   * 件② 批量行「全部上传」：逐条走现役 `uploadLocalOnlyEntry` 的上行链（本机
+   * 独有校验、父目录链、持久窗口、退场记录一项不少），只关掉逐条成功提示——
+   * 照 `confirmRemoteDeletes`（批量删除入口）先例；失败仍照逐条出口报错并保留
+   * 条目，批量不另设状态。顺序按路径排序，重挂/重放稳定。
+   */
+  async uploadLocalOnlyEntries(paths: readonly string[]): Promise<void> {
+    if (this.syncDirection !== "one-way") return;
+    const unique = [...new Set(paths)].sort((left, right) =>
+      left.localeCompare(right));
+    await Promise.all(
+      unique.map((path) => this.uploadLocalOnlyEntry(path, false)),
+    );
+  }
+
+
   /** Extracted verbatim from the executeItem switch (case Download). */
   private async executeDownloadItem(args: {
     item: SyncPlanItem;
@@ -29097,11 +29781,11 @@ export class SyncExecutor {
     const streamAdapter = this.getStreamDownloadAdapter(remote.size);
     // W6 C3：桌面大文件走分块 Range 续传，`.part` 跨轮复用；手机仍是单流
     // 整包（2026-10-28 回退结论），提供方没有该方法时退回原整包路径。
+    const resumableDownload = this.provider.resumableDownload;
     const resumable = shouldUseDesktopResumableDownload({
       isMobileApp: this.platform.isMobileApp,
       size: remote.size,
-      hasResumableDownload:
-        typeof this.provider.downloadFileResumableToPath === "function",
+      hasResumableDownload: resumableDownload !== undefined,
     });
     const tempDownloadPath = streamAdapter || resumable
       ? this.getDownloadTempPath(item.path)
@@ -29132,7 +29816,7 @@ export class SyncExecutor {
       this.diag?.log("execute", `download streaming to temp file — ${item.path}`);
       // S4: same gate as the buffered lane; the LAN method receives no hint
       // unless the switch and the size threshold allow the attempt.
-      const lanHint = this.provider.shouldAttemptLan?.(remote.size) === true
+      const lanHint = this.provider.lanTransfer?.shouldAttempt(remote.size) === true
         ? {
           path: item.path,
           eTag: remote.eTag,
@@ -29142,7 +29826,7 @@ export class SyncExecutor {
         : null;
       const downloadToPathWithLan = lanHint === null
         ? undefined
-        : this.provider.downloadFileToPathWithLan?.bind(this.provider);
+        : this.provider.lanTransfer?.downloadToPathWithLan.bind(this.provider.lanTransfer);
       const transferStartedAt = Date.now();
       try {
         streamedDownload = await this.trackTransfer(
@@ -29189,7 +29873,7 @@ export class SyncExecutor {
         metrics.fileTransfers.download.stagesMs.contentTransfer +=
           Date.now() - transferStartedAt;
       }
-    } else if (resumable && tempDownloadPath) {
+    } else if (resumableDownload && tempDownloadPath) {
       // W6 C3：桌面大文件分块 Range 续传。不删已有 `.part`——它就是要跨轮
       // 复用的前缀；不接 LAN（LAN 是单次整包传输，与块级续传不叠加）。
       await this.ensureParentDirs(tempDownloadPath);
@@ -29199,7 +29883,7 @@ export class SyncExecutor {
         streamedDownload = await this.trackTransfer(
           "download",
           callbacks.onFileProgress,
-          (report) => this.provider.downloadFileResumableToPath!(
+          (report) => resumableDownload.downloadToPath(
             this.vaultName,
             item.path,
             tempDownloadPath,
@@ -29219,7 +29903,7 @@ export class SyncExecutor {
     } else {
       const transferStartedAt = Date.now();
       try {
-        const lanHint = this.provider.shouldAttemptLan?.(remote.size) === true
+        const lanHint = this.provider.lanTransfer?.shouldAttempt(remote.size) === true
           ? {
             path: remote.path,
             eTag: remote.eTag,
@@ -29229,7 +29913,7 @@ export class SyncExecutor {
           : null;
         const downloadWithLan = lanHint === null
           ? undefined
-          : this.provider.downloadFileWithLan?.bind(this.provider);
+          : this.provider.lanTransfer?.downloadWithLan.bind(this.provider.lanTransfer);
         content = await this.trackTransfer(
           "download",
           callbacks.onFileProgress,
@@ -29256,6 +29940,17 @@ export class SyncExecutor {
         metrics.fileTransfers.download.stagesMs.contentTransfer +=
           Date.now() - transferStartedAt;
       }
+    }
+    // Bytes are local: raise the visible counter and show the row now, not at
+    // settlement (same beat as the prefetch pipeline). Prefetched bundle
+    // content already had its preview when the window staged it.
+    if (!preparedDownload?.downloaded) {
+      this.previewDownloadContentLanded(item);
+      callbacks.onProgress?.(
+        this.progressStore?.state.current ?? 0,
+        this.progressStore?.state.total ?? 0,
+        item.path,
+      );
     }
     let downloaded = streamedDownload;
     if (!downloaded) {
@@ -29746,20 +30441,48 @@ export class SyncExecutor {
     };
   }
 
+  // ---- 19. 共享同步协议与协议画像 ----
   private async observeSharedSyncProtocolObjects(
     expectedV3Slot?: { id: string; eTag: string },
   ): Promise<SharedSyncProtocolObservationResult> {
+    if (this.fastPathProtocolObjects !== null) {
+      const objects = this.fastPathProtocolObjects;
+      this.currentRound.protocol.lastObservedObjects = objects;
+      this.consecutiveSharedProtocolObservationFailures = 0;
+      return { status: "ready", objects };
+    }
+    // 同一轮、同一写前状态的控制面事实只读一次。带 expectedV3Slot 的调用
+    // 明确要求复核某个槽位，不复用缓存。写协议对象时缓存会被清空，所以
+    // 这里的复用不会跨过本机自己的 mutation。仅 WebDAV 启用：OneDrive 的
+    // 每轮读取节奏保持原样（用户 2026-12-03 要求 WebDAV 优化不得影响 OneDrive）。
+    const reuseRoundObservation = this.provider.fastPath !== undefined;
+    const cached = this.roundProtocolObservation;
+    if (
+      reuseRoundObservation
+      && expectedV3Slot === undefined
+      && cached !== null
+      && cached.status === "ready"
+    ) {
+      this.currentRound.protocol.lastObservedObjects = cached.objects;
+      this.consecutiveSharedProtocolObservationFailures = 0;
+      return cached;
+    }
     try {
       const objects = await this.provider.readSharedSyncProtocolObjects(
         this.vaultName,
         expectedV3Slot,
       );
       this.throwIfSharedSyncProtocolOperationWasCancelled();
+      this.currentRound.protocol.lastObservedObjects = objects;
       this.consecutiveSharedProtocolObservationFailures = 0;
-      return {
+      const observation: SharedSyncProtocolObservationResult = {
         status: "ready",
         objects,
       };
+      if (reuseRoundObservation && expectedV3Slot === undefined) {
+        this.currentRound.protocol.observation = observation;
+      }
+      return observation;
     } catch (error) {
       this.throwIfSharedSyncProtocolOperationWasCancelled();
       const failure = classifySharedSyncProtocolObservationFailure(error);
@@ -29802,6 +30525,10 @@ export class SyncExecutor {
     ) => Promise<SharedSyncProtocolMutationOutcome<T>>,
     onSettled?: (value: T) => Promise<void>,
   ): Promise<SharedSyncProtocolStepResult<T>> {
+    // A fast-path cached observation is valid for the read gate above, but a
+    // protocol mutation must observe the post-write remote state.
+    this.currentRound.protocol.fastPathObjects = null;
+    this.currentRound.protocol.observation = null;
     const postWrite: { observation?: SharedSyncProtocolObserved } = {};
     let value: SharedSyncProtocolMutationOutcome<T>;
     try {
@@ -29844,6 +30571,26 @@ export class SyncExecutor {
         : { status: "blocked", reason: "post-write-observation-missing" };
     }
     if (value.source === "created") {
+      // A verified create already read the exact slot bytes back; the other
+      // slot is unchanged from the gate observation. Reconstructing the
+      // post-write observation avoids a second full control-directory read.
+      // A concurrent writer on the other slot is still handled by the next
+      // create's conflict path (`observeAfterCreateFailure`).
+      if (
+        this.provider.protocolWrites?.reuseVerifiedCreateObservation === true
+        && value.object !== undefined
+      ) {
+        const objects = {
+          ...initialObservation.objects,
+          [slot]: value.object,
+        };
+        this.currentRound.protocol.lastObservedObjects = objects;
+        return {
+          status: "ready",
+          value,
+          observation: { status: "ready", objects },
+        };
+      }
       const observation = await this.observeSharedSyncProtocolObjects();
       if (observation.status !== "ready") return observation;
       return { status: "ready", value, observation };
@@ -30472,6 +31219,7 @@ export class SyncExecutor {
     };
   }
 
+  // ---- 20. V2 范围恢复与损坏状态 ----
   private async runV2RemoteScopeRecovery(input: {
     result: SyncResult;
     callbacks: SyncCallbacks;
@@ -30526,7 +31274,7 @@ export class SyncExecutor {
         observedScope,
       );
       this.activeSyncScope = observedScope;
-      this.startGeneration = this.state.remoteGeneration;
+      this.currentRound.remote.startGeneration = this.state.remoteGeneration;
       this.diag?.warn(
         "state",
         "committed V2 remote scope identity is reachable again; cleared the hold and resumed the ordinary V2 round",
@@ -30550,7 +31298,7 @@ export class SyncExecutor {
         result.message = this.t("result.v2StateLoadBlocked");
         return result;
       }
-      this.startGeneration = this.state.remoteGeneration;
+      this.currentRound.remote.startGeneration = this.state.remoteGeneration;
       this.diag?.warn(
         "state",
         "V2 remote scope recovery refreshed its GET-only path observation",
@@ -31039,6 +31787,7 @@ export class SyncExecutor {
         configDir,
       ));
     let canonical = buildCanonicalPlanCandidateV2({
+      namingPolicy: this.providerNamingPolicy,
       envelope: prepared.envelope,
       localFiles: planningLocalEntries,
       localFolders: scan.folders ?? [],
@@ -31048,6 +31797,8 @@ export class SyncExecutor {
       providerUploadLimitBytes: this.providerUploadLimitBytes,
       ownPluginDir: this.scanner.ownPluginDir,
       localMoveHints: [],
+      cloudOnlyPaths: this.state.cloudOnlyPaths,
+      cloudOnlyRemoteIds: this.state.cloudOnlyRemoteIds,
       includeFilePath: (path) =>
         this.shouldIncludeRemotePath(path)
         && isCommunityPluginPathSelectedByPolicy(
@@ -31105,6 +31856,7 @@ export class SyncExecutor {
       configDir: getConfigDir(this.scanner.vault),
       automaticHandlingPolicy,
       syncDirection: this.syncDirection,
+      pathIdentityRemoteDeletesNeedConfirmation: this.providerUsesPathIdentity(),
       baselineReconstructionIncomplete: false,
       pendingContentComparisons: [],
       resolveRemoteContentHash: async (item, progress) => {
@@ -31136,7 +31888,7 @@ export class SyncExecutor {
         return hash;
       },
       resolveSelfSyncBundleConflict: (items) =>
-        this.resolveEasySyncBundleConflict(items),
+        this.selfSyncBundleOrdering.resolveEasySyncBundleConflict(items),
     });
     if (finalized.baseUpserts.length > 0) {
       throw new Error(
@@ -31230,7 +31982,7 @@ export class SyncExecutor {
         sourceEnvelope =
           await this.state.stageV2RemoteScopeBootstrapReview();
         recovery = sourceEnvelope.remoteScopeRecovery;
-        this.startGeneration = this.state.remoteGeneration;
+        this.currentRound.remote.startGeneration = this.state.remoteGeneration;
       }
       const reviewPlan = this.buildV2RemoteScopeBootstrapReview(
         sourceEnvelope,
@@ -31269,7 +32021,7 @@ export class SyncExecutor {
           reviewedAuthorization,
         );
       recovery = sourceEnvelope.remoteScopeRecovery;
-      this.startGeneration = this.state.remoteGeneration;
+      this.currentRound.remote.startGeneration = this.state.remoteGeneration;
       observedScope = await this.createV2RemoteScopeInfrastructure(
         sourceEnvelope.scope.accountId,
         sourceEnvelope.scope,
@@ -31279,7 +32031,7 @@ export class SyncExecutor {
           observedScope,
         );
         this.activeSyncScope = observedScope;
-        this.startGeneration = this.state.remoteGeneration;
+        this.currentRound.remote.startGeneration = this.state.remoteGeneration;
         return { handled: true, value: null };
       }
       await this.state.refreshV2RemoteScopeRecoveryObservation({
@@ -31292,7 +32044,7 @@ export class SyncExecutor {
         result.message = this.t("result.v2StateLoadBlocked");
         return { handled: true, value: result };
       }
-      this.startGeneration = this.state.remoteGeneration;
+      this.currentRound.remote.startGeneration = this.state.remoteGeneration;
       this.diag?.warn(
         "state",
         "confirmed V2 remote scope infrastructure was created and rebound to its exact identities",
@@ -31550,13 +32302,13 @@ export class SyncExecutor {
         currentPathScope,
       );
       this.activeSyncScope = currentPathScope;
-      this.startGeneration = this.state.remoteGeneration;
+      this.currentRound.remote.startGeneration = this.state.remoteGeneration;
       return "committed-scope-restored";
     }
     await this.state.refreshV2RemoteScopeRecoveryObservation({
       observedScope: currentPathScope,
     });
-    this.startGeneration = this.state.remoteGeneration;
+    this.currentRound.remote.startGeneration = this.state.remoteGeneration;
     return "observation-changed";
   }
 
@@ -31668,6 +32420,7 @@ export class SyncExecutor {
     this.isolatedMutationRecoveryPathCache = null;
   }
 
+  // ---- 21. 远端扫描/快照/增量 ----
   /**
    * Enumeration-checkpoint helpers (join 弱网「稍后重试」案C, 2026-09-19).
    * The checkpoint is pure regenerable cache: restore is fail-open (scope
@@ -31714,7 +32467,10 @@ export class SyncExecutor {
     session: RemoteEnumCheckpoint,
     page: DeltaPageSnapshot,
   ): Promise<void> {
-    if (typeof this.state.saveRemoteEnumCheckpoint !== "function") return;
+    if (
+      typeof this.state.appendRemoteEnumPage !== "function"
+      && typeof this.state.saveRemoteEnumCheckpoint !== "function"
+    ) return;
     try {
       // The checkpoint's nextUrl must always point at the first page that is
       // NOT yet part of items, so a resume re-reads exactly the missing tail.
@@ -31722,7 +32478,16 @@ export class SyncExecutor {
       session.items.push(...page.values);
       session.nextUrl = page.nextLink;
       session.updatedAt = Date.now();
-      await this.state.saveRemoteEnumCheckpoint(session);
+      if (typeof this.state.appendRemoteEnumPage === "function") {
+        const appended: RemoteEnumCheckpointPage = {
+          values: page.values,
+          nextUrl: session.nextUrl,
+          updatedAt: session.updatedAt,
+        };
+        await this.state.appendRemoteEnumPage(session, appended);
+      } else {
+        await this.state.saveRemoteEnumCheckpoint(session);
+      }
     } catch (error) {
       this.diag?.warn(
         "onedrive",
@@ -31747,7 +32512,7 @@ export class SyncExecutor {
    * its stability proof is two complete scans with identical live facts.
    */
   private get recoveryUsesCompleteScans(): boolean {
-    return this.provider.capabilities?.deltaCursor === false;
+    return this.provider.profile.changeFeed === "full-scan";
   }
 
   /**
@@ -31777,6 +32542,431 @@ export class SyncExecutor {
     return this.selectFilesRootDescendants(liveItems, filesRootId);
   }
 
+  /**
+   * Re-check the root collection that Step 1.5 skipped after a manifest hit.
+   *
+   * Only continuation paths that discard the reusable snapshot reach this:
+   * the manifest read proved a descendant file existed, so the root was a
+   * collection moments earlier. If the root has since disappeared, the same
+   * `restoreVaultScopeByIdentity` check the ordinary path uses throws and the
+   * round fails closed instead of scanning a missing root as empty.
+   */
+  private async verifyDeferredWebDavRootScope(): Promise<void> {
+    if (!this.webDavRootCheckDeferredByFastPath) return;
+    this.currentRound.webDav.rootCheckDeferredByFastPath = false;
+    const scope = this.state.remoteScope;
+    if (!scope) return;
+    const observed = await this.provider.restoreVaultScopeByIdentity(
+      this.vaultName,
+      {
+        driveId: scope.driveId,
+        vaultFolderId: scope.vaultFolderId,
+        filesRootId: scope.filesRootId,
+      },
+    );
+    if (
+      observed.driveId !== scope.driveId
+      || observed.vaultFolderId !== scope.vaultFolderId
+      || observed.filesRootId !== scope.filesRootId
+    ) {
+      throw new Error(
+        "WebDAV root scope changed after the manifest fast-path check",
+      );
+    }
+  }
+
+  /**
+   * Narrow a manifest-changed round to the folders whose direct-child hash
+   * changed. The merged view must reproduce the manifest's snapshot digest
+   * exactly; anything else falls back to the full scan. The 5-minute full
+   * verification still owns third-party changes.
+   */
+  private async tryIncrementalWebDavRemoteSnapshot(
+    candidate: NonNullable<SyncExecutor["webDavIncrementalCandidate"]>,
+    args: {
+      operationEpoch: number;
+      result: SyncResult;
+      currentScope: SyncScope;
+      filesRootId: string;
+      persistRemoteProjection: (input: Readonly<{
+        entries: RemoteFileEntry[];
+        folders: RemoteFolderEntry[];
+        deltaLink: string | null;
+        scope: SyncScope;
+        source: "incremental" | "complete-delta" | "full-scan" | "not-found";
+        observedItems: number;
+      }>) => Promise<void>;
+    },
+  ): Promise<{ entries: RemoteFileEntry[]; scope: SyncScope } | null> {
+    const skip = (reason: string): null => {
+      this.diag?.log(
+        "execute",
+        `WebDAV incremental folder scan skipped: ${reason}`,
+      );
+      return null;
+    };
+    const fastPath = this.provider.fastPath;
+    if (!fastPath) return skip("provider-missing");
+    if (typeof this.state.saveWebDavRemoteSnapshotCache !== "function") {
+      return skip("state-cache-missing");
+    }
+    if (!this.canContinue(args.operationEpoch, args.result)) return skip("cancelled");
+    const { manifest, manifestETag, cache, scope } = candidate;
+    if (cache.folders === null || manifest.folders === null) {
+      return skip("folder-hashes-missing");
+    }
+    if (cache.protocol === null || cache.identity === null) {
+      return skip("control-missing");
+    }
+    const oldFolders = cache.folders;
+    const newFolders = manifest.folders;
+    const changed = new Set<string>();
+    for (const [path, hash] of Object.entries(newFolders)) {
+      if (oldFolders[path] !== hash) changed.add(path);
+    }
+    if (changed.size === 0) return skip("no-folder-change");
+    if (changed.size > WEBDAV_INCREMENTAL_MAX_CHANGED_FOLDERS) {
+      return skip("too-many-changed-folders");
+    }
+    const deleted = Object.keys(oldFolders).filter(
+      (path) => !(path in newFolders),
+    );
+    const deletedSet = new Set(deleted);
+    for (const path of deleted) {
+      const parent = parentPathOf(path);
+      if (
+        path !== ""
+        && !changed.has(parent)
+        && !deletedSet.has(parent)
+      ) {
+        return skip("deleted-parent-unchanged");
+      }
+    }
+    const cachedItems = this.cachedWebDavDriveItems(scope);
+    if (cachedItems.length === 0) return skip("empty-cache");
+
+    const scannedFolders = new Set<string>();
+    const scannedItems: DriveItem[] = [];
+    let pending = [...changed];
+    while (pending.length > 0) {
+      if (!this.canContinue(args.operationEpoch, args.result)) {
+        return skip("cancelled");
+      }
+      if (scannedFolders.size + pending.length > WEBDAV_INCREMENTAL_MAX_SCANNED_FOLDERS) {
+        return skip("scan-budget");
+      }
+      const batch = pending.filter((path) => !scannedFolders.has(path));
+      if (batch.length === 0) break;
+      for (const path of batch) scannedFolders.add(path);
+      let items: DriveItem[];
+      try {
+        items = await fastPath.scanFolders(
+          this.vaultName,
+          batch,
+        );
+      } catch (error) {
+        return skip(`scan-failed: ${describeError(error)}`);
+      }
+      scannedItems.push(...items);
+      const next: string[] = [];
+      for (const item of items) {
+        if (!item.folder) continue;
+        const childPath = item.id;
+        if (!(childPath in newFolders)) return skip("unmanifested-folder");
+        if (
+          newFolders[childPath] !== oldFolders[childPath]
+          && !scannedFolders.has(childPath)
+        ) {
+          next.push(childPath);
+        }
+      }
+      pending = next;
+    }
+
+    const merged = new Map<string, DriveItem>();
+    for (const item of cachedItems) {
+      const parentId = item.parentReference?.id ?? args.filesRootId;
+      const parentPath = parentId === args.filesRootId ? "" : parentId;
+      if (scannedFolders.has(parentPath)) continue;
+      const path = item.id;
+      if (deleted.some((folder) =>
+        path === folder || path.startsWith(`${folder}/`))) {
+        continue;
+      }
+      merged.set(item.id, item);
+    }
+    for (const item of scannedItems) merged.set(item.id, item);
+
+    let projection: Awaited<ReturnType<SyncExecutor["projectCompleteRemoteSnapshot"]>>;
+    try {
+      projection = await this.projectCompleteRemoteSnapshot(
+        [...merged.values()],
+        args.filesRootId,
+      );
+    } catch (error) {
+      return skip(`projection-failed: ${describeError(error)}`);
+    }
+    const digest = projection.index
+      ? await webDavRemoteIndexDigest(projection.index)
+      : null;
+    if (digest === null || digest !== manifest.snapshotDigest) {
+      return skip("merged-digest-mismatch");
+    }
+    await args.persistRemoteProjection({
+      entries: projection.entries,
+      folders: projection.folders,
+      deltaLink: null,
+      scope: args.currentScope,
+      source: "incremental",
+      observedItems: merged.size,
+    });
+    if (!this.canContinue(args.operationEpoch, args.result)) {
+      return { entries: projection.entries, scope: args.currentScope };
+    }
+    const committed = this.state.getCommittedRemoteIndex?.();
+    if (!committed) return skip("commit-missing");
+    await this.state.saveWebDavRemoteSnapshotCache({
+      schemaVersion: 1,
+      scopeFingerprint: manifest.scopeFingerprint,
+      manifestETag,
+      manifestRevision: manifest.revision,
+      snapshotDigest: manifest.snapshotDigest,
+      folders: manifest.folders,
+      remoteIndexCursorRevision: committed.cursorRevision,
+      lastFullScanAt: cache.lastFullScanAt,
+      validatedAt: Date.now(),
+      protocol: cache.protocol,
+      identity: cache.identity,
+    });
+    this.currentRound.protocol.fastPathObjects = {
+      v2: cache.protocol.v2,
+      v3: cache.protocol.v3,
+    };
+    this.currentRound.protocol.lastObservedObjects = this.fastPathProtocolObjects;
+    this.currentRound.webDav.remoteSnapshotFastPathHit = true;
+    this.currentRound.webDav.rootCheckDeferredByFastPath = false;
+    this.diag?.log("execute", "WebDAV incremental folder scan", {
+      changedFolders: changed.size,
+      scannedFolders: scannedFolders.size,
+      entries: projection.entries.length,
+    });
+    return { entries: projection.entries, scope: args.currentScope };
+  }
+
+  /**
+   * Reconstruct the cached remote tree as provider-neutral DriveItems.
+   * WebDAV IDs are relative paths, so `id` doubles as the path key.
+   */
+  private cachedWebDavDriveItems(currentScope: SyncScope): DriveItem[] {
+    const rootId = currentScope.filesRootId;
+    const items: DriveItem[] = [];
+    for (const folder of this.state.remoteFolders) {
+      items.push({
+        id: folder.driveId,
+        name: folder.name || folder.path.split("/").pop() || folder.path,
+        parentReference: { id: folder.parentId },
+        folder: {},
+        ...(folder.eTag !== undefined ? { eTag: folder.eTag } : {}),
+        ...(folder.cTag !== undefined ? { cTag: folder.cTag } : {}),
+      });
+    }
+    for (const file of this.state.remoteSnapshot) {
+      const parentId = file.parentId
+        ?? (parentPathOf(file.path) || rootId);
+      items.push({
+        id: file.driveId,
+        name: file.path.split("/").pop() ?? file.path,
+        parentReference: { id: parentId },
+        size: file.size,
+        eTag: file.eTag,
+        cTag: file.cTag,
+        ...(file.mtime > 0
+          ? { lastModifiedDateTime: new Date(file.mtime).toISOString() }
+          : {}),
+        ...(file.sha256Hash !== undefined || file.quickXorHash !== undefined
+          ? {
+              file: {
+                hashes: {
+                  ...(file.sha256Hash !== undefined
+                    ? { sha256Hash: file.sha256Hash }
+                    : {}),
+                  ...(file.quickXorHash !== undefined
+                    ? { quickXorHash: file.quickXorHash }
+                    : {}),
+                },
+              },
+            }
+          : { file: {} }),
+      });
+    }
+    return items;
+  }
+
+  /**
+   * WebDAV manifest fast path.
+   *
+   * Only skips the remote read when every local gate, the manifest token and
+   * the cached control objects still describe the same tree. A successful
+   * conditional manifest read also proves the root collection exists (the
+   * manifest is a descendant), so Step 1.5 may skip its root stat; a miss
+   * falls back to that stat. Writes, the reviewed-confirm gate and the
+   * 5-minute full verification never change.
+   */
+  private async tryReuseWebDavRemoteSnapshot(
+    currentScope: SyncScope,
+    args: {
+      operationEpoch: number;
+      result: SyncResult;
+      forceCompleteIdentitySnapshot: boolean;
+      persistPreparedState: boolean;
+      preserveReviewedSourceCommitSeq?: number;
+    },
+  ): Promise<{ entries: RemoteFileEntry[]; scope: SyncScope } | null> {
+    const skip = (reason: string): null => {
+      this.diag?.log(
+        "execute",
+        `WebDAV remote snapshot fast path skipped: ${reason}`,
+      );
+      return null;
+    };
+    if (args.forceCompleteIdentitySnapshot) return skip("forced-full-snapshot");
+    if (!args.persistPreparedState) return skip("not-persist-intended");
+    if (args.preserveReviewedSourceCommitSeq !== undefined) {
+      return skip("reviewed-confirm-round");
+    }
+    if (!this.canContinue(args.operationEpoch, args.result)) return skip("cancelled");
+    if (!this.state.isV2StateActive) return skip("v2-inactive");
+    if (!this.state.hasCompleteRemoteFolderIndex) {
+      return skip("folder-index-incomplete");
+    }
+    if (this.state.remoteDeltaLink !== null) return skip("delta-cursor-present");
+    if (this.state.mutationLedger.length > 0) return skip("mutation-ledger");
+    if (this.state.pendingConflicts.length > 0) return skip("pending-conflicts");
+    // These states are settled by observing the remote tree; a cached snapshot
+    // must not hide a new remote child or a pending folder-move continuation.
+    if ((this.state.retainedEmptyCollections?.length ?? 0) > 0) {
+      return skip("retained-empty-collections");
+    }
+    if ((this.state.pendingPathIdentityFolderMoves?.length ?? 0) > 0) {
+      return skip("pending-path-identity-folder-moves");
+    }
+    const fastPath = this.provider.fastPath;
+    if (!fastPath) return skip("provider-missing");
+    if (
+      typeof this.state.getWebDavRemoteSnapshotCache !== "function"
+      || typeof this.state.clearWebDavRemoteSnapshotCache !== "function"
+      || typeof this.state.getCommittedRemoteIndex !== "function"
+    ) {
+      return skip("state-cache-missing");
+    }
+    if (
+      !this.state.remoteScope
+      || !sameSyncScope(this.state.remoteScope, currentScope)
+    ) {
+      return skip("scope-mismatch");
+    }
+    const cache = await this.state.getWebDavRemoteSnapshotCache();
+    if (cache === null) return skip("no-cache");
+    if (
+      cache.protocol === null
+      || cache.protocol.v2 === null
+      || cache.protocol.v3 === null
+    ) {
+      return skip("protocol-missing");
+    }
+    if (cache.identity === null) {
+      return skip("identity-missing");
+    }
+    if (!isStrongEtag(cache.manifestETag)) return skip("manifest-etag-weak");
+    if (Date.now() - cache.lastFullScanAt > WEBDAV_REMOTE_SNAPSHOT_MAX_AGE_MS) {
+      return skip("expired");
+    }
+    const index = this.state.getCommittedRemoteIndex();
+    if (
+      index === null
+      || !index.complete
+      || index.cursorRevision !== cache.remoteIndexCursorRevision
+    ) {
+      await this.state.clearWebDavRemoteSnapshotCache();
+      return skip("index-mismatch");
+    }
+    const scopeFingerprint = await webDavRemoteManifestScopeFingerprint(currentScope);
+    if (scopeFingerprint !== cache.scopeFingerprint) {
+      await this.state.clearWebDavRemoteSnapshotCache();
+      return skip("fingerprint-mismatch");
+    }
+
+    let valid = false;
+    let invalidReason = "manifest-invalid";
+    try {
+      const manifestRead = await fastPath.readRemoteSnapshotManifest(
+        this.vaultName,
+        cache.manifestETag,
+      );
+      if (manifestRead.status === "not-modified") {
+        valid = true;
+      } else if (manifestRead.status === "ok") {
+        const manifest = parseWebDavRemoteManifest(manifestRead.content);
+        const controlMatches = manifest !== null
+          && manifest.scopeFingerprint === cache.scopeFingerprint
+          && manifest.control.protocolV2 === cache.protocol.v2.eTag
+          && manifest.control.protocolV3 === cache.protocol.v3.eTag
+          && manifest.control.identity === cache.identity?.eTag;
+        if (controlMatches) {
+          if (
+            manifest.revision === cache.manifestRevision
+            && manifest.snapshotDigest === cache.snapshotDigest
+          ) {
+            valid = true;
+          } else if (
+            isStrongEtag(manifestRead.eTag)
+            && manifest.folders !== null
+            && cache.folders !== null
+          ) {
+            // Only the tree changed; the protocol/identity objects are still
+            // the cached ones. Step 3 may narrow the scan to the changed
+            // folders; if its merge does not reproduce the manifest digest it
+            // falls back to a full scan.
+            this.currentRound.webDav.incrementalCandidate = {
+              manifest,
+              manifestETag: manifestRead.eTag,
+              cache,
+              scope: currentScope,
+            };
+            return skip("manifest-changed-incremental");
+          }
+        }
+      } else {
+        invalidReason = `manifest-${manifestRead.status}`;
+      }
+    } catch (error) {
+      invalidReason = `manifest-read-failed: ${describeError(error)}`;
+    }
+    if (!valid) {
+      await this.state.clearWebDavRemoteSnapshotCache();
+      return skip(invalidReason);
+    }
+    if (!this.canContinue(args.operationEpoch, args.result)) {
+      return skip("cancelled-after-read");
+    }
+
+    fastPath.applyIdentityObservation(cache.identity);
+    this.currentRound.protocol.fastPathObjects = {
+      v2: cache.protocol.v2,
+      v3: cache.protocol.v3,
+    };
+    this.currentRound.protocol.lastObservedObjects = this.fastPathProtocolObjects;
+    this.currentRound.webDav.remoteSnapshotFastPathHit = true;
+    this.currentRound.webDav.rootCheckDeferredByFastPath = false;
+    await this.discardRemoteEnumCheckpoint();
+    this.diag?.log("execute", "WebDAV remote snapshot fast path hit", {
+      manifestRevision: cache.manifestRevision,
+      lastFullScanAt: cache.lastFullScanAt,
+      entries: this.state.remoteSnapshot.length,
+    });
+    return { entries: this.state.remoteSnapshot, scope: currentScope };
+  }
+
   private async tryDeltaOrFullScan(
     operationEpoch: number,
     result: SyncResult,
@@ -31788,6 +32978,35 @@ export class SyncExecutor {
   ): Promise<{ entries: RemoteFileEntry[]; scope: SyncScope }> {
     let currentScope = syncScope;
     let { filesRootId } = currentScope;
+    if (this.webDavFastPathEntries !== null) {
+      if (
+        !forceCompleteIdentitySnapshot
+        && persistPreparedState
+        && preserveReviewedSourceCommitSeq === undefined
+      ) {
+        const reused = this.webDavFastPathEntries;
+        this.currentRound.webDav.fastPathEntries = null;
+        this.currentRound.webDav.rootCheckDeferredByFastPath = false;
+        this.currentRound.webDav.remoteSnapshotFastPathHit = true;
+        return { entries: reused.entries, scope: reused.scope };
+      }
+      this.currentRound.webDav.fastPathEntries = null;
+      this.currentRound.protocol.fastPathObjects = null;
+      this.currentRound.webDav.remoteSnapshotFastPathHit = false;
+    }
+    if (this.webDavIncrementalCandidate === null) {
+      const reused = await this.tryReuseWebDavRemoteSnapshot(currentScope, {
+        operationEpoch,
+        result,
+        forceCompleteIdentitySnapshot,
+        persistPreparedState,
+        preserveReviewedSourceCommitSeq,
+      });
+      if (reused !== null) {
+        this.currentRound.webDav.rootCheckDeferredByFastPath = false;
+        return reused;
+      }
+    }
     const persistRemoteProjection = async (input: Readonly<{
       entries: RemoteFileEntry[];
       folders: RemoteFolderEntry[];
@@ -31823,6 +33042,28 @@ export class SyncExecutor {
         );
       }
     };
+    if (this.webDavIncrementalCandidate !== null) {
+      const candidate = this.webDavIncrementalCandidate;
+      this.currentRound.webDav.incrementalCandidate = null;
+      if (
+        !forceCompleteIdentitySnapshot
+        && persistPreparedState
+        && preserveReviewedSourceCommitSeq === undefined
+      ) {
+        const incremental = await this.tryIncrementalWebDavRemoteSnapshot(
+          candidate,
+          {
+            operationEpoch,
+            result,
+            currentScope,
+            filesRootId,
+            persistRemoteProjection,
+          },
+        );
+        if (incremental !== null) return incremental;
+      }
+    }
+    await this.verifyDeferredWebDavRootScope();
     if (!forceCompleteIdentitySnapshot
       && this.state.hasRemoteState
       && this.state.remoteDeltaLink) {
@@ -32042,7 +33283,7 @@ export class SyncExecutor {
       return { terminated: { entries, scope: currentScope } };
     }
     if (this.hasLegacyFilesRootPollution(this.state.remoteSnapshot, localEntries)) {
-      this.remoteRecoveryPreviewRequired = true;
+      this.currentRound.recovery.remotePreviewRequired = true;
       this.diag?.warn(
         "onedrive",
         "remote cache contains the legacy files/ namespace prefix; rebuilding from the known files root",
@@ -32106,30 +33347,28 @@ export class SyncExecutor {
         vaultFolderId: string;
         filesRootId: string;
       } | null = null;
-      if (typeof this.provider.restoreVaultScopeByIdentity === "function") {
-        try {
-          refreshedRemoteScope = await this.provider.restoreVaultScopeByIdentity(
-            this.vaultName,
-            {
-              driveId: currentScope.driveId,
-              vaultFolderId: currentScope.vaultFolderId,
-              filesRootId: currentScope.filesRootId,
-            },
-          );
-        } catch (identityError) {
-          if (this.state.isV2StateActive) {
-            if (this.state.mutationLedger.length > 0) throw identityError;
-            throw await this.resolveV2CommittedScopeLoss(
-              currentScope,
-              identityError,
-            );
-          }
-          this.diag?.warn(
-            "onedrive",
-            "committed remote identities are no longer restorable; resolving the live V1 scope",
-            describeError(identityError),
+      try {
+        refreshedRemoteScope = await this.provider.restoreVaultScopeByIdentity(
+          this.vaultName,
+          {
+            driveId: currentScope.driveId,
+            vaultFolderId: currentScope.vaultFolderId,
+            filesRootId: currentScope.filesRootId,
+          },
+        );
+      } catch (identityError) {
+        if (this.state.isV2StateActive) {
+          if (this.state.mutationLedger.length > 0) throw identityError;
+          throw await this.resolveV2CommittedScopeLoss(
+            currentScope,
+            identityError,
           );
         }
+        this.diag?.warn(
+          "onedrive",
+          "committed remote identities are no longer restorable; resolving the live V1 scope",
+          describeError(identityError),
+        );
       }
       refreshedRemoteScope ??= await this.provider.initVaultScope(this.vaultName);
       const refreshedSyncScope: SyncScope = mergeCommittedProviderScopeFields(
@@ -32404,8 +33643,12 @@ export class SyncExecutor {
       if (!this.shouldIncludeRemotePath(path)) continue;
       entries.push(this.toRemoteEntry(item, path, node.parentId));
     }
-    this.completeRemoteItems = [...scopedItems];
-    return await this.applyRetainedEmptyCollectionFilter(entries, folders);
+    // 侧操作（runDurableSideMutation → commitSideMutationCheckpoint 的
+    // V2 路径拼写拒绝恢复）没有轮次上下文；该重建返回值由调用方直接使用，
+    // 本访问器在侧操作路径上没有消费者，故无轮时跳过写回（对外仍为 null）。
+    if (this.round) this.round.remote.completeRemoteItems = [...scopedItems];
+    const filtered = await this.applyRetainedEmptyCollectionFilter(entries, folders);
+    return { ...filtered, index: projection.index };
   }
 
   /**
@@ -33311,239 +34554,6 @@ export class SyncExecutor {
     throw new Error(`Remote cache upsert is missing parent identity: ${path}`);
   }
 
-  /**
-   * Order an EasySync self-sync bundle conflict before the plan is reviewed.
-   *
-   * Official manifest version wins first; when both sides report the same
-   * version, the build stamp baked into main.js orders two rebuilds. Any
-   * missing/foreign/mixed evidence returns null, which keeps the ordinary
-   * conflict rows for the user (never guess from mtime). Runs only when the
-   * bundle actually has conflicts, so ordinary rounds pay no I/O.
-   */
-  private async resolveEasySyncBundleConflict(
-    items: ReadonlyArray<SyncPlanItem>,
-  ): Promise<SelfSyncBundleResolutionV2 | null> {
-    const pluginDir = (
-      this.scanner.ownPluginDir
-      || getEasySyncPaths(this.scanner.vault).pluginDir
-    ).replace(/\/+$/, "");
-    const bundlePaths = [
-      `${pluginDir}/main.js`,
-      `${pluginDir}/manifest.json`,
-      `${pluginDir}/styles.css`,
-    ];
-    const pathKey = normalizeVaultPathKey;
-    const bundleKeys = new Set(bundlePaths.map(pathKey));
-    const bundleItems = items.filter((item) =>
-      bundleKeys.has(pathKey(item.path)));
-    const conflicts = bundleItems.filter((item) =>
-      item.type === SyncActionType.Conflict);
-    if (conflicts.length === 0) return null;
-
-    const manifestPath = `${pluginDir}/manifest.json`;
-    const mainPath = `${pluginDir}/main.js`;
-    const manifestItem = bundleItems.find(
-      (item) => pathKey(item.path) === pathKey(manifestPath),
-    );
-    const mainItem = bundleItems.find(
-      (item) => pathKey(item.path) === pathKey(mainPath),
-    );
-
-    const localManifestText = await this.readSelfSyncOrderingLocalText(
-      manifestPath,
-      manifestItem?.local,
-    );
-    if (localManifestText === null) return null;
-    const localManifestVersion =
-      this.parseSelfSyncManifestVersion(localManifestText);
-    if (localManifestVersion === null) return null;
-
-    let remoteManifestVersion: string | null = null;
-    if (manifestItem) {
-      if (!manifestItem.remote) return null;
-      const remoteManifestText =
-        await this.readSelfSyncOrderingRemoteText(manifestItem);
-      if (remoteManifestText === null) return null;
-      remoteManifestVersion =
-        this.parseSelfSyncManifestVersion(remoteManifestText);
-      if (remoteManifestVersion === null) return null;
-    }
-
-    const versionComparison = remoteManifestVersion === null
-      ? null
-      : compareCommunityPluginVersions(
-        localManifestVersion,
-        remoteManifestVersion,
-      );
-    let localMainText: string | undefined;
-    let remoteMainText: string | undefined;
-    let localStamp: EasySyncBuildStampV1 | null = null;
-    let remoteStamp: EasySyncBuildStampV1 | null = null;
-    // Equal or unparseable versions need the build stamp; a missing manifest
-    // item means both sides kept the same version and still needs it.
-    if ((versionComparison === null || versionComparison === 0) && mainItem) {
-      if (!mainItem.local || !mainItem.remote) return null;
-      const localText = await this.readSelfSyncOrderingLocalText(
-        mainPath,
-        mainItem.local,
-      );
-      if (localText === null) return null;
-      const remoteText =
-        await this.readSelfSyncOrderingRemoteText(mainItem);
-      if (remoteText === null) return null;
-      localMainText = localText;
-      remoteMainText = remoteText;
-      localStamp = parseEasySyncBuildStamp(localText);
-      remoteStamp = parseEasySyncBuildStamp(remoteText);
-    }
-
-    const resolution = planSelfSyncBundleResolutionV2({
-      items,
-      bundlePaths,
-      localManifestVersion,
-      remoteManifestVersion,
-      localMainText,
-      remoteMainText,
-    });
-    if (resolution === null) return null;
-
-    // A remote win overwrites the local bundle; keep that build first, just
-    // like the existing per-file "keep cloud" path. Archive failure keeps the
-    // conflict instead of overwriting without a recoverable copy.
-    if (
-      resolution.direction === "remote"
-      && !await this.archiveSelfSyncConflictLocals(conflicts)
-    ) {
-      return null;
-    }
-
-    this.diag?.log(
-      "plan",
-      "EasySync self-sync conflict ordered automatically",
-      {
-        direction: resolution.direction,
-        localManifestVersion,
-        remoteManifestVersion,
-        localStamp: localStamp?.raw ?? null,
-        remoteStamp: remoteStamp?.raw ?? null,
-        runningStamp: readBakedBuildStamp()?.raw ?? null,
-        paths: resolution.paths,
-      },
-    );
-    return resolution;
-  }
-
-  private parseSelfSyncManifestVersion(text: string): string | null {
-    try {
-      const parsed = JSON.parse(text) as { version?: unknown };
-      return typeof parsed.version === "string" && parsed.version.trim()
-        ? parsed.version.trim()
-        : null;
-    } catch {
-      return null;
-    }
-  }
-
-  /** Read one local bundle file and prove it is still the reviewed bytes. */
-  private async readSelfSyncOrderingLocalText(
-    path: string,
-    expected: LocalFileEntry | undefined,
-  ): Promise<string | null> {
-    try {
-      const stat = await this.scanner.vault.adapter.stat(path);
-      if (!stat || stat.size > SELF_SYNC_ORDERING_MAX_BYTES) return null;
-      const bytes = await this.scanner.vault.adapter.readBinary(path);
-      if (bytes.byteLength > SELF_SYNC_ORDERING_MAX_BYTES) return null;
-      if (expected && (
-        bytes.byteLength !== expected.size
-        || await sha256Hex(bytes) !== expected.hash
-      )) return null;
-      return new TextDecoder().decode(bytes);
-    } catch {
-      return null;
-    }
-  }
-
-  /** Download one remote bundle file and prove it matches the plan item. */
-  private async readSelfSyncOrderingRemoteText(
-    item: Readonly<SyncPlanItem>,
-  ): Promise<string | null> {
-    const remote = item.remote;
-    if (!remote || remote.size > SELF_SYNC_ORDERING_MAX_BYTES) return null;
-    try {
-      const bytes = await this.provider.downloadFile(
-        this.vaultName,
-        item.path,
-        remote.downloadUrl,
-        remote.driveId,
-        remote.size,
-      );
-      if (bytes.byteLength !== remote.size) return null;
-      if (
-        remote.sha256Hash
-        && await sha256Hex(bytes) !== remote.sha256Hash.toLowerCase()
-      ) return null;
-      return new TextDecoder().decode(bytes);
-    } catch (error) {
-      this.diag?.warn(
-        "plan",
-        `EasySync self-sync ordering could not read ${item.path}`,
-        describeError(error),
-      );
-      return null;
-    }
-  }
-
-  /** Copy the local side of every conflict into the plugin's local archive. */
-  private async archiveSelfSyncConflictLocals(
-    conflicts: ReadonlyArray<SyncPlanItem>,
-  ): Promise<boolean> {
-    const ownDir = (
-      this.scanner.ownPluginDir
-      || getEasySyncPaths(this.scanner.vault).pluginDir
-    ).replace(/\/+$/, "");
-    const tmpDir = `${ownDir}/tmp`;
-    const archivedAt = Date.now();
-    for (const item of conflicts) {
-      if (!item.local) return false;
-      try {
-        // A pending review can regenerate the same plan before execution;
-        // the same local version must not accumulate copy after copy. The
-        // helper would otherwise bump the collision suffix on every pass.
-        const archivePath = localArchiveFilePathV1({
-          pluginDir: ownDir,
-          path: item.path,
-          archivedAt,
-        });
-        if (await this.scanner.vault.adapter.exists(archivePath)) continue;
-        const archived = await writeLocalArchiveCopyV1({
-          adapter: this.scanner.vault.adapter,
-          path: item.path,
-          pluginDir: ownDir,
-          tmpDir,
-          expected: { size: item.local.size, hash: item.local.hash },
-          archivedAt,
-          writeTempFile: (tempPath, content) =>
-            this.writeBinaryTempFileWithAndroidZeroByteRetry(
-              item.path,
-              tempPath,
-              content,
-            ),
-          isCurrent: () => true,
-        });
-        if (archived === null) return false;
-      } catch (error) {
-        this.diag?.warn(
-          "plan",
-          `EasySync self-sync local build not archived; conflict stays for ${item.path}`,
-          describeError(error),
-        );
-        return false;
-      }
-    }
-    return true;
-  }
-
   /** M19: compare local vs remote EasySync manifest.json version.
    *  Returns the number of EasySync items to skip (0 = remote >= local, all = downgrade). */
   private async guardEasySyncDowngrade(
@@ -34216,6 +35226,7 @@ export class SyncExecutor {
     }
   }
 
+  // ---- 22. 仅云端/侧动作与过期决策 — 停止散点已归位 ----
   private handleSideActionPreparationFailure(
     path: string,
     phase: SideActionPreparationPhase,
@@ -34257,7 +35268,7 @@ export class SyncExecutor {
   private enqueueSideAction(
     path: string,
     actionType: SyncActionType,
-    task: (operationEpoch: number) => Promise<boolean | void>,
+    task: (operationEpoch: number) => Promise<boolean | void | "cancelled">,
     completionPresentation?: Pick<FileProgress, "status" | "reason">,
     options?: {
       skipMutationRecovery?: boolean;
@@ -34295,9 +35306,14 @@ export class SyncExecutor {
 
     if (deferProgress) {
       // The round owns the shared progress store right now; the batch lane
-      // starts from a fresh total when its task finally runs.
-      this.sideActionBatchTotal = 0;
-      this.sideActionBatchSettled = 0;
+      // starts from a fresh total when its task finally runs. Only the FIRST
+      // entry of the deferred batch may reset it: a batch that enqueues several
+      // paths up front (the cloud-only "download all" lane) would otherwise
+      // reset the total once per path and report 1/1, 2/1, … instead of x/N.
+      if (this.queuedSideActionPaths.size === 0) {
+        this.sideActionBatchTotal = 0;
+        this.sideActionBatchSettled = 0;
+      }
     } else if (!this.sideActionRunning && this.queuedSideActionPaths.size === 0) {
       this.cancelled = false;
       if (this.progressStore?.state.activityKind === "sideAction") {
@@ -34364,6 +35380,7 @@ export class SyncExecutor {
         let started = false;
         let succeeded = false;
         let taskStarted = false;
+        let taskOutcome: boolean | void | "cancelled" = false;
         let preparationPhase: SideActionPreparationPhase = "localRecovery";
         try {
           if (!this.canContinue(operationEpoch)) return;
@@ -34381,6 +35398,8 @@ export class SyncExecutor {
               this.progressStore?.setPhase("executing");
             }
           }
+          this.sideActionAbortController = new AbortController();
+          this.provider.setAbortSignal(this.sideActionAbortController.signal);
           this.beginSideActionPreparation();
           started = true;
           await this.getRecoveryJournal().recover();
@@ -34481,7 +35500,8 @@ export class SyncExecutor {
           // when the task really starts; scope init and mutation recovery
           // above must not read as "正在删除/上传…".
           this.beginSideAction(path, actionType);
-          succeeded = await task(operationEpoch) === true;
+          taskOutcome = await task(operationEpoch);
+          succeeded = taskOutcome === true;
         } catch (error) {
           this.handleSideActionPreparationFailure(path, preparationPhase, error);
         } finally {
@@ -34493,7 +35513,12 @@ export class SyncExecutor {
             actionType,
             succeeded,
             completionPresentation,
+            taskOutcome === "cancelled",
           );
+          if (this.sideActionAbortController) {
+            this.provider.setAbortSignal(null);
+            this.sideActionAbortController = null;
+          }
           this.queuedSideActionPaths.delete(path);
           for (const queuedPath of options?.queuedPaths ?? []) {
             this.queuedSideActionPaths.delete(queuedPath);
@@ -34546,7 +35571,16 @@ export class SyncExecutor {
     actionType: SyncActionType,
     succeeded: boolean,
     completion?: Pick<FileProgress, "status" | "reason">,
+    cancelled = false,
   ): void {
+    // A user-initiated cancel is not a failure: it gets no error row and no
+    // red state. The caller's own notice says what stayed in the cloud.
+    if (cancelled) {
+      this.progressStore?.completeCurrentItem();
+      this.sideActionBatchSettled++;
+      this.onProgressUpdate?.();
+      return;
+    }
     const status = succeeded && completion?.status
       ? completion.status
       : succeeded
@@ -34566,63 +35600,6 @@ export class SyncExecutor {
     this.onProgressUpdate?.();
   }
 
-  /** Retire a false conflict from exact bytes already inspected by the detail view. */
-  async reconcileIdenticalConflict(
-    path: string,
-    proof: ReviewedContentEqualityProof,
-  ): Promise<void> {
-    if (this.stopSideActionForStateRecovery()) return;
-    const conflict = this.state.pendingConflicts.find((item) => item.path === path);
-    if (!conflict?.local || !conflict.remote) {
-      this.notice("notice.conflict.failed", { path, reason: this.t("notice.decisionExpired") });
-      return;
-    }
-    if (
-      proof.localHash !== proof.remoteHash
-      || proof.localSize !== proof.remoteSize
-      || proof.remoteETag !== conflict.remote.eTag
-    ) {
-      this.notice("notice.conflict.failed", { path, reason: this.t("notice.decisionExpired") });
-      return;
-    }
-
-    return this.enqueueSideAction(
-      path,
-      SyncActionType.Conflict,
-      async (operationEpoch) => {
-        const queued = this.state.pendingConflicts.find((item) => item.path === path);
-        if (!queued?.local || !queued.remote) return;
-        if (!this.guardDecisionToken(queued, "notice.conflict.failed")) return;
-        const expectedLocal: LocalFileEntry = {
-          ...queued.local,
-          hash: proof.localHash,
-          size: proof.localSize,
-        };
-        if (!await this.guardReviewedLocalVersion(path, expectedLocal, "notice.conflict.failed", {
-          pendingKind: "conflict",
-          item: queued,
-        })) return;
-        if (!await this.guardReviewedRemoteVersion(queued, "notice.conflict.failed", "conflict")) return;
-        if (!this.canContinue(operationEpoch)) return;
-        await this.stageVerifiedLocalAncestorContent([{
-          path,
-          hash: proof.localHash,
-          size: proof.localSize,
-          eTag: queued.remote.eTag,
-        }]);
-        await this.state.reconcileIdenticalConflict({
-          path,
-          hash: proof.localHash,
-          size: proof.localSize,
-          eTag: queued.remote.eTag,
-        });
-        this.diag?.log("execute", `exact-content conflict reconciled — ${path}`);
-        this.notice("notice.conflict.identical", { path });
-        return true;
-      },
-      { status: "skip", reason: this.t("notice.conflict.identical", { path }) },
-    );
-  }
 
   private finishSideAction(batchFinished: boolean): void {
     this.sideActionRunning = false;
@@ -34630,31 +35607,25 @@ export class SyncExecutor {
     this.onProgressUpdate?.();
   }
 
-  private async deleteLocalPath(path: string): Promise<void> {
-    const tfile = this.scanner.vault.getFileByPath(path);
-    if (tfile) {
-      if (this.fileManager) {
-        // A failed trash operation must remain a failure. Falling back to a
-        // permanent delete would silently defeat the user's recovery path.
-        // Obsidian 1.15.1+ resolves false when the system trash is unavailable;
-        // that is a real failure when the file is still here. Older hosts
-        // resolve undefined and keep their previous behavior.
-        this.onSelfLocalDelete?.(path);
-        const trashed: unknown = await this.fileManager.trashFile(tfile);
-        if (trashed === false && this.scanner.vault.getFileByPath(path)) {
-          throw new MutationNotAppliedError(
-            new Error(`Local file cannot be moved to trash safely: ${path}`),
-          );
-        }
-      } else {
-        this.onSelfLocalDelete?.(path);
-        await this.scanner.vault.adapter.remove(path);
-      }
-      return;
+  private stopSideActionForStateRecovery(): boolean {
+    if (this.state.hasV2StateLoadRecoveryBlock) {
+      this.notice("result.v2StateLoadBlocked");
+      return true;
     }
-    this.onSelfLocalDelete?.(path);
-    await this.scanner.vault.adapter.remove(path);
+    if (this.state.hasV2RemoteScopeRecovery) {
+      this.notice("result.v2ScopeRecoveryPending");
+      return true;
+    }
+    return false;
   }
+
+  private stopSideActionForAuthFailure(path: string, error: unknown): boolean {
+    if (!isAuthFailure(error)) return false;
+    this.invalidateLifecycle("auth-expired");
+    this.notice("result.authExpired", { path });
+    return true;
+  }
+
 
   private async expireManagedConfigDecision(
     path: string,
@@ -34896,271 +35867,8 @@ export class SyncExecutor {
     return committed ? content : null;
   }
 
-  /**
-   * 片④：上传前确保 targetPath 的远端父目录链存在（浅→深）。
-   *
-   * 为什么每一级都走一次现役目录 mutation：文件的基线与远端收据在提交时要求
-   * 父目录**已在 V2 远端索引里**（`assertParentMatchesPath`），而路径式 PUT 建完
-   * 目录不会进索引，文件收据会被拒。所以这里逐级复用与计划里
-   * `CreateRemoteFolder` 完全相同的形状（intent → create/read-back →
-   * `folderUpserts` 收据 → 提交），并落在文件自己的持久窗口**之前**：中断只会
-   * 留下已提交的目录（下一次按"已存在"放行），文件意图尚未存在、无需恢复；文件
-   * 收据形状保持不变。已在索引里的目录直接跳过；远端已存在但未提交的目录按现有
-   * 身份提交（幂等）。两道保险＝目录仍在同步范围内且不属于排除三块。
-   * 返回 false＝本轮被取消，调用方不得继续上传。
-   */
-  private async ensureRemoteParentChainForLocalOnlyUpload(
-    targetPath: string,
-    operationEpoch: number,
-  ): Promise<boolean> {
-    const configDir = getConfigDir(this.scanner.vault);
-    const scope = this.activeSyncScope;
-    if (!scope) {
-      throw new Error("Local-only upload has no current authorization scope");
-    }
-    const segments = targetPath.split("/");
-    segments.pop();
-    // 先整链校验（范围 + 排除三块），任何一级不合法就不做任何远端写入。
-    let checkedPath = "";
-    for (const segment of segments) {
-      checkedPath = checkedPath === "" ? segment : `${checkedPath}/${segment}`;
-      if (isExcludedFromOneWaySyncPath(checkedPath, configDir)) {
-        throw new Error(
-          `Local-only upload parent belongs to an excluded block: ${checkedPath}`,
-        );
-      }
-      if (!this.scanner.shouldSyncFolderPath(checkedPath)) {
-        throw new Error(
-          `Local-only upload parent is outside the sync scope: ${checkedPath}`,
-        );
-      }
-    }
-    let parentPath = "";
-    for (const segment of segments) {
-      const parentDir = parentPath;
-      parentPath = parentPath === "" ? segment : `${parentPath}/${segment}`;
-      if (!this.canContinue(operationEpoch)) return false;
-      // 已提交到 V2 远端索引的目录：文件收据的父校验已经满足。
-      if (this.committedRemoteFolderId(parentPath)) continue;
-      const existing = await this.inspectRemoteFolder(parentPath);
-      if (existing.status === "file") {
-        throw new Error(
-          `Local-only upload parent is a file in the cloud: ${parentPath}`,
-        );
-      }
-      const folderIntent = this.createFolderMutationIntent({
-        item: {
-          type: SyncActionType.CreateRemoteFolder,
-          path: parentPath,
-          folder: { parentPath: parentDir },
-        },
-        scope,
-      });
-      if (!folderIntent.terminated) {
-        throw new Error(
-          `Local-only upload parent is not a folder create: ${parentPath}`,
-        );
-      }
-      const intent = folderIntent.terminated;
-      const parentRemoteId = intent.expectedParent.driveId;
-      const committed = await this.runDurableSideMutation(
-        intent,
-        operationEpoch,
-        async () => folderMutationCheckpoint(
-          existing.status === "folder"
-            ? existing.entry
-            : await this.createRemoteFolderByPathWithReadback(
-                parentPath,
-                parentRemoteId,
-              ),
-        ),
-      );
-      if (!committed) return false;
-    }
-    return true;
-  }
 
-  /**
-   * 路径式建目录 + 精确身份回读（片④ 的父目录链专用；与上传用的路径形态
-   * 一致：`PUT ...:/<path>`）。`createFolderPath` 把 409（已存在）映射成
-   * null，这里按"再查一次现有身份"放行，因此重入安全。
-   */
-  private async createRemoteFolderByPathWithReadback(
-    path: string,
-    parentRemoteId: string,
-  ): Promise<RemoteFolderEntry> {
-    const created = await this.provider.createFolderPath(this.vaultName, path);
-    if (created) {
-      const readBack = await this.readRemoteFolderCreatedIdentity(
-        path,
-        created.id,
-        parentRemoteId,
-        created.eTag,
-      );
-      return toRemoteFolderEntry(path, readBack);
-    }
-    // 409＝目录已在云端（例如上一次尝试已建好）：取现有身份放行。
-    const existing = await this.inspectRemoteFolder(path);
-    if (existing.status !== "folder" || existing.entry.parentId !== parentRemoteId) {
-      throw new Error(`Remote folder appeared but its identity drifted: ${path}`);
-    }
-    return existing.entry;
-  }
-
-  /** 已提交 V2 远端索引里该路径的目录 id（null＝未提交/不存在）。 */
-  private committedRemoteFolderId(path: string): string | null {
-    const envelope = this.state.peekCommittedV2Envelope();
-    if (!envelope) return null;
-    const pathById = projectRemoteIndexV2(envelope.remoteIndex);
-    const node = Object.values(envelope.remoteIndex.itemsById).find(
-      (candidate) => candidate.kind === "folder"
-        && normalizeRemotePathKey(pathById.get(candidate.id) ?? "")
-          === normalizeRemotePathKey(path),
-    );
-    return node?.id ?? null;
-  }
-
-  /**
-   * 片④ 单向模式：把一条"本机独有"条目上传到云端（侧栏「上传到云端」）。
-   *
-   * 语义＝把这份本机文件**作为独立新文件**同步到云端：路径式上传（不带
-   * `eTag`／`driveItemId`），云端已有同名文件时由 `conflictBehavior=fail`
-   * 直接失败（409），绝不覆盖。成功＝该文件进入正常同步（基线与远端索引随
-   * 检查点一起提交），条目与记录一起退场。
-   */
-  async uploadLocalOnlyEntry(
-    targetPath: string,
-    showSuccessNotice = true,
-  ): Promise<void> {
-    if (this.syncDirection !== "one-way") return;
-    if (this.stopSideActionForStateRecovery()) return;
-    return this.enqueueSideAction(
-      targetPath,
-      SyncActionType.Upload,
-      async (operationEpoch) => {
-        if (!this.canContinue(operationEpoch)) return;
-        const inspection = await this.inspectLocalPath(targetPath);
-        if (!inspection || inspection.status !== "present" || !inspection.entry) {
-          await this.state.retireLocalOnlyEntries({ paths: [targetPath] });
-          this.notice("notice.delete.failed", {
-            path: targetPath,
-            reason: this.t("notice.localChangedSinceReview"),
-          });
-          return;
-        }
-        // 本机独有校验：一旦有基线或云端已有同名，这条动作就不再适用。
-        const tracked = this.state.baseSnapshot.some(
-          (entry) => entry.path === targetPath,
-        ) || this.state.remoteSnapshot.some(
-          (entry) => entry.path === targetPath,
-        );
-        if (tracked) {
-          await this.state.retireLocalOnlyEntries({ paths: [targetPath] });
-          this.notice("notice.delete.failed", {
-            path: targetPath,
-            reason: this.t("notice.decisionExpired"),
-          });
-          return;
-        }
-        try {
-          const content = await this.scanner.vault.adapter.readBinary(targetPath);
-          const entry = inspection.entry;
-          if (
-            content.byteLength !== entry.size
-            || await sha256Hex(content) !== entry.hash
-          ) {
-            this.notice("notice.delete.failed", {
-              path: targetPath,
-              reason: this.t("notice.localChangedSinceReview"),
-            });
-            return;
-          }
-          if (!this.canContinue(operationEpoch)) return;
-          const scope = this.activeSyncScope;
-          if (!scope) {
-            throw new Error(
-              "Local-only upload has no current authorization scope",
-            );
-          }
-          // 父目录链先落地（各自持久、可重入），文件自己的持久窗口随后开。
-          const parentsReady = await this.ensureRemoteParentChainForLocalOnlyUpload(
-            targetPath,
-            operationEpoch,
-          );
-          if (!parentsReady) return;
-          const intent: MutationIntentV1 = {
-            version: 1,
-            operationId: `${Date.now()}-${++this.mutationSequence}-localOnlyUpload`,
-            planRevision: this.state.planReviewRevision,
-            scope: { ...scope },
-            action: "upload",
-            path: targetPath,
-            expectedLocal: { exists: true, hash: entry.hash, size: entry.size },
-            expectedRemote: { exists: false },
-            createdAt: Date.now(),
-          };
-          const committed = await this.runDurableSideMutation(
-            intent,
-            operationEpoch,
-            async () => {
-              const uploadResult = await this.provider.uploadFile(
-                this.vaultName,
-                targetPath,
-                content,
-                (uploaded, total) =>
-                  this.updateSideActionProgress(uploaded, total),
-              );
-              const checkpoint = emptyMutationCheckpoint();
-              checkpoint.baseUpserts.push({
-                path: targetPath,
-                hash: entry.hash,
-                size: entry.size,
-                eTag: uploadResult.eTag ?? "",
-              });
-              this.state.cacheBaseContent(targetPath, content);
-              checkpoint.remoteUpserts.push(this.toUploadedRemoteEntry(
-                targetPath,
-                entry,
-                uploadResult,
-              ));
-              return checkpoint;
-            },
-          );
-          if (!committed) return;
-          await this.state.retireLocalOnlyEntries({
-            paths: [targetPath],
-            copyPaths: [targetPath],
-          });
-          if (showSuccessNotice) {
-            this.notice("notice.localOnly.uploaded", { path: targetPath });
-          }
-          return true;
-        } catch (error) {
-          if (this.stopSideActionForAuthFailure(targetPath, error)) return;
-          this.notice("notice.delete.failed", {
-            path: targetPath,
-            reason: this.failureReason(error),
-          });
-        }
-      },
-    );
-  }
-
-  /**
-   * 件② 批量行「全部上传」：逐条走现役 `uploadLocalOnlyEntry` 的上行链（本机
-   * 独有校验、父目录链、持久窗口、退场记录一项不少），只关掉逐条成功提示——
-   * 照 `confirmRemoteDeletes`（批量删除入口）先例；失败仍照逐条出口报错并保留
-   * 条目，批量不另设状态。顺序按路径排序，重挂/重放稳定。
-   */
-  async uploadLocalOnlyEntries(paths: readonly string[]): Promise<void> {
-    if (this.syncDirection !== "one-way") return;
-    const unique = [...new Set(paths)].sort((left, right) =>
-      left.localeCompare(right));
-    await Promise.all(
-      unique.map((path) => this.uploadLocalOnlyEntry(path, false)),
-    );
-  }
-
+  // ---- 23. 冲突与自动合并 — 合并散点已归位 ----
   /**
    * 冲突批量「全部保留本机／全部保留云端」：逐项走现役逐条链（决策令牌、
    * 版本复核、durable mutation、删除记录/本机留档一项不少），只关掉逐条成功
@@ -35184,6 +35892,107 @@ export class SyncExecutor {
     await Promise.all(unique.map((path) => direction === "local"
       ? this.resolveConflictKeepLocal(path, false)
       : this.resolveConflictKeepRemote(path, false)));
+  }
+
+  /**
+   * Download the exact reviewed cloud version for the keep-both copy. Size
+   * and SHA-256 (or the provider's version re-check when no hash exists) must
+   * match the reviewed remote facts before any local copy is written.
+   */
+  private async downloadConflictCloudVersion(
+    path: string,
+    remote: RemoteFileEntry,
+    operationEpoch: number,
+  ): Promise<ArrayBuffer> {
+    const content = await this.trackTransfer(
+      "download",
+      (downloaded, total) => this.updateSideActionProgress(downloaded, total),
+      (report) => this.provider.downloadFile(
+        this.vaultName,
+        path,
+        remote.downloadUrl,
+        remote.driveId,
+        remote.size,
+        report,
+      ),
+    );
+    if (!this.canContinue(operationEpoch)) {
+      throw new Error("Conflict cloud copy cancelled");
+    }
+    await this.verifyDownloadedPayload(path, remote, {
+      size: content.byteLength,
+      hash: await sha256Hex(content),
+    });
+    return content;
+  }
+
+  /**
+   * Commit the reviewed local version over the cloud copy for a both-sides
+   * conflict. Keep-local and keep-both share this body: guards, local
+   * read-back, durable intent, upload and checkpoint. Returns false when a
+   * guard declines (the guard has already shown its own notice); throws on
+   * transport/upload failure for the caller's existing failure mapping. Never
+   * shows the success notice.
+   */
+  private async commitConflictKeepLocal(
+    path: string,
+    queuedConflict: SyncPlanItem,
+    operationEpoch: number,
+  ): Promise<boolean> {
+    const managedConfig = isObsidianManagedConfigPath(
+      path,
+      getConfigDir(this.scanner.vault),
+    );
+    if (!this.guardDecisionToken(queuedConflict, "notice.conflict.failed")) return false;
+    if (!managedConfig
+      && !await this.guardReviewedLocalVersion(path, queuedConflict.local, "notice.conflict.failed", {
+        pendingKind: "conflict",
+        item: queuedConflict,
+      })) return false;
+    if (!await this.guardReviewedRemoteVersion(queuedConflict, "notice.conflict.failed", "conflict", "safeSubset")) return false;
+    const content = await this.scanner.vault.adapter.readBinary(path);
+    const uploadLocal = managedConfig
+      ? await this.readManagedConfigSnapshot(path, content)
+      : queuedConflict.local;
+    if (!uploadLocal) return false;
+    const hasProductionInspection = typeof (this.scanner as LocalScanner & { inspectFile?: unknown }).inspectFile === "function";
+    if (!managedConfig
+      && ((hasProductionInspection && await sha256Hex(content) !== uploadLocal.hash)
+        || content.byteLength !== uploadLocal.size)) {
+      this.notice("notice.conflict.failed", { path, reason: this.t("notice.localChangedSinceReview") });
+      return false;
+    }
+    if (!this.canContinue(operationEpoch)) return false;
+    const expectedLocal = managedConfig
+      ? { exists: true as const, hash: uploadLocal.hash, size: uploadLocal.size }
+      : undefined;
+    const intent = this.createSideMutationIntent(queuedConflict, "upload", expectedLocal);
+    return await this.runDurableSideMutation(intent, operationEpoch, async () => {
+      const uploadResult = await this.provider.uploadFile(
+        this.vaultName,
+        path,
+        content,
+        (uploaded, total) => this.updateSideActionProgress(uploaded, total),
+        queuedConflict.remote?.eTag,
+        queuedConflict.remote?.driveId,
+      );
+      const checkpoint = emptyMutationCheckpoint();
+      checkpoint.baseUpserts.push({
+        path,
+        hash: uploadLocal.hash,
+        size: uploadLocal.size,
+        eTag: uploadResult.eTag ?? "",
+      });
+      this.state.cacheBaseContent(path, content);
+      checkpoint.remoteUpserts.push(this.toUploadedRemoteEntry(
+        path,
+        uploadLocal,
+        uploadResult,
+        queuedConflict.remote?.parentId,
+      ));
+      checkpoint.pendingConflictRemovals.push(path);
+      return checkpoint;
+    });
   }
 
   /** Resolve a conflict: keep local version (re-upload). Batch callers pass
@@ -35252,57 +36061,11 @@ export class SyncExecutor {
         return;
       }
       try {
-        const managedConfig = isObsidianManagedConfigPath(path, getConfigDir(this.scanner.vault));
-        if (!this.guardDecisionToken(queuedConflict, "notice.conflict.failed")) return;
-        if (!managedConfig
-          && !await this.guardReviewedLocalVersion(path, queuedConflict.local, "notice.conflict.failed", {
-            pendingKind: "conflict",
-            item: queuedConflict,
-          })) return;
-        if (!await this.guardReviewedRemoteVersion(queuedConflict, "notice.conflict.failed", "conflict", "safeSubset")) return;
-        const content = await this.scanner.vault.adapter.readBinary(path);
-        const uploadLocal = managedConfig
-          ? await this.readManagedConfigSnapshot(path, content)
-          : queuedConflict.local;
-        if (!uploadLocal) return;
-        const hasProductionInspection = typeof (this.scanner as LocalScanner & { inspectFile?: unknown }).inspectFile === "function";
-        if (!managedConfig
-          && ((hasProductionInspection && await sha256Hex(content) !== uploadLocal.hash)
-            || content.byteLength !== uploadLocal.size)) {
-          this.notice("notice.conflict.failed", { path, reason: this.t("notice.localChangedSinceReview") });
-          return;
-        }
-        if (!this.canContinue(operationEpoch)) return;
-        const expectedLocal = managedConfig
-          ? { exists: true as const, hash: uploadLocal.hash, size: uploadLocal.size }
-          : undefined;
-        const intent = this.createSideMutationIntent(queuedConflict, "upload", expectedLocal);
-        const committed = await this.runDurableSideMutation(intent, operationEpoch, async () => {
-          const uploadResult = await this.provider.uploadFile(
-            this.vaultName,
-            path,
-            content,
-            (uploaded, total) => this.updateSideActionProgress(uploaded, total),
-            queuedConflict.remote?.eTag,
-            queuedConflict.remote?.driveId,
-          );
-          const checkpoint = emptyMutationCheckpoint();
-          checkpoint.baseUpserts.push({
-            path,
-            hash: uploadLocal.hash,
-            size: uploadLocal.size,
-            eTag: uploadResult.eTag ?? "",
-          });
-          this.state.cacheBaseContent(path, content);
-          checkpoint.remoteUpserts.push(this.toUploadedRemoteEntry(
-            path,
-            uploadLocal,
-            uploadResult,
-            queuedConflict.remote?.parentId,
-          ));
-          checkpoint.pendingConflictRemovals.push(path);
-          return checkpoint;
-        });
+        const committed = await this.commitConflictKeepLocal(
+          path,
+          queuedConflict,
+          operationEpoch,
+        );
         if (!committed) return;
         if (showSuccessNotice) this.notice("notice.conflict.keptLocal", { path });
         return true;
@@ -35315,6 +36078,97 @@ export class SyncExecutor {
         this.notice("notice.conflict.failed", { path, reason: e instanceof Error ? e.message : this.t("general.unknown") });
       }
     });
+  }
+
+  /**
+   * Keep both versions: the local file stays at its path; the reviewed cloud
+   * version is downloaded to a same-folder copy, verified, and only then does
+   * the ordinary keep-local upload take the original path over. Any failure
+   * leaves both sides untouched; a copy already written is reused by a retry.
+   */
+  async resolveConflictKeepBoth(path: string): Promise<void> {
+    if (this.stopSideActionForStateRecovery()) return;
+    if (this.syncDirection !== "two-way") return;
+    if (isExcludedFromConflictCopyPath(path, getConfigDir(this.scanner.vault))) {
+      return;
+    }
+    const conflict = this.state.pendingConflicts.find((c) => c.path === path);
+    if (await this.expireOutOfScopeConflictDecision(path)) return;
+    if (await this.expireCommunityPluginDeletionDecision(path, conflict)) return;
+    if (await this.expireManagedConfigDecision(path, conflict)) return;
+    if (await this.expireOneWayOutboundConflictDecision(path, conflict)) return;
+    if (!conflict?.local || !conflict.remote) return;
+    return this.enqueueSideAction(
+      path,
+      SyncActionType.Download,
+      async (operationEpoch) => {
+        if (!this.canContinue(operationEpoch)) return "cancelled";
+        if (await this.expireOutOfScopeConflictDecision(path)) return;
+        const queuedConflict = this.state.pendingConflicts.find(
+          (c) => c.path === path,
+        );
+        if (!queuedConflict?.local || !queuedConflict.remote) return;
+        const remote = queuedConflict.remote;
+        let copyPath: string | null = null;
+        try {
+          if (!this.guardDecisionToken(queuedConflict, "notice.conflict.failed")) return;
+          if (!await this.guardReviewedLocalVersion(path, queuedConflict.local, "notice.conflict.failed", {
+            pendingKind: "conflict",
+            item: queuedConflict,
+          })) return;
+          if (!await this.guardReviewedRemoteVersion(queuedConflict, "notice.conflict.failed", "conflict", "safeSubset")) return;
+          if (!this.canContinue(operationEpoch)) return "cancelled";
+
+          const label = this.t("syncView.conflict.cloudCopyLabel");
+          const changedAt = Number.isFinite(remote.mtime) && remote.mtime > 0
+            ? remote.mtime
+            : Date.now();
+          copyPath = await this.writeVaultCopy({
+            path,
+            label,
+            changedAt,
+            operationEpoch,
+            kind: "Conflict copy",
+            matches: (bytes) => this.bytesMatchRemoteVersion(bytes, remote),
+            loadBytes: () => this.downloadConflictCloudVersion(
+              path,
+              remote,
+              operationEpoch,
+            ),
+          });
+          if (!copyPath) return "cancelled";
+
+          const committed = await this.commitConflictKeepLocal(
+            path,
+            queuedConflict,
+            operationEpoch,
+          );
+          if (!committed) {
+            if (!this.canContinue(operationEpoch)) return "cancelled";
+            this.notice("notice.conflict.keptBothUnresolved", { path: copyPath });
+            return;
+          }
+          this.notice("notice.conflict.keptBoth", { path: copyPath });
+          return true;
+        } catch (e) {
+          if (!this.canContinue(operationEpoch)) return "cancelled";
+          if (this.stopSideActionForAuthFailure(path, e)) return;
+          if (e instanceof RemoteError && isRemoteMutationConflict(e)) {
+            await this.guardReviewedRemoteVersion(queuedConflict, "notice.conflict.failed", "conflict");
+            return;
+          }
+          if (copyPath) {
+            this.notice("notice.conflict.keptBothUnresolved", { path: copyPath });
+            return;
+          }
+          this.notice("notice.conflict.keepBothFailed", {
+            path,
+            reason: e instanceof Error ? e.message : this.t("general.unknown"),
+          });
+          return;
+        }
+      },
+    );
   }
 
   /** Resolve a conflict: keep remote version (re-download). Batch callers pass
@@ -35541,6 +36395,1076 @@ export class SyncExecutor {
     this.state.cacheBaseContent(path, content);
     checkpoint.pendingConflictRemovals.push(path);
     return { content, checkpoint };
+  }
+
+  private async commitMergeLocally(
+    path: string,
+    expected: Extract<MutationIntentV1["expectedLocal"], { exists: true }>,
+    target: { hash: string; size: number },
+    payload: ArrayBuffer,
+  ): Promise<void> {
+    // rename 自宿主 1.12.3 起必有，minAppVersion 1.13.4 下不再探测。
+    const adapter = this.scanner.vault.adapter;
+    const readyPath = `${this.getDownloadTempPath(path)}.merge-ready`;
+    await this.ensureParentDirs(readyPath);
+    await this.removePathIfExists(readyPath);
+    try {
+      await this.writeBinaryTempFileWithAndroidZeroByteRetry(path, readyPath, payload);
+      await this.commitDownloadedTempFile(
+        adapter,
+        path,
+        readyPath,
+        {
+          path,
+          hash: expected.hash,
+          size: expected.size,
+          mtime: 0,
+          binary: false,
+        },
+        target,
+      );
+    } finally {
+      await this.removePathIfExists(readyPath);
+    }
+  }
+
+  private async tryAutomaticTextMerge(
+    item: SyncPlanItem,
+    result: SyncResult,
+    metrics: ExecutionMetrics,
+    callbacks: SyncCallbacks,
+    operationEpoch: number,
+    automaticHandlingPolicy: Readonly<AutomaticHandlingPolicy>,
+  ): Promise<ItemExecutionResult | null> {
+    if (!automaticHandlingPolicy.mergeNonOverlappingText
+      || item.reason !== PLAN_REASON.bothSidesModified) return null;
+
+    const automaticMetrics = metrics.automaticHandling;
+    automaticMetrics.textMerge.candidates++;
+    if (!item.local || !item.remote) {
+      return recordAutomaticMergeManual(automaticMetrics, "missing-version");
+    }
+    if (item.local.binary) {
+      return recordAutomaticMergeManual(automaticMetrics, "binary-file");
+    }
+    if (isObsidianManagedConfigPath(item.path, getConfigDir(this.scanner.vault))) {
+      return recordAutomaticMergeManual(automaticMetrics, "protected-config");
+    }
+    if (!isAutomaticTextMergeCandidatePath(
+      item.path,
+      getConfigDir(this.scanner.vault),
+    )) {
+      return recordAutomaticMergeManual(automaticMetrics, "unsupported-text-path");
+    }
+
+    const base = this.state.getBaseEntry(item.path);
+    const activeScope = this.activeSyncScope ?? this.state.remoteScope;
+    const evidenceIdentity: TextMergeEvidenceIdentityV1 | null =
+      base && activeScope
+        ? {
+            scope: activeScope,
+            ancestor: base,
+            local: item.local,
+            remote: item.remote,
+          }
+        : null;
+    const previousConflict = this.state.pendingConflicts.find(
+      (pending) => pending.path === item.path,
+    );
+    const cachedManualEvidence = evidenceIdentity
+      ? matchingTextMergeManualEvidenceV1(
+          previousConflict?.textMergeEvidence,
+          evidenceIdentity,
+        )
+      : null;
+    if (cachedManualEvidence) {
+      item.textMergeEvidence = cachedManualEvidence;
+      this.diag?.log(
+        "execute",
+        `automatic merge kept manual from exact cached evidence — ${item.path}, reason=${cachedManualEvidence.reason}`,
+      );
+      return recordAutomaticMergeManual(
+        automaticMetrics,
+        cachedManualEvidence.reason,
+      );
+    }
+    delete item.textMergeEvidence;
+    const baseContent = await this.state.getBaseContent(item.path);
+    if (!base || baseContent === undefined) {
+      return recordAutomaticMergeManual(automaticMetrics, "ancestor-unavailable");
+    }
+
+    const ancestorBytes = new TextEncoder().encode(baseContent).buffer;
+    if (ancestorBytes.byteLength !== base.size || await sha256Hex(ancestorBytes) !== base.hash) {
+      this.diag?.warn("execute", `automatic merge skipped — cached ancestor is not the committed base: ${item.path}`);
+      return recordAutomaticMergeManual(automaticMetrics, "ancestor-unverified");
+    }
+
+    const inspectedBeforeRead = await this.inspectLocalPath(item.path);
+    if (!inspectedBeforeRead
+      || inspectedBeforeRead.status === "uncertain"
+      || !this.inspectionMatchesVersion(inspectedBeforeRead, item.local)) {
+      return recordAutomaticMergeManual(automaticMetrics, "local-version-changed");
+    }
+    const localBytes = await this.scanner.vault.adapter.readBinary(item.path);
+    if (localBytes.byteLength !== item.local.size || await sha256Hex(localBytes) !== item.local.hash) {
+      return recordAutomaticMergeManual(automaticMetrics, "local-version-changed");
+    }
+    if (!this.canContinue(operationEpoch, result)) {
+      automaticMetrics.textMerge.cancelled++;
+      return { executed: false };
+    }
+
+    const mergeRemote = item.remote;
+    const remoteBytes = await this.trackTransfer(
+      "download",
+      callbacks.onFileProgress,
+      (report) => this.provider.downloadFile(
+        this.vaultName,
+        item.path,
+        mergeRemote.downloadUrl,
+        mergeRemote.driveId,
+        mergeRemote.size,
+        report,
+      ),
+    );
+    const remoteHash = await sha256Hex(remoteBytes);
+    await this.verifyDownloadedPayload(item.path, item.remote, {
+      size: remoteBytes.byteLength,
+      hash: remoteHash,
+    });
+    const remoteCurrent = await this.inspectRemotePath(item.path);
+    if (!remoteCurrent
+      || remoteCurrent.driveId !== item.remote.driveId
+      || remoteCurrent.eTag !== item.remote.eTag) {
+      return recordAutomaticMergeManual(automaticMetrics, "remote-version-changed");
+    }
+
+    const merge = await evaluateConservativeMergeV2({
+      ancestor: { bytes: ancestorBytes, hash: base.hash },
+      local: { bytes: localBytes, hash: item.local.hash, size: item.local.size },
+      remote: {
+        bytes: remoteBytes,
+        hash: remoteHash,
+        size: item.remote.size,
+        remoteId: item.remote.driveId,
+        eTag: item.remote.eTag,
+      },
+      expectedRemoteId: item.remote.driveId,
+      expectedRemoteETag: item.remote.eTag,
+      lifecycleCurrent: this.canContinue(operationEpoch, result),
+      envelopeCommitCurrent: Boolean(this.activeSyncScope
+        && (!this.state.remoteScope || sameSyncScope(this.activeSyncScope, this.state.remoteScope))),
+      localVersionCurrent: true,
+      remoteVersionCurrent: true,
+      recoveryPending: this.state.mutationLedger.length > 0,
+    });
+    if (merge.status !== "ready") {
+      const evidence = evidenceIdentity
+        ? createTextMergeManualEvidenceV1(
+            evidenceIdentity,
+            merge.reason,
+            remoteHash,
+          )
+        : null;
+      if (evidence) item.textMergeEvidence = evidence;
+      this.diag?.log("execute", `automatic merge kept manual — ${item.path}, reason=${merge.reason}`);
+      return recordAutomaticMergeManual(automaticMetrics, merge.reason);
+    }
+
+    const target = { hash: merge.mergedHash, size: merge.mergedBytes.byteLength };
+    const intent = this.createMergeMutationIntent(item, target);
+    const readyStore = this.getMergeReadyStore();
+    await readyStore.prepare(intent.operationId, merge.mergedBytes, target);
+    try {
+      return await this.commitAutomaticTextMergeAttempt({
+        item,
+        metrics,
+        result,
+        callbacks,
+        automaticMetrics,
+        operationEpoch,
+        intent,
+        merge,
+        target,
+      });
+    } catch (error) {
+      const unresolved = this.state.mutationLedger.some(
+        (entry) => entry.intent.operationId === intent.operationId,
+      );
+      if (!unresolved) await readyStore.complete(intent.operationId);
+      if (unresolved || isAuthFailure(error)) throw error;
+      this.diag?.warn(
+        "execute",
+        `automatic merge degraded to manual review — ${item.path}`,
+        describeError(error),
+      );
+      return recordAutomaticMergeManual(automaticMetrics, "execution-failed");
+    } finally {
+      if (!this.state.mutationLedger.some(
+        (entry) => entry.intent.operationId === intent.operationId,
+      )) {
+        await readyStore.complete(intent.operationId);
+      }
+    }
+  }
+
+  /** Durable automatic text-merge commit and post-commit reconciliation,
+   *  moved verbatim from tryAutomaticTextMerge's try body. */
+  private async commitAutomaticTextMergeAttempt(args: {
+    item: SyncPlanItem;
+    metrics: ExecutionMetrics;
+    result: SyncResult;
+    callbacks: SyncCallbacks;
+    automaticMetrics: ExecutionMetrics["automaticHandling"];
+    operationEpoch: number;
+    intent: MutationIntentV1;
+    merge: Extract<Awaited<ReturnType<typeof evaluateConservativeMergeV2>>, { status: "ready" }>;
+    target: NonNullable<MutationIntentV1["target"]>;
+  }): Promise<ItemExecutionResult> {
+    const {
+      item,
+      metrics,
+      result,
+      callbacks,
+      automaticMetrics,
+      operationEpoch,
+      intent,
+      merge,
+      target,
+    } = args;
+    const committed = await this.runDurableSideMutation(intent, operationEpoch, async () => {
+      const localBeforeRemote = await this.inspectLocalPath(item.path);
+      if (!localBeforeRemote
+        || localBeforeRemote.status === "uncertain"
+        || !this.inspectionMatchesExpectation(localBeforeRemote, intent.expectedLocal)) {
+        throw new MutationNotAppliedError(`Local version changed before automatic merge: ${item.path}`);
+      }
+
+      await this.trackTransfer(
+        "upload",
+        callbacks.onFileProgress,
+        (report) => this.provider.uploadFile(
+          this.vaultName,
+          item.path,
+          merge.mergedBytes,
+          report,
+          item.remote!.eTag,
+          item.remote!.driveId,
+        ),
+      );
+      const uploadedRemote = await this.inspectRemotePath(item.path);
+      if (!uploadedRemote || !await this.remoteMatchesTarget(uploadedRemote, target, true)) {
+        throw new Error(`Automatic merge remote read-back failed: ${item.path}`);
+      }
+      const remoteEntry: RemoteFileEntry = {
+        ...uploadedRemote,
+        parentId: this.requireKnownRemoteParentId(
+          item.path,
+          uploadedRemote.parentId,
+          item.remote?.parentId,
+        ),
+        sha256Hash: target.hash,
+      };
+
+      let localAfterRemote = await this.inspectLocalPath(item.path);
+      if (!localAfterRemote || localAfterRemote.status === "uncertain") {
+        throw new Error(`Local version could not be verified after automatic merge: ${item.path}`);
+      }
+      if (this.inspectionMatchesExpectation(localAfterRemote, intent.expectedLocal)) {
+        await this.commitMergeLocally(
+          item.path,
+          intent.expectedLocal as Extract<MutationIntentV1["expectedLocal"], { exists: true }>,
+          target,
+          merge.mergedBytes,
+        );
+        localAfterRemote = await this.inspectLocalPath(item.path);
+        if (!localAfterRemote || localAfterRemote.status === "uncertain") {
+          throw new Error(`Merged local version could not be verified: ${item.path}`);
+        }
+      }
+
+      const checkpoint = emptyMutationCheckpoint();
+      checkpoint.remoteUpserts.push(remoteEntry);
+      if (this.inspectionMatchesVersion(localAfterRemote, target)) {
+        checkpoint.baseUpserts.push({
+          path: item.path,
+          hash: target.hash,
+          size: target.size,
+          eTag: remoteEntry.eTag,
+        });
+        this.state.cacheBaseContent(item.path, merge.mergedBytes);
+        checkpoint.pendingConflictRemovals.push(item.path);
+      }
+      return checkpoint;
+    });
+    if (!committed) {
+      automaticMetrics.textMerge.cancelled++;
+      return { executed: false };
+    }
+
+    const [localAfterCommit, remoteAfterCommit] = await Promise.all([
+      this.inspectLocalPath(item.path),
+      this.inspectRemotePath(item.path),
+    ]);
+    const fullyMerged = Boolean(localAfterCommit
+      && this.inspectionMatchesVersion(localAfterCommit, target));
+    if (localAfterCommit?.status === "present" && localAfterCommit.entry) {
+      item.local = localAfterCommit.entry;
+    } else if (localAfterCommit?.status === "missing") {
+      item.local = undefined;
+    }
+    if (remoteAfterCommit) item.remote = remoteAfterCommit;
+    result.uploaded++;
+    metrics.uploadBytes += target.size;
+    if (fullyMerged) {
+      automaticMetrics.textMerge.completed++;
+      return {
+        executed: true,
+        resolvedConflict: true,
+        completionActionType: SyncActionType.Upload,
+        completionReason: this.t("syncView.merge.autoMerged", { path: item.path }),
+      };
+    }
+    this.diag?.warn(
+      "execute",
+      `automatic merge preserved a newer local version after remote commit — ${item.path}`,
+    );
+    item.reason = item.local
+      ? "reason.bothSidesModified"
+      : "reason.localDeletedRemoteModified";
+    recordAutomaticMergeManual(
+      automaticMetrics,
+      "remote-committed-local-pending",
+    );
+    return { executed: true };
+  }
+
+  private async queuePendingConflict(
+    item: SyncPlanItem,
+    result: SyncResult,
+    operationEpoch: number,
+  ): Promise<ItemExecutionResult> {
+    if (!this.canContinue(operationEpoch, result)) return { executed: false };
+    await this.state.addPendingConflict(this.withDecisionToken(item));
+    if (!this.canContinue(operationEpoch, result)) return { executed: false };
+    result.conflicts++;
+    return { executed: true };
+  }
+
+  /** Retire a false conflict from exact bytes already inspected by the detail view. */
+  async reconcileIdenticalConflict(
+    path: string,
+    proof: ReviewedContentEqualityProof,
+  ): Promise<void> {
+    if (this.stopSideActionForStateRecovery()) return;
+    const conflict = this.state.pendingConflicts.find((item) => item.path === path);
+    if (!conflict?.local || !conflict.remote) {
+      this.notice("notice.conflict.failed", { path, reason: this.t("notice.decisionExpired") });
+      return;
+    }
+    if (
+      proof.localHash !== proof.remoteHash
+      || proof.localSize !== proof.remoteSize
+      || proof.remoteETag !== conflict.remote.eTag
+    ) {
+      this.notice("notice.conflict.failed", { path, reason: this.t("notice.decisionExpired") });
+      return;
+    }
+
+    return this.enqueueSideAction(
+      path,
+      SyncActionType.Conflict,
+      async (operationEpoch) => {
+        const queued = this.state.pendingConflicts.find((item) => item.path === path);
+        if (!queued?.local || !queued.remote) return;
+        if (!this.guardDecisionToken(queued, "notice.conflict.failed")) return;
+        const expectedLocal: LocalFileEntry = {
+          ...queued.local,
+          hash: proof.localHash,
+          size: proof.localSize,
+        };
+        if (!await this.guardReviewedLocalVersion(path, expectedLocal, "notice.conflict.failed", {
+          pendingKind: "conflict",
+          item: queued,
+        })) return;
+        if (!await this.guardReviewedRemoteVersion(queued, "notice.conflict.failed", "conflict")) return;
+        if (!this.canContinue(operationEpoch)) return;
+        await this.stageVerifiedLocalAncestorContent([{
+          path,
+          hash: proof.localHash,
+          size: proof.localSize,
+          eTag: queued.remote.eTag,
+        }]);
+        await this.state.reconcileIdenticalConflict({
+          path,
+          hash: proof.localHash,
+          size: proof.localSize,
+          eTag: queued.remote.eTag,
+        });
+        this.diag?.log("execute", `exact-content conflict reconciled — ${path}`);
+        this.notice("notice.conflict.identical", { path });
+        return true;
+      },
+      { status: "skip", reason: this.t("notice.conflict.identical", { path }) },
+    );
+  }
+
+  // ---- 24. 文件找回与空间释放 ----
+  /**
+   * Fetch one released (cloud-only) file back through the side-action lane.
+   *
+   * This is the base the conflict "keep cloud" choice already uses: one queued
+   * side action, the scope re-initialised against the live cloud, the mutation
+   * recovery journal drained, one serial progress row, `waitForRunningRound`
+   * so a fetch asked for mid-round is scheduled behind that round instead of
+   * being refused. It deliberately does NOT run a sync round: a fetch moves one
+   * file from the cloud to this device, and a round brings its own planner,
+   * review and deletion rules that have nothing to decide here.
+   *
+   * The record that says "this absence is deliberate" is not touched; the
+   * caller retires it after a `downloaded` / `already-local` outcome, which are
+   * facts about the bytes, not about the round.
+   */
+  async fetchReleasedFile(
+    path: string,
+  ): Promise<{ status: FetchReleasedFileOutcome; reason?: string }> {
+    let result: FetchReleasedFileResult = { status: "failed" };
+    let ran = false;
+    await this.enqueueSideAction(
+      path,
+      SyncActionType.Download,
+      async (operationEpoch) => {
+        ran = true;
+        result = await this.fetchReleasedFileNow(path, operationEpoch);
+        if (result.status === "cancelled") return "cancelled";
+        return result.status === "downloaded" || result.status === "already-local";
+      },
+      undefined,
+      { waitForRunningRound: true },
+    );
+    // A queued fetch that never started because the user cancelled is a
+    // cancellation, not a failure: the queue entry is dropped before `task`.
+    if (!ran && this.cancelled) return { status: "cancelled" };
+    return result;
+  }
+
+  private async fetchReleasedFileNow(
+    path: string,
+    operationEpoch: number,
+  ): Promise<FetchReleasedFileResult> {
+    let tempPath: string | null = null;
+    try {
+      const local = await this.inspectLocalPath(path);
+      if (local?.status === "present") return { status: "already-local" };
+      if (local?.status === "uncertain") {
+        // We cannot prove what is on disk, so we must not write over it.
+        this.diag?.warn("execute", "released fetch refused: local state is uncertain", {
+          path,
+        });
+        return { status: "failed" };
+      }
+      // Read the live cloud facts, not the record's: a release can be days old,
+      // and the download must fetch (and record) the version that exists now.
+      const remote = await this.inspectRemotePath(path);
+      if (!remote) return { status: "remote-missing" };
+      if (!this.canContinue(operationEpoch)) return { status: "cancelled" };
+      // 释放前本机时间（2026-12-02）：列表按「修改时间」排序时，取回后这一行
+      // 要回到释放前的位置，而不是按云端上传时间或「下载完成的现在」重排。
+      // 只有云端仍是释放时那份内容才还原；别的设备改过就按新的云端时间落盘。
+      const restoreMtime = this.releasedFetchMtime(path, remote);
+      const restoreMtimeOptions: RestoreMtimeOptions = { allowMobile: true };
+      const readyPath = `${this.getDownloadTempPath(path)}.ready`;
+      tempPath = readyPath;
+      await this.ensureParentDirs(readyPath);
+      await this.removePathIfExists(readyPath);
+      let downloaded: { size: number; hash: string };
+      // Same lane split as an ordinary download: a phone streams files at or
+      // above the mobile threshold into the temp file and hashes them on the
+      // way, instead of materializing a multi-hundred-megabyte file in the
+      // WebView heap. Below the threshold, and on desktop, the bytes arrive in
+      // one buffer and are hashed here.
+      const streamAdapter = this.getStreamDownloadAdapter(remote.size);
+      if (streamAdapter) {
+        this.diag?.log("execute", `released fetch streaming to temp file — ${path}`);
+        downloaded = await this.provider.downloadFileToPath(
+          this.vaultName,
+          path,
+          readyPath,
+          streamAdapter,
+          remote.downloadUrl,
+          remote.driveId,
+          remote.size,
+          remote.sha256Hash,
+          (written, total) => this.updateSideActionProgress(written, total),
+        );
+      } else {
+        const content = await this.provider.downloadFile(
+          this.vaultName,
+          path,
+          remote.downloadUrl,
+          remote.driveId,
+          remote.size,
+          (written, total) => this.updateSideActionProgress(written, total),
+        );
+        if (!this.canContinue(operationEpoch)) return { status: "cancelled" };
+        const hash = await sha256Hex(content);
+        await this.writeBinaryTempFileWithAndroidZeroByteRetry(
+          path,
+          readyPath,
+          content,
+          restorableLocalMtime(
+            restoreMtime,
+            this.platform,
+            restoreMtimeOptions,
+          ),
+        );
+        downloaded = { size: content.byteLength, hash };
+      }
+      if (!this.canContinue(operationEpoch)) return { status: "cancelled" };
+      // Without a strong hash on the metadata the verifier re-reads the cloud
+      // version after the bytes are here: a version that moved mid-download
+      // must not be written under facts it no longer matches.
+      await this.verifyDownloadedPayload(path, remote, downloaded);
+      // Commit the verified temp file exactly like a reviewed download:
+      // `expected = undefined` asserts the target was still absent, so a file
+      // that appeared while the transfer was in flight is never overwritten.
+      await this.commitDownloadedTempFile(
+        this.scanner.vault.adapter,
+        path,
+        readyPath,
+        undefined,
+        downloaded,
+        restoreMtime,
+        restoreMtimeOptions,
+      );
+      tempPath = null;
+      // The base records exactly the version now on disk. Without this the next
+      // round would read the fresh bytes as a local change, or as a conflict
+      // when the cloud copy moved while the file was released.
+      await this.state.updateBaseEntry({
+        path,
+        hash: downloaded.hash,
+        size: downloaded.size,
+        eTag: remote.eTag,
+      });
+      return { status: "downloaded" };
+    } catch (error) {
+      if (this.stopSideActionForAuthFailure(path, error)) {
+        return { status: "failed" };
+      }
+      // A user cancel aborts the transfer; that is an outcome, not a failure,
+      // and must not be logged or reported as one.
+      if (!this.canContinue(operationEpoch)) return { status: "cancelled" };
+      this.diag?.warn(
+        "execute",
+        `released file fetch failed — ${path}`,
+        describeError(error),
+      );
+      return { status: "failed", reason: this.failureReason(error) };
+    } finally {
+      // Covers every exit, including the cancel early-returns above: a
+      // half-written `.ready` file is never left for the next attempt.
+      if (tempPath) {
+        try {
+          await this.removePathIfExists(tempPath);
+        } catch {
+          // A leftover temp file is removed before the next attempt.
+        }
+      }
+    }
+  }
+
+  /**
+   * Delete the cloud copy behind one released (cloud-only) row.
+   *
+   * This is the only destructive entry that acts on a released path, and it
+   * deletes the only copy a user can still reach: this device has no bytes by
+   * design. Every gate below therefore asks a live question, never a record
+   * fact alone:
+   *
+   * - the release records must be readable (an unreadable family cannot prove
+   *   which path is released, and `cloudDeleteBlockedByReleaseRecords` already
+   *   stops ordinary deletes);
+   * - the path must still be missing locally, with the record still present
+   *   for that path;
+   * - the path AND the recorded item id must resolve to the same live object,
+   *   and its content must still be the released version — otherwise another
+   *   device changed or replaced the file and this confirmation no longer
+   *   authorises a delete;
+   * - the deletion reuses the ordinary `DeleteRemote` shape: durable intent →
+   *   byte mutation with If-Match → read-back → receipt → checkpoint →
+   *   deletion ledger. The crash window is settled by
+   *   `classifyUnreceiptedMutation`'s delete branch (path gone + exact id gone).
+   *
+   * The record is retired only after the read-back proved the cloud object is
+   * gone, so a failed or uncertain delete can never leave "cloud deleted,
+   * record still there" silently.
+   */
+  async deleteReleasedCloudCopy(
+    path: string,
+  ): Promise<DeleteReleasedCloudCopyResult> {
+    let result: DeleteReleasedCloudCopyResult = { status: "failed" };
+    let ran = false;
+    await this.enqueueSideAction(
+      path,
+      SyncActionType.DeleteRemote,
+      async (operationEpoch) => {
+        ran = true;
+        result = await this.deleteReleasedCloudCopyNow(path, operationEpoch);
+        return result.status === "deleted";
+      },
+      undefined,
+      { waitForRunningRound: true },
+    );
+    // Like the fetch lane: a queued action dropped before its task started is
+    // a cancellation, not a failure, and must not claim anything was deleted.
+    if (!ran && this.cancelled) return { status: "cancelled" };
+    return result;
+  }
+
+  private async deleteReleasedCloudCopyNow(
+    path: string,
+    operationEpoch: number,
+  ): Promise<DeleteReleasedCloudCopyResult> {
+    let deleteLanded = false;
+    let record: CloudOnlyEntryV1 | undefined;
+    try {
+      if (this.state.cloudOnlyRecordsCorrupt) {
+        // The row should not exist in this state; keep the delete refused
+        // rather than guessing which entry the row belongs to.
+        this.diag?.warn(
+          "execute",
+          "released cloud delete refused: records unreadable",
+          { path },
+        );
+        return { status: "failed" };
+      }
+      record = this.state.cloudOnlyRecords?.entries.find(
+        (entry) => entry.path === path,
+      );
+      if (!record) return { status: "record-missing" };
+      const released = record;
+      const local = await this.inspectLocalPath(path);
+      if (local?.status === "present") return { status: "local-present" };
+      if (!local || local.status === "uncertain") return { status: "failed" };
+      if (!this.canContinue(operationEpoch)) return { status: "cancelled" };
+      const live = await this.inspectRemotePath(path);
+      const exact = await this.provider.getDriveItemMetadataById(
+        released.remoteId,
+      );
+      // Absence of both the path and the recorded identity is the only shape
+      // that proves the cloud copy is gone. One of them still resolving means
+      // the object moved or the path was replaced — neither authorises a
+      // delete, and the next reconcile renames or retires the record.
+      if (!live && !exact) return { status: "cloud-missing" };
+      if (
+        !live
+        || !exact
+        || live.driveId !== released.remoteId
+        || exact.id !== released.remoteId
+      ) {
+        // The path now holds a different object: that object was never
+        // released, and deleting it under the old record would be an
+        // unauthorised cloud delete.
+        return { status: "cloud-changed" };
+      }
+      if (!cloudOnlyContentMatches(released, live)) {
+        // Another device changed the bytes while the file was released. The
+        // user confirmed the version the row showed, so stop; refresh the
+        // record so the next confirmation shows the current facts.
+        await this.refreshReleasedRecordFacts(released, live);
+        return { status: "cloud-changed" };
+      }
+      if (!this.canContinue(operationEpoch)) return { status: "cancelled" };
+      const scope = this.activeSyncScope;
+      if (!scope) return { status: "failed" };
+      const intent: MutationIntentV1 = {
+        version: 1,
+        operationId: `${Date.now()}-${++this.mutationSequence}-deleteRemote`,
+        planRevision: this.state.planReviewRevision,
+        scope: { ...scope },
+        action: "deleteRemote",
+        path,
+        expectedLocal: { exists: false },
+        expectedRemote: {
+          exists: true,
+          driveId: released.remoteId,
+          eTag: live.eTag,
+          size: live.size,
+          sha256Hash: live.sha256Hash,
+        },
+        ...(this.providerKeepsStableIdentity()
+          ? {}
+          : { identityMode: "path" as const }),
+        createdAt: Date.now(),
+      };
+      await this.runDurableSideMutation(
+        intent,
+        operationEpoch,
+        async () => {
+          if (!this.canContinue(operationEpoch)) {
+            throw new MutationNotAppliedError(
+              new Error("released delete cancelled"),
+            );
+          }
+          await this.deleteItemTimed(path, live.eTag, released.remoteId);
+          if (await this.provider.getDriveItemMetadataById(released.remoteId)) {
+            throw new Error(
+              `Released cloud copy delete read-back failed: ${path}`,
+            );
+          }
+          deleteLanded = true;
+          await this.noteCloudDeletionLedger({
+            remoteId: released.remoteId,
+            path,
+            kind: "file",
+          });
+          const checkpoint = emptyMutationCheckpoint();
+          checkpoint.baseRemovals.push(path);
+          checkpoint.remoteDeletes.push(path);
+          return checkpoint;
+        },
+      );
+      if (deleteLanded) {
+        // The read-back proved the cloud object is gone. Retire the record
+        // even when the checkpoint half did not settle (a cancellation between
+        // receipt and commit): the recovery journal owns that half, and a
+        // record whose object is gone must not keep painting a row.
+        await this.retireDeletedReleaseRecord(record.remoteId, path);
+        return { status: "deleted" };
+      }
+      return this.canContinue(operationEpoch)
+        ? { status: "failed" }
+        : { status: "cancelled" };
+    } catch (error) {
+      if (deleteLanded) {
+        // The DELETE reached the cloud and the read-back saw it gone; a later
+        // receipt/checkpoint failure must not be reported as "still in the
+        // cloud". The ledger entry is already written, so the next reconcile
+        // retires the record even if this write fails.
+        await this.retireDeletedReleaseRecord(record?.remoteId, path);
+        return { status: "deleted" };
+      }
+      if (!this.canContinue(operationEpoch)) return { status: "cancelled" };
+      this.diag?.warn(
+        "execute",
+        "released cloud copy delete failed",
+        { path, error: describeError(error) },
+      );
+      return { status: "failed", reason: this.failureReason(error) };
+    }
+  }
+
+  /**
+   * Refresh the released record's cloud facts after the live copy diverged
+   * from what the confirmation showed. Only the content-preserving fields
+   * (local mtime/ctime) survive; the row then describes the current version.
+   */
+  private async refreshReleasedRecordFacts(
+    record: CloudOnlyEntryV1,
+    remote: RemoteFileEntry,
+  ): Promise<void> {
+    try {
+      const sameContent = cloudOnlyContentMatches(record, remote);
+      await this.state.recordCloudOnlyFile({
+        version: 1,
+        remoteId: record.remoteId,
+        path: remote.path,
+        size: remote.size,
+        eTag: remote.eTag,
+        ...(remote.cTag ? { cTag: remote.cTag } : {}),
+        ...(remote.sha256Hash ? { sha256Hash: remote.sha256Hash } : {}),
+        ...(record.localMtime !== undefined && sameContent
+          ? { localMtime: record.localMtime }
+          : {}),
+        ...(record.localCtime !== undefined && sameContent
+          ? { localCtime: record.localCtime }
+          : {}),
+        recordedAt: record.recordedAt,
+        lastRemoteSeenAt: Date.now(),
+        source: record.source,
+        ...(record.unresolved ? { unresolved: record.unresolved } : {}),
+      });
+    } catch (error) {
+      // A failed refresh only means the next round's reconcile does it; the
+      // delete has already stopped, which is the safe direction.
+      this.diag?.warn(
+        "execute",
+        "released record facts could not be refreshed after a cloud change",
+        { path: record.path, error: describeError(error) },
+      );
+    }
+  }
+
+  private async retireDeletedReleaseRecord(
+    remoteId: string | undefined,
+    path: string,
+  ): Promise<void> {
+    if (!remoteId) return;
+    try {
+      await this.state.removeCloudOnlyFilesByRemoteId([remoteId]);
+    } catch (error) {
+      // The deletion ledger entry is already durable; reconcile retires the
+      // record from that clue on the next round.
+      this.diag?.warn(
+        "execute",
+        "release record could not be retired after the cloud copy was deleted",
+        { path, error: describeError(error) },
+      );
+    }
+  }
+
+  /**
+   * 取回落盘该用哪个修改时间（2026-12-02 用户现场：取回后列表跳到最前）。
+   *
+   * 释放前本机时间是正确的落点：内容还是同一份，只是字节不在本机。只有在
+   * 云端仍是释放时那份内容时才用它；云端被别的设备改过就退回云端时间——
+   * 那时文件确实变了，列表该按新时间排。找不到记录（旧版本、或记录刚被清掉）
+   * 同样退回云端时间。
+   *
+   * 按云端身份找记录，路径只作最后的兜底：释放期间云端可能已改名。
+   */
+  private releasedFetchMtime(
+    path: string,
+    remote: RemoteFileEntry,
+  ): number {
+    const family = this.state.cloudOnlyRecords;
+    const record = family?.entries.find(
+      (entry) => entry.remoteId === remote.driveId,
+    ) ?? family?.entries.find((entry) => entry.path === path);
+    if (!record || record.localMtime === undefined) return remote.mtime;
+    return cloudOnlyContentMatches(record, remote)
+      ? record.localMtime
+      : remote.mtime;
+  }
+
+  /**
+   * Live proof that the cloud has no file at this released path.
+   *
+   * Used only before forgetting a placeholder record. A metadata read that
+   * fails for any other reason (network, auth, permissions, a delta-less
+   * server) does NOT prove absence, so it answers `false` and the record stays.
+   */
+  async releasedFileIsGoneFromCloud(path: string): Promise<boolean> {
+    try {
+      return (await this.inspectRemotePath(path)) === undefined;
+    } catch (error) {
+      this.diag?.warn(
+        "execute",
+        `released file absence check failed — ${path}`,
+        describeError(error),
+      );
+      return false;
+    }
+  }
+
+  // ---- 25. 删除与远端删除确认 — 助手已归位到确认主块前 ----
+  /**
+   * Consume the folder half of a one-shot delete authorization after its own
+   * checkpoint committed. The decision record is the only durable proof that
+   * this folder delete was the user's confirmed action; a failed write only
+   * leaves a stale path that the next plan prunes once both sides are absent.
+   */
+  private async settleAppliedFolderDeleteDecision(path: string): Promise<void> {
+    const token = this.activeLocalDeleteDecisionEntries?.get(path);
+    if (!token) return;
+    try {
+      await this.state.settleLocalDeleteDecisions([{ token, path }]);
+    } catch (error) {
+      this.diag?.warn(
+        "state",
+        "failed to consume local folder delete decision after settled checkpoint",
+        describeError(error),
+      );
+    }
+  }
+
+  /** One DELETE round trip for cleanup-wave members. When the wave installed
+   *  a request-timing sink, the pure request duration is appended there; the
+   *  call itself, its arguments, its ordering and its errors are unchanged. */
+  private async deleteItemTimed(
+    path: string,
+    matchTag?: string,
+    driveItemId?: string,
+  ): Promise<void> {
+    const sink = this.deleteRequestTimingSink;
+    if (!sink) {
+      await this.provider.deleteItem(this.vaultName, path, matchTag, driveItemId);
+      return;
+    }
+    const startedAt = performance.now();
+    try {
+      await this.provider.deleteItem(this.vaultName, path, matchTag, driveItemId);
+    } finally {
+      sink.push(performance.now() - startedAt);
+    }
+  }
+
+  /**
+   * Refuse a cloud delete when this session cannot trust the release records.
+   *
+   * Two shapes reach here, and both must stop the delete:
+   *
+   * - **Unreadable records.** The carrier existed and could not be parsed, or
+   *   the device used the feature and the list is gone. The set of released
+   *   paths is unknown, so *no* delete can be proven safe — this gate is
+   *   deliberately broader than the released paths themselves.
+   * - **A released path.** The planner already excludes these, but a sealed
+   *   plan can outlive a record change and this is the last gate before bytes
+   *   leave the cloud.
+   *
+   * A delete has no undo on a path-identity provider and only the trash on
+   * OneDrive, so refusing one round is always cheaper than losing a file.
+   */
+  private cloudDeleteBlockedByReleaseRecords(path: string): string | null {
+    if (!this.providerKeepsStableIdentity()) {
+      // Release is OneDrive-only (v1); a path-identity provider never has
+      // release records, so its local absence is always a real deletion.
+      return null;
+    }
+    if (this.state.cloudOnlyRecordsCorrupt) {
+      return "release records are unreadable this session";
+    }
+    if (this.state.cloudOnlyPaths.includes(path)) {
+      return "path is released to the cloud (no local bytes on purpose)";
+    }
+    // 路径会变，云端身份不会：文件夹在别的设备/本机改名后，释放记录要到下一
+    // 轮对账才跟上新路径，而这一轮的计划已经按新路径把「本机没有」读成本机
+    // 删除。此时路径不在抑制集里，但同一个 remoteId 仍是用户释放过的对象；
+    // 2026-12-03 测试库现场：改名含已释放文件的文件夹，云端 7 个副本被普通
+    // 轮删掉（回收站恢复也只剩 404）。身份命中就当成释放路径，宁可延后一轮。
+    const releasedRemoteIds = this.state.cloudOnlyRemoteIds;
+    if (releasedRemoteIds.length > 0) {
+      const remoteId = this.state.remoteIdForPath(path);
+      if (remoteId && releasedRemoteIds.includes(remoteId)) {
+        return "path's cloud identity is released to the cloud (no local bytes on purpose)";
+      }
+    }
+    return null;
+  }
+
+  /**
+   * The row for a locally deleted folder whose remaining cloud content is
+   * released files.
+   *
+   * Why a row at all: the ordinary folder delete can never pass the
+   * committed-descendant gate — this device has no bytes to delete, and the
+   * cloud subtree exists. Left alone the round defers forever with only a
+   * generic "subtree changed" line. The decision is the user's: delete the
+   * cloud copies too (they go to the cloud recycle bin, and the reviewed
+   * subtree delete records the root in the deletion ledger) or download them
+   * back to this device. Nothing here acts on its own.
+   *
+   * Only the top of the deleted local chain files the row: when the parent
+   * folder is missing locally and tracked, that parent owns the decision and
+   * this nested one would only repeat it.
+   */
+  private async releasedFilesFolderDecisionIssue(
+    folderPath: string,
+  ): Promise<{ pendingIssue?: PendingIssue }> {
+    if (this.state.cloudOnlyRecordsCorrupt) return {};
+    const releasedInSubtree = this.releasedPathsAtOrBelow(folderPath);
+    if (releasedInSubtree.length === 0) return {};
+    const parentPath = folderPath.includes("/")
+      ? folderPath.slice(0, folderPath.lastIndexOf("/"))
+      : "";
+    if (parentPath !== "") {
+      const parentLocal = await this.inspectLocalFolder(parentPath);
+      if (parentLocal.status === "missing") {
+        const envelope = this.state.peekCommittedV2Envelope();
+        const tracked = Object.values(envelope?.folderAnchors?.byAnchorId ?? {})
+          .some((anchor) => anchor.lastPath === parentPath);
+        if (tracked) return {};
+      }
+    }
+    return {
+      pendingIssue: {
+        path: folderPath,
+        actionType: SyncActionType.FolderDeferred,
+        issueCode: "released-files-in-folder",
+        reason: this.t("reason.cloudOnly.folderHasReleasedFiles", {
+          count: releasedInSubtree.length,
+        }),
+        updatedAt: Date.now(),
+      },
+    };
+  }
+
+  /**
+   * Released paths at or below one folder: the facts behind the folder
+   * decision row and the record cleanup after an explicit subtree action.
+   */
+  private releasedPathsAtOrBelow(folderPath: string): string[] {
+    const prefix = `${folderPath}/`;
+    return this.state.cloudOnlyPaths.filter(
+      (path) => path === folderPath || path.startsWith(prefix),
+    );
+  }
+
+  /** Drop release records at or below one folder. Never fails the caller: a
+   *  stale record is a row the user can remove, a thrown error here would
+   *  abort a committed subtree action. */
+  private async dropReleaseRecordsBelow(folderPath: string): Promise<void> {
+    const paths = this.releasedPathsAtOrBelow(folderPath);
+    if (paths.length === 0) return;
+    try {
+      await this.state.removeCloudOnlyFiles(paths);
+    } catch (error) {
+      this.diag?.warn("state", "release record cleanup after folder action failed", {
+        path: folderPath,
+        records: paths.length,
+        detail: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  /**
+   * The device-level row shown while the release records belong to another
+   * cloud.
+   *
+   * Every other lost/unreadable shape is rebuilt as cloud-only records by main
+   * and shown as ordinary file rows, so it needs no device-level prompt. This
+   * one cannot be rebuilt without overwriting the other cloud's records; the
+   * row explains why cloud deletion is paused until the user switches back.
+   * Returns `null` in every other state, which is what clears the row.
+   */
+  private buildCloudOnlyRecordsIssueRow(): PendingIssue | null {
+    if (!this.state.cloudOnlyRecordsCorrupt) return null;
+    if (!this.state.cloudOnlyRecordsScopeMismatch) return null;
+    return {
+      path: CLOUD_ONLY_RECORDS_ISSUE_PATH,
+      actionType: SyncActionType.RetryLater,
+      issueCode: "cloud-only-records-unreadable",
+      reason: this.t("reason.cloudOnly.recordsOtherCloud"),
+      updatedAt: Date.now(),
+    };
+  }
+
+  private async deleteLocalPath(path: string): Promise<void> {
+    const tfile = this.scanner.vault.getFileByPath(path);
+    if (tfile) {
+      if (this.fileManager) {
+        // A failed trash operation must remain a failure. Falling back to a
+        // permanent delete would silently defeat the user's recovery path.
+        // Obsidian 1.15.1+ resolves false when the system trash is unavailable;
+        // that is a real failure when the file is still here. Older hosts
+        // resolve undefined and keep their previous behavior.
+        this.onSelfLocalDelete?.(path);
+        const trashed: unknown = await this.fileManager.trashFile(tfile);
+        if (trashed === false && this.scanner.vault.getFileByPath(path)) {
+          throw new MutationNotAppliedError(
+            new Error(`Local file cannot be moved to trash safely: ${path}`),
+          );
+        }
+      } else {
+        this.onSelfLocalDelete?.(path);
+        await this.scanner.vault.adapter.remove(path);
+      }
+      return;
+    }
+    this.onSelfLocalDelete?.(path);
+    await this.scanner.vault.adapter.remove(path);
   }
 
   /**
@@ -36381,15 +38305,20 @@ export class SyncExecutor {
       // yet: keep the row pending and say what to do instead of surfacing
       // an empty-check failure. The mutation path below keeps the same
       // emptiness guard as its race-condition fallback.
-      if (
-        (await this.inspectLocalFolder(path)).status === "present"
-        && !await this.isLocalFolderEmpty(path)
-      ) {
-        this.notice("notice.delete.failed", {
-          path,
-          reason: this.t("reason.delete.folderNotEmpty"),
-        });
-        return { handled: true, value: undefined };
+      const localInspection = await this.inspectLocalFolder(path);
+      if (localInspection.status === "present") {
+        const emptiness = await this.inspectLocalFolderSubtree(path);
+        if (emptiness !== "empty") {
+          this.notice("notice.delete.failed", {
+            path,
+            reason: this.t(
+              emptiness === "unknown"
+                ? "reason.folder.local-inspection-failed"
+                : "reason.delete.folderNotEmpty",
+            ),
+          });
+          return { handled: true, value: undefined };
+        }
       }
       const intent: FolderMutationIntentV2 = {
         version: 2,
@@ -36427,7 +38356,14 @@ export class SyncExecutor {
           ) {
             throw new MutationNotAppliedError(this.t("notice.decisionExpired"));
           }
-          await this.deleteEmptyLocalFolder(path);
+          const shellOutcome = await this.deleteEmptyLocalFolder(path);
+          if (shellOutcome !== "deleted") {
+            throw new MutationNotAppliedError(
+              this.t(shellOutcome === "unknown"
+                ? "reason.folder.local-inspection-failed"
+                : "reason.delete.folderNotEmpty"),
+            );
+          }
           // 跟随删除侧：删掉本机这份空壳之后补记一条，身份来自 committed 目录锚点。
           await this.noteFollowedCloudDeletionLedger({
             remoteId: anchor.remoteId,
@@ -36620,7 +38556,7 @@ export class SyncExecutor {
     const restoreStartedAt = Date.now();
     let restoreError: unknown = null;
     try {
-      await this.provider.restoreDeletedDriveItemById(plan.remoteId);
+      await this.provider.restoreDeletedRemoteItemById(plan.remoteId);
     } catch (error) {
       if (this.stopSideActionForAuthFailure(path, error)) return { kind: "abandon" };
       restoreError = error;
@@ -36900,12 +38836,18 @@ function fileSizeForAction(
 }
 
 /**
+ * Fixed path for the device-level「仅云端」records row. Every real pending row
+ * is keyed by a file or folder path; this sentinel cannot collide with one and
+ * makes the row addressable for both upsert and removal.
+ */
+const CLOUD_ONLY_RECORDS_ISSUE_PATH = "";
+
+/**
  * Issue codes emitted by the folder/identity planners. Rows carrying one of
  * these are pure UI state derived from the fresh plan, so they can be retired
  * as soon as the plan stops producing them — even while a review gate holds.
  */
-const PLANNER_DERIVED_PENDING_ISSUE_CODES: ReadonlySet<
-  NonNullable<PendingIssue["issueCode"]>
+const PLANNER_DERIVED_PENDING_ISSUE_CODES: ReadonlySet<  NonNullable<PendingIssue["issueCode"]>
 > = new Set([
   "anchored-folder-missing-local",
   "anchored-folder-missing-remote",
@@ -37534,29 +39476,6 @@ function errorDiagData(error: unknown): Record<string, unknown> {
   }
   const message = describeError(error);
   return { message };
-}
-
-/**
- * A3 (2026-10-26): attach the bytes a transfer already moved to its failure.
- *
- * Same contract as the OneDrive client's own `withTransferredBytes`: a zero
- * count adds nothing (there is no evidence to record), an already-stamped
- * larger count wins (the deepest layer knows best), and a non-extensible error
- * keeps its identity. Evidence only — the error instance is never replaced and
- * no caller reads the property back to decide anything.
- */
-function attachTransferredBytes(error: unknown, transferredBytes: number): void {
-  if (!(transferredBytes > 0)) return;
-  if ((typeof error !== "object" || error === null) && typeof error !== "function") {
-    return;
-  }
-  try {
-    const target = error as { transferredBytes?: number };
-    target.transferredBytes = Math.max(
-      typeof target.transferredBytes === "number" ? target.transferredBytes : 0,
-      transferredBytes,
-    );
-  } catch { /* Preserve the original error even when it is not extensible. */ }
 }
 
 /** Read one numeric evidence property without trusting its shape. */

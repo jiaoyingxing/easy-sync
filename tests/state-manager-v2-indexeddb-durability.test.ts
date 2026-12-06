@@ -219,11 +219,11 @@ describe("StateManager V2 production controller", () => {
 
       await state.commitMutationCheckpoint(intent.operationId);
 
-      // One commit publishes two immutable records (the delta and its commit
-      // witness). Both are written once; the staged read-back covers two
-      // distinct paths (the assertion below does not prove each path is read
-      // exactly once). The committed path is the pre-rename target, so it is
-      // never re-read to prove bytes that the staged read-back already proved.
+      // One commit publishes the delta as an immutable staged record and
+      // appends its commit witness to the witness log. The delta is written
+      // once and renamed once; the witness log is one write on first use and
+      // is not staged. The committed-record reads are the witness binding
+      // proof for the exact delta plus the first-use probe of the log.
       const recoveryDir = paths.stateV2IndexedDbRecoveryDir;
       const recoveryReads = harness.rawAdapter.read.mock.calls
         .map((call) => String(call[0]))
@@ -232,16 +232,16 @@ describe("StateManager V2 production controller", () => {
         path.endsWith(".json.next"));
       const committedReads = recoveryReads.filter((path) =>
         !path.endsWith(".json.next"));
-      expect(new Set(stagedReads).size).toBe(2);
+      expect(new Set(stagedReads).size).toBe(1);
       const recoveryWrites = harness.rawAdapter.write.mock.calls
         .map((call) => String(call[0]))
         .filter((path) => path.startsWith(recoveryDir));
       expect(recoveryWrites).toHaveLength(2);
-      expect(harness.rawAdapter.rename).toHaveBeenCalledTimes(2);
-      // The only remaining read of a committed record is the witness binding
-      // proof: the commit witness must bind the exact delta it confirms.
-      expect(committedReads).toHaveLength(1);
-      expect(committedReads[0]).toContain("/commit-");
+      expect(harness.rawAdapter.rename).toHaveBeenCalledTimes(1);
+      expect(committedReads.some((path) => path.includes("/commit-")))
+        .toBe(true);
+      expect(committedReads.some((path) => path.endsWith("/confirmed.jsonl")))
+        .toBe(true);
       expect(state.mutationLedger).toEqual([]);
       expect(state.getCommittedV2Envelope()?.meta.commitSeq).toBe(4);
     } finally {

@@ -4,7 +4,6 @@ import {
   addEasySyncFooterButton,
   createEasySyncModalFooter,
   EasySyncModal,
-  keepModalFocusOnBody,
 } from "./easy-sync-modal";
 
 /**
@@ -47,7 +46,6 @@ export class VaultCloudClientWarningModal extends EasySyncModal<void> {
         this.settle();
       },
     });
-    keepModalFocusOnBody(this);
   }
 
   onClose(): void {

@@ -184,6 +184,29 @@ describe("S4 blocked-item disposition resolution", () => {
     })).toBe("retryable-external");
   });
 
+  it("recognises a breaker row by its structured flag, not by the rendered reason", () => {
+    // 2026-11-30 regression: the production row persists a *rendered* sentence
+    // ("这个文件已连续多轮同步失败…"), so the raw-key prefix test never matched
+    // and every breaker row was filed as a non-retryable "this version cannot
+    // finish it… report it to the author" diagnosis — contradicting the same
+    // row's "manual sync retries immediately".
+    expect(resolvePendingIssueDisposition({
+      issueCode: undefined,
+      actionType: SyncActionType.RetryLater,
+      reason: "这个文件已连续多轮同步失败，本轮自动同步暂时跳过；手动同步会立即重试",
+      breakerDeferral: true,
+      hasRenderableExit: false,
+    })).toBe("retryable-external");
+    // Reverse control: an ordinary rendered sentence must not be classified
+    // as a breaker row by accident.
+    expect(resolvePendingIssueDisposition({
+      issueCode: undefined,
+      actionType: SyncActionType.Upload,
+      reason: "今天天气不错",
+      hasRenderableExit: false,
+    })).toBe("non-retryable");
+  });
+
   it("treats exit-less community-plugin identity blocks as external waits", () => {
     // 2026-11-23: these rows wait on a fact the user owns outside EasySync
     // (repair the manifest / remove one duplicate directory / make one side
@@ -209,6 +232,17 @@ describe("S4 blocked-item disposition resolution", () => {
       reason: "ordinary failure",
       hasRenderableExit: false,
     })).toBe("non-retryable");
+  });
+
+  it("treats the another-cloud record row as an external wait", () => {
+    // The row has no in-app exit: lost records are rebuilt automatically, and
+    // a family from another cloud only waits for the user to switch back.
+    expect(resolvePendingIssueDisposition({
+      issueCode: "cloud-only-records-unreadable",
+      actionType: SyncActionType.RetryLater,
+      reason: "这台设备的仅云端记录属于另一个云端，切换回原云端后才能恢复。",
+      hasRenderableExit: false,
+    })).toBe("retryable-external");
   });
 
   it("treats by-design skip rows and exit-bearing rows as non-judged endings", () => {
@@ -248,7 +282,8 @@ describe("S4 blocked-item disposition resolution", () => {
   });
 
   it("maps the renderer's own exit list (one judgement for verdict and chip)", () => {
-    expect(pendingIssueExitKind("target-occupied", null)).toBe("stale-identity");
+    expect(pendingIssueExitKind("target-occupied", null))
+      .toBe("stale-identity-keep-both");
     for (const code of [
       "identity-replacement-ambiguous",
       "anchored-folder-missing-remote",
@@ -265,6 +300,13 @@ describe("S4 blocked-item disposition resolution", () => {
       .toBe("empty-folder-review");
     expect(pendingIssueExitKind("folder-location-choice", null))
       .toBe("folder-location");
+    expect(pendingIssueExitKind("released-files-in-folder", null))
+      .toBe("released-files-folder");
+    // The device-level record explanation has no manual exit: lost records
+    // are rebuilt automatically, and a family from another cloud only waits
+    // for the user to switch back.
+    expect(pendingIssueExitKind("cloud-only-records-unreadable", null))
+      .toBeNull();
     expect(pendingIssueExitKind("scope-crossing", "file")).toBe("scope-crossing");
     expect(pendingIssueExitKind("scope-crossing", null)).toBeNull();
     // Exit-less / network / skip codes render no chip today.

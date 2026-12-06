@@ -106,6 +106,12 @@ export interface RecoveryIndexDepsV1 {
     ensureDeletionLedgerLoaded?(): Promise<void>;
     readonly deletionLedgerEntries: readonly DeletionLedgerEntryV1[];
     getBaseContent(path: string): Promise<string | undefined>;
+    /** Optional: older confirmed baselines recorded on the anchor. */
+    ancestorHistoryForPath?(
+      path: string,
+    ): readonly { hash: string; size: number; at: number }[];
+    /** Optional: read a specific archived version by content hash. */
+    getBaseContentByHash?(hash: string): Promise<string | undefined>;
     baselineFactsForPath(
       path: string,
     ): { hash: string; size: number; at: number } | undefined;
@@ -188,7 +194,7 @@ export class RecoveryIndexV1 {
       case "cloud-version":
         return this.readCloudVersionContent(entry, handle);
       case "sync-baseline":
-        return this.readSyncBaselineContent(handle.baselinePath);
+        return this.readSyncBaselineContent(handle);
     }
   }
 
@@ -222,8 +228,13 @@ export class RecoveryIndexV1 {
     }
     const identity = this.deps.state.recoveryIdentityForPath(path);
     entries.push(...await this.cloudVersionEntries(path, now, identity));
-    const baseline = await this.syncBaselineEntry(path, identity);
+    // 刚改名时同步基线仍挂在原路径的锚点上；历史版本也挂在同一个锚点。
+    const baselinePath = identity?.kind === "resolved"
+      ? identity.baselinePath
+      : path;
+    const baseline = await this.syncBaselineEntry(path, baselinePath);
     if (baseline) entries.push(baseline);
+    entries.push(...await this.syncHistoryEntries(path, baselinePath));
     return entries;
   }
 
@@ -300,13 +311,10 @@ export class RecoveryIndexV1 {
 
   private async syncBaselineEntry(
     path: string,
-    identity: RecoveryPathIdentityV1 | undefined,
+    baselinePath: string,
   ): Promise<RecoveryEntryV1 | null> {
     // 刚改名时同步基线仍挂在原路径的锚点上；纯改名内容与当前文件相同，会被下面
     // 的一致过滤摘掉，改名同时改了内容才会作为“改名前的内容”出现。
-    const baselinePath = identity?.kind === "resolved"
-      ? identity.baselinePath
-      : path;
     // 无基线＝该源缺席（不是"不可用"）：省略。
     const facts = this.deps.state.baselineFactsForPath(baselinePath);
     if (!facts) return null;
@@ -322,7 +330,8 @@ export class RecoveryIndexV1 {
     // 只是永久占位的噪声（同日用户定案"不可读的快照行没有意义"）。
     if (content === undefined) return null;
     if (
-      content.length <= IDENTICAL_FILTER_MAX_BYTES_V1
+      new TextEncoder().encode(content).byteLength
+        <= IDENTICAL_FILTER_MAX_BYTES_V1
       && (await this.contentIdenticalToCurrentV1(path, content)) === true
     ) {
       return null;
@@ -336,6 +345,55 @@ export class RecoveryIndexV1 {
       ...(content === undefined ? { reason: "content-unavailable" as const } : {}),
       handle: { kind: "sync-baseline", hash: facts.hash, baselinePath },
     };
+  }
+
+  /**
+   * Older confirmed baselines recorded on the same anchor. They are the same
+   * source as the current sync snapshot, so the list shows them as additional
+   * "同步快照" rows with their own time and size; the current version is not
+   * repeated. Unreadable versions are omitted for the same reason as the
+   * current baseline: a snapshot row without content has no action.
+   */
+  private async syncHistoryEntries(
+    path: string,
+    baselinePath: string,
+  ): Promise<RecoveryEntryV1[]> {
+    const versions = this.deps.state.ancestorHistoryForPath?.(baselinePath) ?? [];
+    if (versions.length === 0 || !this.deps.state.getBaseContentByHash) {
+      return [];
+    }
+    const currentHash = this.deps.state.baselineFactsForPath(baselinePath)?.hash;
+    const entries: RecoveryEntryV1[] = [];
+    for (const version of versions) {
+      if (version.hash === currentHash) continue;
+      let content: string | undefined;
+      try {
+        content = await this.deps.state.getBaseContentByHash(version.hash);
+      } catch {
+        content = undefined;
+      }
+      if (content === undefined) continue;
+      if (
+        new TextEncoder().encode(content).byteLength
+          <= IDENTICAL_FILTER_MAX_BYTES_V1
+        && (await this.contentIdenticalToCurrentV1(path, content)) === true
+      ) {
+        continue;
+      }
+      entries.push({
+        source: "sync-baseline",
+        path,
+        at: version.at,
+        size: version.size,
+        availability: "available",
+        handle: {
+          kind: "sync-baseline",
+          hash: version.hash,
+          baselinePath,
+        },
+      });
+    }
+    return entries;
   }
 
   /**
@@ -433,11 +491,25 @@ export class RecoveryIndexV1 {
   }
 
   private async readSyncBaselineContent(
-    path: string,
+    handle: Extract<RecoveryHandleV1, { kind: "sync-baseline" }>,
   ): Promise<RecoveryContentV1> {
     let content: string | undefined;
     try {
-      content = await this.deps.state.getBaseContent(path);
+      if (!this.deps.state.getBaseContentByHash) {
+        // Older test/state doubles only expose the current baseline by path.
+        content = await this.deps.state.getBaseContent(handle.baselinePath);
+      } else {
+        content = await this.deps.state.getBaseContentByHash(handle.hash);
+        // Fall back only when this handle is the current baseline, never for a
+        // historical hash (that would silently return the wrong version).
+        if (
+          content === undefined
+          && this.deps.state.baselineFactsForPath(handle.baselinePath)?.hash
+            === handle.hash
+        ) {
+          content = await this.deps.state.getBaseContent(handle.baselinePath);
+        }
+      }
     } catch {
       content = undefined;
     }

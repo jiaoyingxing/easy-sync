@@ -29,9 +29,10 @@ import type {
   SyncScope,
 } from "../src/sync/types";
 import { SyncExecutor, assertConfirmDeleteWaveWithinCheckpointLimit } from "../src/sync/sync-executor";
+import { installTestRound } from "./helpers/round-context";
 import type { SyncResult } from "../src/sync/sync-executor";
-import { OneDriveClient, ResponseByteBudgetError } from "../src/onedrive/client";
-import { OneDriveError, OneDriveErrorType, type DriveItem } from "../src/onedrive/types";
+import { OneDriveClient } from "../src/onedrive/client";
+import { OneDriveError, OneDriveErrorType, ResponseByteBudgetError, type DriveItem } from "../src/onedrive/types";
 import { IncrementalRemoteHierarchyError } from "../src/sync/executor-errors";
 import type { LocalScanner } from "../src/sync/local-scanner";
 import type { PendingIssue } from "../src/sync/types";
@@ -155,7 +156,7 @@ describe("batch remote-delete absence verification", () => {
       getFileMetadata,
       getFileMetadataByPaths,
     });
-    const executor = new SyncExecutor(
+    const executor = installTestRound(new SyncExecutor(
       onedrive,
       {
         vault: {
@@ -172,7 +173,7 @@ describe("batch remote-delete absence verification", () => {
       } as unknown as LocalScanner,
       state,
       "testVault",
-    );
+    ));
     return {
       executor,
       getFileMetadata,
@@ -492,7 +493,7 @@ describe("confirm delete waves", () => {
     const notice = makeNoticeRecorder();
     let inspectInFlight = 0;
     let inspectPeak = 0;
-    const executor = new SyncExecutor(
+    const executor = installTestRound(new SyncExecutor(
       onedrive,
       {
         vault,
@@ -530,7 +531,7 @@ describe("confirm delete waves", () => {
       notice.center,
       undefined,
       input.onSelfLocalDelete,
-    );
+    ));
     return {
       executor,
       adapter,
@@ -1181,7 +1182,7 @@ describe("folder confirm-delete batch absence verification", () => {
       getDriveItemMetadataById,
     });
 
-    const executor = new SyncExecutor(
+    const executor = installTestRound(new SyncExecutor(
       onedrive,
       {
         vault,
@@ -1194,7 +1195,7 @@ describe("folder confirm-delete batch absence verification", () => {
       undefined,
       undefined,
       { trashFile } as unknown as import("obsidian").FileManager,
-    );
+    ));
 
     return {
       executor,
@@ -1375,7 +1376,7 @@ describe("folder confirm-delete batch absence verification", () => {
       getFileMetadataByPaths,
       getDriveItemMetadataById,
     });
-    const executor = new SyncExecutor(
+    const executor = installTestRound(new SyncExecutor(
       onedrive,
       {
         vault,
@@ -1391,7 +1392,7 @@ describe("folder confirm-delete batch absence verification", () => {
       undefined,
       undefined,
       { trashFile } as unknown as import("obsidian").FileManager,
-    );
+    ));
 
     await executor.confirmRemoteDeletes(paths);
 
@@ -1544,7 +1545,7 @@ describe("folder confirm-delete batch absence verification", () => {
       getFileMetadata: vi.fn(async () => null),
       getDriveItemMetadataById: vi.fn(async () => null),
     });
-    const executor = new SyncExecutor(
+    const executor = installTestRound(new SyncExecutor(
       onedrive,
       {
         vault,
@@ -1560,7 +1561,7 @@ describe("folder confirm-delete batch absence verification", () => {
       undefined,
       undefined,
       { trashFile } as unknown as import("obsidian").FileManager,
-    );
+    ));
 
     // Folder row first in the input: the batch sort must still execute file
     // rows before the folder row so the shell is empty by the time it runs.
@@ -1716,7 +1717,7 @@ describe("folder confirm-delete batch absence verification", () => {
         messages.push(entry.message);
       }),
     } as unknown as ConstructorParameters<typeof SyncExecutor>[10];
-    const executor = new SyncExecutor(
+    const executor = installTestRound(new SyncExecutor(
       onedrive,
       {
         vault,
@@ -1735,7 +1736,7 @@ describe("folder confirm-delete batch absence verification", () => {
       undefined,
       undefined,
       noticeCenterStub,
-    );
+    ));
 
     // The per-item folder confirm is admitted first and blocks while the
     // members still exist, so it reports "folder not empty" and keeps the row
@@ -1861,7 +1862,7 @@ describe("folder confirm-delete batch absence verification", () => {
         messages.push(entry.message);
       }),
     } as unknown as ConstructorParameters<typeof SyncExecutor>[10];
-    const executor = new SyncExecutor(
+    const executor = installTestRound(new SyncExecutor(
       onedrive,
       {
         vault,
@@ -1877,7 +1878,7 @@ describe("folder confirm-delete batch absence verification", () => {
       undefined,
       undefined,
       noticeCenterStub,
-    );
+    ));
 
     await executor.confirmRemoteDelete(folder);
 
@@ -1998,7 +1999,7 @@ describe("recovery observation reviewed-cursor preservation", () => {
       "@odata.deltaLink": "delta-token-2",
     }));
     const onedrive = makeMockOneDrive({ getDelta });
-    const executor = new SyncExecutor(
+    const executor = installTestRound(new SyncExecutor(
       onedrive,
       {
         vault: {
@@ -2012,7 +2013,7 @@ describe("recovery observation reviewed-cursor preservation", () => {
       } as unknown as LocalScanner,
       state,
       "testVault",
-    );
+    ));
     const setRemoteState = state.setRemoteState as unknown as ReturnType<
       typeof vi.fn
     >;
@@ -2177,7 +2178,7 @@ describe("planning remote refresh keeps the sealed plan cursor on rebuild exits 
     });
     const onedrive = makeMockOneDrive({ getDelta });
     const state = makeActiveV2State([committedEntry], []);
-    const executor = new SyncExecutor(
+    const executor = installTestRound(new SyncExecutor(
       onedrive,
       {
         vault: {
@@ -2191,7 +2192,7 @@ describe("planning remote refresh keeps the sealed plan cursor on rebuild exits 
       } as unknown as LocalScanner,
       state,
       "testVault",
-    );
+    ));
     const setRemoteState = state.setRemoteState as unknown as ReturnType<
       typeof vi.fn
     >;
@@ -2339,7 +2340,7 @@ describe("blocked folder records auto-settle from current facts (2026-09-13 ÊãçÊ
         parentReference: { id: scope.filesRootId, driveId: scope.driveId },
       })),
     });
-    const executor = new SyncExecutor(
+    const executor = installTestRound(new SyncExecutor(
       onedrive,
       {
         vault: {
@@ -2358,7 +2359,7 @@ describe("blocked folder records auto-settle from current facts (2026-09-13 ÊãçÊ
       undefined,
       undefined,
       diag,
-    );
+    ));
     const epoch = (executor as unknown as {
       lifecycle: { capture(): number };
     }).lifecycle.capture();

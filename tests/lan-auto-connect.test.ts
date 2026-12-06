@@ -1,12 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   LAN_PAIRING_PATH,
-  LAN_SIGNAL_ACTIVE_PATH,
   LAN_SIGNAL_PROTOCOL_VERSION,
+  LAN_SIGNAL_TTL_MS,
   LAN_SIGNALING_FORMAT_VERSION,
   createLanPairingRecord,
   publishLanSignalOffer,
-  readLanSignalActiveSession,
   readLanSignalOffer,
   serializeLanPairingRecord,
   writeLanSignalAnswer,
@@ -20,6 +19,7 @@ import {
 import {
   LAN_PRESENCE_REQUEST_PATH,
   createLanPresenceRequest,
+  readLanPresenceRequest,
   serializeLanPresenceRequest,
 } from "../src/sync/lan-presence";
 import {
@@ -316,10 +316,8 @@ function serveGate(): LanServeGateDeps {
     isReady: () => true,
     getBaseEntry: () => undefined,
     shouldSyncPath: () => false,
-    inspectFile: async () => ({ status: "missing" }),
     readRemoteETag: async () => null,
-    readLocalBytes: async () => new ArrayBuffer(0),
-    hashBytes: async () => "",
+    readLocalFile: async () => null,
   };
 }
 
@@ -329,6 +327,8 @@ interface HarnessOptions {
   clock?: FakeClock;
   /** Throw from the sidebar sinks to prove they are display-only. */
   brokenSink?: boolean;
+  /** Override the sender gate; the default refuses every request. */
+  serveGate?: LanServeGateDeps;
 }
 
 function harness(options: HarnessOptions = {}) {
@@ -338,10 +338,15 @@ function harness(options: HarnessOptions = {}) {
   const injected: LanContentSource[] = [];
   const phases: Array<"pairing" | "connected" | "transferring" | null> = [];
   const progress: Array<{ downloaded: number; total: number }> = [];
+  const peerConnections: FakePeerConnection[] = [];
   let clears = 0;
+  let transportCreates = 0;
   const manager = new LanAutoConnectManager({
-    createTransport: () => transport,
-    serveGate: serveGate(),
+    createTransport: () => {
+      transportCreates += 1;
+      return transport;
+    },
+    serveGate: options.serveGate ?? serveGate(),
     injectSource: (source) => {
       injected.push(source);
       return true;
@@ -358,7 +363,11 @@ function harness(options: HarnessOptions = {}) {
       isMobile: options.mobile === true,
     },
     timers: clock,
-    createPeerConnection: () => new FakePeerConnection() as unknown as RTCPeerConnection,
+    createPeerConnection: () => {
+      const peer = new FakePeerConnection();
+      peerConnections.push(peer);
+      return peer as unknown as RTCPeerConnection;
+    },
     log: (event, message) => logs.push({ event, message }),
     // A throwing sink must never disturb the session (S5b).
     reportPhase: (phase) => {
@@ -378,35 +387,42 @@ function harness(options: HarnessOptions = {}) {
     injected,
     phases,
     progress,
+    peerConnections,
     clears: () => clears,
+    transportCreates: () => transportCreates,
   };
 }
 
-/** Background test peer: find the active session, read its offer, answer once. */
+/** Background test peer: read the presence nonce session, then answer once. */
 async function answerOnce(
   transport: FakeSignalTransport,
   room: LanPairingRecord,
   clock: FakeClock,
 ): Promise<void> {
   for (let attempt = 0; attempt < 400; attempt += 1) {
-    const active = await readLanSignalActiveSession(transport, {
+    const presence = await readLanPresenceRequest(transport, {
       pairing: room,
       now: clock.now(),
     });
-    if (active.status === "active") {
+    if (presence.status === "ready") {
+      const session: LanSignalSession = {
+        sessionId: presence.record.nonce,
+        createdAt: clock.now(),
+        expiresAt: clock.now() + LAN_SIGNAL_TTL_MS,
+      };
       const offer = await readLanSignalOffer(transport, {
         pairing: room,
-        session: active.session,
+        session,
         now: clock.now(),
-        activeSession: active.session,
+        skipActivePointer: true,
       });
       if (offer.status === "ready" && offer.record.type === "offer") {
         await writeLanSignalAnswer(transport, {
           pairing: room,
-          session: active.session,
+          session,
           sdp: JOINER_SDP,
           now: clock.now(),
-          activeSession: active.session,
+          skipActivePointer: true,
         });
         return;
       }
@@ -423,11 +439,20 @@ async function publishOnce(
   clock: FakeClock,
 ): Promise<LanSignalSession> {
   for (let attempt = 0; attempt < 400; attempt += 1) {
-    const entry = transport.files.get(LAN_PRESENCE_REQUEST_PATH);
-    if (entry !== undefined) {
+    const presence = await readLanPresenceRequest(transport, {
+      pairing: room,
+      now: clock.now(),
+    });
+    if (presence.status === "ready") {
+      const session: LanSignalSession = {
+        sessionId: presence.record.nonce,
+        createdAt: clock.now(),
+        expiresAt: clock.now() + LAN_SIGNAL_TTL_MS,
+      };
       const published = await publishLanSignalOffer(transport, {
         pairing: room,
         sdp: HOST_SDP,
+        session,
         now: clock.now(),
       });
       if (published.status === "published") return published.session;
@@ -440,11 +465,12 @@ async function publishOnce(
 describe("LAN auto connect watcher", () => {
   it("keeps polling and handshake budgets inside the agreed bounds", () => {
     // Cadence is the cost/benefit stop condition for this slice. Idle polls
-    // must stay cheap enough to leave running all day, while the active
-    // cadence has to be fast enough that a request written at the start of a
-    // peer's sync round is seen while that round is still planning.
-    expect(LAN_WATCHER_IDLE_INTERVAL_MS).toBeGreaterThanOrEqual(5_000);
-    expect(LAN_WATCHER_IDLE_INTERVAL_MS).toBeLessThanOrEqual(10_000);
+    // must stay cheap enough to leave running all day; the 2026-12-02 decision
+    // accepts up to 15 s of first-connect latency after a long idle in exchange
+    // for ~4x fewer cloud control reads. Active cadence stays fast while a
+    // request is recent, and foreground/online events still poke immediately.
+    expect(LAN_WATCHER_IDLE_INTERVAL_MS).toBeGreaterThanOrEqual(10_000);
+    expect(LAN_WATCHER_IDLE_INTERVAL_MS).toBeLessThanOrEqual(20_000);
     expect(LAN_WATCHER_ACTIVE_INTERVAL_MS).toBeGreaterThanOrEqual(1_000);
     expect(LAN_WATCHER_ACTIVE_INTERVAL_MS).toBeLessThanOrEqual(2_000);
     expect(LAN_WATCHER_ACTIVE_WINDOW_MS).toBe(10 * 60_000);
@@ -461,10 +487,11 @@ describe("LAN auto connect watcher", () => {
     expect(LAN_ACQUIRE_FAILURE_COOLDOWN_MS).toBeGreaterThan(0);
     expect(LAN_HOST_ANSWER_WAIT_MS).toBeGreaterThan(0);
     expect(LAN_HOST_CHANNEL_WAIT_MS).toBeGreaterThan(0);
-    // A full gather before publishing is what keeps candidates off the cloud
-    // control plane: at a 1.4 s signalling RTT every late candidate costs two
-    // round trips, which measured as 3–5 s per handshake.
-    expect(LAN_AUTO_CONNECT_ICE_WINDOW_MS).toBeGreaterThanOrEqual(2_000);
+    // A short gather before publishing keeps candidates off the cloud control
+    // plane; late candidates still ride the candidate poll. 1.5 s on 2026-12-02
+    // replaced the old 3 s window for first-connect latency.
+    expect(LAN_AUTO_CONNECT_ICE_WINDOW_MS).toBeGreaterThanOrEqual(1_000);
+    expect(LAN_AUTO_CONNECT_ICE_WINDOW_MS).toBeLessThanOrEqual(2_000);
     expect(LAN_AUTO_CONNECT_CANDIDATE_WINDOW_MS).toBeGreaterThan(0);
     expect(LAN_AUTO_CONNECT_CANDIDATE_WINDOW_MS).toBeLessThanOrEqual(10_000);
     // Heartbeats must fire well inside SCTP's own 30 s dead-peer timer.
@@ -525,6 +552,21 @@ describe("LAN auto connect watcher", () => {
     await h.manager.pollOnce();
     // It got past the acquirer guard and reached the request itself.
     expect(h.manager.getState().lastStep).not.toBe("watcher-acquire-in-flight");
+    h.manager.stop();
+  });
+
+  it("rebuilds the signaling transport after a cloud switch reset", async () => {
+    const room = await pairing();
+    const h = harness();
+    await seedPairing(h.transport, room);
+
+    h.manager.start();
+    await h.manager.pollOnce();
+    expect(h.transportCreates()).toBe(1);
+
+    h.manager.resetTransport();
+    await h.manager.pollOnce();
+    expect(h.transportCreates()).toBe(2);
     h.manager.stop();
   });
 
@@ -640,6 +682,96 @@ describe("LAN auto connect watcher", () => {
 
     h.manager.stop();
     expect(h.manager.getState().hostSessionActive).toBe(false);
+  });
+
+  it("closes a stale host session when a foreground poke finds it silent", async () => {
+    const room = await pairing();
+    const h = harness();
+    await seedPairing(h.transport, room);
+    await seedPresence(h.transport, room, h.clock);
+    const joiner = answerOnce(h.transport, room, h.clock);
+    const dateNow = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+    try {
+      h.manager.start();
+      await h.manager.pollOnce();
+      await joiner;
+      expect(h.manager.getState().hostSessionActive).toBe(true);
+
+      // No inbound frame ever arrives; the foreground poke must not leave the
+      // stale session in place until the next (possibly throttled) heartbeat.
+      dateNow.mockReturnValue(
+        1_000_000 + LAN_TRANSFER_SILENCE_MS + 1_000,
+      );
+      h.manager.pokeWatcher();
+
+      expect(h.manager.getState().hostSessionActive).toBe(false);
+      expect(h.logs.some((entry) =>
+        entry.event.step === "host-closed"
+        && entry.event.result === "peer-silent")).toBe(true);
+    } finally {
+      dateNow.mockRestore();
+      h.manager.stop();
+    }
+  });
+
+  it("keeps a serving host session open when pongs lag behind the payload", async () => {
+    const room = await pairing();
+    const base = {
+      path: "note.bin",
+      hash: "ab".repeat(32),
+      size: 7,
+      eTag: "etag-1",
+    };
+    let release!: () => void;
+    const gate: LanServeGateDeps = {
+      isReady: () => true,
+      getBaseEntry: () => base,
+      shouldSyncPath: () => true,
+      readRemoteETag: () => new Promise<string>((resolve) => {
+        release = () => resolve("etag-1");
+      }),
+      readLocalFile: async () => null,
+    };
+    const h = harness({ serveGate: gate });
+    await seedPairing(h.transport, room);
+    await seedPresence(h.transport, room, h.clock);
+    const joiner = answerOnce(h.transport, room, h.clock);
+    const dateNow = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+    try {
+      h.manager.start();
+      await h.manager.pollOnce();
+      await joiner;
+      expect(h.manager.getState().hostSessionActive).toBe(true);
+
+      const channel = h.peerConnections[0]?.channel;
+      expect(channel).not.toBeNull();
+      channel?.emit("message", {
+        data: JSON.stringify({
+          type: "request",
+          protocol: "easy-sync-lan-session-v1",
+          path: base.path,
+          eTag: base.eTag,
+          size: base.size,
+        }),
+      });
+      await Promise.resolve();
+
+      // The handler is parked on the cloud metadata read: this side is
+      // serving, so the missing pong must not be treated as a dead peer.
+      dateNow.mockReturnValue(
+        1_000_000 + LAN_TRANSFER_SILENCE_MS + 1_000,
+      );
+      h.manager.pokeWatcher();
+
+      expect(h.manager.getState().hostSessionActive).toBe(true);
+      expect(h.logs.some((entry) =>
+        entry.event.step === "host-closed"
+        && entry.event.result === "peer-silent")).toBe(false);
+      release();
+    } finally {
+      dateNow.mockRestore();
+      h.manager.stop();
+    }
   });
 
   it("stops polling immediately and never resumes on its own", async () => {
@@ -796,7 +928,6 @@ describe("LAN auto connect acquirer", () => {
       acquirerSessionActive: true,
       lastStep: "acquirer-ready",
     });
-
     const offerWrites = h.transport.writePaths.filter(
       (path) => path.endsWith("/offer.json"),
     ).length;

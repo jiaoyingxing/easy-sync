@@ -90,6 +90,47 @@ describe("WebDAV 全量枚举：页与断点", () => {
     ).toEqual(["a/b", "a/b/two.md", "a/one.md"]);
   });
 
+  it("compresses the shared frontier prefix and still accepts legacy full-id tokens", async () => {
+    for (let index = 1; index <= 12; index += 1) {
+      const folder = `folder-${String(index).padStart(2, "0")}`;
+      fixture.fake.seedFile(`/vault/${folder}/note.md`, folder);
+    }
+    const provider = await createProvider();
+    const pages: DeltaPageSnapshot[] = [];
+    await provider.getDelta("testVault", undefined, (page) => {
+      pages.push(page);
+    });
+
+    const token = pages[0]?.nextLink;
+    expect(token).toBeDefined();
+    const raw = decodeURIComponent(
+      token!.slice("webdav-enumeration-v1:".length),
+    );
+    const body = JSON.parse(raw) as {
+      fp?: string;
+      frontier?: string[];
+    };
+    expect(body.fp).toBe("folder-");
+    expect(body.frontier).toHaveLength(12);
+    expect(body.frontier?.[0]).toBe("01");
+
+    // A token written by the previous build has full ids and no fp/np.
+    const legacyToken = `webdav-enumeration-v1:${encodeURIComponent(JSON.stringify({
+      root: "/vault",
+      frontier: ["folder-01", "folder-02"],
+      next: [],
+    }))}`;
+    const rootRequestsBefore = rootListRequests();
+    const resumed = await provider.getDelta("testVault", legacyToken);
+    expect(rootListRequests()).toBe(rootRequestsBefore);
+    expect(
+      resumed.value.map((item) => item.id).sort(),
+    ).toEqual([
+      "folder-01/note.md",
+      "folder-02/note.md",
+    ]);
+  });
+
   it("损坏或陌生的 token 按无 token 处理：从头重扫，不抛错", async () => {
     seedTree();
     const provider = await createProvider();

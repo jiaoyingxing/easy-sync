@@ -279,7 +279,7 @@ describe("production-capable IndexedDB active state owner", () => {
         ).toBe(true);
         expect(
           harness.adapter.files.has(
-            harness.recovery.commitWitnessPath(next.meta.commitSeq),
+            harness.recovery.commitWitnessLogPath(),
           ),
         ).toBe(false);
         await expect(harness.store.rebuildRecoveryEnvelope()).rejects.toThrow(
@@ -296,11 +296,15 @@ describe("production-capable IndexedDB active state owner", () => {
         });
         expect(await harness.store.load()).toEqual(next);
         expect(await harness.store.rebuildRecoveryEnvelope()).toEqual(next);
+        // The exact same retry is idempotent while the pending witness marker
+        // is retained; the database is already at `next`, so it must not
+        // publish a second delta.
         await expect(
           harness.store.commit(retainedEnvelope, next),
-        ).rejects.toMatchObject({
-          name: "StateV2IndexedDbActiveStateError",
-          reason: "revision-mismatch",
+        ).resolves.toMatchObject({
+          alreadyCommitted: true,
+          commitSeq: next.meta.commitSeq,
+          logicalWrites: 0,
         });
         expect(await harness.store.load()).toEqual(next);
       } finally {
@@ -344,7 +348,7 @@ describe("production-capable IndexedDB active state owner", () => {
         ).toBe(true);
         expect(
           harness.adapter.files.has(
-            harness.recovery.commitWitnessPath(abandoned.meta.commitSeq),
+            harness.recovery.commitWitnessLogPath(),
           ),
         ).toBe(false);
 
@@ -446,7 +450,7 @@ describe("production-capable IndexedDB active state owner", () => {
       try {
         await harness.store.initialize(source);
         harness.adapter.failBeforeWrite.add(
-          `${harness.recovery.commitWitnessPath(committed.meta.commitSeq)}.next`,
+          harness.recovery.commitWitnessLogPath(),
         );
         await expect(
           harness.store.commit(source, committed),
@@ -482,7 +486,7 @@ describe("production-capable IndexedDB active state owner", () => {
     try {
       await harness.store.initialize(source);
       harness.adapter.failBeforeWrite.add(
-        `${harness.recovery.commitWitnessPath(next.meta.commitSeq)}.next`,
+        harness.recovery.commitWitnessLogPath(),
       );
       await expect(harness.store.commit(source, next)).rejects.toThrow(
         "injected write failure",
@@ -507,7 +511,7 @@ describe("production-capable IndexedDB active state owner", () => {
     try {
       await harness.store.initialize(source);
       harness.adapter.failBeforeWrite.add(
-        `${harness.recovery.commitWitnessPath(next.meta.commitSeq)}.next`,
+        harness.recovery.commitWitnessLogPath(),
       );
       await expect(harness.store.commit(source, next)).rejects.toThrow(
         "injected write failure",
@@ -677,9 +681,10 @@ describe("production-capable IndexedDB active state owner", () => {
       const deltaBytes = harness.adapter.files.get(
         harness.recovery.deltaPath(next.meta.commitSeq),
       )!.length;
-      const witnessBytes = harness.adapter.files.get(
-        harness.recovery.commitWitnessPath(next.meta.commitSeq),
-      )!.length;
+      const witnessLog = harness.adapter.files.get(
+        harness.recovery.commitWitnessLogPath(),
+      )!;
+      const witnessBytes = witnessLog.trimEnd().split("\n").at(-1)!.length;
       const digestStartedAt = performance.now();
       const expectedDigest =
         await stateV2IndexedDbRecoveryEnvelopeDigest(next);

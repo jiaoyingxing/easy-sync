@@ -408,6 +408,10 @@ describe("F1 分账键清单的完整性", () => {
     "easy-sync-account-credential-binding-v1",
     "easy-sync-upload-downgrade-notice-v1",
     "last-reset-facts",
+    // 「仅云端」释放记录：只描述这台设备上哪些文件的字节被释放了，跟设备走。
+    // 进账本会让别的设备继承一份它根本没释放过的清单，从而掩盖它自己的真实
+    // 本地删除。权威副本是 state/ 下的 sidecar，这里只是 data.json 镜像。
+    "easy-sync-cloud-only-records",
     // 云端身份本身就是「读哪一本账」的输入，不能自己跟自己分账。
     "cloud-provider",
     "cloud-webdav",

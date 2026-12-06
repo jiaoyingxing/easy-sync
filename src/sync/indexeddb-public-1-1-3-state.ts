@@ -6,7 +6,7 @@ import {
   type IDBPDatabase,
 } from "idb";
 import { sha256Hex } from "../crypto";
-import { throwIfAborted } from "../onedrive/download-stream-guards";
+import { throwIfAborted } from "../obsidian-compat";
 import { isIndexedDbVaultInstanceId } from "./indexeddb-vault-namespace";
 import {
   createCanonicalPlannerStateV2,

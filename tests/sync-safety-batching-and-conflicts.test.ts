@@ -16,6 +16,7 @@ import {
 } from "../src/crypto";
 import {
   getEasySyncPaths,
+  type HostPlatformFacts,
 } from "../src/obsidian-compat";
 import {
   SyncActionType,
@@ -35,8 +36,8 @@ import type {
 } from "../src/sync/types";
 import { SyncExecutor } from "../src/sync/sync-executor";
 import type { SyncResult } from "../src/sync/sync-executor";
-import { OneDriveClient, ResponseByteBudgetError } from "../src/onedrive/client";
-import { OneDriveError, OneDriveErrorType, type DriveItem } from "../src/onedrive/types";
+import { OneDriveClient } from "../src/onedrive/client";
+import { OneDriveError, OneDriveErrorType, ResponseByteBudgetError, type DriveItem } from "../src/onedrive/types";
 import type { LocalScanner } from "../src/sync/local-scanner";
 import type { PendingIssue } from "../src/sync/types";
 import { generateFileDecisionPlanV2 } from "../src/sync/file-decision-planner-v2";
@@ -1726,6 +1727,8 @@ describe("Conflict resolution actions report standalone transfer progress", () =
     hostWriteTransform?: (data: string) => string;
     /** 宿主写入面的调用记录，用于断言有界重试的次数与内容。 */
     hostWriteLog?: string[];
+    /** 平台事实（默认桌面）；需要验证移动端分支的用例注入。 */
+    platform?: HostPlatformFacts;
   }): SyncExecutor {
     const progressStore = options.progressStore ?? new SyncProgressStore();
     const addToken = (item: SyncPlanItem): SyncPlanItem => {
@@ -1848,6 +1851,7 @@ describe("Conflict resolution actions report standalone transfer progress", () =
       options.onProgressUpdate,
       undefined,
       options.noticeCenter,
+      options.platform,
     );
   }
 
@@ -4576,6 +4580,374 @@ describe("Conflict resolution actions report standalone transfer progress", () =
     expect(updateBaseEntry).not.toHaveBeenCalled();
     expect(applyRemoteMutations).not.toHaveBeenCalled();
     expect(removePendingConflict).not.toHaveBeenCalled();
+  });
+
+  it("fetches a released file through the side lane and records the base", async () => {
+    // 下载回本机走的是侧动作队列 + 现成的下载/校验/原子写原语，不是整轮同步。
+    // 结果以字节事实为准：只有原子写落地后才回报 `downloaded`，基线记的必须是
+    // 刚刚写下去的那一版，否则下一轮会把新字节读成本机改动。
+    const path = "attachments/report.pdf";
+    const content = new Uint8Array([1, 2, 3, 4]).buffer;
+    const hash = await sha256Hex(content);
+    const updateBaseEntry = vi.fn().mockResolvedValue(undefined);
+    const notice = makeNoticeRecorder();
+    const store = makeKeepRemoteFileStore({});
+    const downloadFile = vi.fn().mockResolvedValue(content.slice(0));
+    const executor = makeProgressAwareExecutor({
+      inspectFile: vi.fn().mockResolvedValue({ status: "missing" }),
+      getFileMetadata: vi.fn(async () => ({
+        driveId: "remote-id",
+        size: content.byteLength,
+        mtime: 5,
+        eTag: "etag-1",
+        downloadUrl: "https://download.invalid/file",
+        sha256Hash: hash,
+      })),
+      downloadFile,
+      adapterOverrides: store.adapterOverrides,
+      stateOverrides: { updateBaseEntry },
+      noticeCenter: notice.center,
+    });
+
+    const result = await executor.fetchReleasedFile(path);
+
+    expect(result.status).toBe("downloaded");
+    expect(downloadFile).toHaveBeenCalledOnce();
+    expect(store.files.get(path)?.byteLength).toBe(content.byteLength);
+    expect(updateBaseEntry).toHaveBeenCalledWith({
+      path,
+      hash,
+      size: content.byteLength,
+      eTag: "etag-1",
+    });
+    expect(executor.isSideActionQueued(path)).toBe(false);
+    notice.center.dispose();
+  });
+
+  it("restores the pre-release local time when the cloud version is unchanged", async () => {
+    // 用户按「修改时间」排序列表（2026-12-02 现场）：取回后这一行要回到释放
+    // 前的位置，而不是按云端上传时间或「下载完成的现在」重排。释放前本机时间
+    // 只在云端仍是同一份内容时才还原；文件真被别的设备改过就按云端时间落盘。
+    const path = "attachments/report.pdf";
+    const content = new Uint8Array([1, 2, 3, 4]).buffer;
+    const hash = await sha256Hex(content);
+    const localMtime = 1_700_000_000_000;
+    // 云端时间也要是可信时刻：`restorableLocalMtime` 会拒掉 1970-01-02
+    // 之前的占位值（旧夹具里的 `mtime: 5`），那样测出来的是「不传」而不是
+    // 「传了云端时间」。
+    const remoteMtime = 1_710_000_000_000;
+    const recordFor = (overrides: Record<string, unknown> = {}) => ({
+      version: 1,
+      remoteId: "remote-id",
+      path,
+      size: content.byteLength,
+      eTag: "etag-1",
+      cTag: "ctag-1",
+      sha256Hash: hash,
+      localMtime,
+      recordedAt: 1,
+      lastRemoteSeenAt: 2,
+      source: "evicted",
+      ...overrides,
+    });
+
+    const run = async (options: {
+      record: Record<string, unknown>;
+      platform?: HostPlatformFacts;
+    }) => {
+      const store = makeKeepRemoteFileStore({});
+      const writes: Array<{ target: string; mtime?: number }> = [];
+      const notice = makeNoticeRecorder();
+      const executor = makeProgressAwareExecutor({
+        inspectFile: vi.fn().mockResolvedValue({ status: "missing" }),
+        getFileMetadata: vi.fn(async () => ({
+          driveId: "remote-id",
+          size: content.byteLength,
+          mtime: remoteMtime,
+          eTag: "etag-1",
+          cTag: "ctag-1",
+          downloadUrl: "https://download.invalid/file",
+          sha256Hash: hash,
+        })),
+        downloadFile: vi.fn().mockResolvedValue(content.slice(0)),
+        adapterOverrides: {
+          ...store.adapterOverrides,
+          writeBinary: vi.fn(async (
+            target: string,
+            bytes: ArrayBuffer,
+            writeOptions?: { mtime?: number },
+          ) => {
+            writes.push({ target, mtime: writeOptions?.mtime });
+            await store.adapterOverrides.writeBinary(target, bytes);
+          }),
+        },
+        stateOverrides: {
+          cloudOnlyRecords: { entries: [options.record] },
+        },
+        platform: options.platform,
+        noticeCenter: notice.center,
+      });
+      const result = await executor.fetchReleasedFile(path);
+      notice.center.dispose();
+      return { result, store, writes };
+    };
+
+    const same = await run({ record: recordFor() });
+    expect(same.result.status).toBe("downloaded");
+    expect(same.store.files.get(path)?.byteLength).toBe(content.byteLength);
+    // 落盘时间（暂存文件写入时带的选项）＝释放前本机时间。
+    expect(same.writes.map((write) => write.mtime)).toEqual([localMtime]);
+
+    const changed = await run({
+      record: recordFor({ sha256Hash: "bb".repeat(32) }),
+    });
+    expect(changed.result.status).toBe("downloaded");
+    // 云端内容变了：本地时间不再描述这份文件，按云端时间落盘。
+    expect(changed.writes.map((write) => write.mtime)).toEqual([remoteMtime]);
+
+    const mobile = await run({
+      record: recordFor(),
+      platform: {
+        isDesktopApp: false,
+        isMobileApp: true,
+        isIosApp: true,
+        isAndroidApp: false,
+        isDesktop: false,
+        isMobile: true,
+      },
+    });
+    expect(mobile.result.status).toBe("downloaded");
+    // 释放只开放非笔记文件，手机端同样还原（见 `restorableLocalMtime` 例外）。
+    expect(mobile.writes.map((write) => write.mtime)).toEqual([localMtime]);
+  });
+
+  it("treats bytes already on disk as fetched without transferring anything", async () => {
+    const path = "attachments/already-here.pdf";
+    const content = new Uint8Array([9]).buffer;
+    const hash = await sha256Hex(content);
+    const updateBaseEntry = vi.fn().mockResolvedValue(undefined);
+    const downloadFile = vi.fn();
+    const notice = makeNoticeRecorder();
+    const executor = makeProgressAwareExecutor({
+      inspectFile: vi.fn().mockResolvedValue({
+        status: "present",
+        entry: { path, hash, size: 1, mtime: 1, binary: false },
+      }),
+      getFileMetadata: vi.fn(),
+      downloadFile,
+      stateOverrides: { updateBaseEntry },
+      noticeCenter: notice.center,
+    });
+
+    expect((await executor.fetchReleasedFile(path)).status).toBe("already-local");
+    expect(downloadFile).not.toHaveBeenCalled();
+    expect(updateBaseEntry).not.toHaveBeenCalled();
+    notice.center.dispose();
+  });
+
+  it("reports a missing cloud copy without writing or deleting anything", async () => {
+    const path = "attachments/gone.pdf";
+    const downloadFile = vi.fn();
+    const notice = makeNoticeRecorder();
+    const executor = makeProgressAwareExecutor({
+      inspectFile: vi.fn().mockResolvedValue({ status: "missing" }),
+      getFileMetadata: vi.fn().mockResolvedValue(null),
+      downloadFile,
+      noticeCenter: notice.center,
+    });
+
+    expect((await executor.fetchReleasedFile(path)).status).toBe("remote-missing");
+    expect(downloadFile).not.toHaveBeenCalled();
+    notice.center.dispose();
+  });
+
+  it("refuses bytes that do not match the cloud hash and leaves no target file", async () => {
+    // 文件零损坏：哈希对不上时一个字节都不许落到目标路径。
+    const path = "attachments/corrupt.pdf";
+    const content = new Uint8Array([1, 2, 3]).buffer;
+    const updateBaseEntry = vi.fn().mockResolvedValue(undefined);
+    const notice = makeNoticeRecorder();
+    const store = makeKeepRemoteFileStore({});
+    const executor = makeProgressAwareExecutor({
+      inspectFile: vi.fn().mockResolvedValue({ status: "missing" }),
+      getFileMetadata: vi.fn(async () => ({
+        driveId: "remote-id",
+        size: content.byteLength,
+        mtime: 5,
+        eTag: "etag-1",
+        downloadUrl: "https://download.invalid/file",
+        // The cloud says these bytes should hash to something else.
+        sha256Hash: "aa".repeat(32),
+      })),
+      downloadFile: vi.fn().mockResolvedValue(content.slice(0)),
+      adapterOverrides: store.adapterOverrides,
+      stateOverrides: { updateBaseEntry },
+      noticeCenter: notice.center,
+    });
+
+    const result = await executor.fetchReleasedFile(path);
+    expect(result.status).toBe("failed");
+    // The failure carries a short localized cause so the notice can say what
+    // broke instead of only "the download did not finish".
+    expect(result.reason).toBeTruthy();
+    expect(store.files.has(path)).toBe(false);
+    expect(updateBaseEntry).not.toHaveBeenCalled();
+    notice.center.dispose();
+  });
+
+  it("streams a large mobile fetch to the temp file instead of buffering it", async () => {
+    // 手机取回大附件必须走和普通下载同一条流式通道：整包进 WebView 堆会把
+    // 一段录音/视频变成一次内存尖峰，失败时用户只看到「下载没有完成」。
+    const path = "attachments/big-recording.wav";
+    const size = 2 * 1024 * 1024 + 1;
+    const content = new Uint8Array(size);
+    for (let index = 0; index < size; index += 4096) content[index] = index / 4096;
+    const hash = await sha256Hex(content.buffer);
+    const updateBaseEntry = vi.fn().mockResolvedValue(undefined);
+    const notice = makeNoticeRecorder();
+    const store = makeKeepRemoteFileStore({});
+    const bufferedDownload = vi.fn();
+    const executor = makeProgressAwareExecutor({
+      inspectFile: vi.fn().mockResolvedValue({ status: "missing" }),
+      getFileMetadata: vi.fn(async () => ({
+        driveId: "remote-id",
+        size,
+        mtime: 5,
+        eTag: "etag-1",
+        downloadUrl: "https://download.invalid/file",
+        sha256Hash: hash,
+      })),
+      downloadFile: bufferedDownload,
+      adapterOverrides: store.adapterOverrides,
+      stateOverrides: { updateBaseEntry },
+      noticeCenter: notice.center,
+    });
+    const internals = executor as unknown as {
+      getStreamDownloadAdapter: (fileSize: number) => unknown;
+      provider: { downloadFileToPath?: unknown };
+    };
+    // The mobile-threshold decision itself is covered by the ordinary download
+    // path; this test pins the fetch's use of the streamed lane.
+    internals.getStreamDownloadAdapter = () => store.adapterOverrides;
+    const downloadToPath = vi.fn(async (
+      _vault: string,
+      _remotePath: string,
+      localPath: string,
+      _adapter: unknown,
+      _url: string,
+      _driveId: string,
+      fileSize: number,
+      _sha256: string,
+      onProgress?: (downloaded: number, total: number) => void,
+    ) => {
+      onProgress?.(fileSize, fileSize);
+      await store.adapterOverrides.writeBinary(localPath, content.buffer.slice(0));
+      return { size: fileSize, hash };
+    });
+    internals.provider.downloadFileToPath = downloadToPath;
+
+    const result = await executor.fetchReleasedFile(path);
+
+    expect(result.status).toBe("downloaded");
+    expect(downloadToPath).toHaveBeenCalledOnce();
+    // The whole-file buffer lane must not have been used.
+    expect(bufferedDownload).not.toHaveBeenCalled();
+    expect(store.files.get(path)?.byteLength).toBe(size);
+    expect(updateBaseEntry).toHaveBeenCalledWith({
+      path,
+      hash,
+      size,
+      eTag: "etag-1",
+    });
+    notice.center.dispose();
+  });
+
+  it("stops a released fetch on cancel and removes the partial temp file", async () => {
+    // 用户现场（2026-12-02）：大附件取回没有出口。取消必须真的中止传输，
+    // 不能把半截文件或基线留到下一轮；结果也不是失败，而是 cancelled。
+    const path = "attachments/cancel-me.pdf";
+    const size = 4 * 1024 * 1024;
+    const content = new Uint8Array(size);
+    content[0] = 7;
+    const hash = await sha256Hex(content.buffer);
+    const updateBaseEntry = vi.fn().mockResolvedValue(undefined);
+    const notice = makeNoticeRecorder();
+    const store = makeKeepRemoteFileStore({});
+    const executor = makeProgressAwareExecutor({
+      inspectFile: vi.fn().mockResolvedValue({ status: "missing" }),
+      getFileMetadata: vi.fn(async () => ({
+        driveId: "remote-id",
+        size,
+        mtime: 5,
+        eTag: "etag-1",
+        downloadUrl: "https://download.invalid/file",
+        sha256Hash: hash,
+      })),
+      adapterOverrides: store.adapterOverrides,
+      stateOverrides: { updateBaseEntry },
+      noticeCenter: notice.center,
+    });
+    const internals = executor as unknown as {
+      getStreamDownloadAdapter: (fileSize: number) => unknown;
+      provider: {
+        downloadFileToPath?: unknown;
+        setAbortSignal: ReturnType<typeof vi.fn>;
+      };
+    };
+    internals.getStreamDownloadAdapter = () => store.adapterOverrides;
+    let signal: AbortSignal | undefined;
+    const downloadToPath = vi.fn(async (
+      _vault: string,
+      _remotePath: string,
+      localPath: string,
+    ) => {
+      // Partial bytes reach the temp path, then the user cancels mid-transfer.
+      await store.adapterOverrides.writeBinary(localPath, content.buffer.slice(0, 16));
+      signal = internals.provider.setAbortSignal.mock.calls.at(-1)?.[0] as
+        | AbortSignal
+        | undefined;
+      executor.invalidateLifecycle("cancel");
+      return { size, hash };
+    });
+    internals.provider.downloadFileToPath = downloadToPath;
+
+    const result = await executor.fetchReleasedFile(path);
+
+    expect(result.status).toBe("cancelled");
+    expect(signal?.aborted).toBe(true);
+    expect(updateBaseEntry).not.toHaveBeenCalled();
+    // No target file and no leftover `.ready` temp file.
+    expect(store.files.has(path)).toBe(false);
+    expect([...store.files.keys()].filter((key) => key.endsWith(".ready"))).toEqual([]);
+    notice.center.dispose();
+  });
+
+  it("proves a released file gone only when the live metadata read says so", async () => {
+    // Dropping the placeholder record is only safe on a live 404: the committed
+    // snapshot may be a round behind. A metadata failure must never count.
+    const missingExecutor = makeProgressAwareExecutor({
+      getFileMetadata: vi.fn().mockResolvedValue(null),
+    });
+    expect(await missingExecutor.releasedFileIsGoneFromCloud("gone.pdf"))
+      .toBe(true);
+
+    const networkExecutor = makeProgressAwareExecutor({
+      getFileMetadata: vi.fn().mockRejectedValue(new Error("offline")),
+    });
+    expect(await networkExecutor.releasedFileIsGoneFromCloud("offline.pdf"))
+      .toBe(false);
+
+    const presentExecutor = makeProgressAwareExecutor({
+      getFileMetadata: vi.fn().mockResolvedValue({
+        driveId: "remote-id",
+        size: 1,
+        mtime: 1,
+        eTag: "etag-1",
+        downloadUrl: "https://download.invalid/file",
+      }),
+    });
+    expect(await presentExecutor.releasedFileIsGoneFromCloud("still-there.pdf"))
+      .toBe(false);
   });
 });
 

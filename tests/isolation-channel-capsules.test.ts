@@ -22,6 +22,7 @@ import {
   vi,
 } from "vitest";
 import { SyncExecutor } from "../src/sync/sync-executor";
+import { installTestRound } from "./helpers/round-context";
 import type { SyncResult } from "../src/sync/sync-executor";
 import { isolationCapsuleAdmits } from "../src/sync/isolation-capsules";
 import type { IsolationAdmissionContext } from "../src/sync/isolation-capsules";
@@ -193,7 +194,7 @@ const makeThirdBlockingPointRound = (args: {
     eTag: "uploaded-etag",
     parentReference: { id: TEST_SYNC_SCOPE.filesRootId },
   }));
-  const executor = new SyncExecutor(
+  const executor = installTestRound(new SyncExecutor(
     makeMockOneDrive({
       uploadFile,
       getDriveItemMetadata: vi.fn().mockResolvedValue(null),
@@ -229,7 +230,7 @@ const makeThirdBlockingPointRound = (args: {
     } as unknown as LocalScanner,
     state,
     "testVault",
-  );
+  ));
   const seams = executor as unknown as {
     verifyMutationReceipt: unknown;
     tryAutoSettleFolderMutationRecovery: unknown;

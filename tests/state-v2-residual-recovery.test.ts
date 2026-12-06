@@ -39,6 +39,7 @@ import {
   type SyncResult,
   type SyncRunOptions,
 } from "../src/sync/sync-executor";
+import { installTestRound } from "./helpers/round-context";
 import { buildCommunityPluginInventory } from "../src/sync/community-plugin-inventory";
 import { buildRemoteCommunityPluginCatalog } from "../src/sync/community-plugin-remote-catalog";
 import { isPluginSelected } from "../src/sync/community-plugin-sync-policy";
@@ -931,7 +932,7 @@ describe("V1 to V2 controlled production activation", () => {
       vi.mocked(harness.mutations.downloadFile).mockClear();
       coldState = new StateManager(harness.plugin);
       await coldState.load();
-      const coldExecutor = new SyncExecutor(
+      const coldExecutor = installTestRound(new SyncExecutor(
         harness.client,
         harness.scanner,
         coldState,
@@ -940,7 +941,7 @@ describe("V1 to V2 controlled production activation", () => {
         undefined,
         harness.diag as never,
         harness.fileManager as never,
-      );
+      ));
       const completedPaths: Array<{ path: string; action: SyncActionType }> = [];
       const unrelatedRun = await coldExecutor.run("manual", {
         onFileComplete: (path, action) => {
@@ -981,7 +982,7 @@ describe("V1 to V2 controlled production activation", () => {
 
       stableState = new StateManager(harness.plugin);
       await stableState.load();
-      const stableExecutor = new SyncExecutor(
+      const stableExecutor = installTestRound(new SyncExecutor(
         harness.client,
         harness.scanner,
         stableState,
@@ -990,7 +991,7 @@ describe("V1 to V2 controlled production activation", () => {
         undefined,
         harness.diag as never,
         harness.fileManager as never,
-      );
+      ));
       vi.mocked(harness.mutations.uploadFile).mockClear();
       const isolatedZero = await stableExecutor.run("manual");
       expect(isolatedZero).toMatchObject({
@@ -1059,7 +1060,7 @@ describe("V1 to V2 controlled production activation", () => {
 
       finalState = new StateManager(harness.plugin);
       await finalState.load();
-      const finalExecutor = new SyncExecutor(
+      const finalExecutor = installTestRound(new SyncExecutor(
         harness.client,
         harness.scanner,
         finalState,
@@ -1068,7 +1069,7 @@ describe("V1 to V2 controlled production activation", () => {
         undefined,
         harness.diag as never,
         harness.fileManager as never,
-      );
+      ));
       vi.mocked(harness.mutations.downloadFile).mockClear();
       const secondRetirementRun = await finalExecutor.run("manual");
       expect(secondRetirementRun).toMatchObject({
@@ -1094,7 +1095,7 @@ describe("V1 to V2 controlled production activation", () => {
 
       zeroState = new StateManager(harness.plugin);
       await zeroState.load();
-      const zeroExecutor = new SyncExecutor(
+      const zeroExecutor = installTestRound(new SyncExecutor(
         harness.client,
         harness.scanner,
         zeroState,
@@ -1103,7 +1104,7 @@ describe("V1 to V2 controlled production activation", () => {
         undefined,
         harness.diag as never,
         harness.fileManager as never,
-      );
+      ));
       vi.mocked(harness.mutations.downloadFile).mockClear();
       const finalZero = await zeroExecutor.run("manual");
       expect(finalZero).toMatchObject({
@@ -1162,12 +1163,12 @@ describe("V1 to V2 controlled production activation", () => {
     vi.mocked(harness.client.createSharedSyncProtocolV3).mockClear();
     const restartedState = new StateManager(harness.plugin);
     await restartedState.load();
-    const restartedExecutor = new SyncExecutor(
+    const restartedExecutor = installTestRound(new SyncExecutor(
       harness.client,
       harness.scanner,
       restartedState,
       "testVault",
-    );
+    ));
 
     const upgraded = await restartedExecutor.run("manual");
 
@@ -1195,12 +1196,12 @@ describe("V1 to V2 controlled production activation", () => {
     vi.mocked(harness.client.createSharedSyncProtocolV3).mockClear();
     const resumedState = new StateManager(harness.plugin);
     await resumedState.load();
-    const resumed = await new SyncExecutor(
+    const resumed = await installTestRound(new SyncExecutor(
       harness.client,
       harness.scanner,
       resumedState,
       "testVault",
-    ).run("manual");
+    )).run("manual");
     expect(resumed).toMatchObject({ success: true, errors: 0 });
     expect(harness.client.createSharedSyncProtocolV3).not.toHaveBeenCalled();
     expect(await resumedState.getActiveV2ProtocolBinding()).toMatchObject({
@@ -2109,12 +2110,12 @@ describe("V1 to V2 controlled production activation", () => {
       harness.state.activeV2RemoteScopeRecovery,
     );
 
-    const restartedExecutor = new SyncExecutor(
+    const restartedExecutor = installTestRound(new SyncExecutor(
       harness.client as never,
       harness.scanner,
       restartedState,
       "testVault",
-    );
+    ));
     vi.mocked(harness.scanner.scanAll).mockClear();
     const stillPaused = await restartedExecutor.run("manual");
     expect(stillPaused.message).toBe("result.v2ScopeRecoveryPending");
@@ -2525,12 +2526,12 @@ describe("V1 to V2 controlled production activation", () => {
     await coldHarness.state.close();
     const reopenedState = new StateManager(coldHarness.plugin);
     await reopenedState.load();
-    const reopenedExecutor = new SyncExecutor(
+    const reopenedExecutor = installTestRound(new SyncExecutor(
       coldHarness.client,
       coldHarness.scanner,
       reopenedState,
       "testVault",
-    );
+    ));
     for (let round = 0; round < 2; round += 1) {
       expect(await reopenedExecutor.run("manual")).toMatchObject({
         success: true,
@@ -2990,12 +2991,12 @@ describe("V1 to V2 controlled production activation", () => {
     await harness.state.close();
     const restartedState = new StateManager(harness.plugin);
     await restartedState.load();
-    const restartedExecutor = new SyncExecutor(
+    const restartedExecutor = installTestRound(new SyncExecutor(
       harness.client as never,
       harness.scanner,
       restartedState,
       "testVault",
-    );
+    ));
     const interruptedAgain = await restartedExecutor.run(
       "manual",
       {},
@@ -3027,12 +3028,12 @@ describe("V1 to V2 controlled production activation", () => {
     await restartedState.close();
     const finalState = new StateManager(harness.plugin);
     await finalState.load();
-    const finalExecutor = new SyncExecutor(
+    const finalExecutor = installTestRound(new SyncExecutor(
       harness.client as never,
       harness.scanner,
       finalState,
       "testVault",
-    );
+    ));
     const recovered = await finalExecutor.run(
       "manual",
       {},
@@ -3444,12 +3445,12 @@ describe("V1 to V2 controlled production activation", () => {
         value: [],
         "@odata.deltaLink": "https://graph.example/restart-stable",
       });
-    const restartedExecutor = new SyncExecutor(
+    const restartedExecutor = installTestRound(new SyncExecutor(
       harness.client as never,
       harness.scanner,
       restartedState,
       "testVault",
-    );
+    ));
 
     const recovered = await restartedExecutor.run(
       "manual",
@@ -4001,7 +4002,7 @@ describe("V1 to V2 controlled production activation", () => {
     await restartedState.load();
     const scan = vi.spyOn(harness.scanner, "scanAll");
     scan.mockClear();
-    const restartedExecutor = new SyncExecutor(
+    const restartedExecutor = installTestRound(new SyncExecutor(
       harness.client as never,
       harness.scanner,
       restartedState,
@@ -4010,7 +4011,7 @@ describe("V1 to V2 controlled production activation", () => {
       undefined,
       harness.diag as never,
       harness.fileManager as never,
-    );
+    ));
 
     const result = await restartedExecutor.run("manual");
 
@@ -4041,7 +4042,7 @@ describe("V1 to V2 controlled production activation", () => {
     scan.mockClear();
     vi.mocked(harness.client.initVaultScope).mockClear();
     harness.getDelta.mockClear();
-    const restartedExecutor = new SyncExecutor(
+    const restartedExecutor = installTestRound(new SyncExecutor(
       harness.client as never,
       harness.scanner,
       restartedState,
@@ -4050,7 +4051,7 @@ describe("V1 to V2 controlled production activation", () => {
       undefined,
       harness.diag as never,
       harness.fileManager as never,
-    );
+    ));
 
     const result = await restartedExecutor.run("manual");
 
@@ -4095,7 +4096,7 @@ describe("V1 to V2 controlled production activation", () => {
     scan.mockClear();
     vi.mocked(harness.client.initVaultScope).mockClear();
     harness.getDelta.mockClear();
-    const restartedExecutor = new SyncExecutor(
+    const restartedExecutor = installTestRound(new SyncExecutor(
       harness.client as never,
       harness.scanner,
       restartedState,
@@ -4104,7 +4105,7 @@ describe("V1 to V2 controlled production activation", () => {
       undefined,
       harness.diag as never,
       harness.fileManager as never,
-    );
+    ));
 
     const result = await restartedExecutor.run("manual");
 
@@ -4169,7 +4170,7 @@ describe("V1 to V2 controlled production activation", () => {
         "@odata.deltaLink": "https://graph.example/corrupt-proof-2",
       });
     vi.mocked(harness.scanner.scanAll).mockClear();
-    const restartedExecutor = new SyncExecutor(
+    const restartedExecutor = installTestRound(new SyncExecutor(
       harness.client,
       harness.scanner,
       restartedState,
@@ -4178,7 +4179,7 @@ describe("V1 to V2 controlled production activation", () => {
       undefined,
       harness.diag as never,
       harness.fileManager as never,
-    );
+    ));
 
     let reviewedPlan: SyncPlan | null = null;
     const result = await restartedExecutor.run(
@@ -4235,7 +4236,7 @@ describe("V1 to V2 controlled production activation", () => {
     await resumedState.load();
     expect(resumedState.activeV2CorruptStateRecoveryHold)
       .toMatchObject({ phase: "pending", items: [] });
-    const resumedExecutor = new SyncExecutor(
+    const resumedExecutor = installTestRound(new SyncExecutor(
       harness.client,
       harness.scanner,
       resumedState,
@@ -4244,7 +4245,7 @@ describe("V1 to V2 controlled production activation", () => {
       undefined,
       harness.diag as never,
       harness.fileManager as never,
-    );
+    ));
     vi.mocked(harness.scanner.scanAll).mockClear();
     restoreByIdentity.mockClear();
     harness.getDelta.mockClear();
@@ -4361,7 +4362,7 @@ describe("V1 to V2 controlled production activation", () => {
         value: [],
         "@odata.deltaLink": "https://graph.example/nonzero-proof-3",
       });
-    const recoveryExecutor = new SyncExecutor(
+    const recoveryExecutor = installTestRound(new SyncExecutor(
       harness.client,
       harness.scanner,
       recoveryState,
@@ -4370,7 +4371,7 @@ describe("V1 to V2 controlled production activation", () => {
       undefined,
       harness.diag as never,
       harness.fileManager as never,
-    );
+    ));
     let reviewedPlan: SyncPlan | null = null;
     const preview = await recoveryExecutor.run(
       "manual",
@@ -4401,7 +4402,7 @@ describe("V1 to V2 controlled production activation", () => {
     const resumedState = new StateManager(harness.plugin);
     await resumedState.load();
     const authorization = resumedState.planReviewAuthorization!;
-    const resumedExecutor = new SyncExecutor(
+    const resumedExecutor = installTestRound(new SyncExecutor(
       harness.client,
       harness.scanner,
       resumedState,
@@ -4410,7 +4411,7 @@ describe("V1 to V2 controlled production activation", () => {
       undefined,
       harness.diag as never,
       harness.fileManager as never,
-    );
+    ));
     harness.mutations.uploadFile.mockClear();
     const publication = await resumedExecutor.run(
       "manual",
@@ -4456,7 +4457,9 @@ describe("V1 to V2 controlled production activation", () => {
     expect(resumedState.planReviewActive).toBe(false);
   });
 
-  it("never lets an automatic round collect corrupt-state Graph evidence", async () => {
+  it("rejects corrupt-state recovery flags on an automatic round before Graph evidence", async () => {
+    // 3.1（刀 3）起恢复类轮次不允许自动来源，在入口就拒绝；这条用例仍钉住
+    // “自动轮不会收集损坏证据、不会扫描或读 Graph”。
     const harness = makeHarness();
     await harness.state.load();
     expect((await harness.executor.run(
@@ -4475,7 +4478,7 @@ describe("V1 to V2 controlled production activation", () => {
     await restartedState.load();
     vi.mocked(harness.scanner.scanAll).mockClear();
     harness.getDelta.mockClear();
-    const restartedExecutor = new SyncExecutor(
+    const restartedExecutor = installTestRound(new SyncExecutor(
       harness.client,
       harness.scanner,
       restartedState,
@@ -4484,20 +4487,18 @@ describe("V1 to V2 controlled production activation", () => {
       undefined,
       harness.diag as never,
       harness.fileManager as never,
-    );
+    ));
 
-    const result = await restartedExecutor.run(
+    await expect(restartedExecutor.run(
       "auto",
       {},
       false,
       undefined,
       { recoverV2CorruptState: true },
+    )).rejects.toThrow(
+      "V2 recovery rounds cannot originate from an automatic sync",
     );
 
-    expect(result).toMatchObject({
-      errors: 1,
-      message: "result.v2StateLoadBlocked",
-    });
     expect(harness.scanner.scanAll).not.toHaveBeenCalled();
     expect(harness.getDelta).not.toHaveBeenCalled();
     expectNoFileMutations(harness.mutations);

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { SyncExecutor, type SyncResult } from "../src/sync/sync-executor";
+import { installTestRound } from "./helpers/round-context";
 import { isOrdinaryFileRecoveryRecord } from "../src/sync/conservative-reset-recovery";
 import {
   projectRemoteIndexV2,
@@ -273,7 +274,7 @@ function fieldExecutorFromFixture(
     shouldSyncPath: vi.fn().mockReturnValue(true),
     shouldSyncFolderPath: vi.fn().mockReturnValue(true),
   } as unknown as LocalScanner;
-  const executor = new SyncExecutor(
+  const executor = installTestRound(new SyncExecutor(
     onedrive,
     scanner,
     state,
@@ -281,7 +282,7 @@ function fieldExecutorFromFixture(
     undefined,
     undefined,
     diag,
-  );
+  ));
   (executor as unknown as { activeSyncScope: SyncScope })
     .activeSyncScope = scope;
   return { executor, onedrive, diag, scanner };

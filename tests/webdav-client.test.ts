@@ -4,6 +4,7 @@ import { webdavCapabilities } from "../src/providers/webdav/webdav-probe";
 import {
   WEBDAV_LIST_RESPONSE_HARD_CAP,
   WebDavClient,
+  WebDavListingStaleError,
   WebDavPreconditionFailedError,
   WebDavReadbackMismatchError,
   WebDavRootNotWritableError,
@@ -200,6 +201,53 @@ describe("Nutstore profile (real-server facts, 2026-11-19)", () => {
     ]);
   });
 
+  it("batches a concurrent upload wave's post-write readbacks into one listing", async () => {
+    const client = makeClient(NUTSTORE_PROFILE);
+    await client.initialize();
+    const start = fixture.fake.requests.length;
+    await Promise.all(
+      Array.from({ length: 3 }, (_, index) =>
+        client.createFile(`wave-${index}.md`, bytesOf(`v${index}`))),
+    );
+    const requests = fixture.fake.requests.slice(start);
+    const puts = requests.filter((entry) =>
+      entry.method === "PUT"
+      && entry.decodedPath.startsWith("/vault/.easy-sync/tmp/create-"));
+    const moves = requests.filter((entry) =>
+      entry.method === "MOVE"
+      && entry.destination?.includes("/wave-"));
+    const parentListings = requests.filter((entry) =>
+      entry.method === "PROPFIND"
+      && entry.depth === "1"
+      && entry.decodedPath === "/vault");
+    const perFileListings = requests.filter((entry) =>
+      entry.method === "PROPFIND"
+      && entry.depth === "0"
+      && entry.decodedPath.startsWith("/vault/wave-"));
+    expect(puts).toHaveLength(3);
+    expect(moves).toHaveLength(3);
+    // One parent Depth-1 readback settles the whole wave; no per-file
+    // Depth-0 stat is spent on the three created files.
+    expect(parentListings).toHaveLength(1);
+    expect(perFileListings).toHaveLength(0);
+  });
+
+  it("keeps a lone staged create on the per-file stat", async () => {
+    const client = makeClient(NUTSTORE_PROFILE);
+    await client.initialize();
+    const start = fixture.fake.requests.length;
+    await client.createFile("lone.md", bytesOf("x"));
+    const requests = fixture.fake.requests.slice(start);
+    expect(requests.some((entry) =>
+      entry.method === "PROPFIND"
+      && entry.depth === "0"
+      && entry.decodedPath === "/vault/lone.md")).toBe(true);
+    expect(requests.some((entry) =>
+      entry.method === "PROPFIND"
+      && entry.depth === "1"
+      && entry.decodedPath === "/vault")).toBe(false);
+  });
+
   it("recreates the staged-MOVE temp collections when they disappear", async () => {
     const client = makeClient(NUTSTORE_PROFILE);
     await client.initialize();
@@ -328,8 +376,13 @@ describe("stale temporary cleanup", () => {
     fixture.fake.setLastModified(foreign, new Date(now - 2 * DAY_MS));
     fixture.fake.setLastModified(outside, new Date(now - 2 * DAY_MS));
 
+    const before = fixture.fake.requests.length;
     const result = await client.cleanupStaleTemporaryFiles();
 
+    expect(fixture.fake.requests.slice(before).filter((request) =>
+      request.method === "PROPFIND"
+      && request.decodedPath === "/vault/.easy-sync/tmp"))
+      .toHaveLength(1);
     expect(result.directoryPresent).toBe(true);
     expect([...result.deleted].sort()).toEqual([oldMtime, oldName]
       .map((path) => path.replace(/^\/vault\//, ""))
@@ -341,5 +394,108 @@ describe("stale temporary cleanup", () => {
     expect(fixture.fake.getResource(foreign)).not.toBeNull();
     expect(fixture.fake.getResource(outside)).not.toBeNull();
     expect(fixture.fake.getResource(collection)).not.toBeNull();
+  });
+});
+
+describe("conditional GET (2026-12-03)", () => {
+  it("returns not-modified for a matching strong ETag and bytes after a change", async () => {
+    const client = makeClient();
+    await client.initialize();
+    const created = await client.createFile("conditional.md", bytesOf("v1"));
+    const eTag = created.stat.eTag;
+    expect(eTag).not.toBeNull();
+
+    expect(await client.readFileConditional("conditional.md", eTag!))
+      .toEqual({ status: "not-modified" });
+
+    await client.updateFile("conditional.md", bytesOf("v2"), eTag!);
+    const changed = await client.readFileConditional("conditional.md", eTag!);
+    expect(changed.status).toBe("ok");
+    if (changed.status !== "ok") throw new Error("expected a 200 body");
+    expect(textOf(changed.bytes)).toBe("v2");
+    expect(changed.eTag).not.toBe(eTag);
+    expect(await client.readFileConditional("missing.md", eTag!))
+      .toEqual({ status: "missing" });
+  });
+
+  it("treats a server that ignores If-None-Match as a normal 200", async () => {
+    const client = makeClient(["strict", "ignore-conditional-get"]);
+    await client.initialize();
+    const created = await client.createFile("conditional.md", bytesOf("v1"));
+    const result = await client.readFileConditional(
+      "conditional.md",
+      created.stat.eTag!,
+    );
+    expect(result.status).toBe("ok");
+    if (result.status !== "ok") throw new Error("expected a 200 body");
+    expect(textOf(result.bytes)).toBe("v1");
+  });
+});
+
+describe("listing-backed read (2026-12-03)", () => {
+  it("reads the body without a second stat and binds the listed ETag", async () => {
+    const client = makeClient();
+    await client.initialize();
+    await client.createFile("listed.md", bytesOf("v1"));
+    const listing = await client.list("");
+    const listed = listing.find((entry) => entry.relativePath === "listed.md");
+    expect(listed).toBeDefined();
+    const requestsBefore = fixture.fake.requests.length;
+
+    const read = await client.readFileFromListing("listed.md", listed!);
+    expect(textOf(read.bytes)).toBe("v1");
+    expect(read.stat.eTag).toBe(listed!.eTag);
+    expect(fixture.fake.requests.length - requestsBefore).toBe(1);
+  });
+
+  it("rejects a listing entry that no longer matches the file", async () => {
+    const client = makeClient();
+    await client.initialize();
+    const created = await client.createFile("stale.md", bytesOf("v1"));
+    const listing = await client.list("");
+    const listed = listing.find((entry) => entry.relativePath === "stale.md");
+    expect(listed).toBeDefined();
+
+    await client.updateFile("stale.md", bytesOf("v2!"), created.stat.eTag!);
+    await expect(client.readFileFromListing("stale.md", listed!))
+      .rejects.toBeInstanceOf(WebDavListingStaleError);
+  });
+});
+
+describe("round-scoped collection ensure (2026-12-03)", () => {
+  it("sends one MKCOL per collection per round and re-observes next round", async () => {
+    const client = makeClient();
+    await client.initialize();
+    const before = fixture.fake.requests.length;
+    await client.ensureCollection(".easy-sync");
+    await client.ensureCollection(".easy-sync");
+    await client.ensureCollection(".easy-sync/tmp");
+    expect(
+      fixture.fake.requests.slice(before).filter((request) =>
+        request.method === "MKCOL"),
+    ).toHaveLength(2);
+
+    client.beginRoundStats();
+    const nextRound = fixture.fake.requests.length;
+    await client.ensureCollection(".easy-sync");
+    expect(
+      fixture.fake.requests.slice(nextRound).filter((request) =>
+        request.method === "MKCOL"),
+    ).toHaveLength(1);
+  });
+
+  it("skips stale-temp cleanup for a temp directory created this session", async () => {
+    const client = makeClient();
+    await client.initialize();
+    await client.ensureCollection(".easy-sync");
+    await client.ensureCollection(".easy-sync/tmp");
+    const before = fixture.fake.requests.length;
+    const cleanup = await client.cleanupStaleTemporaryFiles();
+    expect(cleanup).toMatchObject({
+      directoryPresent: true,
+      scanned: 0,
+      deleted: [],
+    });
+    expect(fixture.fake.requests.length).toBe(before);
   });
 });

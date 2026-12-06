@@ -69,14 +69,18 @@ interface UploadConcurrencyPolicyOptions {
 }
 
 /**
- * Path-identity providers (WebDAV/S3) get a three-upload ceiling and start
- * there on the first round. Measured 2026-11-29 against OpenList + Quark:
- * 1 upload = 3.21 s/file, 2 = 1.40 s, 3 = 0.95 s, 4 = 1.06 s. The generic
- * AIMD ramp starts at the platform floor and, for high-latency tiny files,
- * often never reaches 3; this option only sets the starting depth and the
- * ceiling — throttle halving and genuine failure streaks still step down.
+ * Path-identity providers (WebDAV/S3) start at three and may climb to five.
+ *
+ * Measured 2026-11-29 against OpenList + Quark: 1 upload = 3.21 s/file,
+ * 2 = 1.40 s, 3 = 0.95 s, 4 = 1.06 s. Three is therefore the safe starting
+ * depth. The ceiling is five because the 2026-12-02 Jianguoyun run and
+ * Remotely Save's five-way pool both completed without throttling; the AIMD
+ * ramp only climbs after measured healthy windows, and any 429/509 halves the
+ * depth again. This option only sets the starting depth and ceiling —
+ * throttle halving and genuine failure streaks still step down.
  */
-export const PATH_IDENTITY_UPLOAD_MAX_CONCURRENCY = 3;
+export const PATH_IDENTITY_UPLOAD_INITIAL_CONCURRENCY = 3;
+export const PATH_IDENTITY_UPLOAD_MAX_CONCURRENCY = 5;
 
 export function buildUploadConcurrencyOptions(
   stableIdentity: boolean,
@@ -88,7 +92,7 @@ export function buildUploadConcurrencyOptions(
       : { initialConcurrency: remembered };
   }
   return {
-    initialConcurrency: remembered ?? PATH_IDENTITY_UPLOAD_MAX_CONCURRENCY,
+    initialConcurrency: remembered ?? PATH_IDENTITY_UPLOAD_INITIAL_CONCURRENCY,
     maxConcurrency: PATH_IDENTITY_UPLOAD_MAX_CONCURRENCY,
   };
 }

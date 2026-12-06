@@ -254,6 +254,7 @@ function finalizeCanonicalPlan(input: {
   envelope: SyncStateEnvelopeV2;
   direction?: SyncDirection;
   policy?: AutomaticHandlingPolicy;
+  pathIdentity?: boolean;
 }) {
   const request: FinalizeCanonicalPlanInputV2 = {
     candidate: input.candidate,
@@ -267,6 +268,9 @@ function finalizeCanonicalPlan(input: {
       throw new Error("this fixture must not need a content download");
     },
     ...(input.direction === undefined ? {} : { syncDirection: input.direction }),
+    ...(input.pathIdentity === true
+      ? { pathIdentityRemoteDeletesNeedConfirmation: true }
+      : {}),
   };
   return finalizeCanonicalPlanCandidateV2(request);
 }
@@ -1546,9 +1550,9 @@ describe("one-way local-only pipeline wiring", () => {
       "reconcileLocalOnlyEntries(localOnlyPathsForReview)",
     );
     // 上传动作：路径式（不带版本锁）＋成功后条目退场＋成功 Notice。
-    const action = executor.slice(
-      executor.indexOf("async uploadLocalOnlyEntry("),
-      executor.indexOf("async resolveConflictKeepLocal("),
+    const action = functionBody(
+      executor,
+      "async uploadLocalOnlyEntry(",
     );
     expect(action).toContain('this.syncDirection !== "one-way"');
     expect(action).toContain("this.provider.uploadFile(");
@@ -1973,6 +1977,7 @@ describe("one-way remote delete confirmation on path-identity clouds (2026-11-28
       envelope: state,
       direction: "one-way",
       policy: { ...TWO_WAY_POLICY },
+      pathIdentity: true,
     });
     // 路径身份：云端删除不自动跟随，保留确认行（与双向同形）。
     expect(oneWay.items.map((item) => item.type))
@@ -1984,6 +1989,7 @@ describe("one-way remote delete confirmation on path-identity clouds (2026-11-28
       envelope: state,
       direction: "one-way",
       policy: { ...FORCED_FOLLOW_POLICY },
+      pathIdentity: true,
     });
     expect(forced.items.map((item) => item.type))
       .toEqual([SyncActionType.ConfirmLocalDelete]);
@@ -2008,6 +2014,7 @@ describe("one-way remote delete confirmation on path-identity clouds (2026-11-28
       candidate,
       envelope: state,
       direction: "one-way",
+      pathIdentity: true,
     });
     expect(itemKeys(oneWay.items)).toEqual([
       "deleteLocalFolder:notes/sub/inner",

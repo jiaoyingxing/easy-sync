@@ -542,7 +542,14 @@ export class StateV2AuthorityWitnessStore {
   }
 
   private async removeIfExists(path: string): Promise<void> {
-    if (await this.adapter.exists(path)) await this.adapter.remove(path);
+    if (!await this.adapter.exists(path)) return;
+    try {
+      await this.adapter.remove(path);
+    } catch {
+      // Shared-storage mounts can reject deletes while the file is still
+      // open. A staged witness is disposable and the committed witness
+      // remains authoritative, so leave it in place and retry next load.
+    }
   }
 }
 

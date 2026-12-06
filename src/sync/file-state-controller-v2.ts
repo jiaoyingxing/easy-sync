@@ -1,3 +1,4 @@
+import { advanceAncestorHistoryV2 } from "./ancestor-history-v2";
 import { projectFileStatePathViewV2 } from "./file-state-reducer-v2";
 import {
   projectRemoteIndexV2,
@@ -189,6 +190,7 @@ export function upsertBaseStateEnvelopeV2(
   envelope: SyncStateEnvelopeV2,
   entries: BaseFileEntry[],
   committedAt = Date.now(),
+  options?: { advanceHistory?: boolean },
 ): SyncStateEnvelopeV2 {
   validateEnvelope(envelope);
   const currentByPath = new Map(
@@ -218,6 +220,7 @@ export function upsertBaseStateEnvelopeV2(
       currentAnchors,
       entry,
       committedAt,
+      options?.advanceHistory !== false,
     );
     const prior = currentAnchors.find(
       (candidate) =>
@@ -354,6 +357,7 @@ function createEqualReadAnchor(
   currentAnchors: readonly SyncAnchorV2[],
   entry: BaseFileEntry,
   committedAt: number,
+  advanceHistory = true,
 ): SyncAnchorV2 {
   const remoteId = remoteIdByPath.get(entry.path);
   const prior = (remoteId
@@ -385,6 +389,9 @@ function createEqualReadAnchor(
       confirmedBy: "equal-read",
     },
   );
+  const previousAncestorHashes = advanceHistory
+    ? advanceAncestorHistoryV2(prior, entry.hash, committedAt)
+    : prior?.previousAncestorHashes;
   return {
     anchorId,
     remoteId: stableRemoteId,
@@ -396,6 +403,7 @@ function createEqualReadAnchor(
     ancestorHash: prior?.contentHash === entry.hash
       ? prior.ancestorHash
       : undefined,
+    ...(previousAncestorHashes ? { previousAncestorHashes } : {}),
     ...(remoteIdentityLineage
       ? { remoteIdentityLineage }
       : {}),

@@ -30,6 +30,8 @@ import {
   resolveRoundProgressCurrent,
   SyncProgressStore,
 } from "../src/sync/sync-progress";
+import { ADAPTIVE_DOWNLOAD_MAX_BYTES } from "../src/sync/download-concurrency-policy";
+import { sha256Hex } from "../src/crypto";
 
 const CONTENT = new Uint8Array(18).fill(7).buffer;
 const GROUP = 8;
@@ -676,5 +678,106 @@ describe("download group verify/commit pipeline (2026-11-08)", () => {
     expect(
       progressStore.state.completedFiles.every((file) => file.provisional !== true),
     ).toBe(true);
+  });
+});
+
+describe("单文件车道的内容落地预览（2026-12-02）", () => {
+  afterEach(() => {
+    Platform.isMobile = false;
+  });
+
+  // 大于预取上限（8 MiB）的下载走单文件车道：字节落地那一刻就要抬高可见
+  // x/y 并亮出这一行，而不是等整项落盘/回执/检查点全部结算。真机现场
+  // 2026-12-02：94.7 MB 文件传输全程侧栏停在 0/1，完成列表也不动。
+  it("previews a large single-lane download as soon as its bytes land", async () => {
+    Platform.isMobile = false;
+    const bigContent = new Uint8Array(ADAPTIVE_DOWNLOAD_MAX_BYTES + 1).fill(7).buffer;
+    const [base] = makeEntries(1);
+    const entries: RemoteFileEntry[] = [{
+      ...base,
+      path: "big-audio.m4a",
+      driveId: "big-audio-id",
+      eTag: "big-audio-etag",
+      size: bigContent.byteLength,
+      // 声明强哈希时单文件车道不再回读云端元数据（测试里没有该读端）；
+      // 复核仍走真实哈希比较。
+      sha256Hash: await sha256Hex(bigContent),
+    }];
+    const progressStore = new SyncProgressStore();
+    const previews: Array<{
+      path: string;
+      current: number;
+      processedCurrent: number | undefined;
+      total: number;
+    }> = [];
+    const preview = progressStore.addProvisionalCompletedFile.bind(progressStore);
+    progressStore.addProvisionalCompletedFile = (file) => {
+      previews.push({
+        path: file.path,
+        current: progressStore.state.current,
+        processedCurrent: progressStore.state.processedCurrent,
+        total: progressStore.state.total,
+      });
+      preview(file);
+    };
+    const downloadFile = vi.fn(async (
+      _v: string,
+      _p: string,
+      _u?: string,
+      _d?: string,
+      size = 0,
+      report?: (downloaded: number, total: number) => void,
+    ) => {
+      report?.(0, size);
+      report?.(size, size);
+      return bigContent.slice(0);
+    });
+    const fixture = makeFixture({
+      entries,
+      downloadFile,
+      getDriveItemMetadataByIds: vi.fn(async (ids: readonly string[]) =>
+        metadataReader(entries)(ids)),
+      progressStore,
+    });
+    const completions: string[] = [];
+    // 主入口在开跑前标记本轮活动（dispatchSyncRun）；这里照同一契约准备。
+    progressStore.markStarted("fullSync");
+
+    const result = await fixture.executor.run("manual", {
+      onFileComplete: (path, actionType, success, reason, fileSize) => {
+        completions.push(path);
+        progressStore.completeCurrentItem();
+        progressStore.addCompletedFile({
+          path,
+          status: success
+            ? SyncProgressStore.actionToStatus(actionType)
+            : "error",
+          actionType,
+          reason,
+          fileSize,
+          ...(success ? {} : { failedAt: Date.now() }),
+        });
+      },
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.downloaded).toBe(1);
+    // Same beat as the pipeline: the preview fires while nothing has settled.
+    expect(previews).toHaveLength(1);
+    expect(previews[0]).toMatchObject({
+      path: "big-audio.m4a",
+      current: 0,
+      processedCurrent: 1,
+      total: 1,
+    });
+    expect(completions).toEqual(["big-audio.m4a"]);
+    // The durable completion replaced the preview in place; the final count
+    // is the settled count again, with no presentation marker left.
+    expect(progressStore.state.current).toBe(1);
+    expect(progressStore.state.processedCurrent).toBeUndefined();
+    expect(progressStore.provisionalFilePaths()).toEqual([]);
+    expect(progressStore.state.completedFiles).toHaveLength(1);
+    expect(progressStore.state.completedFiles[0].provisional).toBeUndefined();
+    expect(progressStore.state.completedCount).toBe(1);
   });
 });

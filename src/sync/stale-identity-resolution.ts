@@ -67,6 +67,9 @@ export interface StaleIdentityResolutionSnapshotV1 {
   version: 1;
   revision: string;
   kind: StaleIdentityResolutionKindV1;
+  /** Planner issue that produced this review; UI uses it to pick the
+   *  user-facing outcome (e.g. target-occupied keeps both folders). */
+  issueCode: StaleIdentityIssueCodeV1;
   path: string;
   relatedPaths: string[];
   scope: SyncScope;
@@ -116,6 +119,20 @@ type StaleIdentityRetirementV2 =
       envelope: SyncStateEnvelopeV2;
     };
 
+export type StaleIdentitySnapshotUnavailableReasonV1 =
+  | "facts-not-ready"
+  | "plan-rejected"
+  | "deferred-row-mismatch"
+  | "identity-action-mismatch"
+  | "related-path-out-of-scope"
+  | "anchor-unavailable"
+  | "no-folder-anchor"
+  | "remote-identity-missing"
+  | "folder-anchor-mismatch"
+  | "conflict-remote-missing"
+  | "related-path-mismatch"
+  | "remote-lineage-mismatch";
+
 /**
  * Rebuild the production canonical candidate and expose a resolution for the
  * stable stale-lineage conflicts (the two file-path kinds and the
@@ -126,15 +143,22 @@ export function buildStaleIdentityResolutionSnapshotV1(
   path: string,
   issueCode: StaleIdentityIssueCodeV1,
   facts: StaleIdentityResolutionFactsV1,
+  onUnavailable?: (reason: StaleIdentitySnapshotUnavailableReasonV1) => void,
 ): StaleIdentityResolutionSnapshotV1 | null {
+  const unavailable = (
+    reason: StaleIdentitySnapshotUnavailableReasonV1,
+  ): null => {
+    onUnavailable?.(reason);
+    return null;
+  };
   if (
     !facts.localFolderScanComplete
     || facts.envelope.remoteIndex.complete !== true
     || !facts.envelope.folderAnchors
-  ) return null;
+  ) return unavailable("facts-not-ready");
 
   const candidate = buildCanonicalPlanCandidateV2(facts);
-  if (candidate.status !== "planned") return null;
+  if (candidate.status !== "planned") return unavailable("plan-rejected");
   const statePaths = projectRemoteIndexV2(facts.envelope.remoteIndex);
 
   if (issueCode === "identity-replacement-ambiguous") {
@@ -143,7 +167,7 @@ export function buildStaleIdentityResolutionSnapshotV1(
         && item.path === path
         && item.reason === PLAN_REASON.identityReplacementAmbiguous,
     );
-    if (deferred.length !== 1) return null;
+    if (deferred.length !== 1) return unavailable("deferred-row-mismatch");
 
     const includeFilePath = facts.includeFilePath ?? (() => true);
     const actions = planIdentityRenamesV2(
@@ -161,20 +185,23 @@ export function buildStaleIdentityResolutionSnapshotV1(
           || action.reason === "remote-identity-missing"
         ),
     );
-    if (actions.length !== 1) return null;
+    if (actions.length !== 1) return unavailable("identity-action-mismatch");
     const action = actions[0];
     const relatedPaths = uniqueSorted([
       action.relatedPath,
       ...(action.relatedPaths ?? []),
     ].filter((value): value is string => Boolean(value)));
     if (relatedPaths.some((candidatePath) => !includeFilePath(candidatePath))) {
-      return null;
+      return unavailable("related-path-out-of-scope");
     }
     const anchor = facts.envelope.anchors.byAnchorId[action.anchorId];
-    if (!anchor?.remoteId || anchor.lastPath !== path) return null;
+    if (!anchor?.remoteId || anchor.lastPath !== path) {
+      return unavailable("anchor-unavailable");
+    }
     return finalizeSnapshot({
       version: 1,
       kind: "file-replacement",
+      issueCode,
       path,
       relatedPaths,
       scope: { ...facts.envelope.scope },
@@ -202,6 +229,7 @@ export function buildStaleIdentityResolutionSnapshotV1(
       candidate,
       facts.envelope,
       statePaths,
+      unavailable,
     );
     if (snapshot) return snapshot;
     return null;
@@ -217,16 +245,18 @@ export function buildStaleIdentityResolutionSnapshotV1(
       && item.path === path
       && item.reason === "anchored-folder-missing-remote",
   );
-  if (deferred.length !== 1 || folderConflicts.length !== 1) return null;
+  if (deferred.length !== 1 || folderConflicts.length !== 1) {
+    return unavailable("deferred-row-mismatch");
+  }
   const conflict = folderConflicts[0];
-  if (!conflict.remoteId) return null;
+  if (!conflict.remoteId) return unavailable("conflict-remote-missing");
   const relatedPaths = uniqueSorted(
     (conflict.affectedPaths ?? []).filter((candidatePath) => candidatePath !== path),
   );
   if (
     relatedPaths.length !== 1
     || !facts.localFolders.some((folder) => samePath(folder.path, relatedPaths[0]))
-  ) return null;
+  ) return unavailable("related-path-mismatch");
 
   const folderAnchors = Object.values(facts.envelope.folderAnchors.byAnchorId)
     .filter((anchor) => isAtOrBelow(anchor.lastPath, path))
@@ -234,7 +264,7 @@ export function buildStaleIdentityResolutionSnapshotV1(
     .map((anchor) => structuredClone(anchor));
   const selectedAnchor = folderAnchors.find((anchor) =>
     anchor.remoteId === conflict.remoteId && samePath(anchor.lastPath, path));
-  if (!selectedAnchor) return null;
+  if (!selectedAnchor) return unavailable("no-folder-anchor");
   const fileAnchors = Object.values(facts.envelope.anchors.byAnchorId)
     .filter((anchor) => isAtOrBelow(anchor.lastPath, path))
     .sort(compareAnchorId)
@@ -246,11 +276,12 @@ export function buildStaleIdentityResolutionSnapshotV1(
   if (
     allRemoteIds.some((remoteId) =>
       !remoteId || facts.envelope.remoteIndex.itemsById[remoteId] !== undefined)
-  ) return null;
+  ) return unavailable("remote-lineage-mismatch");
 
   return finalizeSnapshot({
     version: 1,
     kind: "folder-missing-remote",
+    issueCode,
     path,
     relatedPaths,
     scope: { ...facts.envelope.scope },
@@ -311,24 +342,25 @@ function buildFolderActiveForgetSnapshotV1(
   >,
   envelope: SyncStateEnvelopeV2,
   statePaths: ReadonlyMap<string, string>,
+  unavailable: (reason: StaleIdentitySnapshotUnavailableReasonV1) => null,
 ): StaleIdentityResolutionSnapshotV1 | null {
   const reason = [...FOLDER_ACTIVE_FORGET_REASONS].find((r) =>
     r.endsWith(`.${issueCode}`));
-  if (!reason) return null;
+  if (!reason) return unavailable("deferred-row-mismatch");
   const deferred = candidate.items.filter((item) =>
     item.type === SyncActionType.FolderDeferred
       && item.path === path
       && item.reason === reason,
   );
-  if (deferred.length !== 1) return null;
+  if (deferred.length !== 1) return unavailable("deferred-row-mismatch");
 
   const selectedFolderAnchor = Object.values(envelope.folderAnchors!.byAnchorId)
     .find((anchor) => samePath(anchor.lastPath, path));
-  if (!selectedFolderAnchor?.remoteId) return null;
+  if (!selectedFolderAnchor?.remoteId) return unavailable("no-folder-anchor");
   // Active-forget only applies while the remote folder is still present; once
   // it disappears this becomes the stale-lineage (folder-missing-remote) shape.
   if (envelope.remoteIndex.itemsById[selectedFolderAnchor.remoteId] === undefined) {
-    return null;
+    return unavailable("remote-identity-missing");
   }
 
   const folderAnchors = Object.values(envelope.folderAnchors!.byAnchorId)
@@ -336,12 +368,16 @@ function buildFolderActiveForgetSnapshotV1(
     .sort(compareAnchorId)
     .map((anchor) => structuredClone(anchor));
   if (!folderAnchors.some((anchor) =>
-    anchor.remoteId === selectedFolderAnchor.remoteId)) return null;
+    anchor.remoteId === selectedFolderAnchor.remoteId)) {
+    return unavailable("folder-anchor-mismatch");
+  }
   const fileAnchors = Object.values(envelope.anchors.byAnchorId)
     .filter((anchor) => isAtOrBelow(anchor.lastPath, path))
     .sort(compareAnchorId)
     .map((anchor) => structuredClone(anchor));
-  if (fileAnchors.some((anchor) => !anchor.remoteId)) return null;
+  // Path-only file anchors (migration-era records with no remote id) retire
+  // with the rest of the subtree. They have no remote object to overwrite, and
+  // refusing them would permanently disable this manual exit for the folder.
   const relatedPaths = uniqueSorted(
     folderAnchors
       .filter((anchor) => !samePath(anchor.lastPath, path))
@@ -351,6 +387,7 @@ function buildFolderActiveForgetSnapshotV1(
   return finalizeSnapshot({
     version: 1,
     kind: "folder-active-forget",
+    issueCode,
     path,
     relatedPaths,
     scope: { ...envelope.scope },
@@ -430,7 +467,7 @@ export function retireReviewedStaleIdentityV2(
       || currentFolderAnchors.some((anchor) =>
         !isAtOrBelow(anchor.lastPath, reviewed.path))
       || currentFileAnchors.some((anchor) =>
-        !isAtOrBelow(anchor.lastPath, reviewed.path) || !anchor.remoteId)
+        !isAtOrBelow(anchor.lastPath, reviewed.path))
     ) return reject("review-changed");
   } else {
     const selected = currentFolderAnchors.find((anchor) =>

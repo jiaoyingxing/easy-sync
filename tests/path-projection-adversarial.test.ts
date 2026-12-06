@@ -8,6 +8,11 @@
 import { describe, expect, it, vi } from "vitest";
 import type { DataAdapter } from "obsidian";
 import type { OneDriveClient } from "../src/onedrive/client";
+import {
+  ONEDRIVE_CAPABILITIES,
+  ONEDRIVE_PROVIDER_PROFILE,
+} from "../src/onedrive/capabilities";
+import { applyProviderSurface } from "./helpers/provider-surface";
 import type { DriveItem } from "../src/onedrive/types";
 import { getEasySyncPaths } from "../src/obsidian-compat";
 import type { LocalScanner } from "../src/sync/local-scanner";
@@ -224,8 +229,9 @@ function makeOneDrive(
   };
   let sharedProtocol: { id: string; eTag: string; content: string } | null = null;
   let sharedProtocolV3: { id: string; eTag: string; content: string } | null = null;
-  return {
-    client: {
+  const client = {
+    capabilities: ONEDRIVE_CAPABILITIES,
+      profile: ONEDRIVE_PROVIDER_PROFILE,
       downloadBaseline: vi.fn().mockResolvedValue(null),
       initVaultScope: vi.fn().mockResolvedValue(vaultScope),
       restoreVaultScope: vi.fn().mockReturnValue(false),
@@ -277,10 +283,10 @@ function makeOneDrive(
         }
         return sharedProtocolV3;
       }),
-      ...mutations,
-    } as unknown as OneDriveClient,
-    mutations,
-  };
+    ...mutations,
+  } as unknown as OneDriveClient;
+  applyProviderSurface(client, "onedrive");
+  return { client, mutations };
 }
 
 async function runIdentityRebuild(

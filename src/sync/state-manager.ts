@@ -16,12 +16,15 @@
 import type { DataAdapter } from "obsidian";
 import { sha256Hex } from "../crypto";
 import {
+  compatClearTimeout,
+  compatSetTimeout,
   describeError,
   getEasySyncPaths,
   getEasySyncLegacyPaths,
-  getConfigDir,
+  getConfigDir, hostPlatformFacts, isEasySyncSelfSyncFilePath,
   isRecord,
   isStringRecord,
+  type TimeoutHandle,
 } from "../obsidian-compat";
 import {
   ensureEasySyncRuntimeLayoutMigration,
@@ -32,6 +35,12 @@ import {
   type EasySyncRuntimeLayoutMigrationConflict,
 } from "./runtime-layout-migration";
 import { AncestorStoreV2 } from "./ancestor-store-v2";
+import {
+  mergeRuntimeCleanupRoots,
+  runLocalStorageCleanup as runLocalStorageCleanupTask,
+  type LocalStorageCleanupResult,
+  type RuntimeCleanupRoot,
+} from "./local-storage-cleanup";
 import { PLAN_REASON } from "./plan-reason";
 import { queueWaitObservation } from "./queue-wait-observation";
 import type { TransferRateFactsV1 } from "./transfer-rate";
@@ -88,6 +97,7 @@ import {
   conservativeResetRecordRemoteIds,
   isConservativeResetOrdinaryRecord,
   isOrdinaryFileRecoveryRecord,
+  MutationReceiptEvidenceError,
 } from "./conservative-reset-recovery";
 import {
   acceptConfirmedDescendantFolderAnchorsV2,
@@ -100,8 +110,18 @@ import { rebindPathIdentityFolderAnchorsV2 } from "./folder-anchor-rebind-v2";
 import {
   applyConvergedFolderAnchorSpellingV2,
   deriveConvergedFolderAnchorSpellingsV2,
+  deriveSameDestinationFolderAnchorRebindsV2,
   type ConvergedFolderAnchorSpellingV2,
 } from "./folder-anchor-spelling-convergence";
+import {
+  convergePathOnlyFileAnchorsV2,
+} from "./path-only-anchor-convergence";
+import {
+  convergeDeadFolderFactsV2,
+} from "./dead-folder-convergence";
+import {
+  convergeSamePathFolderFusionsV2,
+} from "./same-path-folder-fusion";
 import {
   applyPathIdentityFolderSpellingConvergenceV2,
   derivePathIdentityFolderSpellingConvergencesV2,
@@ -119,12 +139,14 @@ import {
   type FolderSubtreeReviewSnapshotV1,
 } from "./empty-folder-resolution";
 import {
+  ANCESTOR_HISTORY_RETENTION_MS,
   StateEnvelopeV2LoadError,
   StateEnvelopeV2Store,
   validateEnvelope,
   type RemoteScopeRecoveryV2,
   type FolderAnchorV2,
   type SyncAnchorV2,
+  type SyncAncestorVersionV2,
   type StateEnvelopeV2CorruptionEvidence,
   type StateEnvelopeV2CorruptionKind,
   type StateEnvelopeV2LoadFailureReason,
@@ -181,7 +203,7 @@ import {
 import {
   readWebDavLedgerRebuildMarker,
   type WebDavLedgerRebuildMarkerV1,
-} from "../cloud/webdav-ledger-trust";
+} from "./webdav-ledger-trust";
 import {
   emptyLocalOnlyCopiesV1,
   readLocalOnlyCopiesV1,
@@ -193,6 +215,27 @@ import {
   type LocalOnlyCopyEntryV1,
   type LocalOnlyCreatedEntryV1,
 } from "./local-only-copies";
+import {
+  bumpCloudOnlyRevisionV1,
+  cloudOnlyContentMatches,
+  cloudOnlyReplacementContentProvablyMatchesV1,
+  emptyCloudOnlyRecordsV1,
+  isNewerCloudOnlyRecordsV1,
+  readCloudOnlyRecordsV1,
+  removeCloudOnlyEntriesByRemoteIdV1,
+  removeCloudOnlyEntriesV1,
+  sameCloudOnlyRecordsV1,
+  upsertCloudOnlyEntryV1,
+  type CloudOnlyEntryV1,
+  type CloudOnlyRecordsV1,
+} from "./cloud-only-records";
+import {
+  assertCloudOnlySidecarLocation,
+  loadCloudOnlyRecordsFromCarriersV1,
+  writeCloudOnlyRecordsSidecarV1,
+  type CloudOnlyCarrierReadV1,
+  type CloudOnlySidecarPathsV1,
+} from "./cloud-only-sidecar";
 import {
   deletionLedgerCutoffV1,
   deletionLedgerEntryLineV1,
@@ -531,6 +574,11 @@ import {
 } from "./types";
 import { BaseContentCache, isTextFile } from "./base-content-cache";
 import {
+  parseWebDavRemoteSnapshotCache,
+  serializeWebDavRemoteSnapshotCache,
+  type WebDavRemoteSnapshotCacheV1,
+} from "./remote-snapshot-cache";
+import {
   type LocalDeleteDecisionKind,
   type LocalDeleteDecisionV1,
   readLocalDeleteDecisions,
@@ -716,6 +764,15 @@ interface Public113AncestorPreparation {
   unavailable: number;
 }
 
+/** Bounded, best-effort ancestor backfill outcome. */
+interface AncestorBackfillResultV1 {
+  candidates: number;
+  verified: number;
+  published: number;
+  bytes: number;
+  skippedReason: string | null;
+}
+
 /** Audit of a user-authorized forced reset that terminated unresolved
  * mutation tracking (user resolution; remote data is never touched). */
 interface MutationForceResetAuditV1 {
@@ -734,6 +791,10 @@ const KEY_PENDING_ISSUES = "easy-sync-pending-issues";
 const INDEXED_DB_JOURNAL_REBUILD_BUDGET_KEY =
   "easy-sync-indexeddb-journal-rebuild-budget-v1";
 const INDEXED_DB_JOURNAL_REBUILD_BUDGET_WINDOW_MS = 24 * 60 * 60 * 1000;
+/** Runtime leftovers are cheap to rescan; once an hour is enough. */
+const LOCAL_STORAGE_RUNTIME_CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
+/** Ancestor sweep walks the object directory; daily is enough. */
+const LOCAL_STORAGE_ANCESTOR_CLEANUP_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const KEY_LAST_SYNC_TIME = "easy-sync-last-sync-time";
 const KEY_PLAN_REVIEW_ACTIVE = "easy-sync-plan-review-active";
 const KEY_PLAN_REVIEW_COUNTS = "easy-sync-plan-review-counts";
@@ -766,6 +827,16 @@ const KEY_LOCAL_FOLDER_DELETE_HINTS = "easy-sync-local-folder-delete-hints";
 const KEY_LOCAL_DELETE_DECISIONS = "easy-sync-local-delete-decisions";
 /** 片② 本机独有条目记录：原路径 ↔ 本机改动副本（片④ 消费、片⑤ 联动）。 */
 const KEY_LOCAL_ONLY_COPIES = "easy-sync-local-only-copies";
+/**
+ * 「仅云端」记录：本机故意不保留字节的文件。设备本地事实，不进 V2 信封。
+ *
+   * 这里只是 `data.json` 镜像；权威副本是同名 sidecar
+   * （{@link EASY_SYNC_STORAGE_LAYOUT} 的 `cloudOnlyRecordsFile`）。镜像存在是
+   * 为了让 `loadData()` 一次读就能拿到记录，sidecar 用于在 `data.json` 被删、
+   * 被宿主重写或损坏时恢复。丢失记录会让下一轮把已释放文件当成本地删除，所以
+   * 读取失败的判定与 sidecar 回退都在 {@link resolveCloudOnlyRecordsCarrier} 里。
+ */
+const KEY_CLOUD_ONLY_RECORDS = "easy-sync-cloud-only-records";
 /** 删除记录簿（设备本地记录族，不进 V2 信封、不进同步）。 */
 const KEY_DELETION_LEDGER = "easy-sync-deletion-ledger";
 /** The ledger is an append-only JSONL sidecar now; these thresholds bound the
@@ -816,6 +887,110 @@ export interface RemoteEnumCheckpoint {
   items: DriveItem[];
   startedAt: number;
   updatedAt: number;
+}
+
+/** One successfully read page. The durable checkpoint appends only these
+ *  page slices instead of rewriting the whole accumulated item list. */
+export interface RemoteEnumCheckpointPage {
+  values: DriveItem[];
+  nextUrl: string;
+  updatedAt: number;
+}
+
+const REMOTE_ENUM_JOURNAL_KIND = "easy-sync-remote-enum-journal";
+const REMOTE_ENUM_JOURNAL_SCHEMA_VERSION = 1;
+
+/** Read the legacy single-JSON-object checkpoint. Kept so an upgrade can
+ *  resume from a file written by an older build. */
+function parseLegacyRemoteEnumCheckpoint(
+  raw: string,
+): RemoteEnumCheckpoint | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (
+    typeof parsed !== "object"
+    || parsed === null
+    || typeof (parsed as RemoteEnumCheckpoint).scopeFingerprint !== "string"
+    || !(parsed as RemoteEnumCheckpoint).scopeFingerprint
+    || typeof (parsed as RemoteEnumCheckpoint).nextUrl !== "string"
+    || !(parsed as RemoteEnumCheckpoint).nextUrl
+    || !Array.isArray((parsed as RemoteEnumCheckpoint).items)
+    || typeof (parsed as RemoteEnumCheckpoint).startedAt !== "number"
+    || typeof (parsed as RemoteEnumCheckpoint).updatedAt !== "number"
+  ) return null;
+  return parsed as RemoteEnumCheckpoint;
+}
+
+/** Replay the append-only page journal.
+ *
+ *  The first line is a header; every following non-empty line is one page
+ *  (`values`, `nextUrl`, `updatedAt`). A malformed tail line is a torn append
+ *  and is ignored; a malformed line before the tail invalidates the whole
+ *  journal (resume would otherwise skip pages). */
+function parseRemoteEnumJournal(
+  raw: string,
+): RemoteEnumCheckpoint | null {
+  const lines = raw.split(/\r?\n/);
+  if (lines.length === 0) return null;
+  let header: unknown;
+  try {
+    header = JSON.parse(lines[0] ?? "");
+  } catch {
+    return null;
+  }
+  if (
+    typeof header !== "object"
+    || header === null
+    || (header as { kind?: unknown }).kind !== REMOTE_ENUM_JOURNAL_KIND
+    || (header as { schemaVersion?: unknown }).schemaVersion
+      !== REMOTE_ENUM_JOURNAL_SCHEMA_VERSION
+    || typeof (header as { scopeFingerprint?: unknown }).scopeFingerprint
+      !== "string"
+    || !(header as { scopeFingerprint: string }).scopeFingerprint
+    || typeof (header as { startedAt?: unknown }).startedAt !== "number"
+  ) return null;
+
+  const items: DriveItem[] = [];
+  let nextUrl = "";
+  let updatedAt = 0;
+  let pages = 0;
+  for (let index = 1; index < lines.length; index += 1) {
+    const line = lines[index] ?? "";
+    if (!line.trim()) continue;
+    let page: unknown;
+    try {
+      page = JSON.parse(line);
+    } catch {
+      // A torn final append has no complete line after it. Anything earlier
+      // means a middle page is lost, so the caller must re-scan from scratch.
+      if (lines.slice(index + 1).every((remaining) => !remaining.trim())) break;
+      return null;
+    }
+    if (
+      typeof page !== "object"
+      || page === null
+      || !Array.isArray((page as { values?: unknown }).values)
+      || typeof (page as { nextUrl?: unknown }).nextUrl !== "string"
+      || !(page as { nextUrl: string }).nextUrl
+      || typeof (page as { updatedAt?: unknown }).updatedAt !== "number"
+    ) return null;
+    items.push(...(page as { values: DriveItem[] }).values);
+    nextUrl = (page as { nextUrl: string }).nextUrl;
+    updatedAt = (page as { updatedAt: number }).updatedAt;
+    pages += 1;
+  }
+  if (pages === 0 || !nextUrl) return null;
+  return {
+    scopeFingerprint: (header as { scopeFingerprint: string }).scopeFingerprint,
+    nextUrl,
+    items,
+    startedAt: (header as { startedAt: number }).startedAt,
+    updatedAt,
+  };
 }
 
 export interface SyncHistoryEntry {
@@ -897,6 +1072,16 @@ export interface PendingIssue {
     | "transfer-network"
     | "transfer-remote-moving"
     | "one-way-folder-retained"
+    /** 「仅云端」记录不可读或已丢失。这不是某个文件的失败，而是这台设备的
+     *  释放清单不可信：本轮所有云端删除都被暂停，直到记录恢复或用户运行
+     *  「恢复所有仅云端文件」。路径固定为空串——它描述的是整台设备的状态，
+     *  不是某一行文件。 */
+    | "cloud-only-records-unreadable"
+    /** 本机删掉的文件夹里只剩「仅云端」文件：普通删除走不过空壳门，云端删除
+     *  永远被延后。这不是失败，是一个等用户决定的岔口——删云端（进回收站，
+     *  可找回）还是取回本机。判定在 `sync-executor.ts` 的
+     *  `executeDeleteRemoteFolderItem`，出口见按需下载专题「文件夹」。 */
+    | "released-files-in-folder"
       /** Community-plugin identity blocks that no code path can auto-resolve.
        *  They are deterministic (nothing was written; only a fact change — a
        *  repaired manifest, a renamed/removed directory, one side re-installed
@@ -916,6 +1101,30 @@ export interface PendingIssue {
   remoteETag?: string;
   /** M17: consecutive failures with same version. >= 3 → circuit breaker. */
   consecutiveFailures?: number;
+  /**
+   * The real failure reason a breaker-deferred row keeps showing (2026-11-30).
+   *
+   * The breaker sentence replaces `reason` once the row is deferred, which
+   * used to erase the actual cause for every round after the third failure.
+   * The first breaker round copies the cause here; later rounds re-read this
+   * field (never the rendered sentence, which would nest). Copy only — the
+   * breaker, the pause gate and planning do not read it.
+   */
+  breakerCause?: string;
+  /**
+   * This row is the engine's own bounded breaker back-off (2026-11-30).
+   *
+   * The termination tracker used to recognise these rows by comparing the
+   * stored `reason` against the raw `reason.circuitBreaker` key prefix — but
+   * `reason` is a **rendered** sentence by the time it is persisted, so the
+   * comparison never matched in production and the tracker filed every
+   * breaker row as a non-retryable diagnosis ("this version cannot finish
+   * it… report it to the author"), contradicting the row's own "manual sync
+   * retries immediately". A structured flag removes the translation
+   * dependency. Copy/classification only: the breaker's own arming still
+   * reads `consecutiveFailures` + `issueCode`.
+   */
+  breakerDeferral?: boolean;
   /** Evidence-only failure facts of the last attempt (A3, 2026-10-26). Absent
    *  on rows written before the field existed; never read by the breaker,
    *  the pause gate or planning (see `SyncFileErrorFactV1`). */
@@ -925,9 +1134,9 @@ export interface PendingIssue {
 /** Top-level plugin data structure */
 interface PluginData {
   [KEY_BASE_SNAPSHOT]: Record<string, BaseFileEntry>;
-  /** Mirror of the last completed plan's SkipLargeFile settled paths
-   *  (2026-09-16 方案单 §十二). Optional: absent on untouched stores and
-   *  normalizes to an empty baseline. */
+  // Mirror of the last completed plan's SkipLargeFile settled paths
+  // (2026-09-16 方案单 §十二). Optional: absent on untouched stores and
+  // normalizes to an empty baseline.
   [KEY_SIZE_EXCLUSION_BASELINE]?: string[];
   [KEY_PENDING_CONFLICTS]: SyncPlanItem[];
   [KEY_PENDING_DELETES]: SyncPlanItem[];
@@ -953,6 +1162,8 @@ interface PluginData {
   [KEY_LOCAL_FOLDER_DELETE_HINTS]: LocalFolderDeleteHintV1[];
   [KEY_LOCAL_DELETE_DECISIONS]: LocalDeleteDecisionV1[];
   [KEY_LOCAL_ONLY_COPIES]: LocalOnlyCopiesV1;
+  // Mirror only; the sidecar under `state/` is authoritative (see the key).
+  [KEY_CLOUD_ONLY_RECORDS]: CloudOnlyRecordsV1 | null;
   [KEY_DELETION_LEDGER]: DeletionLedgerV1;
   [KEY_LOCAL_ONLY_IGNORE_MEMORY]: LocalOnlyIgnoreMemoryV1;
   [KEY_RETAINED_EMPTY_COLLECTIONS]: RetainedEmptyCollectionsV1;
@@ -1001,6 +1212,7 @@ const DEFAULT_DATA: PluginData = {
     [KEY_LOCAL_FOLDER_DELETE_HINTS]: [],
     [KEY_LOCAL_DELETE_DECISIONS]: [],
     [KEY_LOCAL_ONLY_COPIES]: emptyLocalOnlyCopiesV1(),
+    [KEY_CLOUD_ONLY_RECORDS]: null,
     [KEY_DELETION_LEDGER]: emptyDeletionLedgerV1(),
     [KEY_LOCAL_ONLY_IGNORE_MEMORY]: createEmptyLocalOnlyIgnoreMemory(),
     [KEY_RETAINED_EMPTY_COLLECTIONS]: createEmptyRetainedEmptyCollections(),
@@ -1043,6 +1255,7 @@ function createDefaultData(generation = 0, planRevision = 0): PluginData {
     [KEY_LOCAL_FOLDER_DELETE_HINTS]: [],
     [KEY_LOCAL_DELETE_DECISIONS]: [],
     [KEY_LOCAL_ONLY_COPIES]: emptyLocalOnlyCopiesV1(),
+    [KEY_CLOUD_ONLY_RECORDS]: null,
     [KEY_DELETION_LEDGER]: emptyDeletionLedgerV1(),
     [KEY_LOCAL_ONLY_IGNORE_MEMORY]: createEmptyLocalOnlyIgnoreMemory(),
     [KEY_RETAINED_EMPTY_COLLECTIONS]: createEmptyRetainedEmptyCollections(),
@@ -1174,6 +1387,15 @@ interface V2CommitOptions {
 export class StateManager {
   private data: PluginData;
   private pluginDataCommitQueue: Promise<void> = Promise.resolve();
+  /** True when the last `prepareSyncScopeExpansion` observed a device-local
+   *  scope-expansion marker, even if it retired it as stale/already-applied.
+   *  The executor uses it to keep same-path folder fusion away from a folder
+   *  that is re-entering scope. */
+  private lastScopeExpansionMarkerObserved = false;
+
+  get hadScopeExpansionMarker(): boolean {
+    return this.lastScopeExpansionMarkerObserved;
+  }
   /** Device-local deletion ledger, physically an append-only JSONL sidecar.
    *  It is deliberately outside `PluginData`: embedding it made every
    *  plugin-data write (checkpoints, round end, uploads, downloads) serialize
@@ -1206,6 +1428,10 @@ export class StateManager {
    *  lost by the parser. */
   private deletionLedgerNeedsNewline = false;
   private remoteState: RemoteSyncState | null = null;
+  /** Paths whose enumeration checkpoint is already an append-only journal in
+   *  this session. The first save materializes header + accumulated items;
+   *  later pages append one line instead of rewriting the whole list. */
+  private remoteEnumJournalReady = new Set<string>();
   private v2Envelope: SyncStateEnvelopeV2 | null = null;
   /** Lazily built `NFC(lastPath) -> first committed anchor` lookup for the
    *  current envelope. The four read-only path-fact accessors below used to
@@ -1245,8 +1471,39 @@ export class StateManager {
   private legacyStateAllowed = true;
   private mutationLedgerCorrupt = false;
   private mutationRecoveryQuarantineCorrupt = false;
+  /**
+   * 「仅云端」记录在本会话里不可信：载体存在过、却读不出来，或该设备用过
+   * 本功能而记录空了。消费方据此抑制本轮所有云端删除——无法区分哪条路径是
+   * 被释放的，所以只有全部不删是安全选择。
+   */
+  private cloudOnlyRecordsCorruptThisLoad = false;
+  /**
+   * 记录族属于另一个云端（账号／仓库切换）。它仍然可读，只是不是当前 scope
+   * 的事实；自动重建绝不能覆盖它，否则切回原云端时记录就真丢了。
+   */
+  private cloudOnlyRecordsScopeMismatchThisLoad = false;
+  /**
+   * 记录从未在本设备出现过（首次安装、从没用过本功能）。与上一条区分开：
+   * 这时没有任何已释放文件，普通语义完全成立，不需要 fail-closed。
+   */
+  private cloudOnlyRecordsNeverSeenThisLoad = true;
+  /**
+   * Paths currently being re-downloaded (「下载回来」). While one is in flight
+   * the planners must treat it as an ordinary remote file with no local copy,
+   * so the normal download path can fetch it — but the release record stays
+   * until the commit succeeds. If the round fails, the entry simply resumes
+   * suppressing decisions and nothing was lost.
+   */
+  private readonly cloudOnlyHydratingPaths = new Set<string>();
   private communityPluginEnablementRetiredThisLoad = false;
   private ancestorStoreV2: AncestorStoreV2 | null = null;
+  /** Device-local maintenance throttles; deliberately not persisted. */
+  private lastRuntimeCleanupAt = 0;
+  private lastAncestorCleanupAt = 0;
+  /** One deferred maintenance pass; the timer keeps it off the round result. */
+  private localStorageCleanupTimer: TimeoutHandle | null = null;
+  /** A running sweep gates ancestor publication until it settles. */
+  private ancestorMaintenanceTask: Promise<void> | null = null;
   private pendingV2AncestorContent = new Map<string, string | ArrayBuffer>();
   readonly baseContentCache = new BaseContentCache();
   /**
@@ -1281,7 +1538,472 @@ export class StateManager {
     return this.data[KEY_GENERATION];
   }
 
+  /**
+   * Settle the release-record carrier for this session.
+   *
+   * Three outcomes, and the difference between them is the whole safety story:
+   *
+   * - **records**: the family is loaded and planning may suppress decisions for
+   *   those paths.
+   * - **never seen**: no carrier anywhere and the device has never used the
+   *   feature. Ordinary rules apply; nothing was ever released here.
+   * - **corrupt**: a carrier exists but cannot be read, or the device has used
+   *   the feature and the records are gone. The consumer must then suppress
+   *   every cloud delete for the round, because it cannot tell which paths were
+   *   released.
+   *
+   * The sidecar is authoritative. A `data.json` mirror is only adopted when the
+   * sidecar has nothing at all, which is the upgrade path for a build that
+   * wrote the mirror before the sidecar existed.
+   */
+  private async resolveCloudOnlyRecordsCarrier(): Promise<void> {
+    this.cloudOnlyRecordsCorruptThisLoad = false;
+    this.cloudOnlyRecordsScopeMismatchThisLoad = false;
+    this.cloudOnlyRecordsNeverSeenThisLoad = true;
+    const scope = this.v2Envelope?.scope
+      ?? this.remoteState?.scope
+      ?? null;
+    const mirror = this.data[KEY_CLOUD_ONLY_RECORDS];
+    if (!scope) {
+      // No active cloud: nothing to compare against. Keep whatever the mirror
+      // parsed (it may still drive the file-list projection) and defer all
+      // safety judgement to the round that has a scope.
+      if (mirror) {
+        this.cloudOnlyRecordsNeverSeenThisLoad = !mirror.everEnabled;
+      }
+      return;
+    }
+    const paths = this.bookPaths();
+    const carrier = {
+      file: paths.cloudOnlyRecordsFile,
+      nextFile: `${paths.cloudOnlyRecordsFile}.next`,
+      previousFile: `${paths.cloudOnlyRecordsFile}.previous`,
+    };
+    let read: CloudOnlyCarrierReadV1;
+    try {
+      read = await loadCloudOnlyRecordsFromCarriersV1({
+        adapter: this.plugin.app.vault.adapter,
+        paths: carrier,
+        scope,
+      });
+    } catch (error) {
+      read = { kind: "unreadable", detail: String(error) };
+    }
+    if (read.kind === "records") {
+      this.cloudOnlyRecordsNeverSeenThisLoad = false;
+      // The carrier walk already picked the newest readable generation. The
+      // mirror is this device's witness of how far it got: if the mirror holds
+      // a NEWER generation than every readable carrier, the newest records were
+      // lost and the mirror must not be rolled back (`DECISIONS` 2026-12-03.04).
+      if (mirror && isNewerCloudOnlyRecordsV1(mirror, read.records)) {
+        this.data = { ...this.data, [KEY_CLOUD_ONLY_RECORDS]: mirror };
+        this.cloudOnlyRecordsCorruptThisLoad = true;
+        this.plugin.diag?.warn(
+          "state",
+          "cloud-only records rolled back — the mirror holds a newer generation than any readable carrier; cloud deletes are suppressed this session",
+          {
+            mirrorRevision: mirror.revision,
+            carrierRevision: read.records.revision,
+          },
+        );
+        return;
+      }
+      this.data = { ...this.data, [KEY_CLOUD_ONLY_RECORDS]: read.records };
+      // Repair the mirror when the sidecar is ahead of it (a previous write
+      // may have landed only on the sidecar). Same content, same generation.
+      if (!sameCloudOnlyRecordsV1(mirror ?? read.records, read.records)) {
+        await this.commitPluginData((current) => ({
+          ...current,
+          [KEY_CLOUD_ONLY_RECORDS]: read.records,
+        })).catch(() => undefined);
+      }
+      return;
+    }
+    if (read.kind === "scope-mismatch") {
+      // Records belong to another cloud or book. They are not this round's
+      // facts, but they prove the feature has been used, so the empty view is
+      // suspicious rather than clean.
+      this.data = { ...this.data, [KEY_CLOUD_ONLY_RECORDS]: null };
+      this.cloudOnlyRecordsNeverSeenThisLoad = !read.records.everEnabled;
+      this.cloudOnlyRecordsScopeMismatchThisLoad = true;
+      this.cloudOnlyRecordsCorruptThisLoad =
+        read.records.everEnabled && read.records.entries.length > 0;
+      return;
+    }
+    if (read.kind === "unreadable") {
+      this.data = { ...this.data, [KEY_CLOUD_ONLY_RECORDS]: null };
+      this.cloudOnlyRecordsNeverSeenThisLoad = false;
+      this.cloudOnlyRecordsCorruptThisLoad = true;
+      this.plugin.diag?.warn(
+        "state",
+        "cloud-only records carrier is unreadable — cloud deletes are suppressed this session",
+        { detail: read.detail },
+      );
+      return;
+    }
+    // Nothing on disk. The mirror is the only remaining evidence: if it says
+    // the feature was used, the records were lost, not never created.
+    if (mirror) {
+      this.data = { ...this.data, [KEY_CLOUD_ONLY_RECORDS]: mirror };
+      this.cloudOnlyRecordsNeverSeenThisLoad = !mirror.everEnabled;
+      this.cloudOnlyRecordsCorruptThisLoad =
+        mirror.everEnabled && mirror.entries.length === 0;
+      if (mirror.entries.length > 0) {
+        // Re-publish the authoritative carrier from the mirror instead of
+        // keeping the family only in memory.
+        await this.writeCloudOnlyRecordsCarrier(mirror).catch((error) => {
+          this.plugin.diag?.warn(
+            "state",
+            "cloud-only records sidecar repair failed",
+            { detail: String(error) },
+          );
+        });
+      }
+      return;
+    }
+    this.data = { ...this.data, [KEY_CLOUD_ONLY_RECORDS]: null };
+  }
+
+  /**
+   * Paths that must be planned as deliberately absent. Empty when unreadable.
+   *
+   * A path being fetched back STAYS in this set, and that is load-bearing
+   * (2026-12-01 data loss): removing it made the planner see (no local, remote,
+   * base) — the exact shape of a local deletion — and delete the cloud copy of
+   * a file the user had only asked to download. The fetch itself is not a plan
+   * input at all: it is one queued side action that never runs the planner.
+   */
+  get cloudOnlyPaths(): readonly string[] {
+    const family = this.data[KEY_CLOUD_ONLY_RECORDS];
+    if (!family || this.cloudOnlyRecordsCorruptThisLoad) return [];
+    return family.entries.map((entry) => entry.path);
+  }
+
+  /** Cloud identities of the same records, for stable-identity rename planning. */
+  get cloudOnlyRemoteIds(): readonly string[] {
+    const family = this.data[KEY_CLOUD_ONLY_RECORDS];
+    if (!family || this.cloudOnlyRecordsCorruptThisLoad) return [];
+    return family.entries.map((entry) => entry.remoteId);
+  }
+
+  get cloudOnlyRecords(): CloudOnlyRecordsV1 | null {
+    return this.data[KEY_CLOUD_ONLY_RECORDS];
+  }
+
+  /**
+   * True when the planner must not authorise any cloud deletion: a carrier was
+   * unreadable, or this device has used the feature and the records are gone.
+   * The consumer treats it as "suppress every `DeleteRemote` this round" —
+   * strictly broader than the cloud-only paths themselves, because an
+   * unreadable family cannot name the paths it lost.
+   */
+  get cloudOnlyRecordsCorrupt(): boolean {
+    return this.cloudOnlyRecordsCorruptThisLoad;
+  }
+
+  /** True when the readable record family belongs to another cloud scope. */
+  get cloudOnlyRecordsScopeMismatch(): boolean {
+    return this.cloudOnlyRecordsScopeMismatchThisLoad;
+  }
+
+  /** True when no carrier existed and the feature was never used here. */
+  get cloudOnlyRecordsNeverSeen(): boolean {
+    return this.cloudOnlyRecordsNeverSeenThisLoad;
+  }
+
+  /** Sidecar paths for the active book. */
+  private cloudOnlySidecarPaths(): CloudOnlySidecarPathsV1 {
+    const paths = this.bookPaths();
+    return {
+      file: paths.cloudOnlyRecordsFile,
+      nextFile: `${paths.cloudOnlyRecordsFile}.next`,
+      previousFile: `${paths.cloudOnlyRecordsFile}.previous`,
+    };
+  }
+
+  /** Write the sidecar first (verified), then the `data.json` mirror. */
+  private async writeCloudOnlyRecordsCarrier(
+    records: CloudOnlyRecordsV1,
+  ): Promise<void> {
+    const paths = this.cloudOnlySidecarPaths();
+    assertCloudOnlySidecarLocation(paths);
+    await writeCloudOnlyRecordsSidecarV1({
+      adapter: this.plugin.app.vault.adapter,
+      paths,
+      records,
+    });
+    await this.commitPluginData((current) => ({
+      ...current,
+      [KEY_CLOUD_ONLY_RECORDS]: records,
+    }));
+  }
+
+  /**
+   * Commit one content change: bump the generation, write the sidecar (which
+   * refuses to overwrite a newer on-disk generation), then the mirror.
+   *
+   * Every mutation goes through here so the four carriers always agree on the
+   * revision (`DECISIONS` 2026-12-03.04). Repairs do not: they keep whatever
+   * generation they read, which is why they call the low-level writer directly.
+   */
+  private async commitCloudOnlyRecordsChange(
+    current: CloudOnlyRecordsV1 | null,
+    next: CloudOnlyRecordsV1,
+  ): Promise<CloudOnlyRecordsV1> {
+    const bumped = bumpCloudOnlyRevisionV1(current, next);
+    await this.writeCloudOnlyRecordsCarrier(bumped);
+    this.data = { ...this.data, [KEY_CLOUD_ONLY_RECORDS]: bumped };
+    return bumped;
+  }
+
+  /**
+   * Record one released file. The sidecar write happens before anything is
+   * deleted locally, so a failure here must abort the release instead of
+   * leaving an unrecorded absent file.
+   */
+  async recordCloudOnlyFile(entry: CloudOnlyEntryV1): Promise<void> {
+    const scope = this.v2Envelope?.scope ?? this.remoteState?.scope ?? null;
+    if (!scope) throw new Error("Cannot record a cloud-only file without an active scope");
+    if (this.cloudOnlyRecordsCorruptThisLoad) {
+      throw new Error("Cloud-only records are unreadable; refusing to add releases");
+    }
+    const current = this.data[KEY_CLOUD_ONLY_RECORDS]
+      ?? emptyCloudOnlyRecordsV1(scope);
+    const next = upsertCloudOnlyEntryV1(current, entry);
+    if (!next) {
+      throw new Error(
+        "Cloud-only record rejected: path not eligible or record family is full",
+      );
+    }
+    if (sameCloudOnlyRecordsV1(current, next)) return;
+    await this.commitCloudOnlyRecordsChange(current, next);
+    this.cloudOnlyRecordsNeverSeenThisLoad = false;
+  }
+
+  /** Drop release records by path (hydration, local recovery, subtree delete). */
+  async removeCloudOnlyFiles(paths: readonly string[]): Promise<void> {
+    const current = this.data[KEY_CLOUD_ONLY_RECORDS];
+    if (!current) return;
+    const next = removeCloudOnlyEntriesV1(current, paths);
+    if (next === current) return;
+    await this.commitCloudOnlyRecordsChange(current, next);
+  }
+
+  /** Drop release records by cloud identity (rename follow, deleted remotely). */
+  async removeCloudOnlyFilesByRemoteId(remoteIds: readonly string[]): Promise<void> {
+    const current = this.data[KEY_CLOUD_ONLY_RECORDS];
+    if (!current) return;
+    const next = removeCloudOnlyEntriesByRemoteIdV1(current, remoteIds);
+    if (next === current) return;
+    await this.commitCloudOnlyRecordsChange(current, next);
+  }
+
+  /** Replace the whole family (reconcile results, scope adoption). */
+  async replaceCloudOnlyRecords(family: CloudOnlyRecordsV1): Promise<void> {
+    const current = this.data[KEY_CLOUD_ONLY_RECORDS];
+    if (current && sameCloudOnlyRecordsV1(current, family)) return;
+    // Reconcile results describe the same facts, so they must not be able to
+    // roll the generation backwards; the bump keeps every carrier monotonic.
+    await this.commitCloudOnlyRecordsChange(current, family);
+    this.cloudOnlyRecordsCorruptThisLoad = false;
+    this.cloudOnlyRecordsScopeMismatchThisLoad = false;
+    this.cloudOnlyRecordsNeverSeenThisLoad = !family.everEnabled;
+  }
+
+  /**
+   * Align release records with the committed facts. State-only: no local or
+   * cloud mutation happens here.
+   *
+   * Three facts can drift while a file is released:
+   * - the cloud identity still exists but at another path (rename/move), so the
+   *   record would keep explaining an old absence and paint a phantom row;
+   * - the bytes are back locally (restored by hand, or written by a path that
+   *   never went through `fetchReleasedFile`), so the record protects nothing;
+   * - the cloud identity is gone AND a different object now sits at the same
+   *   path (another device deleted and re-uploaded). When the occupant provably
+   *   carries the same bytes (a shared strong hash or cTag — never eTag alone,
+   *   which is not cross-object content evidence), the record follows the
+   *   replacement identity: the file the user released is still that file, and
+   *   a same-path folder adoption must not download it back (`DECISIONS`
+   *   2026-12-03.10 point 7). With different or unprovable content the record
+   *   retires so the new file syncs normally (`DECISIONS` 2026-12-03.04).
+   *   Neither branch authorises a delete — the old object is provably absent.
+   *
+   * A cloud identity that is merely absent (and whose path is still free) is
+   * NOT touched: "missing" is a state the user resolves explicitly, and
+   * dropping the record would remove the only explanation for the absence (and
+   * unblock a later `DeleteRemote`).
+   *
+   * Returns whether the family changed. An unreadable family is left alone —
+   * this pass cannot name what it lost.
+   */
+  async reconcileCloudOnlyRecords(
+    isLocalFile: (path: string) => boolean,
+  ): Promise<boolean> {
+    const current = this.data[KEY_CLOUD_ONLY_RECORDS];
+    if (!current || this.cloudOnlyRecordsCorruptThisLoad) return false;
+    const remoteSnapshot = this.remoteSnapshot;
+    const remoteById = new Map<string, RemoteFileEntry>();
+    for (const remote of remoteSnapshot) {
+      remoteById.set(remote.driveId, remote);
+    }
+    // Same-path replacement is only provable against a COMPLETE index: an
+    // absent identity inside a partial listing says nothing, and the path might
+    // look free only because the listing stopped early.
+    const remoteByPath = this.hasCompleteRemoteFileIndex
+      ? new Map(remoteSnapshot.map((entry) => [entry.path, entry]))
+      : null;
+    const now = Date.now();
+    let changed = false;
+    const entries: CloudOnlyEntryV1[] = [];
+    // 删除记录簿只在真有一条记录「云端已无」时才读：正常设备一次都不解析。
+    let deletedByThisDevice: Set<string> | null = null;
+    const wasDeletedByThisDevice = async (
+      remoteId: string,
+    ): Promise<boolean> => {
+      if (!deletedByThisDevice) {
+        await this.ensureDeletionLedgerLoaded();
+        deletedByThisDevice = new Set(
+          this.deletionLedger.entries.map((entry) => entry.remoteId),
+        );
+      }
+      return deletedByThisDevice.has(remoteId);
+    };
+    // An occupant claimed by another record is that record's identity; reusing
+    // it here would give two entries the same path, which the strict read
+    // rejects and would turn the whole family unreadable.
+    const recordRemoteIds = new Set(
+      current.entries.map((entry) => entry.remoteId),
+    );
+    for (const entry of current.entries) {
+      let local = false;
+      try {
+        local = isLocalFile(entry.path);
+      } catch {
+        // An unreadable local check says nothing about the file; keep the
+        // record, which is the safe direction.
+        local = false;
+      }
+      if (local) {
+        changed = true;
+        continue;
+      }
+      let remote = remoteById.get(entry.remoteId);
+      let rebound = false;
+      if (!remote) {
+        const occupant = remoteByPath?.get(entry.path);
+        if (occupant && occupant.driveId !== entry.remoteId) {
+          // Same bytes at the same path are still the file this device
+          // released; the cloud only replaced its identity (for example when a
+          // folder was re-adopted at the same path). Follow the new identity so
+          // the next round keeps suppressing it instead of downloading it back.
+          // Cross-identity evidence is narrow on purpose: a shared strong hash
+          // or cTag, never eTag alone. Unproven content retires the record
+          // below, which keeps the 2026-12-03.04 behaviour.
+          if (
+            recordRemoteIds.has(occupant.driveId)
+            || !cloudOnlyReplacementContentProvablyMatchesV1(entry, occupant)
+          ) {
+            changed = true;
+            continue;
+          }
+          remote = occupant;
+          rebound = true;
+        }
+      }
+      if (!remote) {
+        // 本设备亲手删掉的云端副本：删除记录簿里有同一个 id 的线索。记录
+        // 原本解释的缺席已经是「我们自己删的」，继续留着只会画一条永远删
+        // 不掉的「云端已没有」行；这也是「删除已回读确认、进程在清记录前
+        // 退出」窗口的自愈出口（`DECISIONS` 2026-12-03.09）。
+        if (await wasDeletedByThisDevice(entry.remoteId)) {
+          changed = true;
+          continue;
+        }
+        entries.push(entry);
+        continue;
+      }
+      const factsChanged = rebound || remote.path !== entry.path
+        || remote.size !== entry.size
+        || remote.eTag !== entry.eTag
+        || (remote.cTag || undefined) !== entry.cTag
+        || (remote.sha256Hash || undefined) !== entry.sha256Hash;
+      if (!factsChanged) {
+        entries.push(entry);
+        continue;
+      }
+      changed = true;
+      entries.push({
+        version: 1,
+        remoteId: remote.driveId,
+        path: remote.path,
+        size: remote.size,
+        eTag: remote.eTag,
+        ...(remote.cTag ? { cTag: remote.cTag } : {}),
+        ...(remote.sha256Hash ? { sha256Hash: remote.sha256Hash } : {}),
+        // 只是改名/移动时内容没变，释放前本机时间仍然描述这份内容；真被别的
+        // 设备改过才丢弃它，让列表按新的云端时间排位、取回按云端时间落盘。
+        ...(entry.localMtime !== undefined
+          && cloudOnlyContentMatches(entry, remote)
+          ? { localMtime: entry.localMtime }
+          : {}),
+        ...(entry.localCtime !== undefined
+          && cloudOnlyContentMatches(entry, remote)
+          ? { localCtime: entry.localCtime }
+          : {}),
+        recordedAt: entry.recordedAt,
+        lastRemoteSeenAt: now,
+        source: entry.source,
+        ...(entry.unresolved ? { unresolved: entry.unresolved } : {}),
+      });
+    }
+    if (!changed) return false;
+    entries.sort((left, right) =>
+      left.path < right.path ? -1 : left.path > right.path ? 1 : 0);
+    await this.replaceCloudOnlyRecords({ ...current, entries });
+    return true;
+  }
+
+  /**
+   * Mark a released path as "being fetched back".
+   *
+   * Callers must pair this with {@link finishCloudOnlyHydration} in a `finally`.
+   * The exclusion is deliberately in-memory only: a crash loses it, which is
+   * the safe direction — the record resumes suppressing and the next attempt
+   * starts over.
+   */
+  beginCloudOnlyHydration(path: string): void {
+    this.cloudOnlyHydratingPaths.add(path);
+  }
+
+  /**
+   * Finish a hydration attempt.
+   *
+   * On success the record is removed; on failure it stays, which restores the
+   * suppression for that path. Removing the record is a separate awaited write,
+   * so "downloaded but record still present" is recoverable: the next round
+   * sees a local file plus a record and treats the release as abandoned.
+   */
+  async finishCloudOnlyHydration(path: string, ok: boolean): Promise<void> {
+    this.cloudOnlyHydratingPaths.delete(path);
+    if (!ok) return;
+    await this.removeCloudOnlyFiles([path]);
+  }
+
+  /** True when a hydration is in flight for this path (single-flight guard). */
+  isCloudOnlyHydrating(path: string): boolean {
+    return this.cloudOnlyHydratingPaths.has(path);
+  }
+
+  /** Await any background commit-witness append before shutdown. A failure
+   *  leaves the IndexedDB authority intact; the next load's recovery
+   *  reconciliation repairs the missing witness. */
+  async settleIndexedDbWitness(): Promise<void> {
+    await this.v2IndexedDbStore?.settleRecoveryWitness();
+  }
+
   async close(): Promise<void> {
+    await this.settleIndexedDbWitness().catch(() => undefined);
     await this.v2IndexedDbStore?.close();
     await this.remoteScopeRecoveryEvidenceStore?.close();
     this.v2IndexedDbStore = null;
@@ -1317,6 +2039,26 @@ export class StateManager {
 
   /** Load all state from plugin data */
   async load(): Promise<void> {
+    await this.loadStateAuthority();
+    // Runs after every authority exit path (V2, legacy, blocked) so the plan
+    // always has a settled three-state answer about the release records before
+    // the first sync round reads them.
+    await this.resolveCloudOnlyRecordsCarrier();
+  }
+
+  /**
+   * Load the state authority (V2 manifest/envelope, or the legacy runtime).
+   *
+   * Every probe here is fail-closed: an unreadable presence, witness or
+   * migration control record records a load block instead of letting a later
+   * phase guess the authority.
+   */
+  private async loadStateAuthority(): Promise<void> {
+    if (this.localStorageCleanupTimer !== null) {
+      compatClearTimeout(this.localStorageCleanupTimer);
+      this.localStorageCleanupTimer = null;
+    }
+    this.ancestorMaintenanceTask = null;
     await this.v2IndexedDbStore?.close();
     await this.remoteScopeRecoveryEvidenceStore?.close();
     this.v2Envelope = null;
@@ -1540,6 +2282,7 @@ export class StateManager {
       this.setV2StateLoadBlock(
         classifyV2StateLoadError(error),
         "v2",
+        error,
       );
       return { blocked: true };
     }
@@ -1586,6 +2329,7 @@ export class StateManager {
       this.setV2StateLoadBlock(
         classifyV2StateLoadError(error),
         manifestPresent ? "v2" : "unknown",
+        error,
       );
       return { blocked: true };
     }
@@ -1615,6 +2359,7 @@ export class StateManager {
         this.setV2StateLoadBlock(
           classifyV2StateLoadError(error),
           "v2",
+          error,
         );
         return { blocked: true };
       }
@@ -1692,6 +2437,7 @@ export class StateManager {
         this.setV2StateLoadBlock(
           classifyV2StateLoadError(error),
           "v2",
+          error,
         );
         return;
       }
@@ -1917,6 +2663,7 @@ export class StateManager {
           )
         : classifyV2StateLoadError(failure),
       "v2",
+      failure,
     );
     return;
   }
@@ -2114,6 +2861,13 @@ export class StateManager {
       [KEY_LOCAL_ONLY_COPIES]:
         readLocalOnlyCopiesV1(saved[KEY_LOCAL_ONLY_COPIES])
         ?? emptyLocalOnlyCopiesV1(),
+      // The mirror only supplies what this session can plan with; the
+      // authoritative copy is the sidecar, resolved later by
+      // `resolveCloudOnlyRecordsCarrier` once the active scope is known. A
+      // mirror that fails its strict read becomes `null` here and the carrier
+      // step either recovers from the sidecar or marks the session corrupt.
+      [KEY_CLOUD_ONLY_RECORDS]:
+        readCloudOnlyRecordsV1(saved[KEY_CLOUD_ONLY_RECORDS]),
       [KEY_DELETION_LEDGER]:
         readDeletionLedgerV1(saved[KEY_DELETION_LEDGER])
         ?? emptyDeletionLedgerV1(),
@@ -2163,6 +2917,306 @@ export class StateManager {
     } as PluginData;
   }
 
+  /**
+   * Schedule one maintenance pass after the current round has visibly
+   * settled. The delay is deliberate: the round result renders first, and the
+   * pass then runs in the background instead of extending the sync's
+   * perceived duration. A second schedule is coalesced.
+   */
+  scheduleLocalStorageCleanup(trigger: "startup" | "healthy"): void {
+    if (this.localStorageCleanupTimer !== null) return;
+    const delay = trigger === "startup" ? 2_000 : 500;
+    this.localStorageCleanupTimer = compatSetTimeout(() => {
+      this.localStorageCleanupTimer = null;
+      void this.runLocalStorageCleanup(trigger);
+    }, delay);
+  }
+
+  /**
+   * Device-local storage maintenance.
+   *
+   * Startup runs only the runtime cleanup: ancestors need a committed envelope
+   * and are left to the healthy-round tail so no publication can race the
+   * sweep. Healthy rounds run both, each under its own throttle. Every failure
+   * is contained here: housekeeping must never turn a healthy sync into a
+   * failed one.
+   */
+  async runLocalStorageCleanup(
+    trigger: "startup" | "healthy",
+  ): Promise<LocalStorageCleanupResult | null> {
+    const now = Date.now();
+    const runtimeDue = trigger === "startup"
+      || now - this.lastRuntimeCleanupAt >= LOCAL_STORAGE_RUNTIME_CLEANUP_INTERVAL_MS;
+    const ancestorDue = trigger === "healthy"
+      && now - this.lastAncestorCleanupAt >= LOCAL_STORAGE_ANCESTOR_CLEANUP_INTERVAL_MS;
+    if (!runtimeDue && !ancestorDue) return null;
+
+    try {
+      if (runtimeDue) await this.removeRetiredAncestorManifestArtifacts();
+      const runtimeRoots = runtimeDue
+        ? await this.collectRuntimeCleanupRoots()
+        : [];
+      const mergeProtection = this.collectPendingMergeProtection();
+      let ancestorSkip: string | null = "not-due";
+      let ancestorPaths: { directory: string } | null = null;
+      let reachableAncestorHashes: ReadonlySet<string> | undefined;
+      if (ancestorDue) {
+        ancestorSkip = await this.ancestorCleanupSkipReason();
+        if (ancestorSkip === null) {
+          const paths = this.bookPaths();
+          ancestorPaths = { directory: paths.ancestorsV2Dir };
+          reachableAncestorHashes = this.collectReachableAncestorHashes();
+        }
+      }
+
+      const legacy = getEasySyncLegacyPaths(
+        this.plugin.app.vault,
+        this.plugin.manifest.id,
+      );
+      const ancestorRuns = ancestorDue && ancestorSkip === null;
+      const cleanupTask = runLocalStorageCleanupTask({
+        adapter: this.plugin.app.vault.adapter,
+        runtimeRoots,
+        legacyLocalArchiveDir: runtimeDue
+          ? `${legacy.tmpDir}/local-archive`
+          : undefined,
+        ancestorPaths: ancestorPaths ?? undefined,
+        reachableAncestorHashes,
+        protectedAncestorHashes: ancestorDue
+          ? this.collectProtectedConflictAncestorHashes()
+          : undefined,
+        pendingMergeKeys: mergeProtection.keys,
+        hasAnyPendingMerge: mergeProtection.hasAny,
+        now,
+      });
+      if (ancestorRuns) {
+        // A concurrent sync may publish an ancestor while this sweep is
+        // deciding what is unreachable. Publication waits for the sweep; the
+        // sweep itself is bounded per run, so this gate stays short.
+        this.ancestorMaintenanceTask = cleanupTask.then(
+          () => undefined,
+          () => undefined,
+        );
+      }
+      const result = await cleanupTask.finally(() => {
+        if (ancestorRuns) this.ancestorMaintenanceTask = null;
+      });
+
+      if (runtimeDue) this.lastRuntimeCleanupAt = now;
+      if (ancestorRuns) this.lastAncestorCleanupAt = now;
+      this.plugin.diag?.log?.("state", "local storage cleanup", {
+        trigger,
+        runtime: result.runtime,
+        ancestors: result.ancestors,
+        ancestorSkip: ancestorSkip ?? undefined,
+      });
+      return result;
+    } catch (error) {
+      this.plugin.diag?.warn(
+        "state",
+        "local storage cleanup failed",
+        describeError(error),
+      );
+      return null;
+    }
+  }
+
+  /**
+   * The ancestor manifest was retired; old devices may still have the current
+   * or legacy copy. Remove both as best-effort housekeeping. The object
+   * directory remains the only ancestor store.
+   */
+  private async removeRetiredAncestorManifestArtifacts(): Promise<void> {
+    const adapter = this.plugin.app.vault.adapter;
+    const legacy = getEasySyncLegacyPaths(
+      this.plugin.app.vault,
+      this.plugin.manifest.id,
+    );
+    const current = this.bookPaths();
+    for (const path of new Set([
+      current.ancestorManifestV2File,
+      current.ancestorManifestV2NextFile,
+      legacy.ancestorManifestV2File,
+      legacy.ancestorManifestV2NextFile,
+    ])) {
+      try {
+        if (await adapter.exists(path)) await adapter.remove(path);
+      } catch {
+        // Housekeeping only; a stale manifest cannot affect sync or merge.
+      }
+    }
+  }
+
+  private async collectRuntimeCleanupRoots(): Promise<RuntimeCleanupRoot[]> {
+    const adapter = this.plugin.app.vault.adapter;
+    const shared = getEasySyncPaths(
+      this.plugin.app.vault,
+      this.plugin.manifest.id,
+    );
+    const active = this.bookPaths();
+    const roots: RuntimeCleanupRoot[] = [
+      { runtimeDir: shared.tmpDir, mode: "active" },
+      { runtimeDir: active.tmpDir, mode: "active" },
+    ];
+    const profilesRoot = `${active.pluginDir}/state/profiles`;
+    try {
+      if (await adapter.exists(profilesRoot)) {
+        const listed = await adapter.list(profilesRoot);
+        for (const folder of listed.folders ?? []) {
+          const runtimeDir = `${folder.replace(/\\/g, "/").replace(/\/+$/, "")}/runtime`;
+          try {
+            if (await adapter.exists(runtimeDir)) {
+              roots.push({ runtimeDir, mode: "inactive" });
+            }
+          } catch {
+            // One unreadable book must not hide the others.
+          }
+        }
+      }
+    } catch {
+      // Book discovery is best effort; the shared and active roots still run.
+    }
+    return mergeRuntimeCleanupRoots(roots);
+  }
+
+  private collectPendingMergeProtection(): {
+    keys: Set<string>;
+    hasAny: boolean;
+  } {
+    const keys = new Set<string>();
+    let hasAny = false;
+    const addIntent = (intent: MutationIntent | undefined) => {
+      if (!intent || intent.action !== "merge" || intent.version !== 1) return;
+      hasAny = true;
+      if (intent.target) {
+        keys.add(
+          `${intent.operationId}|${intent.target.hash.toLowerCase()}|${intent.target.size}`,
+        );
+      }
+    };
+    const addRecord = (record: MutationLedgerEntryV1) => {
+      addIntent(record.intent);
+      const manual = record.manualResolution;
+      if (!manual) return;
+      if ("intent" in manual) addIntent(manual.intent);
+      if ("members" in manual) {
+        for (const member of manual.members) addIntent(member.intent);
+      }
+      if ("steps" in manual) {
+        for (const step of manual.steps) addIntent(step.intent);
+      }
+    };
+    for (const record of this.mutationLedger) addRecord(record);
+    for (const entry of this.mutationRecoveryQuarantine) {
+      addRecord(entry.record);
+    }
+    return { keys, hasAny };
+  }
+
+  private collectReachableAncestorHashes(): ReadonlySet<string> {
+    const hashes = new Set<string>();
+    const envelope = this.v2Envelope;
+    if (!envelope) return hashes;
+    const now = Date.now();
+    const historyCutoff = now - ANCESTOR_HISTORY_RETENTION_MS;
+    for (const anchor of Object.values(envelope.anchors.byAnchorId)) {
+      if (anchor.ancestorHash) hashes.add(anchor.ancestorHash.toLowerCase());
+      for (const version of anchor.previousAncestorHashes ?? []) {
+        // A future `at` from clock skew must not protect an object forever;
+        // treat it as "now" for the retention cutoff.
+        if (Math.min(version.at, now) >= historyCutoff) {
+          hashes.add(version.hash.toLowerCase());
+        }
+      }
+    }
+    return hashes;
+  }
+
+  private collectProtectedConflictAncestorHashes(): ReadonlySet<string> {
+    const hashes = new Set<string>();
+    for (const item of this.data[KEY_PENDING_CONFLICTS]) {
+      const tokenHash = item.decisionToken?.ancestorHash;
+      if (typeof tokenHash === "string") hashes.add(tokenHash.toLowerCase());
+      const evidenceHash = item.textMergeEvidence?.ancestorHash;
+      if (typeof evidenceHash === "string") {
+        hashes.add(evidenceHash.toLowerCase());
+      }
+    }
+    return hashes;
+  }
+
+  /**
+   * Ancestor cleanup runs only at the healthy-round tail. Any unresolved
+   * authority artifact (journal, publication slot, pending mutation, recovery
+   * hold, uncommitted ancestor) blocks the sweep; a pending conflict is handled
+   * by protecting its recorded ancestor hashes instead.
+   */
+  private async ancestorCleanupSkipReason(): Promise<string | null> {
+    const envelope = this.v2Envelope;
+    if (!envelope || this.legacyStateAllowed || this.v2StateLoadBlock) {
+      return "v2-unavailable";
+    }
+    if (
+      this.mutationLedgerCorrupt
+      || this.mutationRecoveryQuarantineCorrupt
+      || this.mutationLedger.length > 0
+      || this.mutationRecoveryQuarantine.length > 0
+    ) {
+      return "pending-mutation";
+    }
+    if (this.planReviewActive) return "plan-review";
+    if (this.pendingV2AncestorContent.size > 0) return "pending-ancestor";
+    if (
+      this.migrationHold
+      || this.v2CorruptRecoveryHold
+      || this.v2CorruptionEvidence
+      || envelope.remoteScopeRecovery
+    ) {
+      return "recovery-hold";
+    }
+
+    const paths = this.bookPaths();
+    const adapter = this.plugin.app.vault.adapter;
+    try {
+      if (
+        await adapter.exists(paths.stateV2NextFile)
+        || await adapter.exists(paths.stateV2PreviousFile)
+        || await adapter.exists(paths.stateV2RecoveryFile)
+        || await adapter.exists(paths.stateV2ScopeTransitionFile)
+        || await adapter.exists(paths.stateV2ScopeTransitionNextFile)
+      ) {
+        return "publication-pending";
+      }
+    } catch {
+      return "publication-unreadable";
+    }
+    if (this.v2Store) {
+      try {
+        if (await this.v2Store.hasRecoveryJournal()) return "publication-journal";
+      } catch {
+        return "publication-journal-unreadable";
+      }
+    }
+
+    const shared = getEasySyncPaths(
+      this.plugin.app.vault,
+      this.plugin.manifest.id,
+    );
+    for (const tmpDir of new Set([shared.tmpDir, paths.tmpDir])) {
+      try {
+        if (
+          await new LocalRecoveryJournal(adapter, tmpDir)
+            .hasPendingRecovery()
+        ) {
+          return "local-recovery";
+        }
+      } catch {
+        return "local-recovery-unreadable";
+      }
+    }
+    return null;
+  }
+
   /** Record one fully healthy round and retire old layout files after the
    * small, local-only migration grace period. Cleanup never affects sync. */
   async noteHealthySync(): Promise<void> {
@@ -2176,6 +3230,7 @@ export class StateManager {
       this.plugin.layoutMigrationStorage,
     );
     await this.pruneExpiredRecoveryClues();
+    this.scheduleLocalStorageCleanup("healthy");
   }
 
   /**
@@ -3467,11 +4522,7 @@ export class StateManager {
   ): AncestorStoreV2 {
     return new AncestorStoreV2(
       this.plugin.app.vault.adapter,
-      {
-        directory: paths.ancestorsV2Dir,
-        manifest: paths.ancestorManifestV2File,
-        manifestNext: paths.ancestorManifestV2NextFile,
-      },
+      { directory: paths.ancestorsV2Dir },
     );
   }
 
@@ -4333,30 +5384,25 @@ export class StateManager {
         ? Object.entries(source.baseContentEntries)
         : []
     ).sort(([left], [right]) => left.localeCompare(right));
-    // One inventory rebuild for the whole migration snapshot instead of one
-    // per file: the objects are individually verified by putText, and the
-    // manifest is only their rebuildable index.
-    await store.runManifestBatch(async () => {
-      for (const [path, content] of entries) {
-        const base = baseByPath.get(path);
-        const bytes = new TextEncoder().encode(content).buffer;
-        if (
-          !base
-          || bytes.byteLength !== base.size
-          || await sha256Hex(bytes) !== base.hash
-        ) {
-          rejected++;
-          continue;
-        }
-        try {
-          const hash = await store.putText(bytes);
-          if (hash === base.hash) hashesByPath[path] = hash;
-          else unavailable++;
-        } catch {
-          unavailable++;
-        }
+    for (const [path, content] of entries) {
+      const base = baseByPath.get(path);
+      const bytes = new TextEncoder().encode(content).buffer;
+      if (
+        !base
+        || bytes.byteLength !== base.size
+        || await sha256Hex(bytes) !== base.hash
+      ) {
+        rejected++;
+        continue;
       }
-    });
+      try {
+        const hash = await store.putText(bytes);
+        if (hash === base.hash) hashesByPath[path] = hash;
+        else unavailable++;
+      } catch {
+        unavailable++;
+      }
+    }
     return {
       hashesByPath,
       sourceEntries: entries.length,
@@ -6371,17 +7417,35 @@ export class StateManager {
    * retired with its stale pending delete in the same commit. No Vault or
    * Graph mutation is performed. A record changed since review returns false
    * and leaves the envelope publication in place for the next recovery round.
+   * `remote` is the live batch's replacement object: publishing it first lets
+   * the equal-read controller bind the new identity, while recovery-time
+   * callers (which already observed it) omit it.
    */
   async settleReplacedIdentityUploadResolved(input: {
     expectedRecord: Readonly<MutationLedgerEntryV1>;
     entry: BaseFileEntry;
     oldRemoteId: string;
+    remote?: RemoteFileEntry;
   }): Promise<boolean> {
     if (this.v2StateLoadBlock || !this.v2Envelope || this.legacyStateAllowed) {
       throw new Error("Replaced-identity rebind requires active V2 authority");
     }
     if (this.mutationLedgerCorrupt) {
       throw new Error("Mutation recovery ledger is corrupt");
+    }
+    if (input.remote) {
+      if (
+        input.remote.path !== input.entry.path
+        || input.remote.eTag !== input.entry.eTag
+      ) {
+        throw new Error(
+          "Replaced-identity rebind remote does not match the base entry",
+        );
+      }
+      if (!input.remote.parentId) {
+        throw new Error("Replaced-identity rebind remote is missing its parent");
+      }
+      await this.applyRemoteMutations([input.remote], []);
     }
     await this.commitV2State((current) =>
       upsertBaseStateEnvelopeV2(current, [input.entry]));
@@ -6460,17 +7524,23 @@ export class StateManager {
     if (this.v2Envelope.remoteIndex.complete !== true) {
       throw new Error("Folder recovery settlement requires a complete remote observation");
     }
-    const audit: ManualMutationResolutionAuditV1 = {
-      version: 1,
-      sourceOperationId: record.intent.operationId,
-      resolutionOperationId: `${record.intent.operationId}-auto-observed-settle`,
-      path: record.intent.path,
-      choice: "as-observed",
-      action: record.intent.action,
-      externalMutation: false,
-      selectedAt: Date.now(),
-      completedAt: Date.now(),
-    };
+    return await this.retireMutationRecordAsObserved(
+      record,
+      this.observedSettlementAudit(record),
+    );
+  }
+
+  /**
+   * Zero-write retirement for one blocked record whose effects are already
+   * whatever the current two-sided facts say: exact-record CAS, one
+   * `as-observed` audit entry, ledger removal only. It never writes the
+   * envelope, the Vault or Graph; callers stay responsible for proving their
+   * own shape and path class before invoking it.
+   */
+  private async retireMutationRecordAsObserved(
+    record: Readonly<MutationLedgerEntryV1>,
+    audit: ManualMutationResolutionAuditV1,
+  ): Promise<boolean> {
     let retired = false;
     await this.commitPluginData((current) => {
       const index = findUniqueMutationLedgerRecordIndex(
@@ -6487,7 +7557,7 @@ export class StateManager {
         // (2026-09-20 死路现场）。Fail-closed on the ledger is unchanged —
         // nothing is written either way.
         throw new Error(
-          `Folder recovery settlement record no longer matches the stored entry (CAS): ${record.intent.operationId}`,
+          `Recovery settlement record no longer matches the stored entry (CAS): ${record.intent.operationId}`,
         );
       }
       retired = true;
@@ -6498,13 +7568,115 @@ export class StateManager {
         ),
         [KEY_MANUAL_MUTATION_RESOLUTION_AUDIT]: [
           ...current[KEY_MANUAL_MUTATION_RESOLUTION_AUDIT].filter(
-            (entry) => entry.resolutionOperationId !== audit.resolutionOperationId,
+            (entry) =>
+              entry.resolutionOperationId !== audit.resolutionOperationId,
           ),
           audit,
         ].slice(-20),
       };
     });
+    if (retired) this.pendingV2AncestorContent.delete(record.intent.path);
     return retired;
+  }
+
+  /** Shared `as-observed` audit shape for zero-write retirement exits. */
+  private observedSettlementAudit(
+    record: Readonly<MutationLedgerEntryV1>,
+  ): ManualMutationResolutionAuditV1 {
+    return {
+      version: 1,
+      sourceOperationId: record.intent.operationId,
+      resolutionOperationId: `${record.intent.operationId}-auto-observed-settle`,
+      path: record.intent.path,
+      choice: "as-observed",
+      action: record.intent.action,
+      externalMutation: false,
+      selectedAt: Date.now(),
+      completedAt: Date.now(),
+    };
+  }
+
+  /**
+   * Zero-write exit for one blocked **receipted** ordinary-file record on the
+   * EasySync self-sync bundle (main.js / manifest.json / styles.css).
+   *
+   * The self-update bundle has no manual keep-side review (2026-08-05) and no
+   * plugin-ownership channel (2026-08-23.03 / 2026-09-23（四）); before this
+   * exit, a receipt whose remote version was superseded could only be cleared
+   * by forced reset (field case 2026-12-01, iOS 1.7.4, manifest.json). The
+   * record's receipt proves the upload request was answered; whether it landed
+   * or was later overwritten, the path's next state is fully re-derived from
+   * the current two-sided facts by ordinary planning — including the existing
+   * self-sync bundle ordering (manifest version, then main.js build stamp).
+   *
+   * Every gate is fail-closed: active V2 authority, intact ledger, receipt
+   * present, upload/download only, ordinary bounded record, exact self-sync
+   * path under the host-reported install folder, matching scope and a complete
+   * remote observation. The settle removes the record and writes one audit
+   * entry; it never touches the envelope, the Vault or Graph.
+   */
+  async settleSelfSyncBundleRecordAsObserved(input: {
+    expectedRecord: Readonly<MutationLedgerEntryV1>;
+  }): Promise<boolean> {
+    if (this.v2StateLoadBlock || !this.v2Envelope || this.legacyStateAllowed) {
+      throw new Error(
+        "Self-sync recovery settlement requires active V2 authority",
+      );
+    }
+    if (this.mutationLedgerCorrupt) {
+      throw new Error("Mutation recovery ledger is corrupt");
+    }
+    const record = input.expectedRecord;
+    const intent = record.intent;
+    if (isFolderMutationIntent(intent) || intent.version !== 1) {
+      throw new Error(
+        "Only a receipted upload/download self-sync bundle record may settle as observed",
+      );
+    }
+    const fileIntent: MutationIntentV1 = intent;
+    if (
+      (fileIntent.action !== "upload" && fileIntent.action !== "download")
+      || fileIntent.stateEffect !== undefined
+      || fileIntent.sourcePath !== undefined
+      || fileIntent.target !== undefined
+      || record.receipt === null
+      || record.manualResolution !== undefined
+    ) {
+      throw new Error(
+        "Only a receipted upload/download self-sync bundle record may settle as observed",
+      );
+    }
+    if (!sameSyncScope(intent.scope, this.v2Envelope.scope)) {
+      throw new Error(
+        `Self-sync recovery settlement scope no longer matches: ${intent.operationId}`,
+      );
+    }
+    if (this.v2Envelope.remoteIndex.complete !== true) {
+      throw new Error(
+        "Self-sync recovery settlement requires a complete remote observation",
+      );
+    }
+    if (!isOrdinaryFileRecoveryRecord(record, this.v2Envelope.scope)) {
+      throw new Error(
+        "Self-sync recovery settlement requires an ordinary file recovery record",
+      );
+    }
+    if (
+      !isEasySyncSelfSyncFilePath(
+        intent.path,
+        this.plugin.app.vault.configDir,
+        this.plugin.manifest.id,
+        this.plugin.manifest.dir,
+      )
+    ) {
+      throw new Error(
+        `Self-sync recovery settlement path is not the EasySync bundle: ${intent.path}`,
+      );
+    }
+    return await this.retireMutationRecordAsObserved(
+      record,
+      this.observedSettlementAudit(record),
+    );
   }
 
   async recordMutationReceipt(receipt: MutationReceiptV1): Promise<void> {
@@ -6540,7 +7712,7 @@ export class StateManager {
         const gateReason = !preparedCandidate
           ? "scope does not match the committed envelope"
           : "record shape is not an ordinary file recovery record";
-        throw new Error(
+        throw new MutationReceiptEvidenceError(
           `Mutation receipt evidence is invalid (${gateReason}): ${receipt.operationId}`,
         );
       }
@@ -6566,6 +7738,27 @@ export class StateManager {
     if (this.mutationLedgerCorrupt) throw new Error("Mutation recovery ledger is corrupt");
     await this.commitPluginData((current) =>
       this.applyMutationReceipts(current, receipts));
+  }
+
+  /**
+   * Per-record fallback for a batch whose evidence gate refused at least one
+   * member. Valid receipts stay durable and the refused operation ids are
+   * returned so the executor can settle or isolate exactly those records.
+   * Only an evidence refusal is absorbed; storage failures still throw.
+   */
+  async recordMutationReceiptsResilient(
+    receipts: readonly MutationReceiptV1[],
+  ): Promise<ReadonlySet<string>> {
+    const refused = new Set<string>();
+    for (const receipt of receipts) {
+      try {
+        await this.recordMutationReceipt(receipt);
+      } catch (error) {
+        if (!(error instanceof MutationReceiptEvidenceError)) throw error;
+        refused.add(receipt.operationId);
+      }
+    }
+    return refused;
   }
 
   private applyMutationReceipts(
@@ -6597,7 +7790,7 @@ export class StateManager {
         const gateReason = !preparedCandidate
           ? "scope does not match the committed envelope"
           : "record shape is not an ordinary file recovery record";
-        throw new Error(
+        throw new MutationReceiptEvidenceError(
           `Mutation receipt evidence is invalid (${gateReason}): ${receipt.operationId}`,
         );
       }
@@ -7332,8 +8525,29 @@ export class StateManager {
 
   // ---- Base Content Cache (for three-way merge) ----
 
+  /**
+   * Text below the host config directory never needs an ancestor: automatic
+   * text merge excludes the whole subtree, and the recovery UI does not expose
+   * it. Without this gate every community-plugin bundle update writes another
+   * 1–2 MiB ancestor that no reader can ever use.
+   *
+   * Use the live config dir instead of a hard-coded ".obsidian" (custom config
+   * dirs are supported). Compare without case folding: on a case-sensitive
+   * host a user folder named ".OBSIDIAN" is ordinary content, not config.
+   */
+  private isConfigDirAncestorPath(path: string): boolean {
+    const configDir = getConfigDir(this.plugin.app.vault)
+      .replace(/\\/g, "/")
+      .replace(/\/+$/, "");
+    if (configDir.length === 0) return false;
+    const normalizedPath = path.replace(/\\/g, "/");
+    return normalizedPath === configDir
+      || normalizedPath.startsWith(`${configDir}/`);
+  }
+
   cacheBaseContent(path: string, content: string | ArrayBuffer): void {
     if (!this.v2Envelope || !isTextFile(path)) return;
+    if (this.isConfigDirAncestorPath(path)) return;
     const copy = typeof content === "string"
       ? content
       : content.slice(0);
@@ -7358,38 +8572,180 @@ export class StateManager {
       ?? undefined;
   }
 
+  /** Previous confirmed baselines for one path, newest first, within the
+   *  retention window. The caller skips versions whose object is missing. */
+  ancestorHistoryForPath(path: string): readonly SyncAncestorVersionV2[] {
+    const anchor = Object.values(this.v2Envelope?.anchors.byAnchorId ?? {})
+      .find((entry) => entry.lastPath === path);
+    if (!anchor?.previousAncestorHashes) return [];
+    const cutoff = Date.now() - ANCESTOR_HISTORY_RETENTION_MS;
+    return anchor.previousAncestorHashes.filter(
+      (version) => version.at >= cutoff,
+    );
+  }
+
+  async getBaseContentByHash(hash: string): Promise<string | undefined> {
+    if (!this.v2Envelope || !this.ancestorStoreV2) return undefined;
+    return (await this.ancestorStoreV2.getText(hash)) ?? undefined;
+  }
+
+  /**
+   * Best-effort, bounded backfill of ancestors for anchors whose local bytes
+   * still exactly match the committed version.
+   *
+   * Several state paths publish an anchor without staging its content: the
+   * V1→V2 migration, the unchanged-eTag reconcile, path-only convergence,
+   * remote/corrupt recovery candidates, same-path folder fusion, released-file
+   * fetch and restore. The merge and the recovery snapshot then silently lose
+   * that file's local baseline. This runs after the round's checkpoints settle,
+   * when the envelope is the round's final state.
+   *
+   * Only exact byte matches are accepted, so a conflict, a deleted/renamed
+   * path, a released (cloud-only) file, a non-text/oversized file or a config-
+   * directory file can never be backfilled. The ancestor-cleanup safety gate is
+   * reused: an unresolved mutation, recovery hold, pending publication, active
+   * plan review or pending ancestor defers the work to a later healthy round.
+   */
+  async backfillVerifiedAncestors(options?: {
+    maxEntries?: number;
+    maxBytes?: number;
+    maxMs?: number;
+  }): Promise<AncestorBackfillResultV1> {
+    const empty: AncestorBackfillResultV1 = {
+      candidates: 0,
+      verified: 0,
+      published: 0,
+      bytes: 0,
+      skippedReason: null,
+    };
+    const envelope = this.v2Envelope;
+    if (!envelope) return { ...empty, skippedReason: "v2-unavailable" };
+    // The released-path exclusion would silently become empty if this family is
+    // unreadable; defer instead of backfilling a file the user is releasing.
+    if (this.cloudOnlyRecordsCorruptThisLoad) {
+      return { ...empty, skippedReason: "cloud-only-unreadable" };
+    }
+    const released = new Set(this.cloudOnlyPaths);
+    const pendingConflictPaths = new Set(
+      this.data[KEY_PENDING_CONFLICTS].map((item) => item.path),
+    );
+    const candidates = Object.values(envelope.anchors.byAnchorId)
+      .filter((anchor) => {
+        if (
+          typeof anchor.ancestorHash === "string"
+          && anchor.ancestorHash === anchor.contentHash
+        ) return false;
+        if (!anchor.lastPath || typeof anchor.remoteETag !== "string") return false;
+        if (!isTextFile(anchor.lastPath)) return false;
+        if (anchor.size > 2 * 1024 * 1024) return false;
+        if (this.isConfigDirAncestorPath(anchor.lastPath)) return false;
+        if (released.has(anchor.lastPath)) return false;
+        if (pendingConflictPaths.has(anchor.lastPath)) return false;
+        return true;
+      })
+      .sort((left, right) => left.lastPath.localeCompare(right.lastPath));
+    if (candidates.length === 0) return empty;
+
+    const skippedReason = await this.ancestorCleanupSkipReason();
+    if (skippedReason) {
+      return { ...empty, candidates: candidates.length, skippedReason };
+    }
+
+    const maxEntries = options?.maxEntries
+      ?? (hostPlatformFacts.isMobileApp ? 64 : 200);
+    const maxBytes = options?.maxBytes
+      ?? (hostPlatformFacts.isMobileApp ? 8 * 1024 * 1024 : 16 * 1024 * 1024);
+    const maxMs = options?.maxMs ?? 5000;
+    const startedAt = Date.now();
+    const adapter = this.plugin.app.vault.adapter;
+    const entries: BaseFileEntry[] = [];
+    let bytesRead = 0;
+    for (const anchor of candidates) {
+      if (
+        entries.length >= maxEntries
+        || bytesRead >= maxBytes
+        || Date.now() - startedAt >= maxMs
+      ) break;
+      const eTag = anchor.remoteETag;
+      if (typeof eTag !== "string") continue;
+      let bytes: ArrayBuffer;
+      try {
+        bytes = await adapter.readBinary(anchor.lastPath);
+      } catch {
+        continue;
+      }
+      if (bytes.byteLength !== anchor.size) continue;
+      if (bytesRead + bytes.byteLength > maxBytes) break;
+      let hash: string;
+      try {
+        hash = await sha256Hex(bytes);
+      } catch {
+        continue;
+      }
+      if (hash !== anchor.contentHash) continue;
+      bytesRead += bytes.byteLength;
+      this.cacheBaseContent(anchor.lastPath, bytes);
+      entries.push({
+        path: anchor.lastPath,
+        hash: anchor.contentHash,
+        size: anchor.size,
+        eTag,
+      });
+    }
+    if (entries.length === 0) {
+      return { ...empty, candidates: candidates.length };
+    }
+    try {
+      const hashes = await this.publishPendingV2Ancestors(entries);
+      if (Object.keys(hashes).length > 0) {
+        await this.commitV2State((current) =>
+          attachBaseAncestorHashesV2(current, current, entries, hashes));
+      }
+      this.clearPendingV2AncestorContent(entries);
+      return {
+        candidates: candidates.length,
+        verified: entries.length,
+        published: Object.keys(hashes).length,
+        bytes: bytesRead,
+        skippedReason: null,
+      };
+    } catch (error) {
+      this.clearPendingV2AncestorContent(entries);
+      throw error;
+    }
+  }
+
   private async publishPendingV2Ancestors(
     entries: readonly BaseFileEntry[],
   ): Promise<Readonly<Record<string, string>>> {
     if (!this.v2Envelope || entries.length === 0) return {};
+    // Never publish an object while a background sweep is deciding what is
+    // unreachable: the sweep would see the new object but not its commit yet.
+    if (this.ancestorMaintenanceTask) {
+      await this.ancestorMaintenanceTask.catch(() => undefined);
+    }
     const store = this.ancestorStoreV2 ?? this.createAncestorStoreV2();
     this.ancestorStoreV2 = store;
-    // One checkpoint batch owns one manifest rebuild. Each putText still
-    // proves its own bytes before returning; only the derived inventory write
-    // is coalesced, so a crash mid-batch can never expose an unverified
-    // ancestor and the next put/sweep rebuilds the manifest from the objects.
-    return store.runManifestBatch(async () => {
-      const hashes: Record<string, string> = {};
-      for (const entry of entries) {
-        const content = this.pendingV2AncestorContent.get(entry.path);
-        if (content === undefined) continue;
-        const bytes = typeof content === "string"
-          ? new TextEncoder().encode(content).buffer
-          : content;
-        if (
-          bytes.byteLength !== entry.size
-          || await sha256Hex(bytes) !== entry.hash
-        ) continue;
-        try {
-          const hash = await store.putText(bytes);
-          if (hash === entry.hash) hashes[entry.path] = hash;
-        } catch {
-          // Ancestor availability is optional. Never attach a dangling hash or
-          // roll back an otherwise proven common-state checkpoint.
-        }
+    const hashes: Record<string, string> = {};
+    for (const entry of entries) {
+      const content = this.pendingV2AncestorContent.get(entry.path);
+      if (content === undefined) continue;
+      const bytes = typeof content === "string"
+        ? new TextEncoder().encode(content).buffer
+        : content;
+      if (
+        bytes.byteLength !== entry.size
+        || await sha256Hex(bytes) !== entry.hash
+      ) continue;
+      try {
+        const hash = await store.putText(bytes);
+        if (hash === entry.hash) hashes[entry.path] = hash;
+      } catch {
+        // Ancestor availability is optional. Never attach a dangling hash or
+        // roll back an otherwise proven common-state checkpoint.
       }
-      return hashes;
-    });
+    }
+    return hashes;
   }
 
   private clearPendingV2AncestorContent(
@@ -7455,6 +8811,20 @@ export class StateManager {
   get hasCompleteRemoteFolderIndex(): boolean {
     if (this.getV2PathView()) return true;
     return this.remoteState?.folderIndexComplete === true;
+  }
+
+  /**
+   * True only when the committed remote index is known to enumerate the whole
+   * scope. A path absent from an incomplete index proves nothing, so callers
+   * that want to call a cloud copy "gone" must gate on this.
+   */
+  get hasCompleteRemoteFileIndex(): boolean {
+    if (this.getV2PathView()) {
+      return this.v2Envelope?.remoteIndex.complete === true;
+    }
+    // V1 keeps no completeness flag; a persisted snapshot is the only signal.
+    // Released files are a V2-path feature, so this branch is a safe fallback.
+    return this.remoteState !== null;
   }
 
   /**
@@ -7700,28 +9070,112 @@ export class StateManager {
    * wrong data — so reads are fail-open and writes are best-effort from the
    * caller. Scope/TTL validation lives with the executor, which owns the
    * enumeration session.
+   *
+   * The durable shape is an append-only JSONL page journal (2026-12-04):
+   * loading replays every complete page; a legacy whole-object JSON file is
+   * accepted once and upgraded on the next append.
    */
   async getRemoteEnumCheckpoint(): Promise<RemoteEnumCheckpoint | null> {
     try {
       const adapter = this.plugin.app.vault.adapter;
       const path = this.bookPaths().remoteEnumCheckpointFile;
       if (!await adapter.exists(path)) return null;
-      const parsed = JSON.parse(await adapter.read(path)) as RemoteEnumCheckpoint;
-      if (
-        typeof parsed !== "object"
-        || parsed === null
-        || typeof parsed.scopeFingerprint !== "string"
-        || !parsed.scopeFingerprint
-        || typeof parsed.nextUrl !== "string"
-        || !parsed.nextUrl
-        || !Array.isArray(parsed.items)
-        || typeof parsed.startedAt !== "number"
-        || typeof parsed.updatedAt !== "number"
-      ) return null;
-      return parsed;
+      const raw = await adapter.read(path);
+      const legacy = parseLegacyRemoteEnumCheckpoint(raw);
+      if (legacy) {
+        // An upgrade can resume from the old whole-object shape once; the
+        // next append converts it to the journal.
+        this.remoteEnumJournalReady.delete(path);
+        return legacy;
+      }
+      const journal = parseRemoteEnumJournal(raw);
+      if (journal) {
+        this.remoteEnumJournalReady.add(path);
+        return journal;
+      }
+      this.remoteEnumJournalReady.delete(path);
+      return null;
     } catch {
       return null;
     }
+  }
+
+  /**
+   * Append one successfully enumerated page.
+   *
+   * The journal is a header line plus one line per page, so total written
+   * bytes stay linear in the number of items instead of re-serializing every
+   * item already seen on each page. The first call (or the first call after
+   * upgrading a legacy checkpoint) writes one snapshot line containing the
+   * items accumulated so far; the caller passes the same session it would
+   * have given to `saveRemoteEnumCheckpoint`, so no page is lost.
+   */
+  async appendRemoteEnumPage(
+    checkpoint: RemoteEnumCheckpoint,
+    page: RemoteEnumCheckpointPage,
+  ): Promise<void> {
+    const adapter = this.plugin.app.vault.adapter;
+    const paths = this.bookPaths();
+    try {
+      await adapter.mkdir(paths.tmpDir).catch(() => {});
+      await adapter.mkdir(`${paths.tmpDir}/cache`).catch(() => {});
+    } catch {
+      // Directory creation is best-effort; adapter writes re-report real errors.
+    }
+    if (typeof adapter.append !== "function") {
+      await this.saveRemoteEnumCheckpoint(checkpoint);
+      return;
+    }
+    const path = paths.remoteEnumCheckpointFile;
+    if (!this.remoteEnumJournalReady.has(path)) {
+      const snapshotWritten = await this.initializeRemoteEnumJournal(
+        adapter,
+        path,
+        checkpoint,
+      );
+      this.remoteEnumJournalReady.add(path);
+      // The snapshot already contains the current page; appending it again
+      // would duplicate its items on replay.
+      if (snapshotWritten) return;
+    }
+    await adapter.append(
+      path,
+      `${JSON.stringify({
+        nextUrl: page.nextUrl,
+        updatedAt: page.updatedAt,
+        values: page.values,
+      })}\n`,
+    );
+  }
+
+  /** Materialize header + accumulated snapshot unless the file is already a
+   *  readable journal. Returns true when the snapshot itself is the current
+   *  page's durable record. */
+  private async initializeRemoteEnumJournal(
+    adapter: DataAdapter,
+    path: string,
+    checkpoint: RemoteEnumCheckpoint,
+  ): Promise<boolean> {
+    let raw: string | null = null;
+    try {
+      if (await adapter.exists(path)) raw = await adapter.read(path);
+    } catch {
+      raw = null;
+    }
+    if (raw && parseRemoteEnumJournal(raw)) return false;
+    const header = {
+      kind: REMOTE_ENUM_JOURNAL_KIND,
+      schemaVersion: REMOTE_ENUM_JOURNAL_SCHEMA_VERSION,
+      scopeFingerprint: checkpoint.scopeFingerprint,
+      startedAt: checkpoint.startedAt,
+    };
+    const snapshot = {
+      nextUrl: checkpoint.nextUrl,
+      updatedAt: checkpoint.updatedAt,
+      values: checkpoint.items,
+    };
+    await adapter.write(path, `${JSON.stringify(header)}\n${JSON.stringify(snapshot)}\n`);
+    return true;
   }
 
   async saveRemoteEnumCheckpoint(checkpoint: RemoteEnumCheckpoint): Promise<void> {
@@ -7734,6 +9188,7 @@ export class StateManager {
       // Directory creation is best-effort; adapter.write re-reports real errors.
     }
     await adapter.write(paths.remoteEnumCheckpointFile, JSON.stringify(checkpoint));
+    this.remoteEnumJournalReady.delete(paths.remoteEnumCheckpointFile);
   }
 
   async clearRemoteEnumCheckpoint(): Promise<void> {
@@ -7741,9 +9196,56 @@ export class StateManager {
       const adapter = this.plugin.app.vault.adapter;
       const path = this.bookPaths().remoteEnumCheckpointFile;
       if (await adapter.exists(path)) await adapter.remove(path);
+      this.remoteEnumJournalReady.delete(path);
     } catch {
       // A leftover checkpoint is harmless (fail-open cache); removal is
       // best-effort so a reset/upgrade path never blocks on it.
+    }
+  }
+
+  /**
+   * Device-local token for the WebDAV manifest fast path.
+   *
+   * This is not authority: it only says which committed remote index and
+   * control observation the last complete verification produced. Any read,
+   * parse or validation failure returns null and makes the executor fall back
+   * to a real scan.
+   */
+  async getWebDavRemoteSnapshotCache(): Promise<WebDavRemoteSnapshotCacheV1 | null> {
+    try {
+      const adapter = this.plugin.app.vault.adapter;
+      const path = this.bookPaths().remoteSnapshotCacheFile;
+      if (!await adapter.exists(path)) return null;
+      return parseWebDavRemoteSnapshotCache(await adapter.read(path));
+    } catch {
+      return null;
+    }
+  }
+
+  async saveWebDavRemoteSnapshotCache(
+    cache: WebDavRemoteSnapshotCacheV1,
+  ): Promise<void> {
+    const adapter = this.plugin.app.vault.adapter;
+    const paths = this.bookPaths();
+    try {
+      await adapter.mkdir(paths.tmpDir).catch(() => {});
+      await adapter.mkdir(`${paths.tmpDir}/cache`).catch(() => {});
+    } catch {
+      // Directory creation is best-effort; adapter.write re-reports real errors.
+    }
+    await adapter.write(
+      paths.remoteSnapshotCacheFile,
+      serializeWebDavRemoteSnapshotCache(cache),
+    );
+  }
+
+  async clearWebDavRemoteSnapshotCache(): Promise<void> {
+    try {
+      const adapter = this.plugin.app.vault.adapter;
+      const path = this.bookPaths().remoteSnapshotCacheFile;
+      if (await adapter.exists(path)) await adapter.remove(path);
+    } catch {
+      // A leftover token is harmless; the executor revalidates it every round.
     }
   }
 
@@ -8051,7 +9553,11 @@ export class StateManager {
     scope: Readonly<SyncScope>,
   ): Promise<SyncScopeExpansionPreparation> {
     const marker = this.data[KEY_SYNC_SCOPE_EXPANSION];
-    if (!marker) return { status: "none" };
+    if (!marker) {
+      this.lastScopeExpansionMarkerObserved = false;
+      return { status: "none" };
+    }
+    this.lastScopeExpansionMarkerObserved = true;
     const state = await this.inspectSyncScopeExpansion(marker, scope);
     if (state === "already-applied" || state === "stale") {
       if (state === "stale") {
@@ -8255,10 +9761,12 @@ export class StateManager {
   }
 
   /**
-   * Move stale folder anchors to the spelling both sides already use. This is
-   * the state-only convergence for the case-only folder rename: local and
-   * remote agree on one spelling, but the committed anchor keeps the old one
-   * and every round re-emits the same conflict.
+   * Move stale folder anchors to the path both sides already use. Two
+   * state-only slices share this path: the case-only spelling rename and the
+   * non-case same-final-destination rename where the ordinary planner would
+   * otherwise emit `both-sides-moved`. In both cases local and remote already
+   * agree, but the committed anchor keeps the old path and every round
+   * re-emits the same conflict.
    *
    * The candidate slice is derived from current facts outside the commit and
    * every subtree anchor is re-projected against the committed remote index
@@ -8290,7 +9798,7 @@ export class StateManager {
         reason: "scope-changed",
       };
     }
-    const reviews = deriveConvergedFolderAnchorSpellingsV2({
+    const deriveInput = {
       envelope,
       localFiles: input.localFiles,
       localFolders: input.localFolders,
@@ -8301,7 +9809,21 @@ export class StateManager {
       ...(input.preserveFolderPath
         ? { preserveFolderPath: input.preserveFolderPath }
         : {}),
-    });
+    };
+    // Two disjoint state-only rebinds share the same apply: the case-only
+    // spelling convergence and the same-final-destination (non-case) rebind.
+    // Collapse nested candidates to the outer root so the apply order never
+    // makes a child review stale; a nested child waits for the next round.
+    const reviews = [
+      ...deriveConvergedFolderAnchorSpellingsV2(deriveInput),
+      ...deriveSameDestinationFolderAnchorRebindsV2(deriveInput),
+    ]
+      .sort((left, right) =>
+        left.fromPath.split("/").length - right.fromPath.split("/").length
+        || left.fromPath.localeCompare(right.fromPath))
+      .filter((review, index, all) => !all.slice(0, index).some((outer) =>
+        review.fromPath !== outer.fromPath
+        && isSameOrDescendantPath(review.fromPath, outer.fromPath)));
     if (reviews.length === 0) {
       return {
         status: "none",
@@ -8374,6 +9896,417 @@ export class StateManager {
       folderAnchors: preview.folderAnchors,
       fileAnchors: preview.fileAnchors,
     };
+  }
+
+  /**
+   * Finish the equal-read binding of file anchors that never received a remote
+   * identity. The derivation and the CAS commit both run against complete
+   * local and remote facts; the commit is state-only and has no Vault or
+   * provider side effect. A path-only anchor whose path exists on neither side
+   * is a dead record and is retired in the same commit.
+   */
+  async convergePathOnlyFileAnchors(input: {
+    scope: Readonly<SyncScope>;
+    localFiles: readonly LocalFileEntry[];
+    localFolders: readonly LocalFolderEntry[];
+    localFolderScanComplete: boolean;
+    includeFilePath: (path: string) => boolean;
+    stableRemoteIdentity: boolean;
+    now?: number;
+  }): Promise<{
+    status: "accepted" | "none" | "blocked";
+    rebound: number;
+    retired: number;
+    reason?: string;
+  }> {
+    const envelope = this.v2Envelope;
+    if (!envelope || !sameSyncScope(envelope.scope, input.scope)) {
+      return {
+        status: "blocked",
+        rebound: 0,
+        retired: 0,
+        reason: "scope-changed",
+      };
+    }
+    const committedAt = input.now ?? Date.now();
+    const converge = (current: SyncStateEnvelopeV2) =>
+      convergePathOnlyFileAnchorsV2({
+        envelope: current,
+        localFiles: input.localFiles,
+        localFolders: input.localFolders,
+        localFolderScanComplete: input.localFolderScanComplete,
+        includeFilePath: input.includeFilePath,
+        stableRemoteIdentity: input.stableRemoteIdentity,
+        committedAt,
+      });
+    const preview = converge(envelope);
+    if (preview.status === "rejected") {
+      return {
+        status: "blocked",
+        rebound: 0,
+        retired: 0,
+        reason: preview.reason,
+      };
+    }
+    if (preview.status === "unchanged") {
+      return { status: "none", rebound: 0, retired: 0 };
+    }
+    if (await this.confirmedDescendantEvidenceBlocked(input.scope)) {
+      return {
+        status: "blocked",
+        rebound: 0,
+        retired: 0,
+        reason: "state-not-clean",
+      };
+    }
+    const expectedCommitSeq = envelope.meta.commitSeq;
+    const expectedLifecycleEpoch = envelope.meta.lifecycleEpoch;
+    const staleCommit = new Error(
+      "Path-only file anchor convergence changed before state commit",
+    );
+    try {
+      await this.commitV2State((current) => {
+        if (
+          current.meta.commitSeq !== expectedCommitSeq
+          || current.meta.lifecycleEpoch !== expectedLifecycleEpoch
+          || !sameSyncScope(current.scope, input.scope)
+        ) throw staleCommit;
+        const applied = converge(current);
+        if (
+          applied.status !== "converged"
+          || applied.rebound !== preview.rebound
+          || applied.retired !== preview.retired
+        ) throw staleCommit;
+        return applied.envelope;
+      });
+    } catch (error) {
+      if (error === staleCommit) {
+        return {
+          status: "blocked",
+          rebound: 0,
+          retired: 0,
+          reason: "facts-changed",
+        };
+      }
+      throw error;
+    }
+    return {
+      status: "accepted",
+      rebound: preview.rebound,
+      retired: preview.retired,
+    };
+  }
+
+  /**
+   * Fuse a local folder with the live cloud folder at the same path when the
+   * committed folder anchor is provably dead. State-only: no Vault or provider
+   * write. See `same-path-folder-fusion.ts` for the factual gates and the
+   * few-differences threshold; the caller gates this to stable-id providers.
+   */
+  async convergeSamePathFolderFusions(input: {
+    scope: Readonly<SyncScope>;
+    localFiles: readonly LocalFileEntry[];
+    localFolders: readonly LocalFolderEntry[];
+    localFolderScanComplete: boolean;
+    includeFilePath: (path: string) => boolean;
+    includeFolderPath: (path: string) => boolean;
+    preserveFolderPath?: (path: string) => boolean;
+    now?: number;
+  }): Promise<{
+    status: "accepted" | "none" | "blocked";
+    fused: number;
+    reason?: string;
+  }> {
+    const envelope = this.v2Envelope;
+    if (!envelope || !sameSyncScope(envelope.scope, input.scope)) {
+      return { status: "blocked", fused: 0, reason: "scope-changed" };
+    }
+    const committedAt = input.now ?? Date.now();
+    // Release records live in the device-local cloud-only family, not in the
+    // V2 envelope. A remote-only released file must not count as a transfer in
+    // the merge profile; an unreadable family is treated as "released" so the
+    // profile never silently assumes those bytes are safe to move.
+    const releasedPaths = new Set(this.cloudOnlyPaths);
+    const releasedRemoteIds = new Set(this.cloudOnlyRemoteIds);
+    const releaseRecordsUnreadable = this.cloudOnlyRecordsCorrupt;
+    const isReleasedRemoteFile = (entry: { id: string; path: string }): boolean =>
+      releaseRecordsUnreadable
+      || releasedRemoteIds.has(entry.id)
+      || releasedPaths.has(entry.path);
+    const converge = (current: SyncStateEnvelopeV2) =>
+      convergeSamePathFolderFusionsV2({
+        envelope: current,
+        localFiles: input.localFiles,
+        localFolders: input.localFolders,
+        localFolderScanComplete: input.localFolderScanComplete,
+        includeFilePath: input.includeFilePath,
+        includeFolderPath: input.includeFolderPath,
+        ...(input.preserveFolderPath
+          ? { preserveFolderPath: input.preserveFolderPath }
+          : {}),
+        isReleasedRemoteFile,
+        committedAt,
+      });
+    const preview = converge(envelope);
+    if (preview.status === "rejected") {
+      return { status: "blocked", fused: 0, reason: preview.reason };
+    }
+    if (preview.status === "unchanged") {
+      return { status: "none", fused: 0 };
+    }
+    if (await this.confirmedDescendantEvidenceBlocked(input.scope)) {
+      return { status: "blocked", fused: 0, reason: "state-not-clean" };
+    }
+    const expectedCommitSeq = envelope.meta.commitSeq;
+    const expectedLifecycleEpoch = envelope.meta.lifecycleEpoch;
+    const staleCommit = new Error(
+      "Same-path folder fusion changed before state commit",
+    );
+    try {
+      await this.commitV2State((current) => {
+        if (
+          current.meta.commitSeq !== expectedCommitSeq
+          || current.meta.lifecycleEpoch !== expectedLifecycleEpoch
+          || !sameSyncScope(current.scope, input.scope)
+        ) throw staleCommit;
+        const applied = converge(current);
+        if (
+          applied.status !== "changed"
+          || applied.fused !== preview.fused
+        ) throw staleCommit;
+        return applied.envelope;
+      });
+    } catch (error) {
+      if (error === staleCommit) {
+        return { status: "blocked", fused: 0, reason: "facts-changed" };
+      }
+      throw error;
+    }
+    return { status: "accepted", fused: preview.fused };
+  }
+
+  /**
+   * Retire dead folder/file anchors and planner-derived folder rows when a
+   * complete observation proves the path is gone on both sides. State-only:
+   * no Vault or provider write. The caller has already restricted issuePaths
+   * to folder-identity rows; this method never guesses identity from names.
+   *
+   * Retiring a folder root also settles everything the dead lineage left
+   * behind: pending conflicts/deletes/issues below the proven roots, the three
+   * device-local hint families bound to the retired identities, and any
+   * path-identity folder-move continuation whose source or target sits below a
+   * dead root. Release records are the one exception: a released file (or a
+   * `released-files-in-folder` row) below a candidate root is an explicit user
+   * decision, so that root and its evidence stay untouched.
+   */
+  async retireDeadFolderFacts(input: {
+    scope: Readonly<SyncScope>;
+    issuePaths: readonly string[];
+    localFiles: readonly LocalFileEntry[];
+    localFolders: readonly LocalFolderEntry[];
+    localFolderScanComplete: boolean;
+    includeFilePath: (path: string) => boolean;
+    includeFolderPath: (path: string) => boolean;
+    preserveFolderPath?: (path: string) => boolean;
+    now?: number;
+  }): Promise<{
+    status: "accepted" | "none" | "blocked";
+    retiredFolderAnchors: number;
+    retiredFileAnchors: number;
+    retiredIssuePaths: string[];
+    retiredFolderRemoteIds: string[];
+    retiredFolderPaths: string[];
+    retiredFileRemoteIds: string[];
+    reason?: string;
+  }> {
+    const empty = {
+      retiredFolderAnchors: 0,
+      retiredFileAnchors: 0,
+      retiredIssuePaths: [] as string[],
+      retiredFolderRemoteIds: [] as string[],
+      retiredFolderPaths: [] as string[],
+      retiredFileRemoteIds: [] as string[],
+    };
+    const envelope = this.v2Envelope;
+    if (!envelope || !sameSyncScope(envelope.scope, input.scope)) {
+      return { status: "blocked", ...empty, reason: "scope-changed" };
+    }
+    // An unreadable release family cannot name what it protects. Retiring
+    // anchors under that uncertainty could let the ordinary planner download
+    // or delete a file the user deliberately released, so keep everything and
+    // retry once the family is readable again.
+    if (this.cloudOnlyRecordsCorrupt) {
+      return {
+        status: "blocked",
+        ...empty,
+        reason: "released-records-unreadable",
+      };
+    }
+    const releasedPaths = [
+      ...this.cloudOnlyPaths,
+      ...this.data[KEY_PENDING_ISSUES]
+        .filter((issue) =>
+          issue.actionType === SyncActionType.FolderDeferred
+          && issue.issueCode === "released-files-in-folder")
+        .map((issue) => issue.path),
+    ];
+    const releasedRemoteIds = new Set(this.cloudOnlyRemoteIds);
+    const releasedPrefixes = new Set<string>();
+    const addAncestors = (path: string): void => {
+      let prefix = normalizeFolderIdentityPath(path);
+      while (prefix.length > 0) {
+        releasedPrefixes.add(prefix);
+        const separator = prefix.lastIndexOf("/");
+        if (separator < 0) break;
+        prefix = prefix.slice(0, separator);
+      }
+    };
+    for (const releasedPath of releasedPaths) addAncestors(releasedPath);
+    // A release record whose path drifted still protects the folder that
+    // holds its current anchor path.
+    for (const anchor of Object.values(envelope.anchors.byAnchorId)) {
+      if (anchor.remoteId !== undefined
+        && releasedRemoteIds.has(anchor.remoteId)) {
+        addAncestors(anchor.lastPath);
+      }
+    }
+    const releasedPreserved = (path: string): boolean =>
+      releasedPrefixes.has(normalizeFolderIdentityPath(path));
+    const preserveReleasedOrCaller = (path: string): boolean =>
+      input.preserveFolderPath?.(path) === true || releasedPreserved(path);
+    const committedAt = input.now ?? Date.now();
+    const converge = (current: SyncStateEnvelopeV2) =>
+      convergeDeadFolderFactsV2({
+        envelope: current,
+        issuePaths: input.issuePaths,
+        localFiles: input.localFiles,
+        localFolders: input.localFolders,
+        localFolderScanComplete: input.localFolderScanComplete,
+        includeFilePath: input.includeFilePath,
+        includeFolderPath: input.includeFolderPath,
+        preserveFolderPath: preserveReleasedOrCaller,
+        committedAt,
+      });
+    const preview = converge(envelope);
+    if (preview.status === "rejected") {
+      return { status: "blocked", ...empty, reason: preview.reason };
+    }
+    if (preview.status === "unchanged") {
+      return { status: "none", ...empty };
+    }
+    if (await this.confirmedDescendantEvidenceBlocked(input.scope)) {
+      return { status: "blocked", ...empty, reason: "state-not-clean" };
+    }
+
+    // Clean before the V2 commit on purpose: if any cleanup write fails, the
+    // anchors (and usually the trigger rows) are still there, so the next
+    // round re-derives the same dead facts and retries. Every cleanup below is
+    // idempotent, so a retry after a later commit failure is harmless.
+    try {
+      const retiredRemoteIds = [
+        ...preview.retiredFolderRemoteIds,
+        ...preview.retiredFileRemoteIds,
+      ];
+      if (retiredRemoteIds.length > 0) {
+        await this.retireLocalMoveHintsByRemoteIds(retiredRemoteIds);
+      }
+      if (preview.retiredFolderPaths.length > 0) {
+        await this.retirePendingPathIdentityFolderMovesBelowRoots(
+          preview.retiredFolderPaths,
+          envelope.scope,
+        );
+        await this.retirePendingStateForPaths((path) =>
+          preview.retiredFolderPaths.some((root) =>
+            isFolderIdentityPathAtOrBelow(path, root)));
+      }
+      if (preview.retiredIssuePaths.length > 0) {
+        await this.retirePendingIssues(preview.retiredIssuePaths);
+      }
+    } catch (error) {
+      throw new Error(
+        "Dead folder fact cleanup failed after a provably dead lineage: "
+        + (error instanceof Error ? error.message : String(error)),
+      );
+    }
+
+    if (
+      preview.retiredFolderAnchors > 0
+      || preview.retiredFileAnchors > 0
+    ) {
+      const expectedCommitSeq = envelope.meta.commitSeq;
+      const expectedLifecycleEpoch = envelope.meta.lifecycleEpoch;
+      const staleCommit = new Error(
+        "Dead folder fact convergence changed before state commit",
+      );
+      try {
+        await this.commitV2State((current) => {
+          if (
+            current.meta.commitSeq !== expectedCommitSeq
+            || current.meta.lifecycleEpoch !== expectedLifecycleEpoch
+            || !sameSyncScope(current.scope, input.scope)
+          ) throw staleCommit;
+          const applied = converge(current);
+          if (
+            applied.status !== "changed"
+            || applied.retiredFolderAnchors !== preview.retiredFolderAnchors
+            || applied.retiredFileAnchors !== preview.retiredFileAnchors
+            || JSON.stringify(applied.retiredIssuePaths)
+              !== JSON.stringify(preview.retiredIssuePaths)
+            || JSON.stringify(applied.retiredFolderRemoteIds)
+              !== JSON.stringify(preview.retiredFolderRemoteIds)
+            || JSON.stringify(applied.retiredFolderPaths)
+              !== JSON.stringify(preview.retiredFolderPaths)
+            || JSON.stringify(applied.retiredFileRemoteIds)
+              !== JSON.stringify(preview.retiredFileRemoteIds)
+          ) throw staleCommit;
+          return applied.envelope;
+        });
+      } catch (error) {
+        if (error === staleCommit) {
+          return { status: "blocked", ...empty, reason: "facts-changed" };
+        }
+        throw error;
+      }
+    }
+    return {
+      status: "accepted",
+      retiredFolderAnchors: preview.retiredFolderAnchors,
+      retiredFileAnchors: preview.retiredFileAnchors,
+      retiredIssuePaths: preview.retiredIssuePaths,
+      retiredFolderRemoteIds: preview.retiredFolderRemoteIds,
+      retiredFolderPaths: preview.retiredFolderPaths,
+      retiredFileRemoteIds: preview.retiredFileRemoteIds,
+    };
+  }
+
+  /**
+   * Drop path-identity folder-move continuations whose source or target now
+   * sits below a provably dead root. The record only means something while
+   * the source lineage still exists; a dead root makes the continuation a
+   * stale hint that would otherwise keep hiding folder-layer facts.
+   */
+  private async retirePendingPathIdentityFolderMovesBelowRoots(
+    roots: readonly string[],
+    scope: Readonly<SyncScope>,
+  ): Promise<void> {
+    if (roots.length === 0) return;
+    const current = this.data[KEY_PENDING_PATH_IDENTITY_FOLDER_MOVES];
+    if (!current || current.entries.length === 0) return;
+    await this.commitPluginData((data) => {
+      const family = data[KEY_PENDING_PATH_IDENTITY_FOLDER_MOVES];
+      if (!family || family.entries.length === 0) return data;
+      const kept = family.entries.filter((entry) =>
+        !sameSyncScope(entry.scope, scope)
+        || !roots.some((root) =>
+          isFolderIdentityPathAtOrBelow(entry.sourcePath, root)
+          || isFolderIdentityPathAtOrBelow(entry.targetPath, root)));
+      if (kept.length === family.entries.length) return data;
+      return {
+        ...data,
+        [KEY_PENDING_PATH_IDENTITY_FOLDER_MOVES]:
+          normalizePendingPathIdentityFolderMoves(kept),
+      };
+    });
   }
 
   /**
@@ -11457,7 +13390,17 @@ export class StateManager {
         )
       : null;
     const nextPlanReviewRevision = this.data[KEY_PLAN_REVIEW_REVISION] + 1;
-    await this.save(() => createDefaultData(0, nextPlanReviewRevision));
+    // The release records survive a reset on purpose: `reset()` is the user's
+    // "start the sync state over" action, not "give up the files I released".
+    // Wiping them would make the next round plan a cloud delete for every
+    // released file, because their local absence would no longer be explained.
+    // The sidecar file is untouched by the artifact cleanup below (which
+    // deletes an explicit list), and the in-memory family is carried over here.
+    const retainedCloudOnlyRecords = this.data[KEY_CLOUD_ONLY_RECORDS];
+    await this.save(() => ({
+      ...createDefaultData(0, nextPlanReviewRevision),
+      [KEY_CLOUD_ONLY_RECORDS]: retainedCloudOnlyRecords,
+    }));
 
     // F14 "reset must win": an engine-level unreadable IndexedDB database
     // fails every operation including deleteDatabase, so a failing delete
@@ -11790,6 +13733,9 @@ export class StateManager {
       next[KEY_SYNC_PATH_SETTINGS_FINGERPRINT] =
         current[KEY_SYNC_PATH_SETTINGS_FINGERPRINT];
       next[KEY_PUBLIC_113_CUTOVER] = current[KEY_PUBLIC_113_CUTOVER];
+      // Same reason as the full reset: the release records are not sync state,
+      // so rebuilding around recovered mutations must not erase them.
+      next[KEY_CLOUD_ONLY_RECORDS] = current[KEY_CLOUD_ONLY_RECORDS];
       return next;
     });
 
@@ -12219,6 +14165,7 @@ export class StateManager {
       paths.baseContentFile,
       paths.deletionLedgerFile,
       `${paths.deletionLedgerFile}.next`,
+      paths.ancestorManifestV2File,
       paths.ancestorManifestV2NextFile,
       paths.scanCacheFile,
       ...dynamicArtifacts,
@@ -12231,8 +14178,6 @@ export class StateManager {
         new Set(),
         new Set(),
       );
-    } else {
-      await this.removeLocalSyncArtifact(paths.ancestorManifestV2File);
     }
     await this.removeStateDirectoriesIgnoringLocks([
       ...(retainedAncestorHashes.size === 0 ? [paths.ancestorsV2Dir] : []),
@@ -12355,7 +14300,37 @@ export class StateManager {
 
   private async removeLocalSyncArtifact(path: string): Promise<void> {
     const adapter = this.plugin.app.vault.adapter;
-    if (await adapter.exists(path)) await adapter.remove(path);
+    if (!await adapter.exists(path)) return;
+    try {
+      await adapter.remove(path);
+      return;
+    } catch (error) {
+      // A shared-storage mount may refuse deletion while the file is open.
+      // Move it to the runtime quarantine area so the recognized state path
+      // is clear; runtime cleanup owns its retention and retry.
+      const quarantineDir = `${this.bookPaths().tmpDir}/quarantine`;
+      const quarantine =
+        `${quarantineDir}/${path.slice(path.lastIndexOf("/") + 1)}.${Date.now()}`;
+      try {
+        if (!await adapter.exists(quarantineDir)) {
+          await adapter.mkdir(quarantineDir);
+        }
+        await adapter.rename(path, quarantine);
+      } catch {
+        throw error;
+      }
+      try {
+        await adapter.remove(quarantine);
+        return;
+      } catch {
+        // Still locked; the runtime TTL sweep retries later.
+      }
+      this.plugin.diag?.warn(
+        "state",
+        "local sync artifact quarantined after delete failed",
+        { path, quarantine, error: describeError(error) },
+      );
+    }
   }
 }
 

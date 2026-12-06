@@ -47,6 +47,13 @@ export interface LanContentSource {
 
   /** Selected ICE candidate type for diagnostics; never an address. */
   getRouteType?(): Promise<LanRouteType>;
+
+  /**
+   * False when the cached channel can no longer carry a request (closed or
+   * silent). The client drops such a source before spending a LAN attempt on
+   * it; absence means "no opinion" and keeps older providers compatible.
+   */
+  isHealthy?(): boolean;
 }
 
 /**

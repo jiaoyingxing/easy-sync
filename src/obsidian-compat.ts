@@ -106,13 +106,17 @@ const EASY_SYNC_STORAGE_LAYOUT = {
     stateV1BackupFile: "state/legacy/state-v1.backup.json",
     baseContentFile: "state/legacy/base-content.json",
     deletionLedgerFile: "state/legacy/deletion-ledger.jsonl",
+    cloudOnlyRecordsFile: "state/cloud-only-records.json",
     ancestorsV2Dir: "objects/ancestors-v2",
+    // Retired manifest: no longer written or read. Kept only so legacy
+    // exclusion, migration and device-local cleanup can still name it.
     ancestorManifestV2File: "objects/ancestor-manifest-v2.json",
     ancestorManifestV2NextFile: "objects/ancestor-manifest-v2.next.json",
     logsDir: "logs",
     tmpDir: "runtime",
     scanCacheFile: "runtime/cache/scan-cache.json",
     remoteEnumCheckpointFile: "runtime/cache/remote-enum-checkpoint.json",
+    remoteSnapshotCacheFile: "runtime/cache/remote-snapshot-cache.json",
   },
 } as const;
 
@@ -145,6 +149,9 @@ const EASY_SYNC_LEGACY_STORAGE_LAYOUT = {
     stateV1BackupFile: "state-v1.backup.json",
     baseContentFile: "base-content.json",
     deletionLedgerFile: "state/legacy/deletion-ledger.jsonl",
+    // Same spelling in both layouts on purpose: this file was introduced after
+    // the 1.1.3 cutover, so there is no legacy copy to migrate from.
+    cloudOnlyRecordsFile: "state/cloud-only-records.json",
     ancestorsV2Dir: "ancestors-v2",
     ancestorManifestV2File: "ancestor-manifest-v2.json",
     ancestorManifestV2NextFile: "ancestor-manifest-v2.next.json",
@@ -152,6 +159,7 @@ const EASY_SYNC_LEGACY_STORAGE_LAYOUT = {
     tmpDir: "tmp",
     scanCacheFile: "scan-cache.json",
     remoteEnumCheckpointFile: "remote-enum-checkpoint.json",
+    remoteSnapshotCacheFile: "remote-snapshot-cache.json",
   },
 } as const;
 
@@ -225,13 +233,17 @@ export interface EasySyncPathSet {
   stateV1BackupFile: string;
   baseContentFile: string;
   deletionLedgerFile: string;
+  /** Authoritative「仅云端」record family (device-local; never synced). */
+  cloudOnlyRecordsFile: string;
   ancestorsV2Dir: string;
+  /** Retired inventory; kept for legacy exclusion, migration and cleanup. */
   ancestorManifestV2File: string;
   ancestorManifestV2NextFile: string;
   logsDir: string;
   tmpDir: string;
   scanCacheFile: string;
   remoteEnumCheckpointFile: string;
+  remoteSnapshotCacheFile: string;
   manifestFile: string;
 }
 
@@ -298,7 +310,9 @@ function buildEasySyncPaths(
     tmpDir: path(sidecars.tmpDir),
     scanCacheFile: path(sidecars.scanCacheFile),
     remoteEnumCheckpointFile: path(sidecars.remoteEnumCheckpointFile),
+    remoteSnapshotCacheFile: path(sidecars.remoteSnapshotCacheFile),
     deletionLedgerFile: path(sidecars.deletionLedgerFile),
+    cloudOnlyRecordsFile: path(sidecars.cloudOnlyRecordsFile),
     manifestFile: `${pluginDir}/${layout.root.manifestFile}`,
   };
 }
@@ -405,6 +419,26 @@ export function isEasySyncSelfSyncFilePath(
     && EASY_SYNC_SELF_SYNC_FILE_NAMES.has(relativePath);
 }
 
+/**
+ * `manifest.json` under the actually installed plugin folder.
+ *
+ * The update reminder needs the on-disk version of this very plugin. Looking it
+ * up by plugin id alone misses manual installs whose folder is not named after
+ * the manifest id (`EasySync` vs `easy-sync`), so the host-reported
+ * `manifest.dir` wins whenever present. The fallback keeps every existing
+ * call site (community bundles and id-derived folders) byte-identical.
+ */
+export function getEasySyncInstalledManifestFile(
+  configDir: string,
+  pluginId = "easy-sync",
+  installedPluginDir?: string,
+): string {
+  const installedDir = installedPluginDir?.trim()
+    ? installedPluginDir.trim().replace(/\\/g, "/").replace(/\/+$/, "")
+    : getEasySyncPaths(configDir, pluginId).pluginDir;
+  return `${installedDir}/manifest.json`;
+}
+
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -499,4 +533,67 @@ export function compatCancelAnimationFrame(handle: AnimationFrameHandle | null |
     return;
   }
   getTimerWindow().clearTimeout(handle);
+}
+
+/**
+ * Abort-signal and sleep primitives shared by every layer that can be
+ * cancelled mid-flight (the remote clients and the engine's IndexedDB staging
+ * alike), so no layer has to reach into another one for them.
+ */
+export function abortError(): Error {
+  const error = new Error("Aborted");
+  error.name = "AbortError";
+  return error;
+}
+
+export function isAbortError(error: unknown): boolean {
+  return error instanceof Error && error.name === "AbortError";
+}
+
+/**
+ * An `AbortError` this engine did not request: the host or transport cancelled
+ * the request on its own. Obsidian mobile aborts in-flight WebView requests
+ * when the app is backgrounded, so the rejection arrives while our own abort
+ * signal never fired (2026-12-06 field: switching back showed a raw
+ * "AbortError" sync failure and paused auto sync). A real user/engine cancel
+ * always carries `signal.aborted`, so callers must not read this shape as
+ * cancellation.
+ */
+export function isUnrequestedAbortError(
+  error: unknown,
+  signal: AbortSignal | null | undefined,
+): boolean {
+  return isAbortError(error) && signal?.aborted !== true;
+}
+
+/** Throw when the signal is aborted. Without a message the caller gets the
+ *  default `abortError()`; passing a message selects the DOMException shape
+ *  used by the IndexedDB staging paths so their error text is preserved. */
+export function throwIfAborted(
+  signal: AbortSignal | null | undefined,
+  message?: string,
+): void {
+  if (!signal?.aborted) return;
+  throw message === undefined ? abortError() : new DOMException(message, "AbortError");
+}
+
+export function sleep(ms: number): Promise<void> {
+  return new Promise<void>((resolve) => compatSetTimeout(() => resolve(), ms));
+}
+
+export function sleepWithAbort(ms: number, signal: AbortSignal | null): Promise<void> {
+  if (!signal) return sleep(ms);
+  throwIfAborted(signal);
+  return new Promise<void>((resolve, reject) => {
+    const timer = compatSetTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = (): void => {
+      compatClearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      reject(abortError());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }

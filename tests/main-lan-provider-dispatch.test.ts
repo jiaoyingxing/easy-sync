@@ -1,4 +1,4 @@
-// LAN 加速的 main 选面接线（S2，2026-11-29）。
+// LAN 加速的选面接线（S2，2026-11-29；刀 4 移入 LanRuntimeController）。
 //
 // 信令传输、内容源注入、prewarm、serve gate 的 readRemoteETag 都按活动云端
 // 派发：OneDrive 激活走 Graph 控制面，WebDAV 激活走已连接 runtime 的客户端；
@@ -6,8 +6,6 @@
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import EasySyncPlugin from "../src/main";
-import type { LanContentHint } from "../src/sync/lan-content-source";
-import type { SyncResult } from "../src/sync/sync-executor";
 import { okResult, makePlugin } from "./helpers/main-sync-entry-harness";
 
 const lanManagerState = vi.hoisted(() => ({
@@ -23,6 +21,7 @@ vi.mock("../src/sync/lan-auto-connect", () => ({
     }
     start(): void {}
     stop(): void {}
+    resetTransport(): void {}
     async acquire(): Promise<null> {
       return null;
     }
@@ -91,6 +90,11 @@ function makeWebDavLanFake(): Record<string, unknown> {
   };
 }
 
+async function loadManager(plugin: EasySyncPlugin): Promise<void> {
+  plugin.lanController.applyAutoConnectRuntime();
+  await plugin.lanController.whenAutoConnectLoaded();
+}
+
 describe("LAN wiring follows the active cloud", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -108,9 +112,7 @@ describe("LAN wiring follows the active cloud", () => {
     activateWebDav(plugin);
     plugin.onedrive = makeOneDriveLanFake() as never;
 
-    plugin.applyLanAutoConnectRuntime();
-    await (plugin as never as { lanAutoConnectLoad: Promise<void> })
-      .lanAutoConnectLoad;
+    await loadManager(plugin);
 
     const deps = lanManagerState.capturedDeps as {
       createTransport: () => unknown;
@@ -130,9 +132,7 @@ describe("LAN wiring follows the active cloud", () => {
     const onedrive = makeOneDriveLanFake();
     plugin.onedrive = onedrive as never;
 
-    plugin.applyLanAutoConnectRuntime();
-    await (plugin as never as { lanAutoConnectLoad: Promise<void> })
-      .lanAutoConnectLoad;
+    await loadManager(plugin);
 
     const deps = lanManagerState.capturedDeps as {
       createTransport: () => unknown;
@@ -152,9 +152,7 @@ describe("LAN wiring follows the active cloud", () => {
     plugin.webdavRuntime = { peek: () => null } as never;
     plugin.onedrive = makeOneDriveLanFake() as never;
 
-    plugin.applyLanAutoConnectRuntime();
-    await (plugin as never as { lanAutoConnectLoad: Promise<void> })
-      .lanAutoConnectLoad;
+    await loadManager(plugin);
 
     const deps = lanManagerState.capturedDeps as {
       createTransport: () => unknown;
@@ -174,14 +172,9 @@ describe("LAN wiring follows the active cloud", () => {
     plugin.onedrive = onedrive as never;
     attachConnectedRuntime(plugin, webdav, {});
     activateWebDav(plugin);
-    (plugin as never as { lanAutoConnect: unknown }).lanAutoConnect = {
-      acquire: async () => null,
-      prewarm: () => undefined,
-      stop: () => undefined,
-    };
+    await loadManager(plugin);
 
-    (plugin as never as { applyLanSourceOwnership: () => void })
-      .applyLanSourceOwnership();
+    plugin.lanController.applySourceOwnership();
 
     // 活动云端拿到 seam；被切走的一侧清源（setLanSourceProvider(null)）。
     expect((webdav.setLanSourceProvider as ReturnType<typeof vi.fn>))
@@ -191,8 +184,7 @@ describe("LAN wiring follows the active cloud", () => {
 
     // 切回 OneDrive：镜像清源。
     plugin.cloudSettings = { provider: "onedrive", webdav: null } as never;
-    (plugin as never as { applyLanSourceOwnership: () => void })
-      .applyLanSourceOwnership();
+    plugin.lanController.applySourceOwnership();
     expect((webdav.setLanSourceProvider as ReturnType<typeof vi.fn>))
       .toHaveBeenLastCalledWith(null);
     expect((onedrive.setLanSourceProvider as ReturnType<typeof vi.fn>))
@@ -207,6 +199,7 @@ describe("LAN wiring follows the active cloud", () => {
     plugin.onedrive = onedrive as never;
     attachConnectedRuntime(plugin, webdav, {});
     activateWebDav(plugin);
+    plugin.platformFacts = { isMobileApp: true } as never;
     plugin.state = { lastSyncTime: 1, planReviewActive: false } as never;
     plugin.syncExecutor = {
       isRunning: false,
@@ -215,7 +208,6 @@ describe("LAN wiring follows the active cloud", () => {
     vi.spyOn(plugin as never, "ensureWebDavSyncReady").mockResolvedValue(true);
     vi.spyOn(plugin as never, "dispatchV2StateLoadBlockIfPresent")
       .mockResolvedValue(false);
-    vi.spyOn(plugin as never, "expectsDownloads").mockReturnValue(true);
     vi.spyOn(plugin as never, "showVaultCloudClientWarningOnce")
       .mockResolvedValue(undefined);
     vi.spyOn(plugin as never, "preparePublic113MigrationSettings")
@@ -245,9 +237,7 @@ describe("LAN wiring follows the active cloud", () => {
     attachConnectedRuntime(plugin, webdav, {});
     activateWebDav(plugin);
 
-    const deps = (plugin as never as { lanServeGateDeps: () => {
-      readRemoteETag: (path: string) => Promise<string | null>;
-    } }).lanServeGateDeps();
+    const deps = plugin.lanController.serveGateDeps();
 
     await expect(deps.readRemoteETag("notes/a.md")).resolves.toBe("webdav-etag");
     expect((webdav.getDriveItemMetadata as ReturnType<typeof vi.fn>))

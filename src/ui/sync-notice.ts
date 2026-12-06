@@ -23,6 +23,12 @@ import {
   type SyncStatusTranslator,
 } from "./sync-status-presentation";
 
+/** 同步结果 Notice 的停留时长（进度 Notice 用 0＝常驻到生命周期结束）。 */
+export const SYNC_RESULT_NOTICE_DURATION_MS = 2_000;
+
+/** 同步生命周期进度 Notice 的稳定 key；同类更新复用同一通知槽。 */
+export const SYNC_PROGRESS_NOTICE_KEY = "sync-progress";
+
 export type SyncNoticeOutcomeKind =
   | "completed"
   | "conflicts"

@@ -8,7 +8,7 @@
 
 import type {
   DisplayDiffResult,
-} from "./diff-engine";
+} from "../diff-engine";
 import { PLAN_REASON } from "../sync/plan-reason";
 
 type Translate = (
@@ -44,6 +44,27 @@ export function conflictHasMissingLocalSide(
   item: { local?: unknown; remote?: unknown },
 ): boolean {
   return item.local === undefined && item.remote !== undefined;
+}
+
+/**
+ * Decide whether the detail footer offers "同时保留" in place of the ordinary
+ * defer action. It is a two-sided, two-way, ordinary-user-file action: a
+ * delete/modify conflict has no second file to copy, one-way mode already has
+ * its own local-change copy path, and plugin/config surfaces must never gain a
+ * copy inside their controlled directories.
+ */
+export function canOfferConflictKeepBoth(input: {
+  hasLocal: boolean;
+  hasRemote: boolean;
+  twoWay: boolean;
+  excludedPath: boolean;
+  oneDrive: boolean;
+}): boolean {
+  return input.hasLocal
+    && input.hasRemote
+    && input.twoWay
+    && !input.excludedPath
+    && input.oneDrive;
 }
 
 export type ConflictDetailSummaryEvidence =

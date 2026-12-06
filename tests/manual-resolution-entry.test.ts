@@ -68,6 +68,8 @@ describe("manual resolution entry wording", () => {
       .toEqual({ kind: "facts-changed" });
     expect(resolveManualResolutionNotice("name-mismatch"))
       .toEqual({ kind: "name-mismatch" });
+    expect(resolveManualResolutionNotice("already-gone"))
+      .toEqual({ kind: "retired" });
     expect(resolveManualResolutionNotice("ready"))
       .toEqual({ kind: "facts-changed" });
   });

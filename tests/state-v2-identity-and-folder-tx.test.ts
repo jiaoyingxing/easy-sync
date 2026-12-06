@@ -1399,7 +1399,84 @@ describe("V1 to V2 controlled production activation", () => {
     expectNoFileMutations(harness.mutations);
   });
 
-  it("retires an explicitly reviewed missing remote folder lineage without changing either side", async () => {
+  it("retires a provably dead folder lineage before planning and clears every retained family", async () => {
+    const harness = makeHarness();
+    await harness.state.load();
+    expect((await harness.executor.run(
+      "manual",
+      {},
+      false,
+      undefined,
+      { activateV2State: true },
+    )).success).toBe(true);
+
+    // Every family a dead lineage can leave behind: the folder/file move
+    // hints, the deleted-folder gesture, the path-identity continuation, a
+    // conflict, a pending delete, and the planner-derived folder row.
+    expect(await harness.state.recordLocalFolderMoveHint(
+      "Notes",
+      "Archive",
+    )).toBe(true);
+    expect(await harness.state.recordLocalFileMoveHint(
+      "Notes/a.md",
+      "Archive/a.md",
+    )).toBe(true);
+    expect(await harness.state.recordLocalFolderDeleteHint("Notes")).toBe(true);
+    expect(await harness.state.recordPendingPathIdentityFolderMove({
+      sourcePath: "Notes",
+      targetPath: "Archive",
+    })).toBe(true);
+    await harness.state.upsertPendingConflicts([{
+      type: SyncActionType.Conflict,
+      path: "Notes/a.md",
+      reason: "reason.newFileBothSides",
+    }]);
+    await harness.state.upsertPendingDeletes([{
+      type: SyncActionType.DeleteRemote,
+      path: "Notes/a.md",
+    }]);
+    await harness.state.reconcilePendingIssues([{
+      path: "Notes",
+      actionType: SyncActionType.FolderDeferred,
+      issueCode: "target-occupied",
+      reason: "reason.folder.target-occupied",
+      updatedAt: 1,
+    }], []);
+
+    // The user deletes the folder on both sides. The plan-pre pass must fold
+    // the whole dead lineage state-only; readOnlyPreview stops the round at
+    // Step 5.10, so Step 5.12 cannot be the one clearing the row.
+    harness.localEntryState.splice(0);
+    harness.files.delete("Notes/a.md");
+    harness.localFolderPaths.delete("Notes");
+    harness.remoteItemState.splice(0, harness.remoteItemState.length);
+
+    const round = await harness.executor.run(
+      "manual",
+      {},
+      false,
+      undefined,
+      { readOnlyPreview: true },
+    );
+    expect(round.message).toBe("result.pausedForReview");
+    expect(round.errors).toBe(0);
+    expect(round.deferred).toBe(0);
+    expectNoFileMutations(harness.mutations);
+
+    expect(harness.state.pendingIssues).toEqual([]);
+    expect(harness.state.pendingConflicts).toEqual([]);
+    expect(harness.state.pendingRemoteDeletes).toEqual([]);
+    expect(harness.state.localFolderMoveHints).toEqual([]);
+    expect(harness.state.localFileMoveHints).toEqual([]);
+    expect(harness.state.localFolderDeleteHints).toEqual([]);
+    expect(harness.state.pendingPathIdentityFolderMoves).toEqual([]);
+    expect(harness.state.getCommittedV2Envelope()!.anchors.byAnchorId).toEqual({});
+    expect(
+      harness.state.getCommittedV2Envelope()!.folderAnchors!.byAnchorId,
+    ).toEqual({});
+  });
+
+  it("keeps the sidebar stale-identity fallback working when the plan-pre pass fails", async () => {
     const harness = makeHarness();
     await harness.state.load();
     expect((await harness.executor.run(
@@ -1419,11 +1496,19 @@ describe("V1 to V2 controlled production activation", () => {
     harness.localEntryState[0]!.path = "Archive/a.md";
     harness.remoteItemState.splice(0, harness.remoteItemState.length);
 
+    // Simulate the plan-pre pass being unable to run (cleanup/commit failure):
+    // the round must not fail, and the row keeps its manual exit.
+    const retireDeadFolderFacts = vi.spyOn(
+      harness.state,
+      "retireDeadFolderFacts",
+    ).mockRejectedValueOnce(new Error("plan-pre retirement unavailable"));
+
     expect(await harness.executor.run("manual")).toMatchObject({
       success: true,
       deferred: 2,
       errors: 0,
     });
+    retireDeadFolderFacts.mockRestore();
     expect(harness.state.pendingIssues).toEqual([
       expect.objectContaining({
         path: "Notes",
@@ -1460,6 +1545,194 @@ describe("V1 to V2 controlled production activation", () => {
     ]);
     expect(harness.remoteItemState).toEqual([]);
     expectNoFileMutations(harness.mutations);
+  });
+
+  it("keeps a dead-looking root while a cloud-only release record lives below it", async () => {
+    const harness = makeHarness();
+    await harness.state.load();
+    expect((await harness.executor.run(
+      "manual",
+      {},
+      false,
+      undefined,
+      { activateV2State: true },
+    )).success).toBe(true);
+
+    await harness.state.recordCloudOnlyFile({
+      version: 1,
+      remoteId: "file-a",
+      path: "Notes/a.md",
+      size: localA.size,
+      eTag: "etag-a",
+      cTag: "ctag-a",
+      sha256Hash: hashA,
+      recordedAt: 1,
+      lastRemoteSeenAt: 1,
+      source: "evicted",
+    });
+    await harness.state.reconcilePendingIssues([
+      {
+        path: "Notes",
+        actionType: SyncActionType.FolderDeferred,
+        issueCode: "target-occupied",
+        reason: "reason.folder.target-occupied",
+        updatedAt: 1,
+      },
+      {
+        path: "Ghost",
+        actionType: SyncActionType.FolderDeferred,
+        issueCode: "target-occupied",
+        reason: "reason.folder.target-occupied",
+        updatedAt: 1,
+      },
+    ], []);
+
+    harness.localEntryState.splice(0);
+    harness.files.delete("Notes/a.md");
+    harness.localFolderPaths.delete("Notes");
+    harness.remoteItemState.splice(0, harness.remoteItemState.length);
+
+    // Assert the plan-pre pass itself, not the whole round: a later ordinary
+    // folder-delete action may retire the already-dead anchor state-only, so
+    // the post-round envelope is not this guard's contract.
+    const retire = vi.spyOn(harness.state, "retireDeadFolderFacts");
+    const round = await harness.executor.run(
+      "manual",
+      {},
+      false,
+      undefined,
+      { readOnlyPreview: true },
+    );
+    expect(round.errors).toBe(0);
+    expectNoFileMutations(harness.mutations);
+    expect(retire).toHaveBeenCalledTimes(1);
+    const outcome = await retire.mock.results[0]!.value;
+    expect(outcome).toMatchObject({
+      status: "accepted",
+      retiredFolderRemoteIds: [],
+      retiredFolderPaths: [],
+      retiredFileRemoteIds: [],
+      retiredIssuePaths: ["Ghost"],
+    });
+
+    // The root carrying the user's release decision keeps its row; the
+    // unrelated orphan row is still retired by the same pass.
+    expect(harness.state.pendingIssues).toEqual([
+      expect.objectContaining({
+        path: "Notes",
+        issueCode: "target-occupied",
+      }),
+    ]);
+    expect(harness.state.cloudOnlyPaths).toEqual(["Notes/a.md"]);
+  });
+
+  it("keeps a dead-looking root while its released-files-in-folder row exists", async () => {
+    const harness = makeHarness();
+    await harness.state.load();
+    expect((await harness.executor.run(
+      "manual",
+      {},
+      false,
+      undefined,
+      { activateV2State: true },
+    )).success).toBe(true);
+
+    await harness.state.reconcilePendingIssues([{
+      path: "Notes",
+      actionType: SyncActionType.FolderDeferred,
+      issueCode: "released-files-in-folder",
+      reason: "reason.cloudOnly.folderHasReleasedFiles",
+      updatedAt: 1,
+    }], []);
+
+    harness.localEntryState.splice(0);
+    harness.files.delete("Notes/a.md");
+    harness.localFolderPaths.delete("Notes");
+    harness.remoteItemState.splice(0, harness.remoteItemState.length);
+
+    // The released-files row is not in the plan-pre collection set, so the
+    // pass is called with an empty issuePaths list and must still preserve
+    // the root from its own release evidence. Assert the pass outcome rather
+    // than the post-round envelope: the ordinary folder-delete action may
+    // retire this already-dead anchor state-only later in the same round.
+    const retire = vi.spyOn(harness.state, "retireDeadFolderFacts");
+    const round = await harness.executor.run(
+      "manual",
+      {},
+      false,
+      undefined,
+      { readOnlyPreview: true },
+    );
+    expect(round.errors).toBe(0);
+    expectNoFileMutations(harness.mutations);
+    expect(retire).toHaveBeenCalledTimes(1);
+    const outcome = await retire.mock.results[0]!.value;
+    expect(outcome).toMatchObject({
+      status: "none",
+      retiredIssuePaths: [],
+    });
+
+    expect(harness.state.pendingIssues).toEqual([
+      expect.objectContaining({
+        path: "Notes",
+        issueCode: "released-files-in-folder",
+      }),
+    ]);
+  });
+
+  it("does not delete or download content when a released root is already gone on both sides", async () => {
+    const harness = makeHarness();
+    await harness.state.load();
+    expect((await harness.executor.run(
+      "manual",
+      {},
+      false,
+      undefined,
+      { activateV2State: true },
+    )).success).toBe(true);
+
+    await harness.state.recordCloudOnlyFile({
+      version: 1,
+      remoteId: "file-a",
+      path: "Notes/a.md",
+      size: localA.size,
+      eTag: "etag-a",
+      cTag: "ctag-a",
+      sha256Hash: hashA,
+      recordedAt: 1,
+      lastRemoteSeenAt: 1,
+      source: "evicted",
+    });
+    harness.localEntryState.splice(0);
+    harness.files.delete("Notes/a.md");
+    harness.localFolderPaths.delete("Notes");
+    harness.remoteItemState.splice(0, harness.remoteItemState.length);
+
+    // A complete round may retire the already-dead folder anchor through the
+    // ordinary folder-delete action (state-only, no content write). The
+    // release decision itself must survive: no upload/download/delete and the
+    // cloud-only record still suppresses the path.
+    const round = await harness.executor.run("manual");
+    expect(round).toMatchObject({
+      uploaded: 0,
+      downloaded: 0,
+      deleted: 0,
+      conflicts: 0,
+      errors: 0,
+    });
+    expectNoFileMutations(harness.mutations);
+    expect(harness.fileManager.trashFile).not.toHaveBeenCalled();
+    expect(harness.state.cloudOnlyPaths).toEqual(["Notes/a.md"]);
+
+    const second = await harness.executor.run("manual");
+    expect(second).toMatchObject({
+      uploaded: 0,
+      downloaded: 0,
+      deleted: 0,
+      errors: 0,
+    });
+    expectNoFileMutations(harness.mutations);
+    expect(harness.state.cloudOnlyPaths).toEqual(["Notes/a.md"]);
   });
 
   it("binds one explicitly selected empty rename through the existing move hint", async () => {
@@ -2048,6 +2321,86 @@ describe("V1 to V2 controlled production activation", () => {
       .toBe("file-a");
     expect(harness.state.localFolderMoveHints).toHaveLength(0);
     expect(harness.state.mutationLedger).toHaveLength(0);
+
+    expect(await harness.executor.run("manual")).toMatchObject({
+      foldersMoved: 0,
+      filesMoved: 0,
+      uploaded: 0,
+      downloaded: 0,
+      deleted: 0,
+      errors: 0,
+    });
+  });
+
+  it("binds a path-only file anchor before a folder move so F29 does not withhold it", async () => {
+    const harness = makeHarness();
+    await harness.state.load();
+    expect((await harness.executor.run(
+      "manual",
+      {},
+      false,
+      undefined,
+      { activateV2State: true },
+    )).success).toBe(true);
+
+    // Reproduce the migration-era shape: the base remembers the file's path,
+    // hash, size and eTag, but not the remote identity.
+    const state = harness.state as unknown as {
+      getCommittedV2Envelope(): SyncStateEnvelopeV2;
+      commitV2State(
+        build: (current: SyncStateEnvelopeV2) => SyncStateEnvelopeV2,
+      ): Promise<boolean>;
+    };
+    await state.commitV2State((current) => {
+      const next = structuredClone(current);
+      const anchorId = Object.keys(next.anchors.byAnchorId).find(
+        (id) => next.anchors.byAnchorId[id].lastPath === "Notes/a.md",
+      );
+      if (!anchorId) throw new Error("expected the synced file anchor");
+      const anchor = next.anchors.byAnchorId[anchorId];
+      delete next.anchors.byAnchorId[anchorId];
+      anchor.anchorId = "file-path:Notes/a.md";
+      delete anchor.remoteId;
+      next.anchors.byAnchorId[anchor.anchorId] = anchor;
+      next.meta = {
+        ...next.meta,
+        commitSeq: next.meta.commitSeq + 1,
+        committedAt: Date.now(),
+      };
+      return next;
+    });
+    expect(
+      Object.values(state.getCommittedV2Envelope().anchors.byAnchorId)
+        .find((anchor) => anchor.lastPath === "Notes/a.md")?.remoteId,
+    ).toBeUndefined();
+
+    await (harness.scanner.vault as unknown as {
+      rename: (file: TFolder, target: string) => Promise<void>;
+    }).rename(new TFolder("Notes"), "Archive");
+    expect(await harness.state.recordLocalFolderMoveHint("Notes", "Archive"))
+      .toBe(true);
+
+    const moved = await harness.executor.run("manual");
+
+    expect(harness.state.pendingIssues).toEqual([]);
+    expect(moved).toMatchObject({
+      success: true,
+      foldersMoved: 1,
+      filesMoved: 0,
+      uploaded: 0,
+      downloaded: 0,
+      deleted: 0,
+      errors: 0,
+      deferred: 0,
+    });
+    expect(findRemoteItemByPath(harness.remoteItemState, "Archive")?.id)
+      .toBe("folder-notes");
+    expect(findRemoteItemByPath(harness.remoteItemState, "Archive/a.md")?.id)
+      .toBe("file-a");
+    expect(
+      Object.values(state.getCommittedV2Envelope().anchors.byAnchorId)
+        .find((anchor) => anchor.lastPath === "Archive/a.md")?.remoteId,
+    ).toBe("file-a");
 
     expect(await harness.executor.run("manual")).toMatchObject({
       foldersMoved: 0,

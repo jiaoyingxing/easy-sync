@@ -118,6 +118,12 @@ interface FolderStatePlanInputV2 {
    * provider（WebDAV）与缺省调用保持原来的可见冲突。
    */
   allowCaseOnlyFolderRename?: boolean;
+  /**
+   * 双向、无范围扩张标记时，允许把“旧锚点已死、云端同路径有 live shadow”
+   * 且没有后代文件锚点的形状交给共享文件夹确认。单向同步和范围扩张轮保持
+   * 现役 delete/create 判定，避免把重新进入范围的替换 id 当成合并问题。
+   */
+  allowSamePathSharedFolderReview?: boolean;
 }
 
 interface FolderStatePlanViewInputV2
@@ -237,6 +243,10 @@ export function deriveMissingFolderMappingCandidatesV2(input: {
       if (!include(path)) continue;
       if (!localFolderPaths.has(nfcPath(path))) continue;
       if (localFilePaths.has(identityPath(path))) continue;
+      // Missing mapping is the first identity registration under a confirmed
+      // parent, not a comparison of two tracked identities. It deliberately
+      // keeps the path+parent rule; the merge profile applies when a stale
+      // lineage already exists (same-path fusion / confirmed adoption).
       candidates.push({
         path,
         driveId: child.id,
@@ -1477,8 +1487,16 @@ function planAnchoredFolderMissingRemoteV2({
     inferredLocalPath
     && shadowFolder
     && !anchoredRemoteIds.has(shadowFolder.id)
-    && input.state.fileAnchors.some((fileAnchor) =>
-      isDescendant(fileAnchor.lastPath, anchor.lastPath))
+    // A two-way same-path pair belongs to the shared-folder question even when
+    // the dead lineage has no descendant file anchor. The caller only enables
+    // this outside a scope-expansion round; one-way sync keeps the ordinary
+    // delete/create reading. The merge profile decides whether the pair can be
+    // adopted automatically; otherwise this row asks the user.
+    && (
+      input.allowSamePathSharedFolderReview === true
+      || input.state.fileAnchors.some((fileAnchor) =>
+        isDescendant(fileAnchor.lastPath, anchor.lastPath))
+    )
   ) {
     candidates.push(conflictCandidate(
       anchor.lastPath,

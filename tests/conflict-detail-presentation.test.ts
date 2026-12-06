@@ -5,11 +5,12 @@ import {
   getDiffLineNumberWidth,
 } from "../src/ui/conflict-detail-modal";
 import {
+  canOfferConflictKeepBoth,
   conflictHasMissingLocalSide,
   shouldAutoLoadRemoteComparison,
   summarizeConflictDetail,
 } from "../src/ui/conflict-detail-presentation";
-import type { DisplayDiffResult } from "../src/ui/diff-engine";
+import type { DisplayDiffResult } from "../src/diff-engine";
 
 const t = (key: string, params?: Record<string, string | number>): string => {
   const templates: Record<string, string> = {
@@ -50,6 +51,51 @@ function displayResult(
 }
 
 describe("conflict detail presentation", () => {
+  it("offers keep-both only for two-sided, two-way ordinary files", () => {
+    expect(canOfferConflictKeepBoth({
+      hasLocal: true,
+      hasRemote: true,
+      twoWay: true,
+      excludedPath: false,
+      oneDrive: true,
+    })).toBe(true);
+    expect(canOfferConflictKeepBoth({
+      hasLocal: false,
+      hasRemote: true,
+      twoWay: true,
+      excludedPath: false,
+      oneDrive: true,
+    })).toBe(false);
+    expect(canOfferConflictKeepBoth({
+      hasLocal: true,
+      hasRemote: false,
+      twoWay: true,
+      excludedPath: false,
+      oneDrive: true,
+    })).toBe(false);
+    expect(canOfferConflictKeepBoth({
+      hasLocal: true,
+      hasRemote: true,
+      twoWay: false,
+      excludedPath: false,
+      oneDrive: true,
+    })).toBe(false);
+    expect(canOfferConflictKeepBoth({
+      hasLocal: true,
+      hasRemote: true,
+      twoWay: true,
+      excludedPath: true,
+      oneDrive: true,
+    })).toBe(false);
+    expect(canOfferConflictKeepBoth({
+      hasLocal: true,
+      hasRemote: true,
+      twoWay: true,
+      excludedPath: false,
+      oneDrive: false,
+    })).toBe(false);
+  });
+
   it("describes a +0/-20 diff as local content having 20 extra lines", () => {
     expect(summarizeConflictDetail(
       { kind: "text-diff", diff: displayResult(0, 20) },
@@ -193,15 +239,23 @@ describe("conflict detail presentation", () => {
     expect(styles).toMatch(/\.easy-sync-metadata-table td\.easy-sync-meta-col-remote\s*\{/);
   });
 
-  it("restores accent color and weight for newer/larger metadata", () => {
+  it("keeps conflict time and size neutral instead of marking a newer/larger side", () => {
     const source = readFileSync("src/ui/conflict-detail-modal.ts", "utf8");
+    const recovery = readFileSync(
+      "src/ui/mutation-recovery-resolution-modal.ts",
+      "utf8",
+    );
     const sharedSource = readFileSync("src/ui/file-comparison-modal.ts", "utf8");
     const styles = readFileSync("styles.css", "utf8");
 
-    expect(source).toContain("localHighlighted: Boolean(localIsNewer)");
-    expect(source).toContain("remoteHighlighted: Boolean(remoteIsNewer)");
-    expect(source).toContain("localHighlighted: localLarger");
-    expect(source).toContain("remoteHighlighted: remoteLarger");
+    expect(source).toContain('t("conflictDetail.time")');
+    expect(source).toContain('t("conflictDetail.size")');
+    expect(source).not.toContain("localHighlighted: localIsNewer");
+    expect(source).not.toContain("remoteHighlighted: remoteIsNewer");
+    expect(source).not.toContain("conflictDetail.newer");
+    expect(source).not.toContain("conflictDetail.larger");
+    // The mutation-recovery modal keeps its own newer/larger signal.
+    expect(recovery).toContain('conflictDetail.newer');
     expect(sharedSource.match(/addClass\("easy-sync-meta-highlight"\)/g)).toHaveLength(2);
     expect(styles).toMatch(
       /\.easy-sync-meta-highlight\s*\{[^}]*color:\s*var\(--text-accent\);[^}]*font-weight:\s*600;/s,

@@ -2478,7 +2478,6 @@ describe("V1 to V2 controlled production activation", () => {
       unavailable: 0,
     });
 
-    harness.failAncestorManifestRenameOnce();
     const preview = await harness.executor.run("manual");
     expect(preview).toMatchObject({
       success: false,

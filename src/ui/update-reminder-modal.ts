@@ -5,7 +5,6 @@ import {
   bindModalKeyboardDismissal,
   createEasySyncModalFooter,
   EasySyncModal,
-  keepModalFocusOnBody,
 } from "./easy-sync-modal";
 
 type UpdateReminderChoice = "snooze" | "skipVersion";
@@ -69,7 +68,6 @@ export class UpdateReminderModal extends EasySyncModal<UpdateReminderChoice | nu
         this.settle(select.value === "skipVersion" ? "skipVersion" : "snooze");
       },
     });
-    keepModalFocusOnBody(this);
     bindModalKeyboardDismissal(this);
   }
 

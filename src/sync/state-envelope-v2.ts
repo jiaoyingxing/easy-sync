@@ -37,6 +37,25 @@ interface RemoteIdentityLineageV2 {
   confirmedBy: SyncAnchorConfirmationV2;
 }
 
+export interface SyncAncestorVersionV2 {
+  hash: string;
+  /** Byte size of the archived version, shown in the recovery list. */
+  size: number;
+  /** When this version was the last confirmed baseline. */
+  at: number;
+}
+
+/**
+ * Bounded local-history depth per anchor. History is a user-facing convenience,
+ * not sync authority; eight versions keep the envelope small while still
+ * covering a normal editing session. Expired entries are pruned by
+ * `advanceAncestorHistoryV2` and ignored by cleanup.
+ */
+export const MAX_ANCESTOR_HISTORY_VERSIONS = 8;
+
+/** How long a previous baseline stays addressable and protected from cleanup. */
+export const ANCESTOR_HISTORY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+
 export interface SyncAnchorV2 {
   anchorId: string;
   /** Last known stable remote identity. A remote tombstone may remove the
@@ -51,6 +70,8 @@ export interface SyncAnchorV2 {
    *  the same file content across a path change. */
   remoteCTag?: string;
   ancestorHash?: string;
+  /** Previous confirmed baselines, newest first; limited and age-pruned. */
+  previousAncestorHashes?: SyncAncestorVersionV2[];
   /** Ordered evidence of the same logical anchor binding to a new Graph ID. */
   remoteIdentityLineage?: RemoteIdentityLineageV2[];
   confirmedAt: number;
@@ -1191,6 +1212,10 @@ function isAnchor(value: unknown, anchorId: string): value is SyncAnchorV2 {
     && optionalString(value.remoteCTag)
     && (value.ancestorHash === undefined || isSha256(value.ancestorHash))
     && (
+      value.previousAncestorHashes === undefined
+      || isAncestorHistory(value.previousAncestorHashes, value.contentHash)
+    )
+    && (
       value.remoteIdentityLineage === undefined
       || isRemoteIdentityLineage(
         value.remoteIdentityLineage,
@@ -1199,6 +1224,33 @@ function isAnchor(value: unknown, anchorId: string): value is SyncAnchorV2 {
     )
     && typeof value.confirmedAt === "number" && Number.isFinite(value.confirmedAt)
     && isAnchorConfirmation(value.confirmedBy);
+}
+
+function isAncestorHistory(
+  value: unknown,
+  currentHash: string,
+): value is SyncAncestorVersionV2[] {
+  if (
+    !Array.isArray(value)
+    || value.length > MAX_ANCESTOR_HISTORY_VERSIONS
+  ) return false;
+  const seen = new Set<string>();
+  for (const entry of value) {
+    if (
+      !isRecord(entry)
+      || !isSha256(entry.hash)
+      || entry.hash === currentHash
+      || typeof entry.at !== "number"
+      || !Number.isSafeInteger(entry.at)
+      || entry.at < 0
+      || typeof entry.size !== "number"
+      || !Number.isSafeInteger(entry.size)
+      || entry.size < 0
+      || seen.has(entry.hash)
+    ) return false;
+    seen.add(entry.hash);
+  }
+  return true;
 }
 
 function isRemoteIdentityLineage(

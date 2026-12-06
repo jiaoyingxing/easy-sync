@@ -6,6 +6,8 @@ import {
   serializeLocalDeleteDecisionHashes,
 } from "../src/sync/local-delete-decision";
 import { SyncExecutor } from "../src/sync/sync-executor";
+import { SyncRoundContext } from "../src/sync/sync-round-context";
+import { createAutomaticHandlingMetrics } from "../src/sync/executor-metrics";
 import {
   SyncActionType,
   type CanonicalPlanIdentityV2,
@@ -147,10 +149,10 @@ function executorWithState(input: {
     "testVault",
   );
   const gate = (executor as unknown as {
-    runStep5_13VerifyReviewedPlanDigest: (args: unknown) => Promise<
+    runStep22VerifyReviewedPlanDigest: (args: unknown) => Promise<
       { terminated: unknown } | { terminated: null }
     >;
-  }).runStep5_13VerifyReviewedPlanDigest.bind(executor);
+  }).runStep22VerifyReviewedPlanDigest.bind(executor);
   const capture = (executor as unknown as {
     lifecycle: { capture: () => number };
   }).lifecycle.capture();
@@ -175,7 +177,26 @@ async function runGate(input: {
   const waitForReview = vi.fn(async (review: () => Promise<boolean>) =>
     review());
   const result = okResult();
+  const round = new SyncRoundContext(
+    { kind: "sync", origin: "manual" },
+    {
+      result,
+      operationEpoch,
+      automaticHandlingPolicy: {
+        autoDeleteLocalFiles: false,
+        mergeNonOverlappingText: true,
+      },
+      automaticHandlingMetrics: createAutomaticHandlingMetrics({
+        autoDeleteLocalFiles: false,
+        mergeNonOverlappingText: true,
+      }),
+      collectNetworkMetrics: false,
+    },
+  );
+  round.scope.syncScope = scope;
+  round.planning.plan = built.plan;
   const outcome = await gate({
+    round,
     result,
     operationEpoch,
     plan: built.plan,
@@ -231,6 +252,27 @@ describe("reviewed plan + local delete decision composition (S4 gate)", () => {
     const onConfirmThreshold = vi.fn().mockResolvedValue(true);
     const result = okResult();
     const outcome = await gate({
+      round: (() => {
+        const r = new SyncRoundContext(
+          { kind: "sync", origin: "manual" },
+          {
+            result,
+            operationEpoch,
+            automaticHandlingPolicy: {
+              autoDeleteLocalFiles: false,
+              mergeNonOverlappingText: true,
+            },
+            automaticHandlingMetrics: createAutomaticHandlingMetrics({
+              autoDeleteLocalFiles: false,
+              mergeNonOverlappingText: true,
+            }),
+            collectNetworkMetrics: false,
+          },
+        );
+        r.scope.syncScope = scope;
+        r.planning.plan = built.plan;
+        return r;
+      })(),
       result,
       operationEpoch,
       plan: built.plan,

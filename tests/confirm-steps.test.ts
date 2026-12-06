@@ -118,9 +118,9 @@ describe("confirm modal numbered steps (2026-10-31)", () => {
       .toBe("两台设备同时修改会冲突，只能整份二选一；另一边的修改会丢失。");
   });
 
-  it("keeps the single-action delete as one tightened sentence", () => {
+  it("keeps the batch local delete body to the context line", () => {
     const zh = new I18n("zh-cn");
-    expect(zh.t("syncView.delete.confirmAllMessage", { count: 3 }))
-      .toBe("这些文件已在云端删除。继续会删除本机对应的 3 个文件。");
+    expect(zh.t("syncView.delete.confirmAllMessage"))
+      .toBe("这些文件在云端已经不存在。");
   });
 });
