@@ -427,3 +427,32 @@ describe("remote pure move while the local copy was edited", () => {
     });
   });
 });
+
+describe("committedAnchorContentFor", () => {
+  // The F46 recovery path reads the committed anchor by remote identity, not by
+  // path: a followed move changes the path, while the anchor stays keyed by the
+  // cloud id. Nothing else may stand in for that anchor.
+  it("returns the anchor content of the given remote identity only", async () => {
+    const { committedAnchorContentFor } = await import(
+      "../src/sync/identity-rename-v2"
+    );
+    const envelope = {
+      anchors: {
+        schemaVersion: 2,
+        byAnchorId: {
+          "anchor-a": { remoteId: "remote-a", contentHash: "hash-a", size: 10 },
+          "anchor-b": { remoteId: "remote-b", contentHash: "hash-b", size: 20 },
+        },
+      },
+    } as unknown as Parameters<typeof committedAnchorContentFor>[0]["envelope"];
+
+    expect(committedAnchorContentFor({ envelope, driveId: "remote-b" }))
+      .toEqual({ hash: "hash-b", size: 20 });
+    expect(committedAnchorContentFor({ envelope, driveId: "remote-missing" }))
+      .toBeUndefined();
+    expect(committedAnchorContentFor({ envelope: null, driveId: "remote-a" }))
+      .toBeUndefined();
+    expect(committedAnchorContentFor({ envelope, driveId: undefined }))
+      .toBeUndefined();
+  });
+});
