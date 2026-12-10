@@ -96,6 +96,47 @@ describe("conflict detail presentation", () => {
     })).toBe(false);
   });
 
+  it("offers cross-path keep-both on every provider because it writes no copy", () => {
+    // A cross-path identity conflict's keep-both only retires the tracking
+    // identity (`settleCrossPathKeepBoth`), so the OneDrive copy path is not
+    // part of it: the row must keep a working exit on WebDAV/S3 too.
+    expect(canOfferConflictKeepBoth({
+      hasLocal: true,
+      hasRemote: true,
+      twoWay: true,
+      excludedPath: false,
+      oneDrive: false,
+      identityMovedTo: true,
+    })).toBe(true);
+    // The provider exception is scoped to the cross-path shape: an ordinary
+    // same-path conflict still needs the OneDrive-only copy chain.
+    expect(canOfferConflictKeepBoth({
+      hasLocal: true,
+      hasRemote: true,
+      twoWay: true,
+      excludedPath: false,
+      oneDrive: false,
+      identityMovedTo: false,
+    })).toBe(false);
+    // Existing gates still apply to the cross-path shape.
+    expect(canOfferConflictKeepBoth({
+      hasLocal: true,
+      hasRemote: true,
+      twoWay: false,
+      excludedPath: false,
+      oneDrive: false,
+      identityMovedTo: true,
+    })).toBe(false);
+    expect(canOfferConflictKeepBoth({
+      hasLocal: true,
+      hasRemote: true,
+      twoWay: true,
+      excludedPath: true,
+      oneDrive: false,
+      identityMovedTo: true,
+    })).toBe(false);
+  });
+
   it("describes a +0/-20 diff as local content having 20 extra lines", () => {
     expect(summarizeConflictDetail(
       { kind: "text-diff", diff: displayResult(0, 20) },
@@ -166,6 +207,14 @@ describe("conflict detail presentation", () => {
     expect(policy).not.toContain("summaryRegions");
     expect(source).toContain('setSummary({ kind: "bytes-different-no-line-diff" })');
     expect(source).toContain('setSummary({ kind: "reason" })');
+  });
+
+  it("threads the cross-path marker into the keep-both offer", () => {
+    const source = readFileSync("src/ui/conflict-detail-modal.ts", "utf8");
+
+    expect(source).toContain(
+      "identityMovedTo: Boolean(this.item.identityMovedTo),",
+    );
   });
 
   it("keeps sampled regions free of limitation copy", () => {
@@ -403,5 +452,36 @@ describe("conflict detail deferred large-file copy", () => {
       "This file is large; download it to compare both sides.",
     );
     expect(en.t("conflictDetail.checkContentEquality")).toBe("Download and compare");
+  });
+});
+
+describe("cross-path identity conflict presentation", () => {
+  it("shows both positions and the landed path instead of the overwrite line", () => {
+    const source = readFileSync("src/ui/conflict-detail-modal.ts", "utf8");
+    const zhCN = readFileSync("src/i18n/zh-cn.ts", "utf8");
+    const en = readFileSync("src/i18n/en.ts", "utf8");
+
+    // The two positions come from the row, never from a guessed path.
+    expect(source).toContain("const movedTo = this.item.identityMovedTo;");
+    expect(source).toContain('"conflictDetail.localLabel", this.item.path');
+    expect(source).toContain('"conflictDetail.identityMovedTo", movedTo');
+    // The single-path wording must stay for every ordinary conflict.
+    expect(source).toContain('t("conflictDetail.keepConsequence")');
+    // The cross-path consequence states where the file lands.
+    expect(source).toContain('t("conflictDetail.identityMovedConsequence", { path: movedTo })');
+
+    expect(zhCN).toContain('"conflictDetail.identityMovedTo": "云端路径"');
+    expect(en).toContain('"conflictDetail.identityMovedTo": "Cloud path"');
+    expect(zhCN).toContain("文件都会保存到云端路径「{path}」");
+    expect(en).toContain("saved at the cloud path");
+  });
+
+  it("keeps every cross-path button on an existing key", () => {
+    const source = readFileSync("src/ui/conflict-detail-modal.ts", "utf8");
+    // The three keep buttons are shared with the ordinary conflict surface;
+    // no cross-path variant may introduce its own labels.
+    expect(source).toContain('t("syncView.conflict.keepBoth")');
+    expect(source).toContain('t("syncView.conflict.keepLocal")');
+    expect(source).toContain('t("syncView.conflict.keepRemote")');
   });
 });

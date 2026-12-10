@@ -70,6 +70,10 @@ describe("manual resolution entry wording", () => {
       .toEqual({ kind: "name-mismatch" });
     expect(resolveManualResolutionNotice("already-gone"))
       .toEqual({ kind: "retired" });
+    // 2026-12-09 user ruling: an outdated row must be resolvable, not hidden —
+    // the caller retires it and re-renders instead of showing a notice.
+    expect(resolveManualResolutionNotice("row-outdated"))
+      .toEqual({ kind: "row-outdated" });
     expect(resolveManualResolutionNotice("ready"))
       .toEqual({ kind: "facts-changed" });
   });

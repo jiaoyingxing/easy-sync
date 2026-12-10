@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { TFile, TFolder, type Vault } from "obsidian";
 import {
   isEasySyncInternalPath,
+  isHostIndexInvisibleUserPath,
   LocalScanner,
   normalizeExcludedFolders,
 } from "../src/sync/local-scanner";
@@ -166,7 +167,41 @@ describe("LocalScanner plugin config paths", () => {
     const scanner = new LocalScanner(vault);
 
     expect(scanner.shouldSyncPath(".mobile-config/app.json")).toBe(false);
+    // The scope predicate keeps its historical answers: a custom config dir
+    // only retargets the config whitelist. Whether the host index can see a
+    // dot path is a separate scan-coverage fact, not a scope rule.
     expect(scanner.shouldSyncPath(".obsidian/app.json")).toBe(true);
+  });
+
+  it("reports host-index-invisible dot paths without changing the scope predicate", () => {
+    const vault = {
+      configDir: ".obsidian",
+      adapter: {},
+      getFiles: vi.fn(() => []),
+    } as unknown as Vault;
+    const scanner = new LocalScanner(vault);
+
+    // Scan-coverage fact: dot paths outside this vault's config dir can never
+    // appear in the host index.
+    expect(isHostIndexInvisibleUserPath(".PNG", ".obsidian")).toBe(true);
+    expect(isHostIndexInvisibleUserPath(".node_modules", ".obsidian"))
+      .toBe(true);
+    expect(isHostIndexInvisibleUserPath("Notes/.hidden.md", ".obsidian"))
+      .toBe(true);
+    expect(isHostIndexInvisibleUserPath("Notes/note.md", ".obsidian"))
+      .toBe(false);
+    // The config-directory subtree is the documented sync range.
+    expect(isHostIndexInvisibleUserPath(".obsidian/themes", ".obsidian"))
+      .toBe(false);
+    expect(isHostIndexInvisibleUserPath(".OBSIDIAN/app.json", ".obsidian"))
+      .toBe(false);
+    expect(isHostIndexInvisibleUserPath(".mobile-config/app.json", ".obsidian"))
+      .toBe(true);
+
+    // Scope predicate unchanged: it still answers "in range" for these paths;
+    // the planner applies the fact boundary, not the scanner rule.
+    expect(scanner.shouldSyncFolderPath(".PNG")).toBe(true);
+    expect(scanner.shouldSyncPath(".node_modules/pkg/index.js")).toBe(true);
   });
 
   it("excludes Office lock files and OS temp files by basename anywhere in the vault", () => {
@@ -1807,6 +1842,154 @@ describe("LocalScanner.inspectFileStat", () => {
     });
     expect(adapter.stat).not.toHaveBeenCalled();
     expect(adapter.readBinary).not.toHaveBeenCalled();
+  });
+});
+
+describe("LocalScanner.resolveLocalScopeMark", () => {
+  function makeScopeScanner(overrides: Partial<ScanConfig> = {}) {
+    const vault = {
+      configDir: ".obsidian",
+      adapter: {},
+      getFiles: vi.fn(() => []),
+    } as unknown as Vault;
+    return new LocalScanner(
+      vault,
+      {
+        excludedFolders: ["Archive", "Projects/Old"],
+        maxFileSize: 1000,
+        ...overrides,
+      },
+      "easy-sync",
+      ".obsidian/plugins/easy-sync",
+    );
+  }
+
+  it("marks only the configured folder root, not its descendants or name siblings", () => {
+    const scanner = makeScopeScanner();
+
+    expect(scanner.resolveLocalScopeMark("Archive", { folder: true }))
+      .toBe("excluded-folder");
+    // The root's badge already says everything below it is out of scope;
+    // repeating it on each child was the "wall of icons" the user rejected.
+    expect(scanner.resolveLocalScopeMark("Archive/sub", { folder: true }))
+      .toBeNull();
+    expect(
+      scanner.resolveLocalScopeMark("Archive/note.md", {
+        folder: false,
+        size: 1,
+      }),
+    ).toBeNull();
+    expect(scanner.resolveLocalScopeMark("Archive2", { folder: true }))
+      .toBeNull();
+    expect(scanner.resolveLocalScopeMark("Notes", { folder: true }))
+      .toBeNull();
+  });
+
+  it("marks a file strictly above the ceiling and fails open without a size", () => {
+    const scanner = makeScopeScanner();
+
+    expect(scanner.resolveLocalScopeMark("big.bin", { folder: false, size: 1001 }))
+      .toBe("oversized-file");
+    // Exactly at the ceiling is still in scope; the scanner uses `>`.
+    expect(scanner.resolveLocalScopeMark("big.bin", { folder: false, size: 1000 }))
+      .toBeNull();
+    // A folder has no size rule of its own.
+    expect(
+      scanner.resolveLocalScopeMark("Archive", { folder: true, size: 9999 }),
+    ).toBe("excluded-folder");
+    expect(scanner.resolveLocalScopeMark("Notes", { folder: true, size: 9999 }))
+      .toBeNull();
+    // Missing size evidence must not create an exclusion (fail-open).
+    expect(scanner.resolveLocalScopeMark("big.bin", { folder: false }))
+      .toBeNull();
+    // A large file inside an excluded folder stays unbadged: the folder root
+    // explains why it is not synced, and a second reason would blur the lines.
+    expect(
+      scanner.resolveLocalScopeMark("Archive/big.bin", {
+        folder: false,
+        size: 9999,
+      }),
+    ).toBeNull();
+  });
+
+  it("keeps EasySync's own bundle exempt from a low size ceiling", () => {
+    const scanner = makeScopeScanner();
+
+    for (const path of [
+      ".obsidian/plugins/easy-sync/main.js",
+      ".obsidian/plugins/easy-sync/manifest.json",
+      ".obsidian/plugins/easy-sync/styles.css",
+    ]) {
+      expect(scanner.resolveLocalScopeMark(path, { folder: false, size: 5000 }))
+        .toBeNull();
+    }
+    // An ordinary file in the same area still carries the badge.
+    expect(
+      scanner.resolveLocalScopeMark(".obsidian/plugins/other/main.js", {
+        folder: false,
+        size: 5000,
+      }),
+    ).toBe("oversized-file");
+  });
+
+  it("follows the live config after a settings change", () => {
+    const scanner = makeScopeScanner();
+
+    expect(scanner.resolveLocalScopeMark("Archive", { folder: true }))
+      .toBe("excluded-folder");
+    expect(scanner.resolveLocalScopeMark("big.bin", { folder: false, size: 1001 }))
+      .toBe("oversized-file");
+
+    scanner.setConfig({ excludedFolders: [], maxFileSize: 2048 });
+
+    expect(scanner.resolveLocalScopeMark("Archive", { folder: true }))
+      .toBeNull();
+    expect(scanner.resolveLocalScopeMark("big.bin", { folder: false, size: 1001 }))
+      .toBeNull();
+    expect(scanner.resolveLocalScopeMark("big.bin", { folder: false, size: 2049 }))
+      .toBe("oversized-file");
+  });
+});
+
+describe("LocalScanner released-file inspection", () => {
+  it("bypasses only the folder exclusion for explicit released-file actions", async () => {
+    const { scanner } = makeScanner(false, false);
+    scanner.setConfig({ excludedFolders: ["Archive"] });
+
+    await expect(scanner.inspectFile("Archive/note.md")).resolves.toEqual({
+      status: "uncertain",
+      reason: "excluded",
+    });
+
+    const inspected = await scanner.inspectFile("Archive/note.md", {
+      allowExcludedForReleasedFile: true,
+    });
+    expect(inspected.status).toBe("present");
+
+    // The read-only display fact covers descendants; a name sibling is not
+    // inside the excluded folder.
+    expect(scanner.isPathInUserExcludedFolder("Archive")).toBe(true);
+    expect(scanner.isPathInUserExcludedFolder("Archive/note.md")).toBe(true);
+    expect(scanner.isPathInUserExcludedFolder("Archive2/note.md")).toBe(false);
+  });
+
+  it("names every sync-scope reason the release menu can meet", () => {
+    const { scanner } = makeScanner(false, false);
+    scanner.setConfig({ excludedFolders: ["Archive"], maxFileSize: 1000 });
+
+    // Normal file inside scope.
+    expect(scanner.isPathOutsideSyncScope("Notes/note.md", 10)).toBe(false);
+    // Folder exclusion.
+    expect(scanner.isPathOutsideSyncScope("Archive/note.md", 10)).toBe(true);
+    // Large-file ceiling.
+    expect(scanner.isPathOutsideSyncScope("Notes/big.bin", 1001)).toBe(true);
+    // The self bundle stays exempt from the size ceiling.
+    expect(
+      scanner.isPathOutsideSyncScope(
+        ".obsidian/plugins/easy-sync/main.js",
+        5000,
+      ),
+    ).toBe(false);
   });
 });
 

@@ -52,6 +52,14 @@ import {
   type RestoreMtimeOptions,
 } from "./local-replacement-writer";
 import {
+  createLocalFolder,
+  ensureParentDirs,
+  deleteLocalPath,
+  renameLocalFile,
+  renameLocalFolder,
+  type LocalRenameDeps,
+} from "./local-write-ops";
+import {
   cloudOnlyContentMatches,
   type CloudOnlyEntryV1,
 } from "./cloud-only-records";
@@ -102,7 +110,10 @@ import type {
   SyncProviderV2,
 } from "./sync-provider";
 import { countChangedRemoteSnapshotItems } from "./remote-snapshot-stability";
-import { isEasySyncInternalPath } from "./local-scanner";
+import {
+  isEasySyncInternalPath,
+  isHostIndexInvisibleUserPath,
+} from "./local-scanner";
 import type { LocalFileInspection, LocalFileStatInspection, LocalScanMetrics, LocalScanner } from "./local-scanner";
 import {
   hasOneDriveInvalidNamePath,
@@ -144,6 +155,7 @@ import {
 } from "./empty-folder-resolution";
 import {
   classifyManualResolutionEntry,
+  isOutdatedResolutionReview,
   manualResolutionExitAllowedFor,
   type ManualResolutionEntryReason,
   type ManualResolutionEntrySnapshot,
@@ -232,6 +244,17 @@ import {
   reduceFileStateEnvelopeV2,
   type ReceiptedRenameAnchorCollisionV2,
 } from "./file-state-reducer-v2";
+import {
+  localMoveFollowsLocalEdit,
+  moveTargetNeedsAlignment,
+  buildCrossPathMoveCheckpointV1,
+  buildFollowedMoveCheckpoint,
+} from "./identity-rename-v2";
+import {
+  CROSS_PATH_SETTLEMENT_DECLINE,
+  planCrossPathSettlementV1,
+  type CrossPathSettlementDirectionV1,
+} from "./cross-path-settlement-v2";
 import type {
   StateEnvelopeV2CorruptionEvidence,
   SyncStateEnvelopeV2,
@@ -2147,11 +2170,9 @@ export class SyncExecutor {
      *  `Platform`-backed default. Every wave/concurrency/checkpoint constant
      *  below is derived from this per-instance value. */
     private platform: HostPlatformFacts = hostPlatformFacts,
-    /** Notifies the host that this path is being erased by the plugin itself.
-     *  The vault's delete event is already represented in the committed state,
-     *  so the host must not treat it as a new local change and arm a follow-up
-     *  automatic round (2026-10-28 mixed batch field report). */
-    private onSelfLocalDelete?: (path: string) => void,
+    /** Registers (`begin`) or withdraws (`merged` / `not-landed`) the fact that
+     *  this path is changed by the plugin itself: see `SelfLocalOperations`. */
+    private onSelfLocalOperation?: (path: string, event: "begin" | "merged" | "not-landed") => void,
     /** Provider-neutral first-sync scope source. When supplied and its four
      *  legacy identities match the observed vault scope, its S0 provider
      *  fields are merged into `runStep02PrepareRemoteVaultScope`'s scope before the first V2
@@ -2530,10 +2551,6 @@ export class SyncExecutor {
     });
   }
 
-
-
-
-
   // ---- 03. 评审快照与用户决议 — 缓存事实已归位 ----
   /** Latest mutation facts (ledger + pending conflicts references) used to
    *  invalidate the bundle-review snapshot cache. Cache-hit comparison must
@@ -2779,6 +2796,11 @@ export class SyncExecutor {
     const review = await this.buildCurrentStaleIdentityResolutionReview(path);
     if (review.status === "already-gone") {
       return { snapshot: null, reason: "already-gone" };
+    }
+    // A leftover row is retired by the caller, not explained away (F44).
+    if (isOutdatedResolutionReview(review)) {
+      this.diag?.log("state", "stale identity row is outdated — retiring it", { path, mutations: 0 });
+      return { snapshot: null, reason: "row-outdated" };
     }
     if (review.status !== "ready") {
       this.diag?.warn("state", "stale identity resolution snapshot unavailable", {
@@ -4211,8 +4233,6 @@ export class SyncExecutor {
     );
   }
 
-
-
   // ---- 04. 当前评审事实与隔离恢复 — 含原 inspect 早期事实 ----
   private localMatchesRemoteHash(
     local: Pick<LocalFileEntry, "hash" | "size">,
@@ -4226,12 +4246,12 @@ export class SyncExecutor {
 
   private async inspectLocalPath(
     path: string,
-    options: Readonly<{ allowExcludedForRecovery?: boolean }> = {},
+    options: Readonly<{ allowExcludedForRecovery?: boolean; allowExcludedForReleasedFile?: boolean }> = {},
   ): Promise<LocalFileInspection | null> {
     const scanner = this.scanner as LocalScanner & {
       inspectFile?: (
         filePath: string,
-        inspectionOptions?: Readonly<{ allowExcludedForRecovery?: boolean }>,
+        inspectionOptions?: Readonly<{ allowExcludedForRecovery?: boolean; allowExcludedForReleasedFile?: boolean }>,
       ) => Promise<LocalFileInspection>;
     };
     if (typeof scanner.inspectFile !== "function") return null;
@@ -5353,65 +5373,60 @@ export class SyncExecutor {
     return this.isNamespaceProtectedByIsolatedRecovery(path, records);
   }
 
-  /**
-   * Planner-derived pending issue rows are pure UI state. Retire the rows the
-   * fresh plan no longer produces even when a review gate holds the round;
-   * execution-phase transients (RetryLater / SkipLargeFile) and isolated-
-   * recovery-protected paths keep their existing semantics.
-   */
+  /** Planner-derived pending issue rows are pure UI state: retire rows the
+   *  fresh plan no longer produces, by exact (path, issueCode) — a path
+   *  re-emitted under another code must not keep the old row (F44). Protected
+   *  paths and execution-phase transients keep their existing semantics. */
   private async prunePlannerDerivedStaleIssues(
     plan: SyncPlan,
     protectedMutationRecoveryRecords: readonly Readonly<MutationLedgerEntryV1>[],
   ): Promise<void> {
-    const protectedPaths = this.state.pendingIssues
-      .filter((item) => this.isPathProtectedByIsolatedRecovery(
-        item.path,
-        protectedMutationRecoveryRecords,
-      ))
-      .map((item) => item.path);
+    const pendingItems = plan.items.filter((item) =>
+      isPendingIssueAction(item.type));
+    const pendingIssues = pendingItems
+      .filter((item) => item.type === SyncActionType.FolderDeferred
+        || item.type === SyncActionType.RetryLater)
+      .map((item) => this.buildPendingIssueForPlanItem(item));
+    const protectedPaths = this.state.pendingIssues.filter((issue) =>
+      this.isPathProtectedByIsolatedRecovery(issue.path, protectedMutationRecoveryRecords))
+      .map((issue) => issue.path);
+    // Every planned path is a map key, even with an empty code set: a path the
+    // plan still visits without this code must retire the old row (F44). A
+    // path absent from the map is protected, so the state layer keeps it.
+    const liveCodes = new Map<string, Set<string>>();
+    for (const item of pendingItems) liveCodes.set(item.path, new Set<string>());
+    for (const issue of pendingIssues) {
+      if (issue.issueCode === undefined) continue;
+      liveCodes.get(issue.path)?.add(issue.issueCode);
+    }
     await this.state.prunePendingIssues(
-      [
-        ...plan.items
-          .filter((item) => isPendingIssueAction(item.type))
-          .map((item) => item.path),
-        ...protectedPaths,
-      ],
-      { onlyIssueCodes: PLANNER_DERIVED_PENDING_ISSUE_CODES },
+      [...pendingItems.map((item) => item.path), ...protectedPaths],
+      {
+        onlyIssueCodes: PLANNER_DERIVED_PENDING_ISSUE_CODES,
+        activeIssueCodesByPath: liveCodes,
+      },
     );
     // Persist the rows this plan produces right now, not only at the end of a
-    // round that reaches execution. Planner-derived rows are pure UI state and
-    // they are scoped to the plan that produced them (the prune above already
-    // retires the stale ones even while a review gate holds the round) — but
-    // until now they were written only after every plan item ran, so any round
-    // that stopped earlier (a review gate, a blocked recovery record, an
-    // auth/cancel stop) left the user with no row describing what the plan had
-    // just found. A second unsettled ledger record was enough to hide the whole
-    // outcome: `executePlan`'s end-of-round shared-state checkpoint is skipped
-    // while the ledger is non-empty (2026-10-16 field findings).
+    // round that reaches execution: any round that stopped earlier (a review
+    // gate, a blocked recovery record, an auth/cancel stop) used to leave the
+    // user with no row describing what the plan had just found, because the
+    // final write sits behind `executePlan`'s shared-state checkpoint, which
+    // is skipped while the ledger is non-empty (2026-10-16 field findings).
     //
-    // Only the codes this device already prunes are written here, so the
-    // execution-phase transients (`transfer-network` /
-    // `transfer-remote-moving`) keep their existing semantics untouched, and
-    // the end-of-round reconcile stays the single owner of execution-phase
-    // state (it removes resolved paths and merges consecutive failures).
-    //
-    // `SkipOneDriveInvalidName` also produces a pending row, but it carries no
-    // `issueCode` (it is a rename hint, not a resolvable route) so the code
-    // filter below leaves it to the end-of-round reconcile exactly as before.
-    const plannerDerived = plan.items
-      .filter((item) => (
-        item.type === SyncActionType.FolderDeferred
-        || item.type === SyncActionType.RetryLater
-      ))
-      .map((item) => this.buildPendingIssueForPlanItem(item))
-      .filter((issue) => (
-        issue.issueCode !== undefined
-        && PLANNER_DERIVED_PENDING_ISSUE_CODES.has(issue.issueCode)
-        && !this.isPathProtectedByIsolatedRecovery(
-          issue.path,
-          protectedMutationRecoveryRecords,
-        )
-      ));
+    // Only codes this device already prunes are written here; the code filter
+    // (not the path filter) is what keeps `RetryLater`/`SkipLargeFile` out of
+    // this write — `transfer-*` simply is not in the set. The end-of-round
+    // reconcile stays the single owner of execution-phase transients. A
+    // `SkipOneDriveInvalidName` row carries no code, so the filter below
+    // leaves it to that reconcile exactly as before.
+    const plannerDerived = pendingIssues.filter((issue) => (
+      issue.issueCode !== undefined
+      && PLANNER_DERIVED_PENDING_ISSUE_CODES.has(issue.issueCode)
+      && !this.isPathProtectedByIsolatedRecovery(
+        issue.path,
+        protectedMutationRecoveryRecords,
+      )
+    ));
     if (plannerDerived.length > 0) {
       await this.state.reconcilePendingIssues(plannerDerived, []);
     }
@@ -5601,10 +5616,14 @@ export class SyncExecutor {
       configDir,
       includeFilePath: (path) =>
         this.shouldIncludeRemotePath(path)
+          && !this.isHostIndexInvisiblePlanPath(path)
           && isCommunityPluginPathSelectedByPolicy(path, policy, configDir),
-      includeFolderPath: (path) => this.scanner.shouldSyncFolderPath(path),
+      includeFolderPath: (path) =>
+        this.scanner.shouldSyncFolderPath(path)
+        && !this.isHostIndexInvisiblePlanPath(path),
       preserveFolderPath: (path) =>
         !this.scanner.shouldSyncFolderPath(path)
+        || this.isHostIndexInvisiblePlanPath(path)
         || isCommunityPluginFolderPreservedByPolicy(
           path,
           policy,
@@ -5894,6 +5913,170 @@ export class SyncExecutor {
     };
   }
 
+  /** "Keep both" for a cross-path identity conflict: guards this round owns,
+   *  retirement sink owned by the state manager, shape owned by the module. */
+  private async settleCrossPathKeepBoth(
+    path: string,
+    operationEpoch: number,
+  ): Promise<boolean | "cancelled" | undefined> {
+    if (!this.canContinue(operationEpoch)) return "cancelled";
+    const current = this.state.pendingConflicts.find((c) => c.path === path);
+    if (!current?.local || !current.remote || !current.identityMovedTo) return;
+    if (!await this.guardCrossPathDecision(path, current, operationEpoch)) return;
+    const review = await this.buildCurrentStaleIdentityResolutionReview(path);
+    if (review.status !== "ready") return;
+    const publication = await this.state.retireReviewedStaleIdentity({
+      reviewed: review.snapshot,
+    });
+    if (publication.status !== "accepted") return;
+    this.notice("notice.conflict.keptBothMovedPaths", {
+      localPath: path,
+      remotePath: current.identityMovedTo,
+    });
+    return true;
+  }
+
+  /** The reviewed-decision guard chain every cross-path answer owes: token,
+   *  local version, cloud version, round live. */
+  private async guardCrossPathDecision(
+    path: string,
+    current: SyncPlanItem,
+    operationEpoch: number,
+  ): Promise<boolean> {
+    return this.canContinue(operationEpoch)
+      && this.guardDecisionToken(current, "notice.conflict.failed")
+      && await this.guardReviewedLocalVersion(path, current.local, "notice.conflict.failed", {
+        pendingKind: "conflict", item: current,
+      })
+      && await this.guardReviewedRemoteVersion(current, "notice.conflict.failed", "conflict", "safeSubset")
+      && this.canContinue(operationEpoch);
+  }
+
+  /** One cross-path identity conflict settlement. The pure module decides the
+   *  winning direction and step order from facts; this method observes them
+   *  and runs the plan with the ordinary reviewed write helpers, receipting
+   *  one `moveLocal` (target created, old local path removed). */
+  private async runCrossPathSettlement(
+    path: string,
+    direction: CrossPathSettlementDirectionV1,
+    operationEpoch: number,
+    showSuccessNotice: boolean,
+  ): Promise<boolean | "cancelled" | undefined> {
+    const current = this.state.pendingConflicts.find((c) => c.path === path);
+    if (!current?.local || !current.remote || !current.identityMovedTo) return;
+    const { local, remote } = current;
+    const targetPath = current.identityMovedTo;
+    try {
+      if (!await this.guardCrossPathDecision(path, current, operationEpoch)) return;
+      const target = await this.inspectLocalPath(targetPath);
+      const targetFree = target === null || target.status === "missing";
+      if (!this.canContinue(operationEpoch)) return "cancelled";
+      const content = direction === "local" && targetFree
+        ? await this.scanner.vault.adapter.readBinary(path) : null;
+      const plan = planCrossPathSettlementV1({
+        direction, path, targetPath, local, remote, targetOccupied: !targetFree,
+        localProof: content && { size: content.byteLength, hash: await sha256Hex(content) },
+      });
+      if (plan.status === "declined") {
+        this.notice("notice.conflict.failed", {
+          path,
+          reason: this.t(plan.reason === CROSS_PATH_SETTLEMENT_DECLINE.targetOccupied
+            ? "notice.decisionExpired" : "notice.localChangedSinceReview"),
+        });
+        return;
+      }
+      let committed: boolean;
+      if (plan.direction === "local") {
+        const [move, publish] = plan.steps;
+        if (!content) return;
+        committed = await this.runDurableSideMutation(
+          this.createSideMutationIntent(current, "moveLocal", undefined, {
+            path: move.to, sourcePath: move.from,
+          }),
+          operationEpoch,
+          async () => {
+            await this.renameLocalFile(move.from, move.to);
+            const [moved, sourceGone] = await Promise.all([
+              this.inspectLocalPath(move.to), this.inspectLocalPath(move.from),
+            ]);
+            if (moved?.status !== "present" || sourceGone?.status !== "missing") {
+              throw new MutationNotAppliedError(
+                new Error(`Cross-path local move did not land: ${move.from}`),
+              );
+            }
+            let uploaded: RemoteFileEntry;
+            try {
+              uploaded = this.toUploadedRemoteEntry(publish.path, local,
+                await this.provider.uploadFile(this.vaultName, publish.path, content,
+                  (bytes, total) => this.updateSideActionProgress(bytes, total),
+                  publish.eTag, publish.driveId), publish.parentId);
+            } catch (error) {
+              // 上传被拒：本机文件改回原名，再按「未生效」放弃这次意图。
+              await this.renameLocalFile(publish.path, move.from).catch((rollbackError) => {
+                this.diag?.warn("execute",
+                  `cross-path keep-local could not restore the reviewed local state — ${move.from}`,
+                  describeError(rollbackError));
+                throw error;
+              });
+              throw new MutationNotAppliedError(error);
+            }
+            return buildCrossPathMoveCheckpointV1({
+              sourcePath: move.from, targetPath: move.to, remote: uploaded,
+              settledHash: local.hash, settledSize: local.size,
+            });
+          },
+        );
+      } else {
+        const [archive, , materialize, retire] = plan.steps;
+        // 留档先于删除：本机这份即将退场，留档没落定就不删（同单路径 keep-remote）。
+        if (!await this.archiveLocalVersionBeforeKeepRemote(archive.path, current, operationEpoch)) return;
+        const intent = this.createSideMutationIntent(current, "moveLocal", undefined, {
+          path: materialize.path, sourcePath: retire.path,
+        });
+        committed = await this.runDurableSideMutation(intent, operationEpoch, async () => {
+          try {
+            return (await this.commitReviewedRemoteDownloadTransfer({
+              path: materialize.path,
+              queuedConflict: current,
+              operationEpoch,
+              transferState: { targetMutationStarted: false },
+              crossPath: { sourcePath: retire.path },
+            })).checkpoint;
+          } catch (error) {
+            if (error instanceof LocalCommitPreconditionError
+              || error instanceof LocalWriteNotLandedError) {
+              this.notice("notice.conflict.failed", {
+                path, reason: this.t("notice.localWriteNotLanded"),
+              });
+              throw new MutationNotAppliedError(error, true);
+            }
+            throw error;
+          }
+        });
+      }
+      // A decline is not a cancellation: only a dead round maps to "cancelled".
+      if (!committed) return this.canContinue(operationEpoch) ? undefined : "cancelled";
+      await this.state.removePendingConflict(path);
+      if (showSuccessNotice) {
+        this.notice(plan.direction === "local"
+          ? "notice.conflict.keptLocal" : "notice.conflict.keptRemote", { path });
+      }
+      return true;
+    } catch (e) {
+      if (!this.canContinue(operationEpoch)) return "cancelled";
+      if (e instanceof MutationNotAppliedError && e.noticeAlreadyShown) return;
+      if (this.stopSideActionForAuthFailure(path, e)) return;
+      if (e instanceof RemoteError && isRemoteMutationConflict(e)) {
+        await this.guardReviewedRemoteVersion(current, "notice.conflict.failed", "conflict");
+        return;
+      }
+      this.notice("notice.conflict.failed", {
+        path,
+        reason: e instanceof Error ? e.message : this.t("general.unknown"),
+      });
+    }
+  }
+
   private async buildCurrentStaleIdentityResolutionReview(
     path: string,
   ): Promise<
@@ -5924,7 +6107,16 @@ export class SyncExecutor {
           || issue.issueCode === "parent-chain-incomplete"
         ),
     );
-    const issueCode = pending?.issueCode as StaleIdentityIssueCodeV1 | undefined;
+    // A cross-path identity conflict arrives as an ordinary conflict row (both
+    // sides present, two positions), not as a deferral: the row itself is the
+    // evidence that keeps "keep both" available, so the snapshot builder reads
+    // the freshly rebuilt plan instead of a pending-issue code.
+    const crossPathConflict = this.state.pendingConflicts.find((row) =>
+      row.path === path && Boolean(row.identityMovedTo));
+    const issueCode = (
+      pending?.issueCode
+      ?? (crossPathConflict ? "identity-move-cross-path" : undefined)
+    ) as StaleIdentityIssueCodeV1 | undefined;
     const envelope = this.state.getCommittedV2Envelope();
     if (!issueCode) return { status: "pending-missing" };
     if (!envelope || envelope.remoteIndex.complete !== true) {
@@ -5964,15 +6156,16 @@ export class SyncExecutor {
       },
     );
     if (!snapshot) {
-      // A planner-derived folder row can outlive the plan that produced it
-      // when the round stops before Step 5.12. The plan-pre pass now owns the
-      // ordinary complete-facts shape; this branch stays the sidebar fallback
-      // for rows whose round cannot run the pass (failed cleanup/commit, an
-      // older plan, or a provider answer the committed index cannot prove).
-      // If a complete local scan and the committed remote index prove the
-      // whole tracked lineage is gone, retire the row and its dead anchors
-      // here instead of sending the user back through "sync again" forever.
-      // State-only; no content write.
+      // A planner-derived row whose stored (path, issueCode) the fresh plan no
+      // longer emits can never build a snapshot; Step 5.12 retires it. The
+      // unavailable reason below already names that shape
+      // (`deferred-row-mismatch`), so no separate status is needed.
+      // This branch stays the sidebar fallback for rows whose round cannot run
+      // Step 5.12 (failed cleanup/commit, an older plan, a provider answer the
+      // committed index cannot prove). When a complete local scan plus the
+      // committed remote index prove the whole tracked lineage gone, the row
+      // and its anchors are still retired here, state-only, instead of
+      // sending the user through "sync again" forever.
       if (DEAD_FOLDER_ISSUE_CODES.has(issueCode)) {
         // The committed remote index may be older than a third-party cloud
         // move. Before retiring anything, verify the live provider no longer
@@ -6189,6 +6382,9 @@ export class SyncExecutor {
           : local
             ? "reason.remoteDeletedLocalModified"
             : "reason.localDeletedRemoteModified",
+        // Keeps the zero-write "keep both" exit reachable; without it the row
+        // reads as same-path and its copy checkpoint is refused by the reducer.
+        ...(item.identityMovedTo ? { identityMovedTo: item.identityMovedTo } : {}),
       }));
       return;
     }
@@ -6609,18 +6805,8 @@ export class SyncExecutor {
       );
   }
 
-  private async createLocalFolder(path: string): Promise<void> {
-    const configDir = getConfigDir(this.scanner.vault);
-    const useAdapter = path === configDir || path.startsWith(`${configDir}/`);
-    const vault = this.scanner.vault as LocalScanner["vault"] & {
-      createFolder?: (folderPath: string) => Promise<void>;
-    };
-    if (!useAdapter && typeof vault.createFolder === "function") {
-      await vault.createFolder(path);
-      return;
-    }
-    await vault.adapter.mkdir(path);
-  }
+  private createLocalFolder(path: string): Promise<void> {
+    return createLocalFolder(this.localRenameDeps(), path); }
 
   /**
    * Mobile Obsidian's index and adapter can lag one beat behind a newly
@@ -6674,67 +6860,23 @@ export class SyncExecutor {
     }
   }
 
-  private async renameLocalFolder(sourcePath: string, targetPath: string): Promise<void> {
-    const configDir = getConfigDir(this.scanner.vault);
-    const touchesConfig = [sourcePath, targetPath].some(
-      (path) => path === configDir || path.startsWith(`${configDir}/`),
-    );
-    await this.ensureParentDirs(targetPath);
-    if (touchesConfig) {
-      const adapter = this.scanner.vault.adapter as DataAdapter & {
-        rename?: (from: string, to: string) => Promise<void>;
-      };
-      if (typeof adapter.rename !== "function") {
-        throw new Error(`Local adapter cannot move a config folder safely: ${sourcePath}`);
-      }
-      await adapter.rename(sourcePath, targetPath);
-    } else {
-      const vault = this.scanner.vault as LocalScanner["vault"] & {
-        getAbstractFileByPath?: (path: string) => unknown;
-        rename?: (file: TFolder, target: string) => Promise<void>;
-      };
-      const source = vault.getAbstractFileByPath?.(sourcePath);
-      if (!(source instanceof TFolder) || typeof vault.rename !== "function") {
-        throw new Error(`Local folder identity changed before move: ${sourcePath}`);
-      }
-      await vault.rename(source, targetPath);
-    }
-    const [sourceAfter, targetAfter] = await Promise.all([
-      this.inspectLocalFolder(sourcePath),
-      this.inspectLocalFolder(targetPath),
-    ]);
-    if (sourceAfter.status !== "missing" || targetAfter.status !== "present") {
-      throw new Error(`Local folder move read-back failed: ${sourcePath} -> ${targetPath}`);
-    }
+  private renameLocalFolder(sourcePath: string, targetPath: string): Promise<void> {
+    return renameLocalFolder(this.localRenameDeps(), sourcePath, targetPath);
   }
 
-  private async renameLocalFile(sourcePath: string, targetPath: string): Promise<void> {
-    const configDir = getConfigDir(this.scanner.vault);
-    const touchesConfig = [sourcePath, targetPath].some(
-      (path) => path === configDir || path.startsWith(`${configDir}/`),
-    );
-    await this.ensureParentDirs(targetPath);
-    if (touchesConfig) {
-      const adapter = this.scanner.vault.adapter as DataAdapter & {
-        rename?: (from: string, to: string) => Promise<void>;
-      };
-      if (typeof adapter.rename !== "function") {
-        throw new Error(`Local adapter cannot move a config file safely: ${sourcePath}`);
-      }
-      await adapter.rename(sourcePath, targetPath);
-      return;
-    }
-    const vault = this.scanner.vault as LocalScanner["vault"] & {
-      getAbstractFileByPath?: (path: string) => unknown;
-      rename?: (file: TFile, target: string) => Promise<void>;
+  private renameLocalFile(sourcePath: string, targetPath: string): Promise<void> {
+    return renameLocalFile(this.localRenameDeps(), sourcePath, targetPath);
+  }
+
+  private localRenameDeps(): LocalRenameDeps {
+    return {
+      vault: this.scanner.vault,
+      platform: this.platform,
+      inspectLocalFolder: (path) => this.inspectLocalFolder(path),
+      ensureParentDirs: (path) => this.ensureParentDirs(path),
+      noteSelfLocalOperation: (path) => this.onSelfLocalOperation?.(path, "begin"),
     };
-    const source = vault.getAbstractFileByPath?.(sourcePath);
-    if (!(source instanceof TFile) || typeof vault.rename !== "function") {
-      throw new Error(`Local file identity changed before move: ${sourcePath}`);
-    }
-    await vault.rename(source, targetPath);
   }
-
   /** List one local folder's immediate entries, or `null` when the host
    *  cannot answer. The read is deliberately not folded into "non-empty":
    *  a listing failure is an unknown fact, not content. */
@@ -6866,7 +7008,7 @@ export class SyncExecutor {
       if (typeof adapter.rmdir !== "function") {
         throw new Error(`Local folder cannot be removed safely: ${path}`);
       }
-      this.onSelfLocalDelete?.(path);
+      this.onSelfLocalOperation?.(path, "begin");
       try {
         await adapter.rmdir(path, false);
       } catch (error) {
@@ -6895,7 +7037,7 @@ export class SyncExecutor {
       if (!(folder instanceof TFolder) || !this.fileManager) {
         throw new Error(`Local folder cannot be moved to trash safely: ${path}`);
       }
-      this.onSelfLocalDelete?.(path);
+      this.onSelfLocalOperation?.(path, "begin");
       await this.fileManager.trashFile(folder);
     }
     if ((await this.inspectLocalFolder(path)).status !== "missing") {
@@ -7272,6 +7414,9 @@ export class SyncExecutor {
         : item.local
           ? "reason.remoteDeletedLocalModified"
           : "reason.localDeletedRemoteModified",
+      // Keeps the zero-write "keep both" exit reachable (see the local-change
+      // rebuild above for why dropping it refuses the checkpoint).
+      ...(item.identityMovedTo ? { identityMovedTo: item.identityMovedTo } : {}),
     };
     await this.state.addPendingConflict(this.withDecisionToken(refreshed));
     if (pendingKind === "delete") await this.state.removePendingDelete(item.path);
@@ -7390,9 +7535,13 @@ export class SyncExecutor {
     if (remoteVersionAlreadyVerified) return;
 
     const current = await this.inspectRemotePath(path, "downloadVersionVerify");
-    if (!current || current.driveId !== remote.driveId || current.eTag !== remote.eTag) {
-      throw new DownloadRemoteVersionChangedError(path);
+    if (!current || current.driveId !== remote.driveId) throw new DownloadRemoteVersionChangedError(path);
+    // "" is no version token: an ETag-less server cannot prove the version.
+    if (!remote.eTag || !current.eTag) {
+      this.diag?.warn("execute", `download version unproven — ${path}`);
+      return;
     }
+    if (current.eTag !== remote.eTag) throw new DownloadRemoteVersionChangedError(path);
   }
 
   // ---- 08. 本机写入/副本/删除账本 ----
@@ -7769,6 +7918,7 @@ export class SyncExecutor {
       );
     } else if (!usesLocalCas) {
       // Compatibility path for isolated/legacy scanner doubles.
+      this.onSelfLocalOperation?.(path, "begin");
       await this.scanner.vault.adapter.writeBinary(path, content as ArrayBuffer);
     } else {
       const readyPath = `${this.getDownloadTempPath(path)}.ready`;
@@ -7819,6 +7969,33 @@ export class SyncExecutor {
       this.scanner.vault.adapter,
       getEasySyncPaths(this.scanner.vault).tmpDir,
     );
+  }
+
+  /**
+   * Settle an interrupted local replacement. The journal may read the surviving
+   * download carrier (`.part`) as read-only evidence that a non-empty target is
+   * our own torn write; the intent format stays untouched, and any missing or
+   * mismatched bytes keep the existing conservative outcome.
+   */
+  private recoverLocalJournal(
+    journal: LocalRecoveryJournal = this.getRecoveryJournal(),
+  ): Promise<"none" | "restored" | "preserved-newer"> {
+    return journal.recover({
+      readDownloadedContent: (targetPath) =>
+        this.readDownloadedTempBytes(targetPath),
+    });
+  }
+
+  private async readDownloadedTempBytes(
+    targetPath: string,
+  ): Promise<ArrayBuffer | null> {
+    const tempPath = this.getDownloadTempPath(targetPath);
+    try {
+      if (!(await this.scanner.vault.adapter.exists(tempPath))) return null;
+      return await this.scanner.vault.adapter.readBinary(tempPath);
+    } catch {
+      return null;
+    }
   }
 
   // ---- 09. 社区插件整包 — 准备/结算/降级分阶段 ----
@@ -10017,6 +10194,9 @@ export class SyncExecutor {
         downloaded,
       );
     }
+    // Own write: registered before the write so its host event is claimed;
+    // withdrawn below when the host merges unsaved editor text (2026-12).
+    this.onSelfLocalOperation?.(targetPath, "begin");
     try {
       if (hostVisible) {
         const outcome = await writeReplacementInPlace({
@@ -10041,6 +10221,8 @@ export class SyncExecutor {
           // 宿主把编辑器里未保存的行合并到了我们写入的内容之后。写入本身已经落地，
           // 所以这一轮记成功、基线记远端版本；合并结果留给下一轮按「本机改动」上传
           // （`DECISIONS` 2026-09-23 第 9 点②）。
+          // 那份额外正文是真实的本机改动：撤回「自身写入」登记，让它照常计数。
+          this.onSelfLocalOperation?.(targetPath, "merged");
           this.diag?.warn(
             "execute",
             `host merged unsaved editor text into the replaced file: ${targetPath} (+${outcome.appendedBytes}B); base keeps the remote version`,
@@ -10061,6 +10243,11 @@ export class SyncExecutor {
       await journal.complete();
       return stat ? { size: stat.size, mtime: stat.mtime } : null;
     } catch (error) {
+      // Never let the registration outlive a failed write: fail open to counting.
+      this.onSelfLocalOperation?.(targetPath, "not-landed");
+      // In-process failure: the writer already attempted its own rollback, so
+      // this is intent cleanup, not crash attribution. A second restore attempt
+      // here would only mask the typed write error.
       await journal.recover();
       await this.removePathIfExists(tempPath);
       if (error instanceof LocalReplacementTruncatedError) {
@@ -16962,7 +17149,7 @@ export class SyncExecutor {
       }
       const recoveryOutcome = options.mutationRecoveryObservationOnly === true
         ? "none"
-        : await journal.recover();
+        : await this.recoverLocalJournal(journal);
       if (recoveryOutcome !== "none") {
         this.diag?.warn("execute", `interrupted local write recovery completed — ${recoveryOutcome}`);
       }
@@ -17181,7 +17368,8 @@ export class SyncExecutor {
       joinAuthorizationsByPluginId, configDir, scopeExpansionPreparation,
     } = args;
     const includeDerivedFolderPath = (path: string): boolean =>
-      this.scanner.shouldSyncFolderPath(path);
+      this.scanner.shouldSyncFolderPath(path)
+      && !this.isHostIndexInvisiblePlanPath(path);
     const preserveDerivedFolderPath = (path: string): boolean =>
       !includeDerivedFolderPath(path)
       || this.isFolderProtectedByIsolatedRecovery(
@@ -17193,6 +17381,7 @@ export class SyncExecutor {
       );
     const includeCanonicalFilePath = (path: string): boolean =>
       this.shouldIncludeRemotePath(path)
+      && !this.isHostIndexInvisiblePlanPath(path)
       && !this.isPathProtectedByIsolatedRecovery(
         path, protectedMutationRecoveryRecords,
       )
@@ -22279,6 +22468,9 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     item: SyncPlanItem,
     action: MutationIntentV1["action"],
     expectedLocalOverride?: SyncDecisionToken["local"],
+    /** Cross-path settlements: the identity's current path is the intent
+     *  target, the pending row's path is its source. */
+    crossPath?: { path: string; sourcePath: string },
   ): MutationIntentV1 {
     const token = item.decisionToken;
     const scope = this.activeSyncScope;
@@ -22289,7 +22481,8 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       planRevision: this.state.planReviewRevision,
       scope: { ...scope },
       action,
-      path: item.path,
+      path: crossPath?.path ?? item.path,
+      ...(crossPath ? { sourcePath: crossPath.sourcePath } : {}),
       expectedLocal: expectedLocalOverride ?? token.local,
       expectedRemote: token.remote.exists
         ? {
@@ -26287,17 +26480,14 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
           ? targetRemote.size === intent.expectedRemote.size
           : await this.remoteMatchesTarget(targetRemote, intent.expectedLocal)
       ) {
-        const checkpoint = emptyMutationCheckpoint();
-        checkpoint.baseRemovals.push(intent.sourcePath);
-        checkpoint.baseUpserts.push({
+        return buildFollowedMoveCheckpoint({
           path: intent.path,
-          hash: intent.expectedLocal.hash,
-          size: intent.expectedLocal.size,
-          eTag: targetRemote.eTag,
+          sourcePath: intent.sourcePath,
+          targetRemote,
+          expectedRemote: intent.expectedRemote,
+          envelope: this.state.getCommittedV2Envelope(),
+          expectedLocal: intent.expectedLocal,
         });
-        checkpoint.remoteDeletes.push(intent.sourcePath);
-        checkpoint.remoteUpserts.push(targetRemote);
-        return checkpoint;
       }
       if (intent.expectedRemote.sha256Hash === undefined) {
         // Contradictory sha-unknown world (identity and eTag matched the plan
@@ -26657,10 +26847,6 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     }
     return false;
   }
-
-
-
-
 
   // ---- 17. 单项执行器与执行分派 ----
   private async executeItem(
@@ -28334,15 +28520,18 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       cloudOnlyRemoteIds: this.state.cloudOnlyRemoteIds,
       includeFilePath: (path) =>
         this.shouldIncludeRemotePath(path)
+        && !this.isHostIndexInvisiblePlanPath(path)
         && isCommunityPluginPathSelectedByPolicy(
           path,
           communityPluginSyncPolicy,
           configDir,
         ),
       includeFolderPath: (path) =>
-        this.scanner.shouldSyncFolderPath(path),
+        this.scanner.shouldSyncFolderPath(path)
+        && !this.isHostIndexInvisiblePlanPath(path),
       preserveFolderPath: (path) =>
         !this.scanner.shouldSyncFolderPath(path)
+        || this.isHostIndexInvisiblePlanPath(path)
         || isCommunityPluginFolderPreservedByPolicy(
           path,
           communityPluginSyncPolicy,
@@ -29115,25 +29304,10 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
           (candidate) => candidate.remoteId === item.remote?.driveId,
         )
       : undefined;
-    const remoteContentAdvanced = Boolean(
-      baseAnchor
-      && baseAnchor.lastPath === item.renameFrom
-      && baseAnchor.contentHash.toLowerCase() === item.local.hash.toLowerCase()
-      && baseAnchor.remoteCTag !== undefined
-      && baseAnchor.remoteCTag !== ""
-      && item.remote.cTag !== undefined
-      && item.remote.cTag !== ""
-      && baseAnchor.remoteCTag !== item.remote.cTag,
-    );
-    const needsAlignment = remoteContentAdvanced
-      || (
-        item.remote.sha256Hash !== undefined
-        && (
-          item.remote.size !== targetEntry.size
-          || targetEntry.hash.toLowerCase()
-            !== item.remote.sha256Hash.toLowerCase()
-        )
-      );
+    const localEdited = localMoveFollowsLocalEdit(baseAnchor, item);
+    const needsAlignment = !localEdited && moveTargetNeedsAlignment({
+      baseAnchor, item, remoteHash: item.remote.sha256Hash, targetEntry,
+    });
     if (needsAlignment) {
       const aligned = await this.alignLocalTargetBytes(
         item.path,
@@ -29164,10 +29338,19 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       executed: true,
       mutationApplied: true,
       baseRemoval: item.renameFrom,
+      // A local edit that never reached the cloud: record the ANCHOR's content
+      // as the base. The ordinary same-path decision then sees local != base
+      // with remote == base and uploads the edit next round (the A1 contract).
+      // Recording the edited hash here would claim a common version the cloud
+      // never received and silently strand the edit.
       baseUpsert: {
         path: item.path,
-        hash: item.local.hash,
-        size: item.local.size,
+        hash: localEdited && baseAnchor
+          ? baseAnchor.contentHash
+          : item.local.hash,
+        size: localEdited && baseAnchor
+          ? baseAnchor.size
+          : item.local.size,
         eTag: item.remote.eTag,
       },
     };
@@ -30135,6 +30318,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       // Write and verify away from the target, then journal the short
       // replacement window so a restart can roll it back safely.
       if (!usesLocalCas) {
+        this.onSelfLocalOperation?.(item.path, "begin");
         await this.scanner.vault.adapter.writeBinary(item.path, content as ArrayBuffer);
         const stat = await this.scanner.vault.adapter.stat(item.path);
         fileStat = stat ? { size: stat.size, mtime: stat.mtime } : null;
@@ -31801,15 +31985,18 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       cloudOnlyRemoteIds: this.state.cloudOnlyRemoteIds,
       includeFilePath: (path) =>
         this.shouldIncludeRemotePath(path)
+        && !this.isHostIndexInvisiblePlanPath(path)
         && isCommunityPluginPathSelectedByPolicy(
           path,
           communityPluginSyncPolicy,
           configDir,
         ),
       includeFolderPath: (path) =>
-        this.scanner.shouldSyncFolderPath(path),
+        this.scanner.shouldSyncFolderPath(path)
+        && !this.isHostIndexInvisiblePlanPath(path),
       preserveFolderPath: (path) =>
         !this.scanner.shouldSyncFolderPath(path)
+        || this.isHostIndexInvisiblePlanPath(path)
         || isCommunityPluginFolderPreservedByPolicy(
           path,
           communityPluginSyncPolicy,
@@ -32422,17 +32609,22 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
 
   // ---- 21. 远端扫描/快照/增量 ----
   /**
-   * Enumeration-checkpoint helpers (join 弱网「稍后重试」案C, 2026-09-19).
-   * The checkpoint is pure regenerable cache: restore is fail-open (scope
-   * mismatch, TTL expiry, corruption and test stubs without the new state
-   * methods all degrade to a full read), page recording is best-effort, and
-   * the authoritative snapshot is still published only on completion.
+   * Enumeration checkpoints (join 弱网「稍后重试」案C, 2026-09-19) are a
+   * regenerable cache: restore fails open, page recording is best-effort, and
+   * the authoritative snapshot is still published only on completion. Only a
+   * server cursor may resume across rounds — a cursorless BFS never re-reads
+   * the folders it listed before the failure, so its union is not a complete
+   * snapshot (WebDAV neither records nor restores one, 2026-12-08).
    * TTL 1h is conservative against the probe-measured ≥2h skipToken lifetime.
    */
   private async restoreRemoteEnumCheckpoint(
     scope: SyncScope,
   ): Promise<RemoteEnumCheckpoint | null> {
     if (typeof this.state.getRemoteEnumCheckpoint !== "function") return null;
+    if (this.provider.profile.changeFeed === "full-scan") {
+      await this.discardRemoteEnumCheckpoint();
+      return null;
+    }
     try {
       const checkpoint = await this.state.getRemoteEnumCheckpoint();
       if (!checkpoint) return null;
@@ -32467,6 +32659,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     session: RemoteEnumCheckpoint,
     page: DeltaPageSnapshot,
   ): Promise<void> {
+    if (this.provider.profile.changeFeed === "full-scan") return;
     if (
       typeof this.state.appendRemoteEnumPage !== "function"
       && typeof this.state.saveRemoteEnumCheckpoint !== "function"
@@ -33091,10 +33284,9 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       }
     }
 
-    // join 弱网「稍后重试」案C (2026-09-19): 断点续扫。部分读取进度持久化在
-    // runtime/cache（纯可再生缓存，fail-open）：每页成功即落盘，任何后续页
-    // 失败都不会丢弃已读页；权威快照仍在枚举完整时一次性经
-    // projectCompleteRemoteSnapshot 落库，与一次性读取逐位一致。轮语义不变：
+    // join 弱网「稍后重试」案C (2026-09-19): 断点续扫仅限有服务端游标的提供方。
+    // 无游标（WebDAV）不跨轮续扫：失败前已列过的文件夹不会重读，并集不能当
+    // 完整快照落库；权威快照仍在枚举完整时一次性落库，与一次性读取逐位一致。
     // 枚举未完成的轮照旧零动作收场（retryable observation）。
     const enumSession = await this.restoreRemoteEnumCheckpoint(currentScope);
     let collectedItems: DriveItem[] = enumSession ? [...enumSession.items] : [];
@@ -33195,17 +33387,28 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
         if (e2 instanceof RemoteFilesRootReplacedError) {
           await this.routeProvenRemoteFilesRootReplacement(e2, currentScope);
         }
-        // Both delta and full scan failed — if NotFound, the vault folder is empty/new
         if (e2 instanceof RemoteError && e2.type === RemoteErrorType.NotFound) {
           if (!this.canContinue(operationEpoch, result)) return { entries: [], scope: currentScope };
-          await persistRemoteProjection({
-            entries: [],
-            folders: [],
-            deltaLink: null,
-            scope: currentScope,
-            source: "not-found",
-            observedItems: 0,
-          });
+          // A nested 404 anywhere below the files root aborts `listRecursive`, so
+          // the error class alone cannot prove the vault is empty. Ask the
+          // committed root id: still present ⇒ incomplete listing, fail the
+          // round; a probe that cannot answer is not evidence either.
+          const rootItem = await this.provider
+            .getDriveItemMetadataById(currentScope.filesRootId)
+            .catch((probeError: unknown) => {
+              if (probeError instanceof RemoteError
+                && probeError.type === RemoteErrorType.NotFound) return null;
+              throw probeError;
+            });
+          if (rootItem) {
+            this.diag?.warn(
+              "onedrive",
+              `delta and full scan failed with NotFound but files root ${currentScope.filesRootId} still exists — failing the round`,
+              { filesRootId: currentScope.filesRootId, mutations: 0 },
+            );
+            throw e2;
+          }
+          await persistRemoteProjection({ entries: [], folders: [], deltaLink: null, scope: currentScope, source: "not-found", observedItems: 0 });
           return { entries: [], scope: currentScope };
         }
         throw e2;
@@ -34467,6 +34670,21 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       : !isEasySyncInternalPath(path, getConfigDir(this.scanner.vault));
   }
 
+  /**
+   * The local scan is complete only over the host-index-observable universe.
+   * A dot path outside the config directory is never enumerated there, so its
+   * absence cannot prove a local deletion. Planning keeps these paths out of
+   * the action set (preserved facts) while `shouldSyncPath` and every other
+   * scope consumer keep their historical answers — this is a scan-coverage
+   * fact, not a new sync rule.
+   */
+  private isHostIndexInvisiblePlanPath(path: string): boolean {
+    return isHostIndexInvisibleUserPath(
+      path,
+      getConfigDir(this.scanner.vault),
+    );
+  }
+
   /** Convert a Graph item only after an ID/parentId projection has authorized its path. */
   private toRemoteEntry(d: DriveItem, projectedPath: string, parentId: string) {
     return {
@@ -35210,21 +35428,8 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
 
   /** Ensure all parent directories for a file exist, creating them
    *  bottom-up to handle non-recursive adapter.mkdir implementations. */
-  private async ensureParentDirs(filePath: string): Promise<void> {
-    const dir = filePath.substring(0, filePath.lastIndexOf("/"));
-    if (!dir) return;
-
-    // Build the chain of directories to create
-    const segments = dir.split("/");
-    for (let i = 1; i <= segments.length; i++) {
-      const partial = segments.slice(0, i).join("/");
-      try {
-        await this.scanner.vault.adapter.mkdir(partial);
-      } catch {
-        // Directory might already exist — continue to next segment
-      }
-    }
-  }
+  private ensureParentDirs(filePath: string): Promise<void> {
+    return ensureParentDirs(this.localRenameDeps(), filePath); }
 
   // ---- 22. 仅云端/侧动作与过期决策 — 停止散点已归位 ----
   private handleSideActionPreparationFailure(
@@ -35402,7 +35607,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
           this.provider.setAbortSignal(this.sideActionAbortController.signal);
           this.beginSideActionPreparation();
           started = true;
-          await this.getRecoveryJournal().recover();
+          await this.recoverLocalJournal();
           if (!this.canContinue(operationEpoch)) return;
           preparationPhase = "remotePrepare";
           const remoteScope = await this.provider.initVaultScope(this.vaultName);
@@ -36016,6 +36221,9 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       if (!this.canContinue(operationEpoch)) return;
       if (await this.expireOutOfScopeConflictDecision(path)) return;
       const queuedConflict = this.state.pendingConflicts.find((c) => c.path === path);
+      if (queuedConflict?.identityMovedTo) {
+        return this.runCrossPathSettlement(path, "local", operationEpoch, showSuccessNotice);
+      }
       if (queuedConflict?.remote && !queuedConflict.local) {
         try {
           if (!this.guardDecisionToken(queuedConflict, "notice.conflict.failed")) return;
@@ -36098,6 +36306,19 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     if (await this.expireManagedConfigDecision(path, conflict)) return;
     if (await this.expireOneWayOutboundConflictDecision(path, conflict)) return;
     if (!conflict?.local || !conflict.remote) return;
+    // A cross-path identity conflict already has both versions sitting at
+    // different paths: the local bytes at `path`, the cloud object at
+    // `identityMovedTo`. "Keep both" therefore needs no copy — it retires the
+    // tracking identity (state only, zero content writes) and lets the ordinary
+    // plan meet the two files as independent objects. That is exactly the
+    // keep-both outcome without inventing a second copy on either side.
+    if (conflict.identityMovedTo) {
+      return this.enqueueSideAction(
+        path,
+        SyncActionType.Download,
+        (operationEpoch) => this.settleCrossPathKeepBoth(path, operationEpoch),
+      );
+    }
     return this.enqueueSideAction(
       path,
       SyncActionType.Download,
@@ -36194,6 +36415,9 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       const queuedConflict = this.state.pendingConflicts.find((c) => c.path === path);
       if (await this.expireEasySyncSelfDeletionDecision(path, queuedConflict)) {
         return;
+      }
+      if (queuedConflict?.identityMovedTo) {
+        return this.runCrossPathSettlement(path, "remote", operationEpoch, showSuccessNotice);
       }
       if (queuedConflict?.local && !queuedConflict.remote) {
         try {
@@ -36321,22 +36545,27 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
   }
 
   private async commitReviewedRemoteDownloadTransfer(args: CommitReviewedRemoteDownloadTransferArgs): Promise<CommitReviewedRemoteDownloadTransferOutcome> {
-    const { path, queuedConflict, operationEpoch, transferState } = args;
-    let content: ArrayBuffer | null = null;
-    content = await this.provider.downloadFile(
+    const { path, queuedConflict, operationEpoch, transferState, crossPath } = args;
+    const report = (downloaded: number, total: number) => this.updateSideActionProgress(downloaded, total);
+    const download = (onProgress: (downloaded: number, total: number) => void) => this.provider.downloadFile(
       this.vaultName,
       path,
       queuedConflict.remote!.downloadUrl,
       queuedConflict.remote!.driveId,
       queuedConflict.remote!.size,
-      (downloaded, total) => this.updateSideActionProgress(downloaded, total),
+      onProgress,
     );
+    // Cross-path settlements count this download in the round's transfer
+    // readings, exactly like the ordinary reviewed download before them.
+    let content: ArrayBuffer | null = crossPath
+      ? await this.trackTransfer("download", report, download)
+      : await download(report);
     if (!this.canContinue(operationEpoch)) {
       throw new MutationNotAppliedError(
         new Error("Reviewed download cancelled before local commit"),
       );
     }
-    if (!await this.guardReviewedLocalVersion(path, queuedConflict.local, "notice.conflict.failed", {
+    if (!await this.guardReviewedLocalVersion(crossPath?.sourcePath ?? path, queuedConflict.local, "notice.conflict.failed", {
       pendingKind: "conflict",
       item: queuedConflict,
     })) {
@@ -36367,13 +36596,16 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
         this.scanner.vault.adapter,
         path,
         readyPath,
-        queuedConflict.local,
+        // Cross-path: the path was proven free, so a file that appears
+        // meanwhile is refused by the commit gate itself, not by our CAS.
+        crossPath ? undefined : queuedConflict.local,
         { size: content.byteLength, hash },
         queuedConflict.remote?.mtime,
       );
     } else {
       await this.ensureParentDirs(path);
       transferState.targetMutationStarted = true;
+      this.onSelfLocalOperation?.(path, "begin");
       await this.scanner.vault.adapter.writeBinary(
         path,
         content,
@@ -36381,6 +36613,28 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
           restorableLocalMtime(queuedConflict.remote?.mtime, this.platform),
         ),
       );
+    }
+    if (crossPath) {
+      // 物化先于删除：云端版本已在目标路径落成真实文件，旧路径那份才退场；
+      // 删除失败就丢掉新副本，恢复这次决定所面对的现场。
+      try {
+        await this.deleteLocalPath(crossPath.sourcePath);
+      } catch (error) {
+        await this.scanner.vault.adapter.remove(path).catch((rollbackError) => {
+          this.diag?.warn("execute",
+            `cross-path keep-remote could not restore the reviewed local state — ${crossPath.sourcePath}`,
+            describeError(rollbackError));
+          throw error;
+        });
+        throw new MutationNotAppliedError(error);
+      }
+      return {
+        content,
+        checkpoint: buildCrossPathMoveCheckpointV1({
+          sourcePath: crossPath.sourcePath, targetPath: path, remote: queuedConflict.remote!,
+          settledHash: hash, settledSize: content.byteLength,
+        }),
+      };
     }
     const checkpoint = emptyMutationCheckpoint();
     checkpoint.baseUpserts.push({
@@ -36855,7 +37109,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
   ): Promise<FetchReleasedFileResult> {
     let tempPath: string | null = null;
     try {
-      const local = await this.inspectLocalPath(path);
+      const local = await this.inspectLocalPath(path, { allowExcludedForReleasedFile: true });
       if (local?.status === "present") return { status: "already-local" };
       if (local?.status === "uncertain") {
         // We cannot prove what is on disk, so we must not write over it.
@@ -37045,7 +37299,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       );
       if (!record) return { status: "record-missing" };
       const released = record;
-      const local = await this.inspectLocalPath(path);
+      const local = await this.inspectLocalPath(path, { allowExcludedForReleasedFile: true });
       if (local?.status === "present") return { status: "local-present" };
       if (!local || local.status === "uncertain") return { status: "failed" };
       if (!this.canContinue(operationEpoch)) return { status: "cancelled" };
@@ -37441,30 +37695,13 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     };
   }
 
-  private async deleteLocalPath(path: string): Promise<void> {
-    const tfile = this.scanner.vault.getFileByPath(path);
-    if (tfile) {
-      if (this.fileManager) {
-        // A failed trash operation must remain a failure. Falling back to a
-        // permanent delete would silently defeat the user's recovery path.
-        // Obsidian 1.15.1+ resolves false when the system trash is unavailable;
-        // that is a real failure when the file is still here. Older hosts
-        // resolve undefined and keep their previous behavior.
-        this.onSelfLocalDelete?.(path);
-        const trashed: unknown = await this.fileManager.trashFile(tfile);
-        if (trashed === false && this.scanner.vault.getFileByPath(path)) {
-          throw new MutationNotAppliedError(
-            new Error(`Local file cannot be moved to trash safely: ${path}`),
-          );
-        }
-      } else {
-        this.onSelfLocalDelete?.(path);
-        await this.scanner.vault.adapter.remove(path);
-      }
-      return;
-    }
-    this.onSelfLocalDelete?.(path);
-    await this.scanner.vault.adapter.remove(path);
+  private deleteLocalPath(path: string): Promise<void> {
+    return deleteLocalPath(
+      this.localRenameDeps(),
+      path,
+      this.fileManager,
+      (error) => { throw new MutationNotAppliedError(error); },
+    );
   }
 
   /**

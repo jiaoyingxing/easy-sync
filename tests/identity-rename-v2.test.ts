@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { LocalFileEntry, LocalFolderMoveHintV1 } from "../src/sync/types";
 import type { SyncStateEnvelopeV2 } from "../src/sync/state-envelope-v2";
-import { planIdentityRenamesV2 } from "../src/sync/identity-rename-v2";
+import {
+  identityMoveMayFollowRemoteV2,
+  planIdentityRenamesV2,
+} from "../src/sync/identity-rename-v2";
 
 const hash = "a".repeat(64);
 
@@ -296,19 +299,27 @@ describe("identity-safe V2 rename planning", () => {
     }]);
   });
 
-  it("keeps the conflict when only the local side changed on a moved path", () => {
+  it("follows a pure remote move even when only the local side changed", () => {
+    // The cloud moved the identity without touching its bytes (the remote node
+    // still carries the anchor's content) while this device edited its copy in
+    // place. Both answers are unique — the new position, and the edit as the
+    // only new content — so the move is followed instead of blocking on a
+    // conflict the user could never resolve from a stale path.
     const state = envelope();
     const remote = state.remoteIndex.itemsById.file!;
     remote.parentId = "folder";
     remote.name = "new.md";
 
-    expect(planIdentityRenamesV2(state, [local("old.md", "c".repeat(64))])).toEqual([{
-      type: "conflict",
-      anchorId: "anchor",
-      path: "old.md",
-      relatedPath: "sub/new.md",
-      reason: "both-paths-diverged",
-    }]);
+    expect(planIdentityRenamesV2(state, [local("old.md", "c".repeat(64))]))
+      .toEqual([{
+        type: "move-local",
+        anchorId: "anchor",
+        remoteId: "file",
+        fromPath: "old.md",
+        toPath: "sub/new.md",
+        expectedLocalHash: "c".repeat(64),
+        expectedLocalSize: 4,
+      }]);
   });
 
   it("routes a same-path replacement into the dedicated identity reconciliation owner", () => {
@@ -510,6 +521,7 @@ describe("identity-safe V2 rename planning", () => {
       type: "conflict",
       anchorId: "anchor",
       path: "sub/new.md",
+      relatedPath: "sub/moved.md",
       reason: "both-paths-diverged",
     }]);
   });
@@ -606,5 +618,26 @@ describe("identity-safe V2 rename planning", () => {
       [local("sub/new.md", "b".repeat(64))],
       { localFileMoveHints: [moveHint("old.md", "sub/new.md")] },
     )).toEqual([]);
+  });
+});
+
+describe("identity move follow decision", () => {
+  it("follows a remote move only while the local bytes are the common version", () => {
+    // The verification producer only enqueues while the local file still
+    // equals the committed anchor, so this predicate is what separates
+    // "remote moved + edited" (follow, then align) from "local also edited"
+    // (never overwrite the edit with remote bytes).
+    expect(identityMoveMayFollowRemoteV2(
+      { hash: "a".repeat(64), size: 10 },
+      { hash: "a".repeat(64), size: 10 },
+    )).toBe(true);
+    expect(identityMoveMayFollowRemoteV2(
+      { hash: "b".repeat(64), size: 10 },
+      { hash: "a".repeat(64), size: 10 },
+    )).toBe(false);
+    expect(identityMoveMayFollowRemoteV2(
+      { hash: "a".repeat(64), size: 11 },
+      { hash: "a".repeat(64), size: 10 },
+    )).toBe(false);
   });
 });

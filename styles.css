@@ -3145,6 +3145,29 @@ body.is-mobile
   stroke-width: 2;
 }
 
+/* 文件列表里「不同步」真实行的标记（2026-12-10）：与「仅云端」图标同一个
+   右侧槽位，普通行内兄弟，不绝对定位、不参与行高。圆圈斜杠＝这条内容被
+   设备本地规则排除在同步之外；整行仍可正常打开、改名、拖拽，它只是状态
+   标注。
+   尺寸刻意比「仅云端」云朵（14px）小一号、颜色也更淡：云朵是可点击的入口，
+   圆圈斜杠只是被动状态，不该和动作入口抢同样的视觉权重。被排除是用户的
+   稳定选择，不是故障，所以不用警告色。 */
+.easy-sync-scope-mark {
+  display: inline-flex;
+  align-items: center;
+  align-self: center;
+  flex: 0 0 auto;
+  margin-inline-start: 6px;
+  margin-inline-end: 6px;
+  color: var(--text-faint);
+}
+
+.easy-sync-scope-mark .svg-icon {
+  width: 12px;
+  height: 12px;
+  stroke-width: 2;
+}
+
 /* 「仅云端」详情卡：文件名 + 事实行列表。 */
 .easy-sync-cloud-only-detail-name {
   margin-bottom: 12px;

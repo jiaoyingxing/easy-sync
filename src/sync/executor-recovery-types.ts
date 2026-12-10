@@ -156,6 +156,8 @@ export type CommitReviewedRemoteDownloadTransferArgs = {
   queuedConflict: SyncPlanItem;
   operationEpoch: number;
   transferState: { targetMutationStarted: boolean };
+  /** Cross-path settlement: the source retires only after the target lands. */
+  crossPath?: { sourcePath: string };
 };
 
 export type CommitReviewedRemoteDownloadTransferOutcome = {
@@ -206,13 +208,17 @@ export type RestoreFastPathPlan = {
   expectedName: string;
 };
 
+/**
+ * What one restore fast-path attempt settled to.
+ *
+ * - `restored`: proof succeeded — no upload, commit this checkpoint;
+ * - `upload`: continue with the ordinary upload (targets the restored item);
+ * - `abandon`: the restore provably did not land — drop the intent, keep the row;
+ * - `unresolved`: it may have landed but could not be verified — keep the intent
+ *   for mutation recovery instead of uploading (a duplicate is worse).
+ */
 export type RestoreFastPathOutcome =
-  /** Proof succeeded: no upload, commit this checkpoint. */
   | { kind: "restored"; checkpoint: MutationCheckpointV1 }
-  /** Continue with the ordinary upload; `restored` targets the restored item. */
   | { kind: "upload"; restored?: { driveItemId: string; eTag: string } }
-  /** Restore provably did not land: abandon the intent, keep the row. */
   | { kind: "abandon" }
-  /** Restore may have landed but could not be verified: keep the intent for
-   *  mutation recovery instead of uploading (a duplicate is worse). */
   | { kind: "unresolved"; error: Error };

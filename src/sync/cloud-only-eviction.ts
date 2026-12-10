@@ -118,6 +118,7 @@ type CloudOnlyEvictRejectionV1 =
   | "not-stable-identity"
   | "path-not-eligible"
   | "markdown-note"
+  | "out-of-scope"
   | "below-min-size"
   | "no-committed-base"
   | "local-differs-from-base"
@@ -144,6 +145,13 @@ export interface CloudOnlyEvictFactsV1 {
   /** Committed base for this exact path, when one exists. */
   baseHash: string | undefined;
   baseSize: number | undefined;
+  /**
+   * The file is outside the current device sync scope (folder exclusion,
+   * default exclusions, or the large-file ceiling). Its absence from the
+   * filtered remote index says nothing about the cloud copy, so the release
+   * menu must name this reason instead of "cloud copy changed".
+   */
+  outsideSyncScope: boolean;
   /** Current remote version matches the committed base. */
   remoteMatchesBase: boolean;
   alreadyReleased: boolean;
@@ -167,6 +175,10 @@ export function evaluateCloudOnlyEvictionV1(
   if (!isCloudOnlyEligiblePath(facts.path)) {
     return { ok: false, reason: "path-not-eligible" };
   }
+  // Scope comes before the cloud comparison: an excluded path is absent from
+  // the filtered remote index by construction, and calling that "cloud copy
+  // changed" would name a fact the plugin never observed.
+  if (facts.outsideSyncScope) return { ok: false, reason: "out-of-scope" };
   // Notes are the user's primary content and are always small; releasing them
   // saves almost nothing while making the vault read as incomplete.
   if (facts.path.toLowerCase().endsWith(".md")) {

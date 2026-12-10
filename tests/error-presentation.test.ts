@@ -192,6 +192,11 @@ describe("known plugin bundle error presentation", () => {
       "zh-cn",
     )).toBe("云端插件清单条目归属其他驱动器");
     expect(presentKnownFileError(
+      "Remote plugin catalog item belongs to another drive: item-id",
+      zh(),
+      "zh-cn",
+    )).toBe("云端插件清单条目归属其他驱动器");
+    expect(presentKnownFileError(
       "Remote plugin catalog scope changed during refresh",
       zh(),
       "zh-cn",

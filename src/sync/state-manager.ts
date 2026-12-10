@@ -3531,22 +3531,33 @@ export class StateManager {
     });
   }
 
-  /** Rewrite the log as one compacted snapshot. Called only from an enqueued
-   *  ledger write (prune or the one-time migration), never on every healthy
-   *  round. The temp file is removed on either a write or a rename failure. */
-  private async compactDeletionLedgerUnqueued(
-    family: DeletionLedgerV1,
-  ): Promise<void> {
+  /** Windows desktop refuses an overwrite rename. The staged snapshot is
+   *  read-back-verified, so the write channel lands the identical bytes without
+   *  ever leaving `path` absent; a failed fallback keeps the old log intact. */
+  private async compactDeletionLedgerUnqueued(family: DeletionLedgerV1): Promise<void> {
     const adapter = this.plugin.app.vault.adapter;
     const path = this.deletionLedgerPath();
     const nextPath = `${path}.next`;
+    const serialized = serializeDeletionLedgerLogV1(family);
     try {
-      await adapter.write(nextPath, serializeDeletionLedgerLogV1(family));
-      await adapter.rename(nextPath, path);
+      await adapter.write(nextPath, serialized);
+      if (await adapter.read(nextPath) !== serialized) throw new Error("deletion ledger compaction failed exact read-back");
     } catch (error) {
       await adapter.remove(nextPath).catch(() => undefined);
       throw error;
     }
+    try {
+      await adapter.rename(nextPath, path);
+    } catch (renameError) {
+      try {
+        const staged = await adapter.read(nextPath);
+        if (staged !== serialized) throw renameError;
+        await adapter.write(path, staged);
+        if (await adapter.read(path) !== staged) throw renameError;
+      } catch { throw renameError; }
+      await adapter.remove(nextPath).catch(() => undefined);
+    }
+    if (await adapter.read(path) !== serialized) throw new Error("deletion ledger compaction failed after rename");
   }
 
   /** One-time upgrade from the legacy `data.json` key. A failed write keeps
@@ -4217,7 +4228,15 @@ export class StateManager {
         "V2 IndexedDB loaded state does not match its authority witness",
       );
     }
-    await active.compactRecoveryIfNeeded().catch(() => undefined);
+    // Housekeeping failure must not fail the load, but never be silent: every
+    // "witness without delta" lock-out starts here and used to be swallowed.
+    await active.compactRecoveryIfNeeded().catch((error: unknown) => {
+      this.plugin.diag?.warn(
+        "state",
+        "V2 IndexedDB recovery compaction failed; the next load may need recovery",
+        describeError(error),
+      );
+    });
     return { envelope, store: active, witness: currentWitness };
   }
 
@@ -11625,33 +11644,33 @@ export class StateManager {
     });
   }
 
-  /**
-   * Retire pending issue rows whose path is no longer produced by the fresh
-   * plan. With `onlyIssueCodes`, only rows carrying one of the given planner-
-   * derived issue codes are eligible for retirement; execution-phase rows
-   * (RetryLater / SkipLargeFile) keep their retry semantics.
-   */
+  /** Retire pending issue rows the fresh plan no longer produces: by exact
+   *  (path, issueCode) when `activeIssueCodesByPath` is given (a planned path
+   *  missing the row's code retires it — F44), otherwise by path; rows without
+   *  a code and execution-phase rows keep the old rules. */
   async prunePendingIssues(
     activePaths: Iterable<string>,
-    options: { onlyIssueCodes?: ReadonlySet<string> } = {},
+    options: {
+      onlyIssueCodes?: ReadonlySet<string>;
+      activeIssueCodesByPath?: ReadonlyMap<string, ReadonlySet<string>>;
+    } = {},
   ): Promise<void> {
     const active = new Set(activePaths);
     const restrict = options.onlyIssueCodes;
+    const liveCodes = options.activeIssueCodesByPath;
     await this.save((current) => {
-      const next = current[KEY_PENDING_ISSUES].filter((issue) =>
-        active.has(issue.path)
-        || (restrict
-          ? !restrict.has(issue.issueCode ?? "")
-            // FolderDeferred rows are planner-derived UI state: they are
-            // upserted only while the fresh plan produces them. Rows created
-            // before issueCode routing existed carry no code, so the code
-            // filter alone would strand them forever after the plan moves on.
-            && !(
-              issue.actionType === SyncActionType.FolderDeferred
-              && issue.issueCode === undefined
-            )
-          : false),
-      );
+      const next = current[KEY_PENDING_ISSUES].filter((issue) => {
+        if (!restrict) return active.has(issue.path);
+        if (!restrict.has(issue.issueCode ?? "")) {
+          // Execution-phase rows keep retry semantics; pre-code rows follow path.
+          return issue.actionType !== SyncActionType.FolderDeferred
+            || issue.issueCode !== undefined
+            || active.has(issue.path);
+        }
+        const codes = liveCodes?.get(issue.path);
+        if (codes !== undefined) return codes.has(issue.issueCode ?? "");
+        return active.has(issue.path);
+      });
       return next.length === current[KEY_PENDING_ISSUES].length
         ? current
         : { ...current, [KEY_PENDING_ISSUES]: next };

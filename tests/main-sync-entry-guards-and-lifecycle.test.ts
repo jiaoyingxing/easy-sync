@@ -43,6 +43,7 @@ vi.mock("../src/auth/auth-module", () => ({
     refreshNowIfNeeded = vi.fn().mockResolvedValue(undefined);
     setVerificationRetryActive = vi.fn();
     stopVerificationRetry = vi.fn();
+    dispose = vi.fn();
   },
 }));
 
@@ -858,6 +859,98 @@ describe("main sync entry guards", () => {
     expect(runAutomaticSync).not.toHaveBeenCalled();
   });
 
+  it("does not claim local changes from the plugin's own writes (download / move / folder create)", () => {
+    // 2026-12 用户反馈：云端变了、本机只是把文件下载下来，同步完成后状态栏
+    // 仍亮橙色时钟「有本机改动待同步」。根因＝插件自己的写盘事件被当成用户
+    // 改动（2026-10-28 只抑制了删除）。判据只看「有没有未同步的本机改动」，
+    // 与自动通道开关无关——这里把两个通道都关掉，直接读水位线。
+    const plugin = makePlugin();
+    plugin.syncInterval = 0;
+    plugin.setAutoSyncChangeDelaySeconds(0);
+    (plugin as never as { _stateLoaded: boolean })._stateLoaded = true;
+    const watermark = (plugin as never as {
+      localChangeWatermark: { readonly hasPendingChange: boolean };
+    }).localChangeWatermark;
+    const handleChange = (plugin as never as {
+      handleLocalVaultChange: (file: { path: string }) => void;
+    }).handleLocalVaultChange.bind(plugin);
+
+    // 插件自己刚写完这个文件：宿主随后补发的 modify／create 不是用户改动。
+    (plugin as never as { noteSelfLocalPath: (path: string) => void })
+      .noteSelfLocalPath("notes/downloaded.md");
+    handleChange({ path: "notes/downloaded.md" });
+    expect(watermark.hasPendingChange).toBe(false);
+
+    // 登记一次性消费：同一个文件之后再被用户改，照常算改动。
+    handleChange({ path: "notes/downloaded.md" });
+    expect(watermark.hasPendingChange).toBe(true);
+  });
+
+  it("does not claim local changes from the plugin's own local folders", () => {
+    const plugin = makePlugin();
+    plugin.syncInterval = 0;
+    plugin.setAutoSyncChangeDelaySeconds(0);
+    (plugin as never as { _stateLoaded: boolean })._stateLoaded = true;
+    const watermark = (plugin as never as {
+      localChangeWatermark: { readonly hasPendingChange: boolean };
+    }).localChangeWatermark;
+    const handleChange = (plugin as never as {
+      handleLocalVaultChange: (file: { path: string }) => void;
+    }).handleLocalVaultChange.bind(plugin);
+
+    // 文件夹壳由插件自己建：宿主的 create 事件同样不是用户改动。
+    (plugin as never as { noteSelfLocalPath: (path: string) => void })
+      .noteSelfLocalPath("Projects");
+    handleChange({ path: "Projects" });
+    expect(watermark.hasPendingChange).toBe(false);
+  });
+
+  it("keeps a move silent under both spellings but still counts the next real edit", async () => {
+    const plugin = makePlugin();
+    plugin.syncInterval = 0;
+    plugin.setAutoSyncChangeDelaySeconds(0);
+    (plugin as never as { _stateLoaded: boolean })._stateLoaded = true;
+    const watermark = (plugin as never as {
+      localChangeWatermark: { readonly hasPendingChange: boolean };
+    }).localChangeWatermark;
+    vi.spyOn(plugin as never, "captureLocalFileMoveHint").mockResolvedValue(false);
+    const handleRename = (plugin as never as {
+      handleLocalVaultRename: (file: { path: string }, oldPath: string) => Promise<void>;
+    }).handleLocalVaultRename.bind(plugin);
+
+    // 插件自己搬的文件：新旧两个拼写同属一次操作，宿主的 rename 事件只报其中一条。
+    (plugin as never as { noteSelfLocalPath: (path: string[]) => void })
+      .noteSelfLocalPath(["notes/old.md", "notes/new.md"]);
+    await handleRename({ path: "notes/new.md" }, "notes/old.md");
+    expect(watermark.hasPendingChange).toBe(false);
+
+    // 之后用户自己把文件挪走：没有被登记，照常算改动。
+    await handleRename({ path: "notes/moved.md" }, "notes/new.md");
+    expect(watermark.hasPendingChange).toBe(true);
+  });
+
+  it("arms the pending clock again when the host merges unsaved text into our write", () => {
+    // 宿主把编辑器里未保存的正文合并进我们写入的文件（写入器判为 merged-tail）：
+    // 那份额外正文是真实的本机改动，必须撤回「自身写入」登记并立刻记账
+    // （`DECISIONS` 2026-09-23 第 9 点②）。
+    const plugin = makePlugin();
+    plugin.syncInterval = 0;
+    plugin.setAutoSyncChangeDelaySeconds(0);
+    (plugin as never as { _stateLoaded: boolean })._stateLoaded = true;
+    const watermark = (plugin as never as {
+      localChangeWatermark: { readonly hasPendingChange: boolean };
+    }).localChangeWatermark;
+
+    (plugin as never as {
+      noteSelfLocalPath: (
+        path: string,
+        event?: "begin" | "merged" | "not-landed",
+      ) => void;
+    }).noteSelfLocalPath("notes/edited.md", "merged");
+
+    expect(watermark.hasPendingChange).toBe(true);
+  });
+
   it("does not arm a follow-up round for the plugin's own local deletes", async () => {
     // 2026-10-28 真机反馈：删除批完成后又触发一轮同步。插件自己擦掉的
     // 本机文件／文件夹，其状态检查点已提交，delete 事件不是新的本机变化。
@@ -871,8 +964,8 @@ describe("main sync entry guards", () => {
       handleLocalVaultDelete: (file: { path: string }) => Promise<void>;
     }).handleLocalVaultDelete.bind(plugin);
 
-    (plugin as never as { noteSelfDeletedLocalPath: (path: string) => void })
-      .noteSelfDeletedLocalPath("notes/a.md");
+    (plugin as never as { noteSelfLocalPath: (path: string) => void })
+      .noteSelfLocalPath("notes/a.md");
     await handleLocalVaultDelete({ path: "notes/a.md" });
     await vi.advanceTimersByTimeAsync(8_000);
 
@@ -1671,6 +1764,108 @@ describe("main sync entry guards", () => {
       .toBeUndefined();
     await expect(seams.saveSecret("easy-sync-refresh", "token"))
       .rejects.toMatchObject({ type: AuthErrorType.SecretStorageUnavailable });
+  });
+
+  function attachRealRoundTail(plugin: EasySyncPlugin): void {
+    // makePlugin() stubs handleSyncResult; these tests exercise the real tail.
+    const realHandle = (EasySyncPlugin.prototype as unknown as {
+      handleSyncResult: (result: SyncResult, mode: string) => Promise<void>;
+    }).handleSyncResult;
+    Object.defineProperty(plugin, "handleSyncResult", {
+      configurable: true,
+      writable: true,
+      value: realHandle,
+    });
+    vi.spyOn(plugin as never, "settleLocalChangeWatermark")
+      .mockImplementation(() => undefined);
+    vi.spyOn(plugin.cloudOnlyController, "reconcileCloudOnlyRecords")
+      .mockResolvedValue(undefined);
+    vi.spyOn(plugin.cloudOnlyController, "autoRecoverCloudOnlyRecords")
+      .mockReturnValue(undefined);
+    vi.spyOn(plugin.cloudOnlyController, "refreshExplorer")
+      .mockImplementation(() => undefined);
+    vi.spyOn(plugin as never, "finishSyncNotice")
+      .mockImplementation(() => undefined);
+    vi.spyOn(plugin as never, "recordSyncHistory")
+      .mockResolvedValue(undefined);
+    vi.spyOn(plugin as never, "clearRibbonSuccess")
+      .mockImplementation(() => undefined);
+    vi.spyOn(plugin as never, "showRibbonSuccess")
+      .mockImplementation(() => undefined);
+    vi.spyOn(plugin as never, "updateStatusBar")
+      .mockImplementation(() => undefined);
+  }
+
+  it("stops a round that finishes after unload before persistence and timer arming", async () => {
+    const plugin = makePlugin();
+    attachRealRoundTail(plugin);
+    plugin.autoSyncPaused = true;
+    plugin.state = { planReviewActive: false } as never;
+    const saveSyncSettings = vi.spyOn(plugin, "saveSyncSettings")
+      .mockResolvedValue(undefined);
+    const startAutoSync = vi.spyOn(plugin, "startAutoSync")
+      .mockImplementation(() => undefined);
+    const resetAutoSyncTimer = vi.spyOn(plugin as never, "resetAutoSyncTimer")
+      .mockImplementation(() => undefined);
+    vi.spyOn(plugin as never, "beginSyncNotice")
+      .mockImplementation(() => undefined);
+
+    let finishRun!: (result: SyncResult) => void;
+    const run = vi.fn().mockImplementation(() => new Promise<SyncResult>(
+      (resolve) => {
+        finishRun = resolve;
+      },
+    ));
+    plugin.syncExecutor = { isRunning: false, run } as never;
+
+    const dispatched = (plugin as never as {
+      dispatchSyncRun(request: { mode: "auto" }): Promise<SyncResult | null>;
+    }).dispatchSyncRun({ mode: "auto" });
+    for (let index = 0; index < 50 && run.mock.calls.length === 0; index += 1) {
+      await Promise.resolve();
+    }
+    (plugin as never as { unloaded: boolean }).unloaded = true;
+    finishRun(okResult());
+    const result = await dispatched;
+
+    expect(result).not.toBeNull();
+    expect(saveSyncSettings).not.toHaveBeenCalled();
+    expect(startAutoSync).not.toHaveBeenCalled();
+    expect(resetAutoSyncTimer).not.toHaveBeenCalled();
+    expect(plugin.diag.log).toHaveBeenCalledWith(
+      "lifecycle",
+      expect.stringContaining("unloaded plugin"),
+      expect.objectContaining({ mode: "auto" }),
+    );
+  });
+
+  it("still completes and re-arms a normal loaded round", async () => {
+    const plugin = makePlugin();
+    attachRealRoundTail(plugin);
+    plugin.autoSyncPaused = true;
+    plugin.state = { planReviewActive: false } as never;
+    const saveSyncSettings = vi.spyOn(plugin, "saveSyncSettings")
+      .mockResolvedValue(undefined);
+    const startAutoSync = vi.spyOn(plugin, "startAutoSync")
+      .mockImplementation(() => undefined);
+    const resetAutoSyncTimer = vi.spyOn(plugin as never, "resetAutoSyncTimer")
+      .mockImplementation(() => undefined);
+    vi.spyOn(plugin as never, "beginSyncNotice")
+      .mockImplementation(() => undefined);
+    plugin.syncExecutor = {
+      isRunning: false,
+      run: vi.fn().mockResolvedValue(okResult()),
+    } as never;
+
+    const result = await (plugin as never as {
+      dispatchSyncRun(request: { mode: "auto" }): Promise<SyncResult | null>;
+    }).dispatchSyncRun({ mode: "auto" });
+
+    expect(result?.success).toBe(true);
+    expect(plugin.autoSyncPaused).toBe(false);
+    expect(saveSyncSettings).toHaveBeenCalledOnce();
+    expect(startAutoSync).toHaveBeenCalledOnce();
+    expect(resetAutoSyncTimer).toHaveBeenCalledOnce();
   });
 
 });

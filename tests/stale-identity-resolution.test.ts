@@ -5,6 +5,7 @@ import {
 } from "../src/sync/stale-identity-resolution";
 import { buildCanonicalPlanCandidateV2 } from "../src/sync/canonical-plan-v2";
 import { planFolderStateV2 } from "../src/sync/folder-state-v2";
+import { DEFAULT_REMOTE_NAMING_POLICY } from "../src/sync/provider-naming-policy";
 import type { SyncStateEnvelopeV2 } from "../src/sync/state-envelope-v2";
 import {
   SyncActionType,
@@ -42,10 +43,10 @@ function baseEnvelope(): SyncStateEnvelopeV2 {
   };
 }
 
-function localFile(path: string): LocalFileEntry {
+function localFile(path: string, contentHash = hash): LocalFileEntry {
   return {
     path,
-    hash,
+    hash: contentHash,
     size: 4,
     mtime: 10,
     binary: false,
@@ -65,6 +66,7 @@ function facts(
     skippedLarge: [],
     configDir: ".obsidian",
     automaticDeleteLocalFiles: false,
+    namingPolicy: DEFAULT_REMOTE_NAMING_POLICY,
   };
 }
 
@@ -468,5 +470,94 @@ describe("reviewed stale identity retirement", () => {
         facts(envelope, [], []),
       )).toBeNull();
     }
+  });
+});
+
+describe("cross-path identity conflict keep-both", () => {
+  /**
+   * The cloud moved the identity and both sides changed content. The row is an
+   * ordinary conflict (two positions), and "keep both" only forgets the
+   * tracking identity: the two files already sit at their own paths, so the
+   * exit must retire anchors without writing any content.
+   */
+  function crossPathEnvelope(): SyncStateEnvelopeV2 {
+    const envelope = baseEnvelope();
+    envelope.remoteIndex.itemsById.notes = {
+      id: "notes",
+      parentId: scope.filesRootId,
+      name: "Archive",
+      kind: "folder",
+      eTag: "archive-etag",
+    };
+    // The cloud object now lives at Archive/收集.md with different bytes.
+    envelope.remoteIndex.itemsById.moved = {
+      id: "moved",
+      parentId: "notes",
+      name: "收集.md",
+      kind: "file",
+      size: 9,
+      eTag: "moved-etag",
+      contentHash: "b".repeat(64),
+    };
+    envelope.anchors.byAnchorId["file:collected"] = {
+      anchorId: "file:collected",
+      remoteId: "moved",
+      lastPath: "收集.md",
+      contentHash: hash,
+      size: 4,
+      remoteETag: "anchor-etag",
+      confirmedAt: 1,
+      confirmedBy: "equal-read",
+    };
+    // The destination folder is an ordinary anchored folder: without it the
+    // plan raises a shared-folder review row and the conflict never forms.
+    envelope.folderAnchors!.byAnchorId["folder:notes"] = {
+      anchorId: "folder:notes",
+      remoteId: "notes",
+      lastPath: "Archive",
+      parentRemoteId: scope.filesRootId,
+      remoteETag: "archive-etag",
+      confirmedGeneration: 1,
+      confirmedAt: 1,
+    };
+    return envelope;
+  }
+
+  it("builds a file-replacement snapshot from the conflict row", () => {
+    const envelope = crossPathEnvelope();
+    const reviewed = buildStaleIdentityResolutionSnapshotV1(
+      "收集.md",
+      "identity-move-cross-path",
+      {
+        ...facts(
+          envelope,
+          // The local side also edited its copy, so this is the cross-path
+          // conflict shape rather than a followable pure move.
+          [localFile("收集.md", "c".repeat(64))],
+          [{ path: "Archive", mtime: 1 }],
+        ),
+        syncDirection: "two-way",
+      } as never,
+    );
+    expect(reviewed).toMatchObject({
+      kind: "file-replacement",
+      issueCode: "identity-move-cross-path",
+      path: "收集.md",
+      relatedPaths: ["Archive/收集.md"],
+      fileAnchors: [{ anchorId: "file:collected", remoteId: "moved" }],
+      folderAnchors: [],
+    });
+  });
+
+  it("refuses when no cross-path conflict row exists in the fresh plan", () => {
+    // An ordinary same-path conflict must not manufacture this authority.
+    const envelope = crossPathEnvelope();
+    envelope.remoteIndex.itemsById.moved.name = "收集.md";
+    envelope.remoteIndex.itemsById.moved.parentId = scope.filesRootId;
+    expect(buildStaleIdentityResolutionSnapshotV1(
+      "收集.md",
+      "identity-move-cross-path",
+      facts(envelope, [localFile("收集.md", "c".repeat(64))], []),
+    )).toBeNull();
   });
 });

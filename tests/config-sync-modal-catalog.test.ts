@@ -23,9 +23,12 @@ vi.mock("../src/ui/confirm-modal", () => ({
 function createManagerModal(overrides: {
   hasActivityInFlight?: boolean;
   refreshResult?: Promise<null> | Promise<never>;
+  ensureNames?: ReturnType<typeof vi.fn>;
 } = {}) {
   const refresh = vi.fn()
     .mockReturnValue(overrides.refreshResult ?? Promise.resolve(null));
+  const ensureNames = overrides.ensureNames
+    ?? vi.fn().mockResolvedValue(undefined);
   const modal = Object.create(ConfigSyncModal.prototype) as ConfigSyncModal;
   Object.assign(modal as object, {
     plugin: {
@@ -35,6 +38,7 @@ function createManagerModal(overrides: {
         hasActivityInFlight: overrides.hasActivityInFlight ?? false,
       },
       refreshCommunityPluginRemoteCatalog: refresh,
+      ensureCommunityPluginDisplayNames: ensureNames,
     },
     destroyed: false,
     listScrollEl: null,
@@ -47,7 +51,7 @@ function createManagerModal(overrides: {
     requestCommunityPluginInventoryRefresh: vi.fn(),
     renderPluginListArea: vi.fn(),
   });
-  return { modal, refresh };
+  return { modal, refresh, ensureNames };
 }
 
 describe("community plugin manager catalog refresh visibility", () => {
@@ -71,6 +75,28 @@ describe("community plugin manager catalog refresh visibility", () => {
     }).openCommunityPluginManager("files");
     expect(modal.catalogRefreshSkippedWhileSyncing).toBe(false);
     expect(refresh).toHaveBeenCalledOnce();
+  });
+
+  it("fills remote-only display names after the catalog refresh settles", async () => {
+    const { modal, ensureNames } = createManagerModal();
+    await (modal as unknown as {
+      openCommunityPluginManager(column: "files" | "data"): Promise<void>;
+    }).openCommunityPluginManager("files");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(ensureNames).toHaveBeenCalledOnce();
+  });
+
+  it("does not read display names while a sync round is in flight", async () => {
+    const { modal, ensureNames } = createManagerModal({
+      hasActivityInFlight: true,
+    });
+    await (modal as unknown as {
+      openCommunityPluginManager(column: "files" | "data"): Promise<void>;
+    }).openCommunityPluginManager("files");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(ensureNames).not.toHaveBeenCalled();
   });
 
   it("retries the skipped refresh once the in-flight sync ends (revision arrives)", async () => {

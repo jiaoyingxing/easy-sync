@@ -126,6 +126,27 @@ describe("WebDAV status classification (design §13.2)", () => {
     expect(webDavUploadExhaustedError(conflict)).toBe(conflict);
   });
 
+  it("an exhausted conditional-write race keeps its neutral conflict type", () => {
+    // Batch D (2026-12-09): the safety client raises its own 412/409 types for
+    // a conditional write that lost a race. The provider folds them through
+    // `mutationError` before they reach this boundary, so by the time the
+    // retry budget gives up they must already be RemoteErrors the engine can
+    // route into ordinary conflict resolution.
+    const lostRace = new RemoteError(
+      RemoteErrorType.PreconditionFailed,
+      "precondition failed",
+      412,
+      null,
+      "webdav-precondition-failed",
+    );
+    const exhausted = webDavUploadExhaustedError(lostRace);
+    // 412 is not a lock: the classification must survive untouched so the
+    // engine treats it as a conflict rather than a retryable server error.
+    expect(exhausted).toBe(lostRace);
+    expect((exhausted as RemoteError).type).toBe(RemoteErrorType.PreconditionFailed);
+    expect((exhausted as RemoteError).statusCode).toBe(412);
+  });
+
   it("parses Retry-After seconds and HTTP dates", () => {
     const now = new Date("2026-11-19T00:00:00Z");
     expect(parseWebDavRetryAfter("12", now)).toBe(12);

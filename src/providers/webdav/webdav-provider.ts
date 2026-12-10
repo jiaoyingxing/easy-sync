@@ -990,7 +990,14 @@ export class WebDavProvider implements SyncProvider {
         this.ensuredCollectionIds.clear();
         this.client.invalidateEnsuredCollections();
       }
-      throw error;
+      // The safety client raises its own 412/409 types for a conditional
+      // write that lost a race. Fold them into the neutral conflict signal
+      // here, exactly like `mutationError` does for delete/move: otherwise the
+      // raw class reaches the upload retry budget (2026-12-09 batch D), which
+      // only recognises `RemoteError`, and the racing writer surfaces as an
+      // untyped failure instead of the ordinary conflict resolution the engine
+      // already owns.
+      throw this.mutationError(targetId, error);
     }
     const writtenId = relativeId(result.stat.relativePath || targetId);
     onProgress?.(totalBytes, totalBytes);

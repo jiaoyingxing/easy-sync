@@ -2278,8 +2278,13 @@ describe("deletion ledger 30-day prune in the healthy round", () => {
 
   /** File-backed adapter for the append-only sidecar: exists/read/write/
    *  remove/rename operate on one map, so tests can assert what the log
-   *  actually contains and how many bytes each append costs. */
-  function ledgerState() {
+   *  actually contains and how many bytes each append costs. With
+   *  `refuseOverwriteRename`, rename models Windows desktop Obsidian, which
+   *  rejects an existing destination ("Destination file already exists!")
+   *  instead of overwriting it. */
+  function ledgerState(
+    options: { refuseOverwriteRename?: boolean } = {},
+  ) {
     const base = makeState();
     const files = new Map<string, string>();
     const exists = vi.fn(async (target: string) => files.has(target));
@@ -2297,6 +2302,9 @@ describe("deletion ledger 30-day prune in the healthy round", () => {
     const rename = vi.fn(async (from: string, to: string) => {
       const value = files.get(from);
       if (value === undefined) throw new Error(`missing ${from}`);
+      if (options.refuseOverwriteRename && files.has(to)) {
+        throw new Error("Destination file already exists!");
+      }
       files.delete(from);
       files.set(to, value);
     });
@@ -2453,7 +2461,9 @@ describe("deletion ledger 30-day prune in the healthy round", () => {
   });
 
   it("compacts the log when dead lines cross the threshold", async () => {
-    const { state, plugin, saveData, files, ledgerPath } = ledgerState();
+    const { state, plugin, saveData, files, ledgerPath } = ledgerState({
+      refuseOverwriteRename: true,
+    });
     const now = Date.now();
     const expired = Array.from({ length: 1_000 }, (_, index) =>
       ledgerEntry(`expired-${index}`, now - 31 * DAY));
@@ -2475,11 +2485,59 @@ describe("deletion ledger 30-day prune in the healthy round", () => {
     const lines = files.get(ledgerPath)!.trim().split("\n");
     expect(lines).toHaveLength(2);
     expect(lines[1]).toContain("fresh");
+    expect(files.get(ledgerPath)).toBe(serializeDeletionLedgerLogV1({
+      schemaVersion: 1,
+      kind: "easy-sync-deletion-ledger",
+      entries: [fresh],
+    }));
+    expect(files.has(`${ledgerPath}.next`)).toBe(false);
     expect(saveData).not.toHaveBeenCalled();
   });
 
+  it("keeps the old ledger when the overwrite-refusal fallback write fails", async () => {
+    const { state, plugin, files, ledgerPath, adapter } = ledgerState({
+      refuseOverwriteRename: true,
+    });
+    const warn = vi.fn();
+    plugin.diag = { warn, log: vi.fn() };
+    const now = Date.now();
+    const dead = Array.from({ length: 201 }, (_, index) =>
+      ledgerEntry(`fallback-dead-${index}`, now - 31 * DAY));
+    files.set(ledgerPath, serializeDeletionLedgerLogV1({
+      schemaVersion: 1,
+      kind: "easy-sync-deletion-ledger",
+      entries: dead,
+    }));
+    const before = files.get(ledgerPath);
+    const fallbackWrites: string[] = [];
+    adapter.write.mockImplementation(async (target: string, data: string) => {
+      if (target === ledgerPath) {
+        fallbackWrites.push(data);
+        throw new Error("disk full");
+      }
+      files.set(target, data);
+    });
+
+    await state.noteHealthySync();
+
+    // The fallback really tried to land the staged bytes, never overwrote the
+    // old ledger, and the prune still sees the original rename refusal.
+    expect(fallbackWrites).toHaveLength(1);
+    expect(fallbackWrites[0]).toBe(files.get(`${ledgerPath}.next`));
+    expect(files.get(ledgerPath)).toBe(before);
+    expect(files.has(`${ledgerPath}.next`)).toBe(true);
+    expect(state.deletionLedgerEntries).toHaveLength(dead.length);
+    expect(warn).toHaveBeenCalledWith(
+      "state",
+      "deletion ledger prune failed",
+      "Destination file already exists!",
+    );
+  });
+
   it("merges the legacy key into an existing sidecar without losing the newer record", async () => {
-    const { state, plugin, files, ledgerPath, saveData } = ledgerState();
+    const { state, plugin, files, ledgerPath, saveData } = ledgerState({
+      refuseOverwriteRename: true,
+    });
     const now = Date.now();
     files.set(ledgerPath, serializeDeletionLedgerLogV1({
       schemaVersion: 1,
@@ -2507,6 +2565,7 @@ describe("deletion ledger 30-day prune in the healthy round", () => {
     // 同 id 保留 sidecar 较新的 deletedAt；迁移后旧键清空。
     expect(parsed.entries.find((entry) => entry.remoteId === "shared")!.deletedAt)
       .toBe(now - DAY);
+    expect(files.has(`${ledgerPath}.next`)).toBe(false);
     expect(saveData).toHaveBeenCalledWith(expect.objectContaining({
       "easy-sync-deletion-ledger": expect.objectContaining({ entries: [] }),
     }));
@@ -2669,6 +2728,8 @@ describe("deletion ledger 30-day prune in the healthy round", () => {
 
   it("removes the .next checkpoint when compaction fails", async () => {
     const { state, plugin, files, ledgerPath, adapter } = ledgerState();
+    const warn = vi.fn();
+    plugin.diag = { warn, log: vi.fn() };
     const now = Date.now();
     const expired = Array.from({ length: 1_001 }, (_, index) =>
       ledgerEntry(`dead-${index}`, now - 31 * DAY));
@@ -2682,7 +2743,10 @@ describe("deletion ledger 30-day prune in the healthy round", () => {
     await state.load();
     const before = files.get(ledgerPath);
     adapter.write.mockImplementation(async (target: string, data: string) => {
-      if (target.endsWith(".next")) throw new Error("disk full");
+      if (target.endsWith(".next")) {
+        files.set(target, data.slice(0, 10));
+        throw new Error("disk full");
+      }
       files.set(target, data);
     });
 
@@ -2690,10 +2754,19 @@ describe("deletion ledger 30-day prune in the healthy round", () => {
 
     expect(files.has(`${ledgerPath}.next`)).toBe(false);
     expect(files.get(ledgerPath)).toBe(before);
+    expect(state.deletionLedgerEntries).toHaveLength(expired.length);
+    // Compaction rethrows to the prune, which only warns; the healthy round ends.
+    expect(warn).toHaveBeenCalledWith(
+      "state",
+      "deletion ledger prune failed",
+      expect.anything(),
+    );
   });
 
   it("compacts on dead lines even when the expired count is below its threshold", async () => {
-    const { state, files, ledgerPath } = ledgerState();
+    const { state, files, ledgerPath } = ledgerState({
+      refuseOverwriteRename: true,
+    });
     const now = Date.now();
     const dead = Array.from({ length: 201 }, (_, index) =>
       ledgerEntry(`dead-only-${index}`, now - 31 * DAY));
@@ -2736,7 +2809,11 @@ describe("deletion ledger 30-day prune in the healthy round", () => {
         entries: [ledgerEntry("legacy-retry", Date.now())],
       },
     });
-    adapter.rename.mockRejectedValueOnce(new Error("rename failed"));
+    const write = adapter.write.getMockImplementation()!;
+    adapter.write.mockImplementation(async (target: string, data: string) => {
+      if (target.endsWith(".next")) throw new Error("disk full");
+      await write(target, data);
+    });
 
     await state.load();
     expect(files.has(ledgerPath)).toBe(false);
@@ -2745,6 +2822,7 @@ describe("deletion ledger 30-day prune in the healthy round", () => {
     expect(state.deletionLedgerEntries.map((entry) => entry.remoteId))
       .toEqual(["legacy-retry"]);
 
+    adapter.write.mockImplementation(write);
     await state.load();
     expect(files.has(ledgerPath)).toBe(true);
     expect(parseDeletionLedgerLogV1(files.get(ledgerPath)!).entries)

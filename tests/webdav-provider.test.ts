@@ -4,7 +4,6 @@ import {
   WebDavClient,
   WebDavPreconditionFailedError,
   WebDavRootMissingError,
-  WebDavTargetExistsError,
 } from "../src/providers/webdav/webdav-client";
 import { webdavCapabilities } from "../src/providers/webdav/webdav-probe";
 import type {
@@ -736,9 +735,18 @@ describe("WebDAV provider 上传", () => {
     expect(conditionalPut?.ifMatch).toBe(created.eTag);
 
     const before = fixture.fake.getResource("/vault/notes/new.md")!;
+    // Since batch D (2026-12-09) the upload boundary folds the safety client's
+    // own 409/412 classes into the engine's neutral `RemoteError` conflict, so a
+    // racing writer reaches ordinary conflict resolution instead of surfacing as
+    // an untyped failure. The behavioural contract this test guards — an
+    // existing target is never overwritten — is unchanged; only the surfaced
+    // type moved to the neutral one.
     await expect(
       provider.uploadFile("vault", "notes/new.md", textBuffer("second")),
-    ).rejects.toBeInstanceOf(WebDavTargetExistsError);
+    ).rejects.toMatchObject({
+      statusCode: 409,
+      graphCode: "webdav-target-exists",
+    });
     const after = fixture.fake.getResource("/vault/notes/new.md")!;
     expect(after.sha256).toBe(before.sha256);
     expect(after.eTag).toBe(before.eTag);

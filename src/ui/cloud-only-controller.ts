@@ -13,7 +13,7 @@
  * - 版本找回（`registerRecoveryUi`／`RecoveryModal`）不属于本主题，留在装配根。
  */
 
-import type { App } from "obsidian";
+import type { App, Plugin } from "obsidian";
 import { Menu, Notice, TFile } from "obsidian";
 import type { I18n } from "../i18n";
 import { describeError } from "../obsidian-compat";
@@ -31,6 +31,7 @@ import { countReferencesToMissingPath } from "../sync/cloud-only-references";
 import type { LocalScanner } from "../sync/local-scanner";
 import type { StateManager } from "../sync/state-manager";
 import type { SyncExecutor } from "../sync/sync-executor";
+import type { LocalScopeMark } from "../sync/types";
 import { ConfirmModal } from "./confirm-modal";
 import { cloudDeleteDestinationLine } from "./delete-destination";
 import { formatUserDateTime } from "./user-time-format";
@@ -38,6 +39,8 @@ import { formatUserDateTime } from "./user-time-format";
 /** 文件列表投影句柄；宿主内部接口不稳，可整体重装。 */
 interface CloudOnlyExplorerHandle {
   refresh(): void;
+  /** 单个真实行变化后只重算这一行（不整表重排）。 */
+  refreshPath(path: string): void;
   /** `false` = 宿主换掉/销毁了我们补丁的那个视图，调用方需整体重装。 */
   refreshIfLive(): boolean;
   uninstall(): void;
@@ -54,7 +57,14 @@ interface CloudOnlyControllerPorts {
     SyncExecutor,
     "fetchReleasedFile" | "deleteReleasedCloudCopy" | "releasedFileIsGoneFromCloud"
   > | null;
-  getScanner(): Pick<LocalScanner, "inspectFile"> | null;
+  getScanner(): Pick<
+    LocalScanner,
+    | "inspectFile"
+    | "resolveLocalScopeMark"
+    | "shouldSyncPath"
+    | "isPathInUserExcludedFolder"
+    | "isPathOutsideSyncScope"
+  > | null;
   getDiag(): Pick<DiagnosticLogger, "log" | "warn">;
   getI18n(): Pick<I18n, "t" | "language">;
   isUnloaded(): boolean;
@@ -62,11 +72,34 @@ interface CloudOnlyControllerPorts {
   getCloudReadiness(): { provider: "onedrive" | "webdav" };
   activateSyncView(): Promise<void>;
   getSyncView(): { render(): void } | null;
-  noteSelfDeletedLocalPath(path: string): void;
+  noteSelfLocalPath(path: string): void;
 }
 
 /** 结果 Notice 的精确文案去重窗口。 */
 const CLOUD_ONLY_NOTICE_DEDUPE_MS = 5_000;
+
+/**
+ * The single "the cloud copy is really gone" rule.
+ *
+ * `hasCompleteRemoteFileIndex` is complete for the **current sync scope**, not
+ * for the whole cloud: paths outside the scope are absent from the filtered
+ * snapshot by construction. A scope expansion also leaves the committed index
+ * describing the previous scope until the next complete round. Absence in
+ * either case proves nothing, so the row must keep its released state.
+ */
+export function cloudOnlyRemoteIsMissing(input: Readonly<{
+  hydrating: boolean;
+  scopeExpansionPending: boolean;
+  hasCompleteRemoteFileIndex: boolean;
+  inScope: boolean;
+  remotePresent: boolean;
+}>): boolean {
+  return !input.hydrating
+    && !input.scopeExpansionPending
+    && input.hasCompleteRemoteFileIndex
+    && input.inScope
+    && !input.remotePresent;
+}
 
 /**
  * 仅云端文件主题的唯一控制器。
@@ -91,7 +124,14 @@ export class CloudOnlyController {
     SyncExecutor,
     "fetchReleasedFile" | "deleteReleasedCloudCopy" | "releasedFileIsGoneFromCloud"
   > | null { return this.ports.getSyncExecutor(); }
-  private get scanner(): Pick<LocalScanner, "inspectFile"> | null {
+  private get scanner(): Pick<
+    LocalScanner,
+    | "inspectFile"
+    | "resolveLocalScopeMark"
+    | "shouldSyncPath"
+    | "isPathInUserExcludedFolder"
+    | "isPathOutsideSyncScope"
+  > | null {
     return this.ports.getScanner();
   }
   private get diag(): Pick<DiagnosticLogger, "log" | "warn"> {
@@ -111,13 +151,18 @@ export class CloudOnlyController {
   private activateSyncView(): Promise<void> {
     return this.ports.activateSyncView();
   }
-  private noteSelfDeletedLocalPath(path: string): void {
-    this.ports.noteSelfDeletedLocalPath(path);
+  private noteSelfLocalPath(path: string): void {
+    this.ports.noteSelfLocalPath(path);
   }
 
   /** 重投当前文件列表投影；没有安装时是空操作。 */
   refreshExplorer(): void {
     this.cloudOnlyExplorer?.refresh();
+  }
+
+  /** 单个真实行变化（库 modify / create）后只重算该行的排除标记。 */
+  refreshExplorerFile(path: string): void {
+    this.cloudOnlyExplorer?.refreshPath(path);
   }
 
   /**
@@ -132,6 +177,44 @@ export class CloudOnlyController {
       this.cloudOnlyExplorer = null;
     }
     void this.ensureCloudOnlyExplorer();
+  }
+
+  /**
+   * 文件列表投影的宿主生命周期与库事件（此前由装配根直接注册）。
+   *
+   * 投影现在同时承担「仅云端」虚拟行和真实行的同步排除标记，两套装饰的
+   * 生命周期归同一个 owner，装配根只留一句接线。
+   * - 布局就绪安装；移动端／折叠侧栏的文件列表延迟创建，安装会报 `no-view`，
+   *   由 `layout-change` 再试（已安装是幂等的）。
+   * - 库内 create／modify 不在这里重复注册：装配根已有一组 vault listener，
+   *   由它转发 `refreshExplorerFile`，避免同一次事件跑两遍。
+   */
+  registerWorkspaceLifecycle(plugin: Plugin): void {
+    plugin.app.workspace.onLayoutReady(() => {
+      if (!this.unloaded) void this.ensureCloudOnlyExplorer();
+    });
+    plugin.registerEvent(plugin.app.workspace.on("layout-change", () => {
+      this.handleLayoutChange();
+    }));
+  }
+
+  /** 真实行的排除标记：规则 owner 在扫描器的只读接缝。 */
+  private scopeMarkFor(
+    input: Readonly<{ path: string; folder: boolean; size?: number }>,
+  ): LocalScopeMark | null {
+    return this.scanner?.resolveLocalScopeMark(input.path, {
+      folder: input.folder,
+      size: input.size,
+    }) ?? null;
+  }
+
+  /** 标记图标的 tooltip／aria 文本；图标本身不可点，文字是唯一解释。 */
+  private scopeMarkLabel(mark: LocalScopeMark): string {
+    return this.i18n.t(
+      mark === "excluded-folder"
+        ? "settings.syncExclusion.markFolder"
+        : "settings.syncExclusion.markLargeFile",
+    );
   }
 
   /** 卸载文件列表投影；可重复调用。 */
@@ -161,21 +244,27 @@ export class CloudOnlyController {
         const handle = module.installCloudOnlyFileExplorer({
           app: this.app,
           getRecords: () => {
+            const state = this.state;
+            const scopeExpansionPending =
+              state?.activeSyncScopeExpansion != null;
             const remoteByPath = new Map(
-              (this.state?.remoteSnapshot ?? []).map((entry) => [
+              (state?.remoteSnapshot ?? []).map((entry) => [
                 entry.path,
                 entry,
               ]),
             );
-            return (this.state?.cloudOnlyRecords?.entries ?? []).map((entry) => {
+            return (state?.cloudOnlyRecords?.entries ?? []).map((entry) => {
               const remote = remoteByPath.get(entry.path);
-              // Coarse stage only: the list owns one icon. "Missing" is claimed
-              // only against a COMPLETE committed remote index — absence inside
-              // an incomplete listing proves nothing.
-              const downloading = this.state?.isCloudOnlyHydrating(entry.path) === true;
-              const missing = !downloading
-                && this.state?.hasCompleteRemoteFileIndex === true
-                && !remote;
+              const downloading = state?.isCloudOnlyHydrating(entry.path) === true;
+              // "Missing" is only claimed against a complete index for the
+              // CURRENT scope, with no pending scope expansion; an excluded
+              // path is absent from the snapshot by construction.
+              const missing = this.cloudOnlyRecordLooksMissing(
+                entry.path,
+                scopeExpansionPending,
+              );
+              const scopeExcluded =
+                this.scanner?.isPathInUserExcludedFolder?.(entry.path) === true;
               return {
                 path: entry.path,
                 size: entry.size,
@@ -195,6 +284,7 @@ export class CloudOnlyController {
                   : missing
                     ? "missing" as const
                     : "released" as const,
+                ...(scopeExcluded ? { scopeExcluded: true } : {}),
               };
             });
           },
@@ -215,14 +305,18 @@ export class CloudOnlyController {
           onContextMenu: (path, event) => {
             this.openCloudOnlyContextMenu(path, event);
           },
-          getStatusLabel: (rowState) => {
+          getStatusLabel: (rowState, scopeExcluded) => {
             const key = rowState === "downloading"
               ? "cloudOnly.status.downloading"
               : rowState === "missing"
                 ? "cloudOnly.status.missing"
-                : "cloudOnly.status.released";
+                : scopeExcluded
+                  ? "cloudOnly.status.releasedScopeExcluded"
+                  : "cloudOnly.status.released";
             return this.i18n.t(key);
           },
+          getScopeMark: (input) => this.scopeMarkFor(input),
+          getScopeMarkLabel: (mark) => this.scopeMarkLabel(mark),
           onError: (stage, error) => {
             this.diag.warn("lifecycle", "cloud-only file-list projection", {
               stage,
@@ -304,6 +398,9 @@ export class CloudOnlyController {
           ...this.countCloudOnlyReferences(path),
           providerLabel: this.isWebDavSyncActive() ? "WebDAV" : "OneDrive",
           missing: this.cloudOnlyRecordLooksMissing(path),
+          ...(this.scanner?.isPathInUserExcludedFolder?.(path) === true
+            ? { scopeExcluded: true }
+            : {}),
         },
         (key, params) => this.i18n.t(key, params),
       ).awaitChoice();
@@ -496,12 +593,23 @@ export class CloudOnlyController {
     menu.showAtMouseEvent(event);
   }
 
-  /** `missing` as the list shows it: complete remote index, no entry. */
-  private cloudOnlyRecordLooksMissing(path: string): boolean {
+  /** `missing` as the list shows it: a complete index for the current scope,
+   *  no pending scope expansion, and the path itself inside that scope. */
+  private cloudOnlyRecordLooksMissing(
+    path: string,
+    scopeExpansionPending = this.state?.activeSyncScopeExpansion != null,
+  ): boolean {
     const state = this.state;
-    if (!state || state.isCloudOnlyHydrating(path)) return false;
-    if (state.hasCompleteRemoteFileIndex !== true) return false;
-    return !state.remoteSnapshot.some((entry) => entry.path === path);
+    if (!state) return false;
+    return cloudOnlyRemoteIsMissing({
+      hydrating: state.isCloudOnlyHydrating(path),
+      scopeExpansionPending,
+      hasCompleteRemoteFileIndex: state.hasCompleteRemoteFileIndex === true,
+      inScope: this.scanner?.shouldSyncPath?.(path) === true,
+      remotePresent: (state.remoteSnapshot ?? []).some(
+        (entry) => entry.path === path,
+      ),
+    });
   }
 
   /**
@@ -977,6 +1085,12 @@ export class CloudOnlyController {
       stableIdentity: !this.isWebDavSyncActive(),
       baseHash: base?.hash,
       baseSize: base?.size,
+      // A path outside the sync scope is absent from the filtered remote
+      // snapshot by construction; the eligibility must say that before it
+      // compares the pair, or it reports "cloud copy changed" for a path the
+      // plugin never observed.
+      outsideSyncScope:
+        this.scanner?.isPathOutsideSyncScope?.(file.path, file.stat.size) === true,
       // The record has to describe the cloud as it is now. Comparing the
       // version token is enough: a changed eTag/cTag means the pair is not
       // settled, whatever the bytes say.
@@ -998,6 +1112,8 @@ export class CloudOnlyController {
         return this.i18n.t("cloudOnly.blocked.tooSmall");
       case "markdown-note":
         return this.i18n.t("cloudOnly.blocked.note");
+      case "out-of-scope":
+        return this.i18n.t("cloudOnly.blocked.outOfScope");
       case "path-not-eligible":
         return this.i18n.t("cloudOnly.blocked.reserved");
       case "no-committed-base":
@@ -1158,7 +1274,7 @@ export class CloudOnlyController {
     // contradictory. The rule still reports a warning here on purpose — it is
     // the reviewer's reminder that this call is deliberate, not an oversight.
     await this.app.vault.delete(file);
-    this.noteSelfDeletedLocalPath(file.path);
+    this.noteSelfLocalPath(file.path);
     // The base entry stays: it is what tells the next round that this path was
     // known and settled, and the release record is what explains its absence.
     void base;

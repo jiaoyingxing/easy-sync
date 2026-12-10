@@ -117,6 +117,10 @@ export class AutoSyncDirtyHint {
     if (consumed) {
       this.dirty = false;
     } else {
+      // 忙时不丢这一轮：入口答「没消费」就按同一延迟重排，直到某一轮真正
+      // 被消费（`main.ts` 的启动轮依赖同一条承诺）。这里刻意不设次数上限：
+      // `onReady` 返回 false 的原因都是瞬时的（锁占用、正在跑、侧操作在飞），
+      // 设上限会把用户这次改动从自动通道里丢掉。
       this.schedule();
     }
   }

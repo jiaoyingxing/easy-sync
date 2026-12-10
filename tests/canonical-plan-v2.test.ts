@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import type { Vault } from "obsidian";
 import type { DriveItem } from "../src/onedrive/types";
 import {
   buildCanonicalPlanCandidateV2,
@@ -54,7 +55,11 @@ import {
   serializeLocalDeleteDecisionHashes,
   type LocalDeleteDecisionV1,
 } from "../src/sync/local-delete-decision";
-import { isEasySyncInternalPath } from "../src/sync/local-scanner";
+import {
+  isEasySyncInternalPath,
+  isHostIndexInvisibleUserPath,
+  LocalScanner,
+} from "../src/sync/local-scanner";
 import type {
   FolderAnchorV2,
   SyncAnchorV2,
@@ -224,6 +229,8 @@ function build(input: {
     typeof buildCanonicalPlanCandidateV2
   >[0]["localFileMoveHints"];
   includeFilePath?: (path: string) => boolean;
+  includeFolderPath?: (path: string) => boolean;
+  preserveFolderPath?: (path: string) => boolean;
 }) {
   return buildCanonicalPlanCandidateV2({
     envelope: input.state,
@@ -234,10 +241,110 @@ function build(input: {
     localMoveHints: input.localMoveHints,
     localFileMoveHints: input.localFileMoveHints,
     includeFilePath: input.includeFilePath,
+    includeFolderPath: input.includeFolderPath,
+    preserveFolderPath: input.preserveFolderPath,
     configDir: ".obsidian",
     automaticDeleteLocalFiles: false,
   });
 }
+
+/** The production planner combines the scanner scope with the scan-coverage
+ *  fact: dot paths outside the config dir are invisible to the host index, so
+ *  their absence is unknown rather than a local deletion. Binding the test to
+ *  a real LocalScanner keeps both halves from drifting apart. */
+function scannerScopePredicates(includePaths?: string[]) {
+  const vault = {
+    configDir: ".obsidian",
+    adapter: {},
+    getFiles: vi.fn(() => []),
+  } as unknown as Vault;
+  const scanner = new LocalScanner(
+    vault,
+    includePaths ? { includePaths } : undefined,
+  );
+  const includeFolderPath = (path: string): boolean =>
+    scanner.shouldSyncFolderPath(path)
+    && !isHostIndexInvisibleUserPath(path, ".obsidian");
+  return {
+    includeFilePath: (path: string) =>
+      scanner.shouldSyncPath(path)
+      && !isHostIndexInvisibleUserPath(path, ".obsidian"),
+    includeFolderPath,
+    preserveFolderPath: (path: string) => !includeFolderPath(path),
+  };
+}
+
+describe("dot-prefixed paths stay outside the canonical plan", () => {
+  it("does not download a cloud-only dot folder", () => {
+    const state = envelope({
+      folders: [{ id: "png", name: ".PNG" }],
+      folderAnchors: [],
+    });
+
+    const candidate = build({
+      state,
+      localFiles: [],
+      ...scannerScopePredicates(),
+    });
+
+    expect(candidate.items.filter((item) => item.path === ".PNG")).toEqual([]);
+    expect(candidate.items).toEqual([]);
+  });
+
+  it("does not retire an anchored dot folder the local scan cannot see", () => {
+    const state = envelope({
+      folders: [{ id: "modules", name: ".node_modules" }],
+      folderAnchors: [folderAnchor("modules", ".node_modules")],
+    });
+
+    const candidate = build({
+      state,
+      localFiles: [],
+      ...scannerScopePredicates(),
+    });
+
+    expect(candidate.items).toEqual([]);
+  });
+
+  it("does not download a cloud-only dot file", () => {
+    const state = envelope({
+      files: [{ id: "hidden", name: ".hidden.md" }],
+      folderAnchors: [],
+    });
+
+    const candidate = build({
+      state,
+      localFiles: [],
+      ...scannerScopePredicates(),
+    });
+
+    expect(candidate.items).toEqual([]);
+  });
+
+  it("keeps a cloud-only whitelisted config folder in the plan", () => {
+    const state = envelope({
+      folders: [
+        { id: "config", name: ".obsidian" },
+        { id: "themes", name: "themes", parentId: "config" },
+        { id: "primary", name: "Primary", parentId: "themes" },
+      ],
+      folderAnchors: [],
+    });
+
+    const candidate = build({
+      state,
+      localFiles: [],
+      ...scannerScopePredicates([".obsidian/themes/"]),
+    });
+
+    // The config-directory subtree is the documented exception range: its
+    // whitelisted folders must still reach the ordinary create-local plan.
+    expect(candidate.items).toContainEqual(expect.objectContaining({
+      type: SyncActionType.CreateLocalFolder,
+      path: ".obsidian/themes/Primary",
+    }));
+  });
+});
 
 describe("canonical V2 plan candidate", () => {
   it("reconciles a same-path remote identity replacement through the content matrix", async () => {
@@ -655,7 +762,7 @@ describe("canonical V2 plan candidate", () => {
     },
   );
 
-  it("keeps both paths when legacy move verification differs or fails", async () => {
+  it("follows a moved+edited remote identity and defers only unproven bytes", async () => {
     const state = envelope({
       folders: [{ id: "folder", name: "sub" }],
       files: [{
@@ -688,12 +795,18 @@ describe("canonical V2 plan candidate", () => {
       configDir: ".obsidian",
       });
 
+    // The producer only enqueues a verification while the local file still
+    // equals the anchor, so a proven difference is remote-side: identity and
+    // the common local version are both known, which is exactly the shape the
+    // executor converges with its same-round alignment (A1 receipt). The
+    // proven remote hash rides along so alignment needs no second read.
     const different = await finalize(async () => hashB);
     expect(different.items).toEqual([
       expect.objectContaining({
-        type: SyncActionType.FolderDeferred,
+        type: SyncActionType.MoveLocalFile,
         path: "sub/new.md",
-        reason: "reason.identityMove.contentChanged",
+        renameFrom: "old.md",
+        remote: expect.objectContaining({ sha256Hash: hashB }),
       }),
     ]);
     const failed = await finalize(async () => {
@@ -745,15 +858,66 @@ describe("canonical V2 plan candidate", () => {
       SyncActionType.ConfirmLocalDelete,
     ].includes(item.type))).toBe(false);
 
+    // A remote PURE move (its bytes still match the anchor) while the local
+    // side edited in place: the position answer and the content answer are
+    // both unique, so the move is followed and the edited bytes ride along.
+    const remoteMovedLocalEdited = build({
+      state: locallyModified,
+      localFiles: [localFile("old.md", hashB)],
+      localFolders: localFolders("sub"),
+    });
+    expect(remoteMovedLocalEdited.items).toHaveLength(1);
+    expect(remoteMovedLocalEdited.items[0]).toMatchObject({
+      type: SyncActionType.MoveLocalFile,
+      path: "sub/new.md",
+      renameFrom: "old.md",
+    });
+
+    // Both sides changed content under a moved path: two defensible versions
+    // for one path. Both sides exist, so this becomes an ordinary conflict row
+    // on the same review surface as every other content conflict — the cloud
+    // path rides along so the detail view can show both positions.
+    const bothSides = build({
+      state: changedVersion,
+      localFiles: [localFile("old.md", hashB)],
+      localFolders: localFolders("sub"),
+    });
+    expect(bothSides.items).toHaveLength(1);
+    expect(bothSides.items[0]).toMatchObject({
+      type: SyncActionType.Conflict,
+      path: "old.md",
+      reason: "reason.identityMove.bothSidesChanged",
+      identityMovedTo: "sub/new.md",
+    });
+
+    // Both sides left the anchored path and the local bytes still match the
+    // anchor: the identity is present at two new positions, so this is the same
+    // cross-path decision as above — not a dead-end conflict. The row must
+    // carry the cloud path so the detail view can offer the three keep exits.
+    const relocatedBothSides = build({
+      state: envelope({
+        folders: [{ id: "folder", name: "sub" }],
+        files: [{
+          id: "file",
+          name: "moved.md",
+          parentId: "folder",
+          cTag: "ctag-content-1",
+        }],
+        folderAnchors: [folderAnchor("folder", "sub")],
+        fileAnchors: [fileAnchor("file", "old.md", hashA, 10)],
+      }),
+      localFiles: [localFile("sub/new.md")],
+      localFolders: localFolders("sub"),
+    });
+    expect(relocatedBothSides.items).toHaveLength(1);
+    expect(relocatedBothSides.items[0]).toMatchObject({
+      type: SyncActionType.Conflict,
+      path: "sub/new.md",
+      reason: "reason.identityMove.bothSidesChanged",
+      identityMovedTo: "sub/moved.md",
+    });
+
     const candidates = [
-      {
-        candidate: build({
-        state: locallyModified,
-        localFiles: [localFile("old.md", hashB)],
-        localFolders: localFolders("sub"),
-        }),
-        reason: "reason.identityMove.bothSidesChanged",
-      },
       {
         candidate: build({
         state: targetOccupied,

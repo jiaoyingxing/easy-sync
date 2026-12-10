@@ -153,6 +153,35 @@ describe("delete the cloud copy behind a released row", () => {
       .toBe(false);
   });
 
+  it("deletes when the path is excluded from sync but the user explicitly asks", async () => {
+    // A folder exclusion is not "the local state is uncertain"; the explicit
+    // delete is a side action and the same identity/content gates still run.
+    const { harness, filePath } = await prepareWithRecord();
+    const inspectFile = harness.scanner.inspectFile as unknown as {
+      mockImplementation: (
+        impl: (
+          path: string,
+          options?: { allowExcludedForReleasedFile?: boolean },
+        ) => Promise<unknown>,
+      ) => void;
+    };
+    inspectFile.mockImplementation(async (_path, options) =>
+      options?.allowExcludedForReleasedFile
+        ? { status: "missing" }
+        : { status: "uncertain", reason: "excluded" });
+
+    const result = await harness.executor.deleteReleasedCloudCopy(filePath);
+
+    expect(result.status).toBe("deleted");
+    expect(harness.state.cloudOnlyPaths).toEqual([]);
+    expect(harness.mutations.deleteItem).toHaveBeenCalledWith(
+      "testVault",
+      filePath,
+      "etag-drawing",
+      "drawing",
+    );
+  });
+
   it("refuses while the bytes are back on this device", async () => {
     const { harness, filePath, content } = await prepareWithRecord();
     harness.files.set(filePath, content);

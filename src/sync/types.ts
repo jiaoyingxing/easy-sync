@@ -268,6 +268,13 @@ export interface SyncPlanItem {
    * 只由计划生产链在方向＝单向时写入，双向计划里绝不出现。
    */
   localOnlyCopyKind?: LocalOnlyCopyKindV1;
+  /**
+   * Identity-move conflict across two paths: the cloud object of the same
+   * identity now lives at this path while the local file is still at `path`.
+   * Only an identity-move conflict row carries it; every ordinary conflict
+   * leaves it absent, so both sides of an ordinary row share one path.
+   */
+  identityMovedTo?: string;
 }
 
 export interface ContentComparisonReceiptV1 {
@@ -1045,6 +1052,13 @@ export interface ScanConfig {
   /** Fine-grained community plugin data scope. Overrides includePluginData when present. */
   pluginDataSelection?: PluginScopeSelection;
 }
+
+/**
+ * Device-local reason the host file list badges a row as outside sync scope.
+ * Produced only by the scanner's read-only seam (`resolveLocalScopeMark`), so
+ * the badge and the scan decisions cannot drift apart.
+ */
+export type LocalScopeMark = "excluded-folder" | "oversized-file";
 
 /** Large-file exclusion UI presets in MiB; the device setting stores this unit. */
 export const MAX_FILE_SIZE_PRESET_OPTIONS_MB: readonly number[] = [8, 16, 64, 256, 512, 1024];

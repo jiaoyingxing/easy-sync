@@ -22,6 +22,7 @@ function facts(overrides: Partial<CloudOnlyEvictFactsV1> = {}): CloudOnlyEvictFa
     stableIdentity: true,
     baseHash: "aa".repeat(32),
     baseSize: 5 * MiB,
+    outsideSyncScope: false,
     remoteMatchesBase: true,
     alreadyReleased: false,
     recordsUnreadable: false,
@@ -41,6 +42,15 @@ describe("cloud-only eviction eligibility", () => {
     // remote files, which would re-download everything just released.
     expect(evaluateCloudOnlyEvictionV1(facts({ stableIdentity: false })))
       .toEqual({ ok: false, reason: "not-stable-identity" });
+  });
+
+  it("names the sync scope before the cloud comparison", () => {
+    // A path outside the current scope is absent from the filtered remote
+    // snapshot; calling that "cloud copy changed" would name an unobserved fact.
+    expect(evaluateCloudOnlyEvictionV1(facts({
+      outsideSyncScope: true,
+      remoteMatchesBase: false,
+    }))).toEqual({ ok: false, reason: "out-of-scope" });
   });
 
   it("refuses markdown notes and reserved locations", () => {

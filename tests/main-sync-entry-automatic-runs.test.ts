@@ -323,6 +323,45 @@ describe("main sync entry guards", () => {
     plugin.stopAutoSync();
   });
 
+  it("attempts the V2 load-block self-heal even while automatic sync is paused", async () => {
+    const plugin = makePlugin();
+    plugin.syncInterval = 3;
+    plugin.autoSyncPaused = true;
+    plugin._stateLoaded = true;
+    const load = vi.fn(async () => {
+      (plugin.state as unknown as {
+        hasV2StateLoadRecoveryBlock: boolean;
+      }).hasV2StateLoadRecoveryBlock = false;
+    });
+    plugin.state = {
+      isV2StateActive: true,
+      planReviewActive: false,
+      hasV2StateLoadRecoveryBlock: true,
+      hasMutationLedgerCorruption: false,
+      hasMutationRecoveryQuarantineCorruption: false,
+      hasV2RemoteScopeRecovery: false,
+      mutationLedger: [],
+      load,
+    } as never;
+    (plugin as never as { mutationRecoveryBlockReason: string | null })
+      .mutationRecoveryBlockReason = "state-unavailable";
+    vi.spyOn(plugin, "saveSyncSettings").mockResolvedValue(undefined);
+    const startAutoSync = vi.spyOn(plugin, "startAutoSync")
+      .mockImplementation(() => undefined);
+    vi.spyOn(plugin as never, "updateStatusBar")
+      .mockImplementation(() => undefined);
+
+    const consumed = (plugin as never as {
+      requestMutationRecoveryObservation: (trigger: string) => boolean;
+    }).requestMutationRecoveryObservation("foreground");
+    for (let index = 0; index < 10; index += 1) await Promise.resolve();
+
+    expect(consumed).toBe(false);
+    expect(load).toHaveBeenCalledOnce();
+    expect(plugin.autoSyncPaused).toBe(false);
+    expect(startAutoSync).toHaveBeenCalledOnce();
+  });
+
   it("wakes exhausted recovery only from foreground, auth, or periodic triggers", () => {
     const plugin = makePlugin();
     plugin.syncInterval = 3;

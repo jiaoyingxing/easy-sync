@@ -100,7 +100,10 @@ import type { LocalOnlyEntryRowV1 } from "../sync/local-only-copies";
 import { parseCommunityPluginBundlePath } from "../sync/community-plugin-bundle";
 import { collectLocalDeleteDecisionCoveredPaths } from "../sync/local-delete-decision";
 import { isObsidianManagedConfigPath } from "../sync/file-decision-planner-v2";
-import type { ManualResolutionEntryReason } from "../sync/manual-resolution-entry";
+import {
+  retireOutdatedResolutionRow,
+  type ManualResolutionEntryReason,
+} from "../sync/manual-resolution-entry";
 import { resolveManualResolutionNotice } from "./manual-resolution-presentation";
 import {
   resolveSyncActivityMetric,
@@ -5541,6 +5544,16 @@ export class EasySyncSyncView extends ItemView {
     }
     if (notice.kind === "retired") {
       new Notice(t("notice.staleIdentity.retired", { path }));
+      return;
+    }
+    if (notice.kind === "row-outdated") {
+      // Leftover row: resolve it, don't explain it (2026-12-09 user ruling).
+      void retireOutdatedResolutionRow({
+        path,
+        retirePendingIssues: (paths) =>
+          this.plugin.state?.retirePendingIssues(paths) ?? Promise.resolve(),
+        log: (message, data) => this.plugin.diag.log("state", message, data),
+      }).then(() => this.render());
       return;
     }
     new Notice(t(factsChangedKey, { path }));

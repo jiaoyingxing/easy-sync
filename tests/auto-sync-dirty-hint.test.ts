@@ -72,6 +72,27 @@ describe("AutoSyncDirtyHint", () => {
     expect(hint.pending).toBe(false);
   });
 
+  it("keeps retrying a busy entry without ever dropping the change", async () => {
+    vi.useFakeTimers();
+    // 忙态都是瞬时的（锁占用、正在跑、侧操作在飞）。入口一直答「没消费」时，
+    // 这一轮必须一直排在队里——`main.ts` 的启动轮依赖同一条承诺
+    // （「忙时不丢这一轮…直到某一轮真正被消费」）。这里刻意钉死「没有上限」：
+    // 任何次数预算都会在第 N 次之后把用户的这次改动丢掉。
+    const onReady = vi.fn().mockResolvedValue(false);
+    const hint = new AutoSyncDirtyHint(onReady, LOCAL_DIRTY_DEBOUNCE_MS);
+
+    hint.mark();
+    await vi.advanceTimersByTimeAsync(LOCAL_DIRTY_DEBOUNCE_MS * 20);
+
+    // 一次初始排期 + 每次未消费后按同一延迟重排：20 个延迟窗口 = 20 次调用。
+    expect(onReady).toHaveBeenCalledTimes(20);
+    expect(hint.pending).toBe(true);
+
+    onReady.mockResolvedValueOnce(true);
+    await vi.advanceTimersByTimeAsync(LOCAL_DIRTY_DEBOUNCE_MS);
+    expect(hint.pending).toBe(false);
+  });
+
   it("does not let an older run consume an event that arrived in flight", async () => {
     vi.useFakeTimers();
     let finishFirst!: (value: boolean) => void;

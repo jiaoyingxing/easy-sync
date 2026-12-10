@@ -422,6 +422,15 @@ export class StateV2IndexedDbRecoveryStore {
     const witness = await this.readCommitWitnessForSeq(commitSeq);
     if (!hasDelta) {
       if (witness) {
+        // A compaction checkpoint at or beyond this sequence already proves
+        // that state was committed, and compaction deletes the covered deltas
+        // before it rewrites the log. A witness left behind by an interrupted
+        // rewrite is therefore stale bookkeeping, not lost authority; the
+        // checkpoint is the stronger evidence. Only when no covering
+        // checkpoint exists does the pair stay genuinely inconsistent.
+        if (await this.adapter.exists(this.checkpointPath(commitSeq))) {
+          return false;
+        }
         throw new Error(
           "IndexedDB recovery commit witness is missing its delta",
         );
@@ -995,7 +1004,21 @@ export class StateV2IndexedDbRecoveryStore {
         "IndexedDB recovery commit witness log compaction failed exact read-back",
       );
     }
+    // The staged bytes are exact, so replacing the log is the only remaining
+    // step. `adapter.rename` refuses to overwrite an existing destination on
+    // Windows desktop ("Destination file already exists!"), and the deltas this
+    // compaction already deleted are unrecoverable by then: failing here used
+    // to leave "witness without delta" behind and lock the next load. Removing
+    // the target first is the in-repo pattern for an overwrite rename
+    // (corrupt-state-recovery-hold-v2), and the staged file still holds the
+    // only authoritative copy until the rename lands.
+    await this.removeRecoveryRecordIfPresent(path);
     await this.adapter.rename(staged, path);
+    if (await this.adapter.read(path) !== serialized) {
+      throw new Error(
+        "IndexedDB recovery commit witness log compaction failed after rename",
+      );
+    }
     this.witnessLogHeaderReady = true;
     this.witnessLogNeedsNewline = false;
   }

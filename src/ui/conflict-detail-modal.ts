@@ -108,17 +108,40 @@ export class ConflictDetailModal extends FileComparisonModal {
 
     // ---- Title (official modal-title slot, not the scrollable body) ----
     this.setTitle(t("conflictDetail.title"));
-    const pathFact = body.createDiv("easy-sync-detail-path");
-    pathFact.createSpan("easy-sync-detail-path-label").setText(
-      t("conflictDetail.path"),
-    );
-    pathFact.createSpan("easy-sync-detail-path-value").setText(this.item.path);
+    // A cross-path identity conflict keeps one side at the local path and the
+    // other at the path the cloud moved it to. Both positions are evidence the
+    // user needs before choosing, so they get one row each (the labels are the
+    // same ones the metadata table already uses for its two columns).
+    const movedTo = this.item.identityMovedTo;
+    if (movedTo) {
+      for (const [labelKey, value] of [
+        ["conflictDetail.localLabel", this.item.path],
+        ["conflictDetail.identityMovedTo", movedTo],
+      ] as const) {
+        const pathFact = body.createDiv("easy-sync-detail-path");
+        pathFact.createSpan("easy-sync-detail-path-label").setText(t(labelKey));
+        pathFact.createSpan("easy-sync-detail-path-value").setText(value);
+      }
+    } else {
+      const pathFact = body.createDiv("easy-sync-detail-path");
+      pathFact.createSpan("easy-sync-detail-path-label").setText(
+        t("conflictDetail.path"),
+      );
+      pathFact.createSpan("easy-sync-detail-path-value").setText(this.item.path);
+    }
 
     // ---- Current comparison summary ----
     const reasonEl = body.createDiv("easy-sync-detail-reason");
+    // The ordinary consequence line ("the other side will be overwritten")
+    // describes a single shared path. A cross-path conflict moves the file
+    // instead, so it states where the result lands — the only fact the user
+    // cannot infer from the two rows above.
+    const consequence = movedTo
+      ? t("conflictDetail.identityMovedConsequence", { path: movedTo })
+      : t("conflictDetail.keepConsequence");
     const setSummary = (evidence: ConflictDetailSummaryEvidence) => {
       const summary = summarizeConflictDetail(evidence, this.item.reason, t);
-      reasonEl.setText(`${summary} ${t("conflictDetail.keepConsequence")}`);
+      reasonEl.setText(`${summary} ${consequence}`);
     };
     const setComparisonUnavailableOrReason = () => {
       setSummary(this.item.local && this.item.remote
@@ -699,6 +722,9 @@ export class ConflictDetailModal extends FileComparisonModal {
         this.plugin.manifest.id,
       ),
       oneDrive: this.plugin.activeCloudReadiness().provider === "onedrive",
+      // Cross-path identity conflict: keep-both only retires the tracking
+      // identity, so it does not depend on the OneDrive copy path.
+      identityMovedTo: Boolean(this.item.identityMovedTo),
     });
     const alternativeAction = offerKeepBoth
       ? {

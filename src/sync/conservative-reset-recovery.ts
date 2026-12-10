@@ -334,7 +334,19 @@ function conservativeResetRenameOrMoveReceiptMatchesIntent(args: {
       && remote.eTag === intent.expectedRemote.eTag
       && remote.size === intent.expectedRemote.size
       && baseMatches(intent.expectedLocal)
-    ) || remoteAlignedShape;
+    ) || remoteAlignedShape
+      // F46 (2026-12-09 Android field report): a moveLocal whose cloud object
+      // moved while this device edited its copy settles with the anchor's
+      // content as the base and the move-hint marker naming the identity —
+      // exactly the shape `hintProvenMove` is defined on (see its comment: the
+      // receipt's base is the PRE-move common content, and the ordinary
+      // next-round decision uploads the edit). The sha-unknown arm above only
+      // admitted `baseMatches(expectedLocal)`, which reads the planner's
+      // "expectedLocal stays the EDITED bytes" contract as proof the cloud
+      // received it — the edit then never uploads and no pending indicator
+      // appears. Both predicates still require the same size binding against
+      // `expectedRemote`; this only stops the edit case from being refused.
+      || hintProvenMove;
   }
   return aligned(intent.expectedRemote) || (
     baseMatches(intent.expectedLocal)

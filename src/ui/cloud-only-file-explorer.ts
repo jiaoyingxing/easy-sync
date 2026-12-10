@@ -1,5 +1,16 @@
 /**
- * 文件列表里的「仅云端」虚拟行（动态导入；不进启动静态闭包）。
+ * 宿主文件列表的视图级投影（动态导入；不进启动静态闭包）。
+ *
+ * 两个职责共用同一套挂载与自愈生命周期，因为二者都是「在宿主自己画的行上
+ * 补一枚状态图标」的同类视图装饰：
+ *
+ * 1. **「仅云端」虚拟行**：释放掉本机字节的文件没有 `TFile`，宿主文件列表
+ *    不知道它存在。本模块替它造一行，右侧一枚云图标。虚拟文件永不进 Vault，
+ *    所以元数据索引、扫描器和其他插件看到的仍是磁盘实况。
+ * 2. **同步排除标记**（2026-12-10）：真实行右侧一枚「圆圈斜杠」，表示该行
+ *    被设备本地规则排除在同步之外（设置里的「不同步的文件夹」或超过大小
+ *    限制的文件）。判定由调用方注入（端口是 `getScopeMark`，规则 owner 在
+ *    `LocalScanner.resolveLocalScopeMark`），本模块只负责画、刷新和移除。
  *
  * A released file has no bytes and no `TFile`, so the host's file list does not
  * know it exists. This module gives it a row that looks like any other and
@@ -35,6 +46,7 @@ import {
   type TFile,
   type TFolder,
 } from "obsidian";
+import type { LocalScopeMark } from "../sync/types";
 
 /** The host row object. Only the fields this module touches are typed. */
 interface FileExplorerRow {
@@ -97,6 +109,10 @@ export interface CloudOnlyViewRecord {
    * `"released"` so older callers keep their exact behavior.
    */
   state?: "released" | "downloading" | "missing";
+  /** The row's folder is excluded from sync. This changes only the state
+   *  text (the icon stays the cloud stage); the explicit fetch/delete actions
+   *  still work and the file remains out of sync after a fetch. */
+  scopeExcluded?: boolean;
 }
 
 /** The three coarse states a released row can be in. */
@@ -115,8 +131,26 @@ interface CloudOnlyFileExplorerOptions {
   onActivate: (path: string) => void;
   /** Native context menu for a released row. */
   onContextMenu: (path: string, event: MouseEvent) => void;
-  /** Localized tooltip/aria label for the row's current state. */
-  getStatusLabel: (state: CloudOnlyRowState) => string;
+  /** Localized tooltip/aria label for the row's current state. The object's
+   *  name is deliberately NOT part of it: the row title, pointer and
+   *  selection already identify the row. */
+  getStatusLabel: (
+    state: CloudOnlyRowState,
+    scopeExcluded?: boolean,
+  ) => string;
+  /**
+   * Optional exclusion badge for **real** rows (the virtual cloud-only rows
+   * never receive it). The caller owns the rule and passes the current facts;
+   * returning `null` means "show no badge". Read on every projection/refresh,
+   * so settings changes are picked up without re-installing.
+   */
+  getScopeMark?: (
+    input: Readonly<{ path: string; folder: boolean; size?: number }>,
+  ) => LocalScopeMark | null;
+  /** Localized tooltip for an exclusion badge. Required when `getScopeMark`
+   *  is provided; the icon is not interactive, so the text is the only way the
+   *  reason is spelled out. */
+  getScopeMarkLabel?: (mark: LocalScopeMark) => string;
   /** Diagnostics sink; a failure here must never escape into the host. */
   onError?: (stage: string, error: unknown) => void;
 }
@@ -124,6 +158,9 @@ interface CloudOnlyFileExplorerOptions {
 interface CloudOnlyFileExplorerHandle {
   /** Re-project every installed folder. Safe to call repeatedly. */
   refresh: () => void;
+  /** Refresh one real row's exclusion badge after its file changed on disk.
+   *  A path without a live row is a no-op (its projection will decorate it). */
+  refreshPath: (path: string) => void;
   /**
    * Re-project only while the patched view is still one of the live explorer
    * views. `false` means the host replaced or destroyed the view this handle
@@ -146,6 +183,10 @@ interface CloudOnlyFileExplorerHandle {
 }
 
 const STATUS_CLASS = "easy-sync-cloud-only-status";
+/** The exclusion badge's own slot on real rows; never on virtual rows. */
+const SCOPE_MARK_CLASS = "easy-sync-scope-mark";
+/** Same glyph the sidebar uses for "skipped by configuration". */
+const SCOPE_MARK_ICON = "circle-slash-2";
 /** Marks a row this module created, so cleanup never touches a real one. */
 const ROW_MARKER = "easy-sync-cloud-only-row";
 /** One projection pass re-reads the record source once, not once per folder. */
@@ -225,6 +266,7 @@ function noopHandle(
 ): CloudOnlyFileExplorerHandle {
   return {
     refresh: () => undefined,
+    refreshPath: () => undefined,
     refreshIfLive: () => false,
     uninstall: () => undefined,
     installed: false,
@@ -251,6 +293,15 @@ function createController(
   const originalGetSorted = explorer.getSortedFolderItems.bind(explorer);
   /** Row + stand-in per released path, keyed by path (never by folder). */
   const rowByPath = new Map<string, { row: FileExplorerRow; file: TFile }>();
+  /** Exclusion badge per real row. The row identity is the idempotence key:
+   *  `decorateRow` runs on every projection and on every refresh. */
+  const scopeIconByRow = new WeakMap<
+    FileExplorerRow,
+    { host: HTMLElement; icon: HTMLElement }
+  >();
+  /** Every badge element currently in the DOM, so uninstall can remove them
+   *  (a WeakMap cannot be enumerated). */
+  const scopeIconHosts = new Set<HTMLElement>();
   let uninstalled = false;
   let recordsCache: { at: number; records: readonly CloudOnlyViewRecord[] } | null = null;
   let observer: MutationObserver | null = null;
@@ -398,6 +449,10 @@ function createController(
   const project = (folderPath: string, folder: TFolder): unknown[] => {
     const items = originalGetSorted(folder);
     if (!Array.isArray(items)) return [];
+    // Real rows in this folder carry their exclusion badge before the virtual
+    // rows are considered: the badge belongs to the host's own row, and a
+    // folder with no released file must still show it.
+    decorateScopeRows(items);
     // Only released files whose parent is this exact folder belong here.
     const desired = readRecords().filter(
       (record) => parentOf(record.path) === folderPath,
@@ -536,6 +591,9 @@ function createController(
     if (uninstalled) return;
     recordsCache = null;
     try {
+      // Settings can change the exclusion rules without any host re-sort, so
+      // the badge pass runs on its own and only touches the rows' icon slot.
+      decorateAllScopeRows();
       const records = readRecords();
       const wanted = new Set(records.map((record) => record.path));
       let needsSort = forceSort;
@@ -661,6 +719,16 @@ function createController(
       for (const path of [...rowByPath.keys()]) {
         removeRowForPath(path);
       }
+      // Badges live on the host's own rows, so restoring the list means
+      // removing every element we added (the rows themselves stay untouched).
+      for (const icon of [...scopeIconHosts]) {
+        try {
+          icon.remove();
+        } catch {
+          // Detached is the goal state.
+        }
+      }
+      scopeIconHosts.clear();
       // Restore the captured original rather than deleting the property: on
       // this host `getSortedFolderItems` is an own instance method, so a
       // `delete` would leave the file list with no way to enumerate items at
@@ -711,13 +779,12 @@ function createController(
     setIcon(icon, iconId);
     icon.toggleClass("is-downloading", rowState === "downloading");
     icon.toggleClass("is-missing", rowState === "missing");
-    const label = getStatusLabel(rowState);
-    // The host's own row tooltip decides "the full title is shown" from the
-    // title element's measurements; our extra sibling makes that judgement
-    // unreliable, so a squeezed long name can lose its only way to be read.
-    // The icon's tooltip therefore carries the name AND the state.
-    const name = record.path.slice(record.path.lastIndexOf("/") + 1);
-    const tooltip = `${name} — ${label}`;
+    const label = getStatusLabel(rowState, record.scopeExcluded === true);
+    // State only, no file name: the row title, pointer and selection already
+    // identify the object; repeating the name in every icon tooltip is noise.
+    // The host's own title tooltip remains the place for a truncated name;
+    // long-name hosts are checked separately (2026-12-10 UI review).
+    const tooltip = label;
     icon.setAttribute("data-path", record.path);
     icon.setAttribute("aria-label", tooltip);
     setTooltip(icon, tooltip);
@@ -771,12 +838,148 @@ function createController(
     };
   };
 
+  /**
+   * The real vault entry behind a host row plus the row's path. Virtual
+   * cloud-only rows have no entry (the fake file never enters the vault), so
+   * they never reach the exclusion badge.
+   */
+  const rowScopeFacts = (
+    row: FileExplorerRow,
+    fallbackPath?: string,
+  ): { path: string; entry: TAbstractFile } | null => {
+    const path = row.file?.path ?? row.selfEl?.dataset?.path ?? fallbackPath;
+    if (!path) return null;
+    let entry: TAbstractFile | null = null;
+    try {
+      entry = app.vault.getAbstractFileByPath(path);
+    } catch {
+      entry = null;
+    }
+    return entry ? { path, entry } : null;
+  };
+
+  const removeScopeIcon = (row: FileExplorerRow): void => {
+    const entry = scopeIconByRow.get(row);
+    if (!entry) return;
+    scopeIconByRow.delete(row);
+    scopeIconHosts.delete(entry.icon);
+    try {
+      entry.icon.remove();
+    } catch {
+      // Already detached by a host re-render is the goal state.
+    }
+  };
+
+  /**
+   * Add, update or remove one real row's exclusion badge.
+   *
+   * Idempotent by row identity: the same host row is handed to us on every
+   * projection pass, and the badge must not stack. The row shell can be
+   * rebuilt under us (`selfEl` replaced), so the tracked element is compared
+   * against the current shell and re-created when it changed.
+   */
+  const decorateScopeRow = (
+    row: FileExplorerRow,
+    fallbackPath?: string,
+  ): void => {
+    const getScopeMark = options.getScopeMark;
+    const getScopeMarkLabel = options.getScopeMarkLabel;
+    if (!getScopeMark || !getScopeMarkLabel) {
+      removeScopeIcon(row);
+      return;
+    }
+    const host = row.selfEl ?? row.el;
+    const facts = rowScopeFacts(row, fallbackPath);
+    if (!host || !facts) {
+      removeScopeIcon(row);
+      return;
+    }
+    const folder = Array.isArray(
+      (facts.entry as unknown as { children?: unknown }).children,
+    );
+    const rawSize = folder
+      ? undefined
+      : (facts.entry as unknown as { stat?: { size?: unknown } }).stat?.size;
+    const mark = getScopeMark({
+      path: facts.path,
+      folder,
+      size: typeof rawSize === "number" ? rawSize : undefined,
+    });
+    if (!mark) {
+      removeScopeIcon(row);
+      return;
+    }
+    const label = getScopeMarkLabel(mark);
+    // Reason only: the row title already carries the name.
+    const tooltip = label;
+    let current = scopeIconByRow.get(row);
+    if (current && current.host !== host) {
+      // The host rebuilt the row shell; the old badge went with the old DOM.
+      removeScopeIcon(row);
+      current = undefined;
+    }
+    let icon = current?.icon;
+    if (!icon) {
+      icon = host.createSpan({ cls: SCOPE_MARK_CLASS });
+      // Same slot as the cloud-only icon: a normal inline-flex sibling before
+      // the host's extension tag, so the measured row height does not change.
+      const tag = row.tagEl;
+      if (tag && tag.parentNode === host) host.insertBefore(icon, tag);
+      else host.appendChild(icon);
+      scopeIconHosts.add(icon);
+      scopeIconByRow.set(row, { host, icon });
+    }
+    setIcon(icon, SCOPE_MARK_ICON);
+    icon.toggleClass("is-oversized", mark === "oversized-file");
+    icon.setAttribute("data-path", facts.path);
+    icon.setAttribute("aria-label", tooltip);
+    setTooltip(icon, tooltip);
+  };
+
+  const decorateScopeRows = (rows: readonly unknown[]): void => {
+    for (const row of rows) {
+      if (!row || typeof row !== "object") continue;
+      try {
+        decorateScopeRow(row);
+      } catch (error) {
+        report("scope-mark", error);
+      }
+    }
+  };
+
+  /** Refresh every real row, mounted or not. Cheap enough per projection:
+   *  `fileItems` is the host's own index and the decision is one vault lookup. */
+  const decorateAllScopeRows = (): void => {
+    const items = explorer.fileItems;
+    if (!items) return;
+    for (const [path, row] of Object.entries(items)) {
+      if (!row) continue;
+      try {
+        decorateScopeRow(row, path);
+      } catch (error) {
+        report("scope-mark", error);
+      }
+    }
+  };
+
+  const refreshPath = (path: string): void => {
+    if (uninstalled) return;
+    const row = explorer.fileItems?.[path];
+    if (!row) return;
+    try {
+      decorateScopeRow(row, path);
+    } catch (error) {
+      report("scope-mark", error);
+    }
+  };
+
   const markRow = (row: FileExplorerRow): void => {
     if (row.el) row.el.dataset.easySyncCloudOnly = ROW_MARKER;
   };
 
   const handle: CloudOnlyFileExplorerHandle = {
     refresh,
+    refreshPath,
     refreshIfLive: () => {
       if (uninstalled) return false;
       if (!findFileExplorerViews(app).includes(view)) return false;

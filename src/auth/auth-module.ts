@@ -236,6 +236,11 @@ export class AuthModule {
   private bootstrapInFlight: Promise<boolean> | null = null;
   private lastVerificationAttemptAt = 0;
 
+  /** Plugin unload disposal. Latched once: every owned timer is stopped and a
+   *  continuation that resumes after an await is invalidated instead of
+   *  writing through the stale host context. */
+  private disposed = false;
+
   /** Transient refresh-failure backoff (login-persistence contract): a
    *  network flake right after sleep/wake or an offline period must NOT log
    *  the user out or delete the stored credential, but we also must not
@@ -291,6 +296,12 @@ export class AuthModule {
 
   private tr(key: string, fallback: string, params?: Record<string, string | number>): string {
     return this.t?.(key, params) ?? fallback;
+  }
+
+  /** Continuation gate for work that crosses an await: a disposed module never
+   *  commits (same invalidation contract as a superseded generation). */
+  private canContinue(): boolean {
+    return !this.disposed;
   }
 
   private assertGeneration(generation: number): void {
@@ -796,7 +807,8 @@ export class AuthModule {
 
     // The attempt may have been cancelled, regenerated or logged out while
     // the request was in flight — only commit against the same attempt.
-    if (this.pending !== pending || this.pendingGeneration !== generation) {
+    if (this.pending !== pending
+      || this.pendingGeneration !== generation) {
       return;
     }
 
@@ -987,6 +999,7 @@ export class AuthModule {
     tokenResponse: TokenResponse,
     generation: number,
   ): Promise<void> {
+    this.assertGeneration(generation);
     // The new login starts a new credential lineage. Rotate the label before
     // writing the token: a crash between the two writes leaves the old token
     // with the new label, which can only fail closed (never inherit the old
@@ -1264,7 +1277,7 @@ export class AuthModule {
    *  credential exists (true "not logged in"). */
   private async establishSessionFromStoredCredential(): Promise<boolean> {
     const rt = await this.getStoredRefreshToken();
-    if (!rt) return false;
+    if (!this.canContinue() || !rt) return false;
     if (!this.state.isLoggedIn) {
       this.state.isLoggedIn = true;
       this.notifyChange();
@@ -1600,6 +1613,7 @@ export class AuthModule {
       }
     } catch (e) {
       if (e instanceof AuthOperationInvalidatedError) throw e;
+      if (!this.canContinue()) return;
       this.diag?.warn("auth", "failed to verify current token account", e);
       const failure = classifyAccountVerificationError(e);
       this.recordVerificationFailure(
@@ -1612,6 +1626,7 @@ export class AuthModule {
     // /me could not confirm the account. The binding may still prove that the
     // current credential lineage is the one verified for this vault; that is
     // the only fallback, and it never applies to auth rejections.
+    if (!this.canContinue()) return;
     await this.tryAdoptCredentialBinding(generation);
   }
 
@@ -1657,6 +1672,7 @@ export class AuthModule {
   /** Continue a verified session when /me is temporarily unavailable, but only
    *  when the credential lineage matches the one that was verified before. */
   private async tryAdoptCredentialBinding(generation: number): Promise<boolean> {
+    if (!this.canContinue()) return false;
     if (this.state.accountId || !this.state.isLoggedIn) return false;
     if (!this.isTransientVerificationFailure()) return false;
     const bindingStore = this.ctx.accountBinding;
@@ -1673,7 +1689,9 @@ export class AuthModule {
       this.diag?.warn("auth", "failed to read the verified account binding", error);
       return false;
     }
-    if (generation !== this.authGeneration || this.state.accountId) return false;
+    if (generation !== this.authGeneration || this.state.accountId) {
+      return false;
+    }
     if (binding.credentialId !== credentialId) {
       this.diag?.log(
         "auth",
@@ -1707,7 +1725,7 @@ export class AuthModule {
   }
 
   private async runBootstrapCredentialBinding(): Promise<boolean> {
-    if (this.state.accountId || !this.state.isLoggedIn || this._initializing) {
+    if (!this.canContinue() || this.state.accountId || !this.state.isLoggedIn || this._initializing) {
       return false;
     }
     if (!this.isTransientVerificationFailure()) return false;
@@ -1791,6 +1809,7 @@ export class AuthModule {
   /** One manual/local verification attempt. Returns true once accountId is
    *  bound (live /me, credential binding, or the legacy bootstrap). */
   async verifyAccountNow(options: { allowBootstrap?: boolean } = {}): Promise<boolean> {
+    if (!this.canContinue()) return false;
     if (this.state.accountId) return true;
     if (this._initializing) return false;
     if (!this.state.isLoggedIn) {
@@ -1824,6 +1843,7 @@ export class AuthModule {
       return this.state.accountId !== "";
     } catch (error) {
       if (error instanceof AuthOperationInvalidatedError) return false;
+      if (!this.canContinue()) return false;
       this.diag?.warn("auth", "account verification attempt failed", authErrorDiagData(error));
       if (error instanceof AuthError && error.type === AuthErrorType.NetworkError) {
         this.recordVerificationFailure("network");
@@ -1871,8 +1891,26 @@ export class AuthModule {
     this.verificationRetryAttempt = 0;
   }
 
+  /** Plugin unload cancellation path: stop every timer this module owns and
+   *  invalidate in-flight continuations so none of them can write through a
+   *  stale host context. Idempotent; a disposed module never resumes work. */
+  dispose(): void {
+    if (!this.canContinue()) return;
+    // Supersede every in-flight generation as well: a continuation that only
+    // follows the generation contract is invalidated without knowing about
+    // disposal, so `disposed` is needed only where no generation is in scope.
+    ++this.authGeneration;
+    this.disposed = true;
+    this.verificationRetryActive = false;
+    this.stopVerificationRetry();
+    this.stopPolling();
+    this.stopDevicePolling();
+    this.pending = null;
+    this.pendingGeneration = null;
+  }
+
   private scheduleVerificationRetry(delayOverride?: number): void {
-    if (!this.verificationRetryActive || !this.isSessionPending) {
+    if (!this.canContinue() || !this.verificationRetryActive || !this.isSessionPending) {
       this.stopVerificationRetry();
       return;
     }
@@ -1894,7 +1932,7 @@ export class AuthModule {
   }
 
   private async runScheduledVerificationRetry(): Promise<void> {
-    if (!this.verificationRetryActive || !this.isSessionPending) {
+    if (!this.canContinue() || !this.verificationRetryActive || !this.isSessionPending) {
       this.stopVerificationRetry();
       return;
     }
@@ -1909,6 +1947,7 @@ export class AuthModule {
     }
     this.verificationRetryAttempt += 1;
     const verified = await this.verifyAccountNow({ allowBootstrap: true });
+    if (!this.canContinue()) return;
     if (verified) {
       this.stopVerificationRetry();
       return;
@@ -1930,6 +1969,7 @@ export class AuthModule {
     status?: number,
     retryAfterMs?: number,
   ): void {
+    if (!this.canContinue()) return;
     this.lastVerificationFailure = { kind, status, retryAfterMs, at: Date.now() };
     if (kind === "auth") {
       this.stopVerificationRetry();
@@ -1969,6 +2009,7 @@ export class AuthModule {
       }
       const generated = generateCredentialId();
       await this.enqueueSecretStorage(async () => {
+        if (!this.canContinue()) return;
         await this.ctx.secretStorage.set(SS_CREDENTIAL_ID, generated);
       });
       this.credentialId = generated;
@@ -1994,6 +2035,7 @@ export class AuthModule {
   }
 
   private notifyChange(): void {
+    if (!this.canContinue()) return;
     if (this.onChange) {
       this.onChange();
     }

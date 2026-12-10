@@ -83,10 +83,13 @@ function makeGateHarness(input: {
   /** 给了 hostFile 但没有宿主写入面（宿主只读索引）时置 false。 */
   hostWriteSurface?: boolean;
   initial?: Record<string, string>;
+  /** 宿主写入面存在时的 self-operation 撤回记录，用于钉住「合并＝真实改动」。 */
+  withdrawn?: Array<"merged" | "not-landed">;
 }) {
   const { adapter, calls, files } = createAdapter(input.initial);
   const warnings: string[] = [];
   const hostWrites: string[] = [];
+  const noted: string[] = [];
   const hostFile = input.hostFile;
   const hostWrite: HostWrite = input.hostWrite
     ?? (async (file, data, table) => { table.set(file.path, bytesOf(data)); });
@@ -116,6 +119,18 @@ function makeGateHarness(input: {
       log: vi.fn(),
       error: vi.fn(),
     } as never,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    (path: string, event: "begin" | "merged" | "not-landed") => {
+      if (event === "begin") noted.push(path);
+      else {
+        noted.push(`withdrawn:${path}`);
+        input.withdrawn?.push(event);
+      }
+    },
   );
   const gate = (executor as unknown as {
     commitDownloadedTempFile: (
@@ -126,7 +141,7 @@ function makeGateHarness(input: {
       downloaded: { size: number; hash: string },
     ) => Promise<{ size: number; mtime?: number } | null>;
   }).commitDownloadedTempFile.bind(executor);
-  return { adapter, calls, files, gate, hostWrites, warnings };
+  return { adapter, calls, files, gate, hostWrites, warnings, noted };
 }
 
 async function versionOf(text: string): Promise<{ size: number; hash: string }> {
@@ -184,6 +199,10 @@ describe("commitDownloadedTempFile", () => {
     expect(harness.hostWrites).toEqual(["remote\n"]);
     expect(copyAtWriteTime).toBe("old\n");
     expect(DECODER.decode(harness.files.get("note.md"))).toBe("remote\n");
+    // 这次写入是我们的：登记必须发生在写入之前（宿主随后的事件由它认领），
+    // 且干净落地时不撤回——下载完成不该让状态栏亮「待同步」（2026-12 反馈）。
+    expect(harness.noted[0]).toBe("note.md");
+    expect(harness.noted.filter((line) => line.startsWith("withdrawn:"))).toEqual([]);
     // 原地写：不经过改名，暂存文件与留底都清掉。
     expect(vaultRenames(harness)).toEqual([]);
     expect(harness.files.has(TEMP_PATH)).toBe(false);
@@ -191,6 +210,7 @@ describe("commitDownloadedTempFile", () => {
   });
 
   it("counts the host's merge of unsaved text as landed and keeps the remote version as the base", async () => {
+    const withdrawn: Array<"merged" | "not-landed"> = [];
     const harness = makeGateHarness({
       hostFile: new TFile("note.md"),
       // 宿主把编辑器里未保存的行合并到我们写入的内容之后。
@@ -198,6 +218,7 @@ describe("commitDownloadedTempFile", () => {
         files.set(file.path, bytesOf(`${data}user typed\n`));
       },
       initial: { "note.md": "old\n", [TEMP_PATH]: "remote\n" },
+      withdrawn,
     });
 
     const result = await harness.gate(
@@ -212,6 +233,9 @@ describe("commitDownloadedTempFile", () => {
     expect(result).toEqual({ size: REMOTE_SIZE, mtime: 1 });
     expect(DECODER.decode(harness.files.get("note.md"))).toBe("remote\nuser typed\n");
     expect(harness.warnings.some((line) => line.includes("merged unsaved editor text"))).toBe(true);
+    // 自己写盘的登记必须撤回：合并进来的未保存正文是真实的本机改动，
+    // 不能因为「这轮是我们写的」就把它一起吞掉（2026-09-23 第 9 点②）。
+    expect(withdrawn).toEqual(["merged"]);
     expect(vaultRenames(harness)).toEqual([]);
     expect(harness.files.has(TEMP_PATH)).toBe(false);
     expectJournalSettled(harness.files);

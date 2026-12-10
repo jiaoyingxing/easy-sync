@@ -7,7 +7,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Notice } from "obsidian";
 import { I18n } from "../src/i18n";
-import { CloudOnlyController } from "../src/ui/cloud-only-controller";
+import {
+  CloudOnlyController,
+  cloudOnlyRemoteIsMissing,
+} from "../src/ui/cloud-only-controller";
 
 const MB = 1024 * 1024;
 const SCOPE = {
@@ -65,7 +68,12 @@ function makeController(options: {
     getApp: () => app as never,
     getState: () => state as never,
     getSyncExecutor: () => executor as never,
-    getScanner: () => ({ inspectFile: vi.fn() }) as never,
+    getScanner: () => ({
+      inspectFile: vi.fn(),
+      shouldSyncPath: vi.fn(() => true),
+      isPathInUserExcludedFolder: vi.fn(() => false),
+      isPathOutsideSyncScope: vi.fn(() => false),
+    }) as never,
     getDiag: () => diag as never,
     getI18n: () => i18n as never,
     isUnloaded: () => false,
@@ -419,5 +427,29 @@ describe("仅云端记录异常后的批量恢复", () => {
     expect(harness.controller.cloudOnlyRecoveryCandidatePaths()).toEqual([
       "attachments/a.pdf",
     ]);
+  });
+});
+
+describe("cloudOnlyRemoteIsMissing", () => {
+  const complete = {
+    hydrating: false,
+    scopeExpansionPending: false,
+    hasCompleteRemoteFileIndex: true,
+    inScope: true,
+    remotePresent: false,
+  } as const;
+
+  it("claims cloud-missing only when every scope and index fact is proven", () => {
+    expect(cloudOnlyRemoteIsMissing(complete)).toBe(true);
+  });
+
+  it.each([
+    ["hydrating", { hydrating: true }],
+    ["scope expansion pending", { scopeExpansionPending: true }],
+    ["incomplete remote index", { hasCompleteRemoteFileIndex: false }],
+    ["path outside the current scope", { inScope: false }],
+    ["remote entry still present", { remotePresent: true }],
+  ] as const)("never claims missing while %s", (_label, override) => {
+    expect(cloudOnlyRemoteIsMissing({ ...complete, ...override })).toBe(false);
   });
 });

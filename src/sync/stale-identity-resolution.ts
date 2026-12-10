@@ -24,6 +24,9 @@ import {
 
 export type StaleIdentityIssueCodeV1 =
   | "identity-replacement-ambiguous"
+  /** Cross-path identity conflict: the cloud object moved while both sides
+   *  also changed content. "Keep both" retires the tracking identity. */
+  | "identity-move-cross-path"
   | "anchored-folder-missing-remote"
   | "local-rename-evidence-conflict"
   | "local-subtree-changed"
@@ -160,6 +163,47 @@ export function buildStaleIdentityResolutionSnapshotV1(
   const candidate = buildCanonicalPlanCandidateV2(facts);
   if (candidate.status !== "planned") return unavailable("plan-rejected");
   const statePaths = projectRemoteIndexV2(facts.envelope.remoteIndex);
+
+  // A cross-path identity conflict already holds both versions at two
+  // different paths, so "keep both" only has to forget the tracking identity:
+  // no content write, no copy, and the ordinary plan then meets the two files
+  // as independent objects. The row itself is the fresh plan's own conflict,
+  // which is what proves the facts this snapshot is built from.
+  if (issueCode === "identity-move-cross-path") {
+    const row = candidate.items.find((item) =>
+      item.type === SyncActionType.Conflict
+        && item.path === path
+        && item.reason === PLAN_REASON.identityMoveBothSidesChanged
+        && Boolean(item.identityMovedTo));
+    if (!row?.identityMovedTo) return unavailable("deferred-row-mismatch");
+    const anchor = Object.values(facts.envelope.anchors.byAnchorId).find(
+      (candidateAnchor) => candidateAnchor.lastPath === path
+        && Boolean(candidateAnchor.remoteId),
+    );
+    if (!anchor?.remoteId) return unavailable("anchor-unavailable");
+    return finalizeSnapshot({
+      version: 1,
+      kind: "file-replacement",
+      issueCode,
+      path,
+      relatedPaths: uniqueSorted([row.identityMovedTo]),
+      scope: { ...facts.envelope.scope },
+      sourceCommitSeq: facts.envelope.meta.commitSeq,
+      sourceLifecycleEpoch: facts.envelope.meta.lifecycleEpoch,
+      fileAnchors: [structuredClone(anchor)],
+      folderAnchors: [],
+      primaryRemote: remoteFactForId(
+        facts.envelope,
+        statePaths,
+        anchor.remoteId,
+      ),
+      pathFacts: pathFactsFor(
+        facts.envelope,
+        statePaths,
+        [path, row.identityMovedTo],
+      ),
+    });
+  }
 
   if (issueCode === "identity-replacement-ambiguous") {
     const deferred = candidate.items.filter((item) =>

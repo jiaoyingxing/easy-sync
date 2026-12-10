@@ -231,6 +231,7 @@ import {
   normalizeAutoSyncOnStartup,
 } from "./sync/auto-sync-dirty-hint";
 import { LocalChangeWatermark } from "./sync/local-change-watermark";
+import { SelfLocalOperations } from "./sync/self-local-operations";
 import {
   MutationRecoveryScheduler,
   type MutationRecoveryAttemptOutcome,
@@ -351,6 +352,7 @@ import {
   shouldMarkCommunityPluginCatalogStale,
   type RemoteCommunityPluginCatalogV1,
 } from "./sync/community-plugin-remote-catalog";
+import type { SyncProviderV2 } from "./sync/sync-provider";
 import {
   deriveCommunityPluginAdoptionCandidates,
   resolveCommunityPluginPlatformFacts,
@@ -952,7 +954,7 @@ export default class EasySyncPlugin extends Plugin {
     getCloudReadiness: () => this.activeCloudReadiness(),
     activateSyncView: () => this.activateSyncView(),
     getSyncView: () => this.syncView,
-    noteSelfDeletedLocalPath: (path) => this.noteSelfDeletedLocalPath(path),
+    noteSelfLocalPath: (path) => this.noteSelfLocalPath(path),
   });
   /** 局域网运行时控制器（刀 4 外移）；端口全是 getter，不构造时快照。 */
   readonly lanController = new LanRuntimeController({
@@ -1150,7 +1152,7 @@ export default class EasySyncPlugin extends Plugin {
   private descendantFileReconstructionTimer: TimeoutHandle | null = null;
   private descendantFileReconstructionFailures = 0;
   private readonly autoSyncDirtyHint = new AutoSyncDirtyHint(
-    () => this.runAutomaticSync("dirty"),
+    () => this.runAutomaticSync("dirty"), LOCAL_DIRTY_DEBOUNCE_MS,
   );
   /**
    * 「待同步」的事实层（2026-11-29）：自动通道关闭时也要能记住本机改过。
@@ -1158,13 +1160,10 @@ export default class EasySyncPlugin extends Plugin {
    * 仍能说出"改过但没同步"。
    */
   private readonly localChangeWatermark = new LocalChangeWatermark();
-  /** Local paths this plugin is erasing itself. Their vault delete events are
-   *  already represented in the committed state, so they must not arm a
-   *  follow-up automatic round (2026-10-28 iOS mixed-batch report: the
-   *  batch's own erases re-triggered sync after it finished). Entries are
-   *  one-shot and expire in case a host drops the event. */
-  private readonly selfDeletedLocalPaths = new Map<string, number>();
-  private static readonly SELF_DELETE_EVENT_TTL_MS = 30_000;
+  /** Paths this plugin is changing itself; see `SelfLocalOperations`. */
+  private readonly selfLocalOperations =
+    new SelfLocalOperations(EasySyncPlugin.SELF_LOCAL_EVENT_TTL_MS);
+  private static readonly SELF_LOCAL_EVENT_TTL_MS = 30_000;
   /** Busy-retry wheel for this session's single startup round: the first
    *  attempt fires as soon as auth and state are both ready, and hands further
    *  attempts here when the sync surface is busy (same semantics as the local
@@ -1240,6 +1239,8 @@ export default class EasySyncPlugin extends Plugin {
   >();
   private remoteCommunityPluginCatalogRefreshPromise:
     Promise<RemoteCommunityPluginCatalogV1 | null> | null = null;
+  /** One in-flight manager-open display-facts probe; concurrent opens share it. */
+  private communityPluginDisplayNamesPromise: Promise<void> | null = null;
   /** Consecutive catalog refresh failures since the last success (memory
    *  only; the persisted catalog keeps its own `lastRefreshFailedAt`). */
   private communityPluginCatalogRefreshConsecutiveFailures = 0;
@@ -1680,7 +1681,7 @@ export default class EasySyncPlugin extends Plugin {
       this.operationLifecycle,
       this.noticeCenter,
       this.platformFacts,
-      (path) => this.noteSelfDeletedLocalPath(path),
+      (path, event) => this.noteSelfLocalPath(path, event),
     );
     this.syncExecutor.setAutomaticHandlingPolicy(this.automaticHandlingPolicy);
     this.syncExecutor.setSyncDirection(this.syncDirection);
@@ -1764,20 +1765,9 @@ export default class EasySyncPlugin extends Plugin {
         .catch(() => undefined);
     });
 
-    // 文件列表投影：动态导入，不占启动闭包。宿主内部接口随时可能变，所以
-    // 失败只记诊断、整体关闭，并回退到命令面板取回（C12 出口）。
-    this.app.workspace.onLayoutReady(() => {
-      if (this.unloaded) return;
-      void this.cloudOnlyController.ensureCloudOnlyExplorer();
-    });
-    // 移动端（以及桌面折叠侧栏）的文件列表是**延迟创建**的：`onLayoutReady`
-    // 触发时抽屉还没建，`getLeavesOfType("file-explorer")` 拿不到带
-    // `getSortedFolderItems` 的视图，安装会安静地放弃。释放过的文件因此在
-    // 手机上永远不出现 —— 用户会以为文件被删了（2026-12-01 实测反馈）。
-    // 每次布局变化都重试一次：已装上是幂等的，没装上就现在装。
-    this.registerEvent(this.app.workspace.on("layout-change", () => {
-      this.cloudOnlyController.handleLayoutChange();
-    }));
+    // 文件列表投影：动态导入，不占启动闭包。生命周期（布局就绪安装、布局
+    // 变化重装、行内容变化重投）由投影自己的控制器承接。
+    this.cloudOnlyController.registerWorkspaceLifecycle(this);
 
     // ════ ⑤ Background auth init + state load ════    // Official load-time guide: heavy startup work belongs in onLayoutReady,
     // which runs only after Obsidian finishes loading. Deferring keeps the
@@ -2547,7 +2537,7 @@ export default class EasySyncPlugin extends Plugin {
     compatClearTimeout(this.settingsSyncRefreshTimer);
     this.settingsSyncRefreshTimer = null;
     this.stopAutoSync();
-    this.auth?.stopVerificationRetry();
+    this.auth?.dispose();
     this.cancelDescendantFileReconstructionContinuation();
     this.disableMobileStatusBar();
     this.statusRibbonController.clearSuccessTimer();
@@ -3737,15 +3727,16 @@ export default class EasySyncPlugin extends Plugin {
       }
       break;
     } while (true as boolean);
+    if (this.unloaded) { // A round can outlive the plugin: stop its tail.
+      this.diag.log("lifecycle", "sync round finished into an unloaded plugin; post-run bookkeeping and auto-sync arming skipped", { mode: request.mode, mutations: 0 });
+      return result;
+    }
     // The round just ended, which is exactly when a peer's request is most
     // likely to be waiting: look once now instead of waiting out the timer.
     // The download count also feeds the next round's prewarm decision.
     this.lastRoundDownloaded = Math.max(0, result.downloaded ?? 0);
     this.lanController.pokeWatcher();
-    if (
-      this.rsAdoptionMarker
-      && this.state?.isV2StateActive === true
-    ) {
+    if (this.rsAdoptionMarker && this.state?.isV2StateActive === true) {
       // The adoption choice is baked into the committed V2 authority; the
       // device-local marker has served its purpose.
       this.rsAdoptionMarker = null;
@@ -4197,6 +4188,7 @@ export default class EasySyncPlugin extends Plugin {
     } finally {
       this.v2StateReloadInFlight = false;
     }
+    if (this.unloaded) return;
     if (!this.state?.hasV2StateLoadRecoveryBlock) {
       this.v2StateReloadAttempts = 0;
       this.diag?.log(
@@ -4894,19 +4886,6 @@ export default class EasySyncPlugin extends Plugin {
       );
       return "continue";
     }
-    if (detection.kind === "unknown") {
-      // 读不到清单时不猜：既不当作"云端为空"直接建仓，也不静默放行。
-      // 本次现场正是这一支——一次偶发 404 被当成空云端，两台设备各自建了
-      // 一条线，而用户全程没看到任何提示（2026-12-01）。
-      this.diag.warn(
-        "state",
-        "EasySync repository detection is inconclusive; asking before the first sync",
-        { reason: detection.reason, mutations: 0 },
-      );
-      return await this.askWhenRepositoryDetectionInconclusive()
-        ? "continue"
-        : "abort";
-    }
     if (detection.kind !== "others") return "continue";
     const repositories = detection.repositories;
     if (repositories.some((name) => name === vaultName)) return "continue";
@@ -5257,56 +5236,6 @@ export default class EasySyncPlugin extends Plugin {
       this.diag.warn(
         "state",
         "rename resolution failed; keeping the existing recovery path",
-        describeError(error),
-      );
-      return true;
-    }
-  }
-
-  /**
-   * 云端仓库清单读不到时的一次询问（2026-12-01）。
-   *
-   * 此时既不能断定云端是空的（那就可能建出重复仓库），也不能一味挡住用户
-   * （网络抖动会让人永远无法首次同步）。所以把处境说出来，给两个真实出口：
-   * **重试**（读到了就按真实结果继续，可能仍会问一次），或**稍后再说**
-   * （本轮不同步）。
-   *
-   * 注意这里**不提供"仍然新建"**：清单读不到时替用户决定新建，正是本次故障
-   * 的成因。用户真想新建，重试读到"云端没有别的仓库"后自然会走到新建分支。
-   *
-   * 返回 true＝继续本轮首同步；false＝本轮中止。
-   */
-  private async askWhenRepositoryDetectionInconclusive(): Promise<boolean> {
-    const t = this.i18n.t.bind(this.i18n);
-    const retry = await new ConfirmModal(
-      this.app,
-      t("vaultJoin.detectUnknownTitle"),
-      t("vaultJoin.detectUnknownRetry"),
-      t("vaultJoin.detectUnknownLater"),
-      t,
-      { message: t("vaultJoin.detectUnknownMessage") },
-    ).awaitConfirm();
-    if (!retry) return false;
-    // 重试一次：成功就按真实结果走完整的分支（可能仍然一问，也可能直接继续）。
-    const client = this.onedrive;
-    if (!client) return true;
-    try {
-      const retried = await client.detectExistingEasySyncRepositories(
-        this.app.vault.getName(),
-      );
-      if (retried.kind === "unknown") return true;
-      if (retried.kind === "others"
-        && !retried.repositories.some((name) => name === this.app.vault.getName())) {
-        // 仍然有别的仓库：交回原选择页，而不是替用户决定。
-        return (await this.maybeOfferExistingVaultJoin(
-          Promise.resolve(retried),
-        )) === "continue";
-      }
-      return true;
-    } catch (error) {
-      this.diag.warn(
-        "state",
-        "retried EasySync repository detection failed; the first sync proceeds",
         describeError(error),
       );
       return true;
@@ -6348,6 +6277,11 @@ export default class EasySyncPlugin extends Plugin {
       this.clearRibbonSuccess();
       this.updateStatusBar();
       this.syncView?.render();
+      // This pause belongs to the V2 load block: record the owner and start the
+      // bounded self-heal so the same transition can release it.
+      if (this.mutationRecoveryBlockReason === null && this.state?.hasV2StateLoadRecoveryBlock) {
+        this.mutationRecoveryBlockReason = "state-unavailable"; void this.attemptV2StateReloadSelfHeal();
+      }
       return;
     }
     if (result.success && result.deferred === 0 && this.autoSyncPaused) {
@@ -6355,16 +6289,14 @@ export default class EasySyncPlugin extends Plugin {
       await this.saveSyncSettings();
       this.startAutoSync();
     }
-    // F3-c：切换后的第一次手动同步成功跑完（不是暂停待审阅）＝「首轮须手动」
-    // 已履行，放行自动轮。失败的尝试不算：标记留着，下次仍需手动。
-    if (
-      this.activationFirstManualPending
-      && !recoveryOnly
-      && result.success
-      && result.deferred === 0
-      && !pauseAutoSync
-    ) {
+    // F3-c：切换后首轮须手动——成功且已结算至少一项动作即算履行；全部延后、
+    // 什么都没结算则不算（延后项只表示部分项目安全留到下一轮）。
+    const settledRoundWork = result.uploaded + result.downloaded + result.deleted
+      + (result.filesMoved ?? 0) + (result.foldersCreated ?? 0) + (result.foldersMoved ?? 0) + (result.foldersDeleted ?? 0) > 0;
+    if (this.activationFirstManualPending && !recoveryOnly && result.success
+      && (result.deferred === 0 || settledRoundWork) && !pauseAutoSync) {
       this.activationFirstManualPending = false;
+      if (result.deferred > 0) this.diag.log("execute", "activation first-manual cleared by a round that settled real cloud work", { deferred: result.deferred, uploaded: result.uploaded, downloaded: result.downloaded, deleted: result.deleted });
       await this.saveSyncSettings();
       if (this.isAutoSyncMasterEnabled()) this.startAutoSync();
     }
@@ -6374,9 +6306,7 @@ export default class EasySyncPlugin extends Plugin {
     // Use the timer-only reset here: re-arming a persisted community-plugin
     // join would let a permanently blocked join re-trigger "修改后同步" at the
     // end of every sync (~10s loop) even with no user edits.
-    if (result.success && mode === "auto") {
-      this.resetAutoSyncTimer();
-    }
+    if (result.success && mode === "auto") this.resetAutoSyncTimer();
     if (isSyncResultFullyComplete(result)) this.showRibbonSuccess();
     else this.clearRibbonSuccess();
     this.updateStatusBar();
@@ -6989,6 +6919,7 @@ export default class EasySyncPlugin extends Plugin {
   private async pauseForMutationRecoveryBlock(
     reason: MutationRecoveryBlockReason,
   ): Promise<void> {
+    if (this.unloaded) return;
     this.mutationRecoveryBlockReason = reason;
     this.autoSyncPaused = true;
     this.stopAutoSync();
@@ -7170,9 +7101,13 @@ export default class EasySyncPlugin extends Plugin {
    * sync state and still re-enters through the shared operation lock.
    */
   private requestMutationRecoveryObservation(trigger: string): boolean {
+    if (!this.isAutoSyncMasterEnabled()) return false;
+    if (this._stateLoaded && this.state?.hasV2StateLoadRecoveryBlock) {
+      void this.attemptV2StateReloadSelfHeal();
+      return false;
+    }
     if (
-      !this.isAutoSyncMasterEnabled()
-      || (this.autoSyncPaused && !this.pausedBlockedRecoveryLacksManualExit())
+      (this.autoSyncPaused && !this.pausedBlockedRecoveryLacksManualExit())
       || !this._stateLoaded
       // WebDAV 没有 OneDrive 登录态与 accountId：它的授权由运行时引导负责，
       // 这里只要求「云端类型已配置」。OneDrive 仍按原闸（登录＋/me 绑定）。
@@ -7191,13 +7126,6 @@ export default class EasySyncPlugin extends Plugin {
       || this.state.hasMutationRecoveryQuarantineCorruption
     ) {
       void this.pauseForMutationRecoveryBlock("evidence-corrupt");
-      return false;
-    }
-    if (this.state.hasV2StateLoadRecoveryBlock) {
-      // Self-heal: one bounded in-session reload attempt per observation
-      // gate. The reload re-derives the block from scratch, so a transient
-      // failure clears itself; only a surviving block stays paused.
-      void this.attemptV2StateReloadSelfHeal();
       return false;
     }
     if (this.state.hasV2RemoteScopeRecovery) {
@@ -7341,18 +7269,16 @@ export default class EasySyncPlugin extends Plugin {
     // Captured before the round: the observation itself rewrites the recovery
     // history row, so ownership of the active pause must be read while the
     // pre-round evidence is still intact (2026-10-13 review finding).
-    const recoveryOwnedPause = this.autoSyncPaused
-      && this.pauseIsRecoveryBlockOwned();
+    const recoveryOwnedPause = this.autoSyncPaused && this.pauseIsRecoveryBlockOwned();
     const result = await this.dispatchSyncRun({
       mode: "auto",
       options: { recoveryOnly: true },
       logLabel: "scheduled mutation recovery result",
     });
+    if (this.unloaded) return { state: "blocked" };
     const recovery = result?.mutationRecovery;
     if (!recovery) {
-      if (this.state.mutationLedger.length > 0) {
-        await this.pauseForMutationRecoveryBlock("state-unavailable");
-      }
+      if (this.state.mutationLedger.length > 0) await this.pauseForMutationRecoveryBlock("state-unavailable");
       return { state: "blocked" };
     }
     if (recovery.state === "network-unavailable") {
@@ -7434,28 +7360,19 @@ export default class EasySyncPlugin extends Plugin {
     }
   }
 
-  /** Remember that the plugin itself is erasing this path. The matching vault
-   *  delete event is not a new local change: its checkpoint is (or is about to
-   *  be) committed by the mutation that erased it. */
-  private noteSelfDeletedLocalPath(path: string): void {
-    const now = Date.now();
-    for (const [key, expiresAt] of this.selfDeletedLocalPaths) {
-      if (expiresAt <= now) this.selfDeletedLocalPaths.delete(key);
-    }
-    this.selfDeletedLocalPaths.set(
-      path,
-      now + EasySyncPlugin.SELF_DELETE_EVENT_TTL_MS,
-    );
+  /** See `SelfLocalOperations`: records / withdraws the plugin's own local
+   *  changes so their host events neither arm a round nor light the clock. */
+  private noteSelfLocalPath(
+    path: string,
+    event: "begin" | "merged" | "not-landed" = "begin",
+  ): void {
+    this.selfLocalOperations.apply(path, event, (merged) =>
+      this.markLocalDirtyHint(merged));
   }
 
-  /** One-shot consume: each plugin erase owns at most one delete event. */
-  private consumeSelfDeletedLocalPath(path: string): boolean {
-    const expiresAt = this.selfDeletedLocalPaths.get(path);
-    if (expiresAt === undefined) return false;
-    this.selfDeletedLocalPaths.delete(path);
-    return expiresAt > Date.now();
+  private consumeSelfLocalPath(path: string): boolean {
+    return this.selfLocalOperations.consume(path);
   }
-
   private markLocalDirtyFolderHint(path: string, oldPath?: string): void {
     const currentIncluded =
       this.scanner?.shouldSyncFolderPath(path) === true;
@@ -7476,6 +7393,15 @@ export default class EasySyncPlugin extends Plugin {
     file: { path: string },
     kind: "create" | "modify" = "modify",
   ): void {
+    // A file can cross the size ceiling without any tree re-sort; re-evaluate
+    // only this row. Folder excludes ride the same hook, so one vault listener
+    // (this one) owns the signal instead of a second set in the projection.
+    this.cloudOnlyController.refreshExplorerFile(file.path);
+    // The plugin's own write / rename / folder create: the checkpoint that
+    // represents it is already committed by the step that made it, so the
+    // host's event is not a new local change (2026-12 user report: every
+    // downloaded file lit "local changes not synced").
+    if (this.consumeSelfLocalPath(file.path)) return;
     if (file instanceof TFolder) {
       this.markLocalDirtyFolderHint(file.path);
     } else {
@@ -7495,7 +7421,7 @@ export default class EasySyncPlugin extends Plugin {
     // checkpoint already accounts for it, and arming the local-change hint
     // here only produced an extra automatic round after every deletion batch
     // (2026-10-28 iOS mixed-batch report).
-    if (this.consumeSelfDeletedLocalPath(file.path)) return;
+    if (this.consumeSelfLocalPath(file.path)) return;
     if (!(file instanceof TFolder)) {
       this.markLocalDirtyHint(file.path);
       this.scheduleCommunityPluginInventoryRevisionForPaths(
@@ -7753,6 +7679,12 @@ export default class EasySyncPlugin extends Plugin {
     file: { path: string },
     oldPath: string,
   ): Promise<void> {
+    // The plugin's own move: the committed checkpoint already accounts for it,
+    // so neither spelling is a new local change. Both are registered because
+    // the host reports the event once, under whichever spelling it resolves.
+    if (this.consumeSelfLocalPath(file.path) || this.consumeSelfLocalPath(oldPath)) {
+      return;
+    }
     if (file instanceof TFolder) {
       // The folder identity hint is the durable evidence used by the next
       // scan. Never let the dirty timer overtake that persistence attempt.
@@ -9222,6 +9154,9 @@ export default class EasySyncPlugin extends Plugin {
     );
     this.excludedFolders = [...settings.excludedFolders];
     this.applySyncPathSettings();
+    // Folder exclusions changed (or settings were reverted): re-evaluate the
+    // file list's exclusion badges against the published scope.
+    this.cloudOnlyController.refreshExplorer();
     if (typeof this.syncExecutor?.setCommunityPluginSyncPolicy === "function") {
       this.syncExecutor.setCommunityPluginSyncPolicy(
         this.getEffectiveCommunityPluginSyncPolicy(),
@@ -11235,6 +11170,69 @@ export default class EasySyncPlugin extends Plugin {
     return this.remoteCommunityPluginCatalogRefreshPromise;
   }
 
+  /**
+   * Manager-open display-facts probe: fill remote-only names through the
+   * active cloud; sync rounds gain no work and failures fall back to ids.
+   */
+  async ensureCommunityPluginDisplayNames(): Promise<void> {
+    await this.ensureStateLoaded();
+    const catalog = this.getCurrentRemoteCommunityPluginCatalog();
+    if (!catalog || this.syncExecutor?.hasActivityInFlight) return;
+    if (this.communityPluginDisplayNamesPromise) {
+      return this.communityPluginDisplayNamesPromise;
+    }
+    const provider = this.isWebDavSyncActive()
+      ? this.webdavRuntime?.peek()?.provider
+      : this.onedrive;
+    if (!provider) return;
+    this.communityPluginDisplayNamesPromise = this
+      .probeCommunityPluginDisplayFacts(catalog, null, provider)
+      .finally(() => {
+        this.communityPluginDisplayNamesPromise = null;
+      });
+    return this.communityPluginDisplayNamesPromise;
+  }
+
+  /** Bounded probe shared by the round-end and manager paths. */
+  private async probeCommunityPluginDisplayFacts(
+    catalog: Readonly<RemoteCommunityPluginCatalogV1>,
+    previous: Readonly<RemoteCommunityPluginCatalogV1> | null,
+    provider: Pick<SyncProviderV2, "downloadFile">,
+  ): Promise<void> {
+    const state = this.state;
+    const scope = state?.remoteScope;
+    if (!state || !scope) return;
+    try {
+      const result = await ensureCommunityPluginDisplayFacts({
+        scope,
+        configDir: getConfigDir(this.app.vault),
+        catalog,
+        previousCatalog: previous,
+        storedObservations: state.getCommunityPluginManifestObservations(),
+        fetchManifestText: async (_pluginId, member) =>
+          new TextDecoder("utf-8", { fatal: true }).decode(
+            await provider.downloadFile(
+              this.app.vault.getName(),
+              member.path,
+              undefined,
+              member.remoteId,
+              member.size,
+            ),
+          ),
+        persist: (observations) =>
+          state.setCommunityPluginManifestObservations(observations),
+        now: Date.now(),
+      });
+      if (result.probed > 0) this.advanceCommunityPluginInventoryRevision();
+    } catch (error) {
+      this.diag?.warn(
+        "state",
+        "community plugin display facts were not ensured; names may fall back to plugin ids",
+        describeError(error),
+      );
+    }
+  }
+
   private async runDeltaFreshRemoteCommunityPluginCatalogRefresh(args: {
     state: StateManager;
     onedrive: OneDriveClient;
@@ -11262,43 +11260,6 @@ export default class EasySyncPlugin extends Plugin {
       ownPluginId: this.manifest.id,
     });
     await state.setRemoteCommunityPluginCatalog(catalog);
-    try {
-      // Display-facts light reads (G6-1): once per unobserved remote-only
-      // bundle, read the manifest body so the inventory can show the real
-      // name and isDesktopOnly flag instead of falling back to the id.
-      // Failure is silent — the refresh result and the trusted catalog
-      // must never be affected by a presentation-evidence miss.
-      await ensureCommunityPluginDisplayFacts({
-        scope,
-        configDir: getConfigDir(this.app.vault),
-        catalog,
-        previousCatalog: previous,
-        storedObservations:
-          state.getCommunityPluginManifestObservations(),
-        fetchManifestText: async (_pluginId, member) => {
-          const content = await onedrive.downloadFile(
-            this.app.vault.getName(),
-            member.path,
-            undefined,
-            member.remoteId,
-            member.size,
-          );
-          return new TextDecoder("utf-8", { fatal: true }).decode(content);
-        },
-        persist: async (observations) => {
-          await state.setCommunityPluginManifestObservations(
-            observations,
-          );
-        },
-        now: Date.now(),
-      });
-    } catch (error) {
-      this.diag?.warn(
-        "state",
-        "community plugin display facts were not ensured; names may fall back to plugin ids",
-        describeError(error),
-      );
-    }
     this.communityPluginCatalogRefreshConsecutiveFailures = 0;
     this.communityPluginCatalogLastRefreshFailureAt = 0;
     // Fresh enumeration: every complete entry is current server truth,
@@ -11398,36 +11359,7 @@ export default class EasySyncPlugin extends Plugin {
       next,
     );
     await state.setRemoteCommunityPluginCatalog(catalog);
-    try {
-      await ensureCommunityPluginDisplayFacts({
-        scope,
-        configDir: getConfigDir(this.app.vault),
-        catalog,
-        previousCatalog: previous,
-        storedObservations:
-          state.getCommunityPluginManifestObservations(),
-        fetchManifestText: async (_pluginId, member) => {
-          const content = await onedrive.downloadFile(
-            this.app.vault.getName(),
-            member.path,
-            undefined,
-            member.remoteId,
-            member.size,
-          );
-          return new TextDecoder("utf-8", { fatal: true }).decode(content);
-        },
-        persist: async (observations) => {
-          await state.setCommunityPluginManifestObservations(observations);
-        },
-        now: Date.now(),
-      });
-    } catch (error) {
-      this.diag?.warn(
-        "state",
-        "round-end community plugin display facts were not ensured; names may fall back to plugin ids",
-        describeError(error),
-      );
-    }
+    await this.probeCommunityPluginDisplayFacts(catalog, previous, onedrive);
     this.communityPluginCatalogRefreshConsecutiveFailures = 0;
     this.communityPluginCatalogLastRefreshFailureAt = 0;
     // Sweep against the freshly built index evidence only, and only when
@@ -12898,6 +12830,9 @@ export default class EasySyncPlugin extends Plugin {
         ? Number.POSITIVE_INFINITY
         : this.syncMaxFileSizeMb * 1024 * 1024,
     });
+    // The size ceiling changes which rows carry the exclusion badge; the
+    // file-list projection re-reads the rule on refresh, no host re-sort needed.
+    this.cloudOnlyController.refreshExplorer();
   }
 
   // ---- Status bar ----

@@ -22,6 +22,7 @@ import {
 import {
   type LocalFileEntry,
   type LocalFolderEntry,
+  type LocalScopeMark,
   type ScanConfig,
   DEFAULT_SCAN_CONFIG,
 } from "./types";
@@ -154,6 +155,27 @@ function normalizeVaultRelativePath(value: string): string {
     .replace(/\\/g, "/")
     .replace(/\/+/g, "/")
     .replace(/^\/+|\/+$/g, "");
+}
+
+/** True when a path contains a dot-prefixed segment *outside this vault's
+ *  config directory*. The host Vault index never enumerates such a path, so a
+ *  local scan cannot observe it; a complete scan therefore says nothing about
+ *  whether it exists on disk. Planning uses this as a fact boundary so that
+ *  absence is not read as a local deletion.
+ *
+ *  This is deliberately not applied inside `shouldSyncPath` /
+ *  `shouldSyncFolderPath`: the scope predicate keeps its historical answers
+ *  (config-dir paths are the documented range where dot paths do sync), and
+ *  other engine consumers must not inherit a new scope rule. */
+export function isHostIndexInvisibleUserPath(
+  path: string,
+  configDir = DEFAULT_CONFIG_DIR,
+): boolean {
+  const key = normalizeVaultPathKey(path).replace(/^\/+|\/+$/g, "");
+  if (!key.startsWith(".") && !key.includes("/.")) return false;
+  const dir = normalizeVaultPathKey(configDir).replace(/^\/+|\/+$/g, "");
+  if (!dir) return true;
+  return key !== dir && !key.startsWith(`${dir}/`);
 }
 
 /** Normalize the persisted device-local folder scope.
@@ -860,6 +882,74 @@ export class LocalScanner {
   shouldSyncFolderPath(path: string): boolean {
     const normalized = normalizeVaultRelativePath(path);
     return Boolean(normalized) && !this.isExcludedDirectoryPath(normalized);
+  }
+
+  /**
+   * Read-only display seam for the host file list's exclusion badge.
+   *
+   * Answers exactly the two device-local rules the user can see and change in
+   * settings — a folder exclusion and the large-file ceiling — and reuses the
+   * same predicates scanning uses, so the badge cannot claim a different
+   * status than the round would. Other reasons a path stays out of sync
+   * (config dir, plugin scope, default excludes) deliberately do not produce a
+   * badge: they are not "content the user excluded", and marking them would
+   * put a ban icon on half the vault.
+   *
+   * The folder badge goes on the **configured folder only**. Its descendants
+   * are still out of scope, but repeating the badge on every child turns one
+   * exclusion into a wall of icons and blurs the difference from a file that
+   * is too large. A file under an excluded folder likewise gets no size badge:
+   * the folder's badge already explains why nothing below it is synced.
+   *
+   * `size` is only read for files; folders pass `undefined`. A missing size is
+   * fail-open (no size badge) — absent evidence must not create an exclusion.
+   */
+  resolveLocalScopeMark(
+    path: string,
+    options: Readonly<{ folder: boolean; size?: number }>,
+  ): LocalScopeMark | null {
+    const index = this.getExclusionIndex();
+    const excludedByFolder = isPathExcludedByNormalizedFolders(
+      path,
+      index.excludedFoldersLower,
+    );
+    if (options.folder) {
+      // `isPathExcludedByNormalizedFolders` also answers true for descendants;
+      // the exact-membership check keeps the badge on the configured root.
+      return excludedByFolder
+        && index.excludedFoldersLower.includes(
+          normalizeVaultRelativePath(path).toLowerCase(),
+        )
+        ? "excluded-folder"
+        : null;
+    }
+    // Folder exclusion wins over the size rule for files below it: both are
+    // true, but the folder is the reason the user sees in settings.
+    if (excludedByFolder) return null;
+    if (
+      typeof options.size === "number"
+      && this.exceedsMaxFileSize(path, options.size)
+    ) {
+      return "oversized-file";
+    }
+    return null;
+  }
+
+  /** True when the user's device-local folder exclusion covers this path
+   *  (including descendants). Read-only display fact; distinct from the full
+   *  sync-scope predicate used by scanning. */
+  isPathInUserExcludedFolder(path: string): boolean {
+    return isPathExcludedByNormalizedFolders(
+      path,
+      this.getExclusionIndex().excludedFoldersLower,
+    );
+  }
+
+  /** True when this local file is outside the device sync scope for the
+   *  release menu: folder/default scope exclusions or the large-file ceiling.
+   *  Read-only; the release action re-evaluates before deleting anything. */
+  isPathOutsideSyncScope(path: string, size: number): boolean {
+    return !this.shouldSyncPath(path) || this.exceedsMaxFileSize(path, size);
   }
 
   /** Exclusion facts are a pure function of the current config object; build
@@ -1861,10 +1951,18 @@ export class LocalScanner {
    *  Missing and unreadable are never conflated. */
   async inspectFile(
     path: string,
-    options: Readonly<{ allowExcludedForRecovery?: boolean }> = {},
+    options: Readonly<{
+      allowExcludedForRecovery?: boolean;
+      /** A user-initiated released-file action (fetch/delete) is not a sync
+       *  round: its path may be outside the sync scope because its folder is
+       *  excluded, and that must not be read as "we cannot tell what is on
+       *  disk". Every other uncertainty gate still applies. */
+      allowExcludedForReleasedFile?: boolean;
+    }> = {},
   ): Promise<LocalFileInspection> {
     if (
       !options.allowExcludedForRecovery
+      && !options.allowExcludedForReleasedFile
       && this.isExcludedPath(path)
     ) {
       return { status: "uncertain", reason: "excluded" };

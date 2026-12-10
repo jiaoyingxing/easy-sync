@@ -59,10 +59,19 @@ class MemoryRecoveryAdapter {
     }
   }
 
+  /** Set true to model the Windows desktop adapter, whose `rename` refuses an
+   *  existing destination ("Destination file already exists!") instead of
+   *  overwriting it. The overwrite-tolerant default is what every other host
+   *  does, so a caller that relies on overwrite must remove the target first. */
+  refuseOverwriteRename = false;
+
   async rename(from: string, to: string): Promise<void> {
     this.failBefore("rename");
     const value = this.files.get(from);
     if (value === undefined) throw new Error(`missing: ${from}`);
+    if (this.refuseOverwriteRename && this.files.has(to)) {
+      throw new Error("Destination file already exists!");
+    }
     this.files.set(to, value);
     this.files.delete(from);
     if (this.failAfterRename.delete(to)) {
@@ -893,3 +902,55 @@ function recoveryStore(
 function uniqueDatabaseName(label: string): string {
   return `easy-sync-indexeddb-recovery-poc-${label}-${Date.now()}-${Math.random()}`;
 }
+
+describe("witness log compaction on an overwrite-refusing adapter", () => {
+  /**
+   * Windows desktop Obsidian's `adapter.rename` refuses an existing
+   * destination ("Destination file already exists!"). Compaction deletes the
+   * covered deltas BEFORE it rewrites the log, so a rename failure there leaves
+   * "witness without delta" behind and the next cold load refuses to start.
+   * Field report 2026-12-08: a test vault hit exactly this and stayed blocked
+   * until the staged log was renamed by hand.
+   */
+  it("replaces the log and leaves no witness without a delta", async () => {
+    const source = createLargeV2Envelope(10);
+    const files = new MemoryRecoveryAdapter();
+    files.refuseOverwriteRename = true;
+    const recovery = recoveryStore(files);
+    await recovery.publishCheckpoint(source);
+    const next = nextEnvelope(source, "b".repeat(64), "etag-next");
+    await recovery.prepareDelta(source, next);
+    await recovery.confirmCommittedDelta(next);
+
+    await expect(recovery.compact(next)).resolves.toBeUndefined();
+
+    // The log was rewritten: no staged leftover, and the covered delta is gone
+    // while its witness no longer claims the sequence.
+    const logPath = recovery.commitWitnessLogPath();
+    expect(files.files.has(`${logPath}.next`)).toBe(false);
+    await expect(recovery.needsCommitWitness(next.meta.commitSeq))
+      .resolves.toBe(false);
+    await expect(recovery.rebuild()).resolves.toBeTruthy();
+  });
+
+  it("still loads when a stale witness is already covered by a checkpoint", async () => {
+    // Recovery for the field shape: the interrupted compaction left the old
+    // log in place. The checkpoint is the stronger evidence, so the load must
+    // not stay blocked forever.
+    const source = createLargeV2Envelope(10);
+    const files = new MemoryRecoveryAdapter();
+    const recovery = recoveryStore(files);
+    await recovery.publishCheckpoint(source);
+    const next = nextEnvelope(source, "b".repeat(64), "etag-next");
+    await recovery.prepareDelta(source, next);
+    await recovery.confirmCommittedDelta(next);
+    // Simulate the interrupted state: the checkpoint for this sequence is
+    // published, the covered delta is already gone, and the witness is still in
+    // the log because the rewrite never landed.
+    await recovery.publishCheckpoint(next);
+    await files.remove(recovery.deltaPath(next.meta.commitSeq));
+
+    await expect(recovery.needsCommitWitness(next.meta.commitSeq))
+      .resolves.toBe(false);
+  });
+});

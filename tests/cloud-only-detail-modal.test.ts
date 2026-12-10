@@ -69,4 +69,58 @@ describe("cloud-only detail card", () => {
     expect(rows.some((row) => row.icon === "clock")).toBe(false);
     modal.close();
   });
+
+  it("adds the scope-excluded hint in the existing muted hint slot", () => {
+    const modal = new CloudOnlyDetailModal(
+      {} as never,
+      { ...baseFacts, scopeExcluded: true },
+      t,
+    );
+    const created: string[] = [];
+    const content = modal.contentEl as unknown as {
+      createDiv: (cls?: string) => {
+        setText: (value: string) => void;
+      };
+    };
+    const original = content.createDiv.bind(content);
+    content.createDiv = (cls?: string) => {
+      const el = original(cls);
+      const setText = el.setText.bind(el);
+      el.setText = (value: string) => {
+        created.push(value);
+        setText(value);
+      };
+      return el;
+    };
+
+    modal.open();
+
+    expect(created).toContain("cloudOnly.detail.scopeExcludedHint");
+    modal.close();
+  });
+
+  it("keeps the normal card free of the scope-excluded hint", () => {
+    const modal = new CloudOnlyDetailModal({} as never, { ...baseFacts }, t);
+    const created: string[] = [];
+    const content = modal.contentEl as unknown as {
+      createDiv: (cls?: string) => {
+        setText: (value: string) => void;
+      };
+    };
+    const original = content.createDiv.bind(content);
+    content.createDiv = (cls?: string) => {
+      const el = original(cls);
+      const setText = el.setText.bind(el);
+      el.setText = (value: string) => {
+        created.push(value);
+        setText(value);
+      };
+      return el;
+    };
+
+    modal.open();
+
+    expect(created).not.toContain("cloudOnly.detail.scopeExcludedHint");
+    modal.close();
+  });
 });

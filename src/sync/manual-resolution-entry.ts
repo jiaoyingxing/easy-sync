@@ -36,6 +36,18 @@ export type ManualResolutionEntryReason =
    */
   | "already-gone"
   /**
+   * The row itself is out of date: its issue code no longer matches anything
+   * the current plan produces for that path (or the row is already gone from
+   * the pending list). Nothing is wrong with the user's files — the row is a
+   * leftover from an earlier round, and the current plan has moved on.
+   *
+   * 2026-12-09 user ruling: this must be *resolvable*, not merely hidden. The
+   * caller retires the stale row state-only and re-renders, so the chip
+   * actually disappears because the work is done — not because it was covered
+   * up. Re-deriving on the next round re-adds anything that is still real.
+   */
+  | "row-outdated"
+  /**
    * The local and remote names are identity-equal but not byte-equal (letter
    * case or Unicode normalisation only), so the pair can never be confirmed as
    * one folder while it stays like this.
@@ -72,6 +84,49 @@ export function classifyManualResolutionEntry(flags: {
   if (flags.stateLoadRecoveryBlock) return "state-load-blocked";
   if (flags.remoteScopeRecovery) return "scope-recovery";
   return "ready";
+}
+
+/**
+ * Whether a review that failed to build failed only because the row it was
+ * opened from is out of date — the row is gone from the pending list
+ * (`pending-missing`), or its stored issue code no longer matches anything the
+ * current plan produces for that path (`deferred-row-mismatch`).
+ *
+ * Those are the two "leftover row" shapes. Everything else (live facts changed,
+ * incomplete scans, rejected plans) still needs the user to see the honest
+ * notice, so this predicate is deliberately narrow.
+ *
+ * 2026-12-09 user ruling: an outdated row must be *resolvable*, not hidden. The
+ * caller retires it state-only and re-renders; the next round re-derives
+ * anything that is still real.
+ */
+export function isOutdatedResolutionReview(review: {
+  status: string;
+  unavailableReason?: string;
+}): boolean {
+  return review.status === "pending-missing"
+    || (
+      review.status === "snapshot-unavailable"
+      && review.unavailableReason === "deferred-row-mismatch"
+    );
+}
+
+/**
+ * Retire one outdated manual-resolution row and report the outcome. The state
+ * write is injected so this rule stays free of the state layer's types.
+ */
+export async function retireOutdatedResolutionRow(args: {
+  path: string;
+  retirePendingIssues: (paths: readonly string[]) => Promise<void>;
+  log: (message: string, data: Record<string, unknown>) => void;
+}): Promise<void> {
+  const { path, retirePendingIssues, log } = args;
+  try {
+    await retirePendingIssues([path]);
+    log("retired an outdated manual-resolution row", { path, mutations: 0 });
+  } catch (error) {
+    log("retiring an outdated row failed", { path, error: String(error) });
+  }
 }
 
 /**

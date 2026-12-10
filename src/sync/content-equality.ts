@@ -73,7 +73,9 @@ export function resolveContentEquality(
     return { status: "different", proof: "quickXorMismatch" };
   }
 
-  if (input.base?.eTag === input.remote.eTag) {
+  // An empty eTag is "no version token", never "same version": a provider that
+  // omits ETags (WebDAV without a strong validator) cannot prove equality here.
+  if (input.base?.eTag && input.remote.eTag && input.base.eTag === input.remote.eTag) {
     return input.local.hash === input.base.hash && input.local.size === input.base.size
       ? { status: "equal", proof: "baseETag" }
       : { status: "different", proof: "baseETag" };

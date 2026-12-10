@@ -33,6 +33,14 @@ describe("content equality evidence", () => {
     })).toEqual({ status: "equal", proof: "baseCTag" });
   });
 
+  it("does not treat an empty eTag on both sides as equality evidence", () => {
+    expect(resolveContentEquality({
+      local: { hash: "bb".repeat(32), size: 8 },
+      remote: { size: 8, eTag: "" },
+      base: { hash: "bb".repeat(32), size: 8, eTag: "" },
+    })).toEqual({ status: "unknown", proof: "insufficientEvidence" });
+  });
+
   it("does not use a cTag mismatch as either equality or difference", () => {
     expect(resolveContentEquality({
       local: { hash: "bb".repeat(32), size: 8 },

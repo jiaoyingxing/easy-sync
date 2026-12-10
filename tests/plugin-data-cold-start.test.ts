@@ -241,6 +241,7 @@ describe("plugin data persistence and cold-start cache", () => {
     vi.spyOn(plugin as never, "ensureStateLoaded").mockResolvedValue(undefined);
 
     await plugin.refreshCommunityPluginRemoteCatalog();
+    await plugin.ensureCommunityPluginDisplayNames();
     plugin.syncCommunityPlugins = false;
     plugin.communityPluginSyncPolicy.files = { mode: "none", pluginIds: [] };
     const inventory = await plugin.getCommunityPluginInventory();

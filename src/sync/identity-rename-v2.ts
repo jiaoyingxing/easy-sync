@@ -2,11 +2,18 @@ import {
   canonicalPlannerStateFromEnvelopeV2,
   type CanonicalPlannerStateV2,
 } from "./canonical-planner-state-v2";
+import type { ContentEqualityProof } from "./content-equality";
+import { describeError } from "../obsidian-compat";
 import type { RemoteNodeV2 } from "./remote-index-v2";
 import {
   sameSyncScope,
+  SyncActionType,
+  type BaseFileEntry,
   type LocalFileEntry,
   type LocalFolderMoveHintV1,
+  type MutationCheckpointV1,
+  type RemoteFileEntry,
+  type SyncPlanItem,
 } from "./types";
 import type { SyncAnchorV2, SyncStateEnvelopeV2 } from "./state-envelope-v2";
 
@@ -419,6 +426,28 @@ function planIdentityRenameForAnchorV2(args: {
         normalizeIdentityPath(remotePath),
       ) && normalizeIdentityPath(remotePath) !== anchorPathKey;
       if (localChanged) {
+        // The local side edited its copy in place while the cloud side moved
+        // the same identity. When the remote bytes still equal the anchor, the
+        // move carried no content change: the final position is the only
+        // answer and the local edit is the only new content, so the outcome is
+        // unique and followable. `expectedLocal` stays the EDITED bytes — the
+        // executor renames on top of them and the ordinary same-path decision
+        // uploads them, so no local edit is overwritten by the cloud copy.
+        //
+        // A remote that also changed content leaves two defensible versions
+        // for one path, which stays a divergence (the user decides).
+        if (!destinationOccupied && remoteMatchesAnchor(remote, anchor)) {
+          actions.push({
+            type: "move-local",
+            anchorId: anchor.anchorId,
+            remoteId: remote.id,
+            fromPath: anchor.lastPath,
+            toPath: remotePath,
+            expectedLocalHash: oldLocal.hash,
+            expectedLocalSize: oldLocal.size,
+          });
+          return;
+        }
         actions.push(conflict(
           anchor,
           anchor.lastPath,
@@ -635,7 +664,17 @@ function planIdentityRenameForRelocatedLocalV2(args: {
   }
   const destination = matchingLocals[0];
   if (remotePath !== anchor.lastPath) {
-    actions.push(conflict(anchor, destination.path, "both-paths-diverged"));
+    // Both sides left the anchored path. When both positions still hold the
+    // identity (local at `destination.path`, remote at `remotePath`), this is
+    // an ordinary cross-path decision, not a dead end: the cloud path rides
+    // along so the review surface offers keep-local / keep-remote / keep-both
+    // through the settled cross-path chain. Without it the row has no exit.
+    actions.push(conflict(
+      anchor,
+      destination.path,
+      "both-paths-diverged",
+      remotePath,
+    ));
     return;
   }
   if (!remoteMatchesAnchor(remote, anchor)) {
@@ -722,6 +761,210 @@ function localMatchesAnchor(local: LocalFileEntry, anchor: SyncAnchorV2): boolea
   return local.hash === anchor.contentHash && local.size === anchor.size;
 }
 
+/**
+ * Whether a settled legacy identity-move verification may follow the remote
+ * path instead of deferring.
+ *
+ * The producer only enqueues a `verify-move-local` verification while the local
+ * file still equals the committed anchor, so any divergence the settlement
+ * proves is remote-side. Identity and the local common version are both proven,
+ * which is exactly the shape the executor's same-round alignment converges
+ * under an A1 receipt ("local target == remote version"); deferring instead
+ * re-proves the same facts every round and never moves (the stuck
+ * `contentChanged` row). A locally changed file — never enqueued by today's
+ * producer — still refuses to follow: overwriting the edit with remote bytes is
+ * not a move.
+ */
+export function identityMoveMayFollowRemoteV2(
+  local: Readonly<{ hash: string; size: number }>,
+  base: Readonly<{ hash: string; size: number }>,
+): boolean {
+  return local.hash === base.hash && local.size === base.size;
+}
+
+/** One `verify-move-local` verification awaiting its content evidence. */
+export interface IdentityMoveVerificationV2 {
+  anchorId: string;
+  remoteId: string;
+  fromPath: string;
+  toPath: string;
+  local: LocalFileEntry;
+  remote: RemoteFileEntry;
+  base: BaseFileEntry;
+}
+
+/** Download-counter snapshot returned by one identity verification pass. */
+export interface IdentityVerificationCountersV2 {
+  identityCachedEvidence: number;
+  identityDownloads: number;
+  remainingDownloadBudget: number;
+}
+
+/** One row of the identity settlement's content-verification report. */
+interface IdentityVerificationResultV2 {
+  path: string;
+  outcome: "equal" | "different" | "failed";
+  proof?: ContentEqualityProof;
+  downloaded: boolean;
+  error?: string;
+}
+
+/** Budgeted content-hash download adapter, as supplied by the caller. */
+type ResolveRemoteContentHashV2 = (
+  item: Readonly<SyncPlanItem>,
+  progress: { current: number; total: number },
+) => Promise<string>;
+
+/**
+ * Settle one identity move verification against the current content evidence:
+ * the recorded hash, the verified-hash lookup or one budgeted download decide
+ * equality, then the verification contributes either the public local-move
+ * action or a pending deferral plus one result entry. The caller's containers
+ * are threaded by reference; the returned counter snapshot replaces the
+ * caller's bindings.
+ *
+ * Live in the identity-move theme module: the settlement is that theme's own
+ * rule (which proven facts authorize following a remote move), not round
+ * orchestration. The canonical planner only threads its containers in.
+ */
+export async function settleIdentityMoveVerificationV2(args: {
+  verification: IdentityMoveVerificationV2;
+  cachedRemoteContentHashesById:
+    | ReadonlyMap<string, string | undefined>
+    | undefined;
+  resolveRemoteContentHash: ResolveRemoteContentHashV2;
+  identityItems: SyncPlanItem[];
+  identityResults: IdentityVerificationResultV2[];
+  identityProgressTotal: number;
+  identityCachedEvidence: number;
+  identityDownloads: number;
+  remainingDownloadBudget: number;
+}): Promise<IdentityVerificationCountersV2> {
+  const {
+    verification,
+    cachedRemoteContentHashesById,
+    resolveRemoteContentHash,
+    identityItems,
+    identityResults,
+    identityProgressTotal,
+  } = args;
+  let {
+    identityCachedEvidence,
+    identityDownloads,
+    remainingDownloadBudget,
+  } = args;
+  const counters = (): IdentityVerificationCountersV2 => ({
+    identityCachedEvidence,
+    identityDownloads,
+    remainingDownloadBudget,
+  });
+
+  let remoteHash = verification.remote.sha256Hash?.toLowerCase();
+  let proof: ContentEqualityProof = remoteHash
+    ? "remoteSha256"
+    : "insufficientEvidence";
+  if (!remoteHash) {
+    remoteHash = cachedRemoteContentHashesById
+      ?.get(verification.remote.driveId)
+      ?.toLowerCase();
+    if (remoteHash) proof = "verifiedRemoteReceipt";
+  }
+  let downloadedThisRound = false;
+  if (remoteHash) {
+    identityCachedEvidence++;
+  } else if (remainingDownloadBudget > 0) {
+    remainingDownloadBudget--;
+    identityDownloads++;
+    downloadedThisRound = true;
+    try {
+      remoteHash = (
+        await resolveRemoteContentHash({
+          type: SyncActionType.Conflict,
+          path: verification.toPath,
+          local: verification.local,
+          remote: verification.remote,
+          reason: "reason.identityMove.verificationFailed",
+        }, {
+          current: identityDownloads,
+          total: identityProgressTotal,
+        })
+      ).toLowerCase();
+      proof = "downloadedSha256";
+    } catch (error) {
+      identityItems.push(identityMovePendingItem(
+        verification.toPath,
+        "reason.identityMove.verificationFailed",
+      ));
+      identityResults.push({
+        path: verification.toPath,
+        outcome: "failed",
+        downloaded: true,
+        error: describeError(error),
+      });
+      return counters();
+    }
+  } else {
+    identityItems.push(identityMovePendingItem(
+      verification.toPath,
+      "reason.identityMove.verificationFailed",
+    ));
+    return counters();
+  }
+
+  const equal =
+    verification.local.hash === verification.base.hash
+    && verification.local.size === verification.base.size
+    && verification.remote.size === verification.base.size
+    && remoteHash === verification.base.hash;
+  if (equal) {
+    identityItems.push({
+      type: SyncActionType.MoveLocalFile,
+      path: verification.toPath,
+      renameFrom: verification.fromPath,
+      local: { ...verification.local },
+      remote: { ...verification.remote },
+    });
+  } else if (identityMoveMayFollowRemoteV2(
+    verification.local,
+    verification.base,
+  )) {
+    // Identity and the local common version are both proven; only the remote
+    // content advanced. Follow the move and let the executor's same-round
+    // alignment converge the bytes under an A1 receipt. The proven remote
+    // hash rides along so the executor aligns without a second read.
+    identityItems.push({
+      type: SyncActionType.MoveLocalFile,
+      path: verification.toPath,
+      renameFrom: verification.fromPath,
+      local: { ...verification.local },
+      remote: { ...verification.remote, sha256Hash: remoteHash },
+    });
+  } else {
+    identityItems.push(identityMovePendingItem(
+      verification.toPath,
+      "reason.identityMove.contentChanged",
+    ));
+  }
+  identityResults.push({
+    path: verification.toPath,
+    outcome: equal ? "equal" : "different",
+    proof,
+    downloaded: downloadedThisRound,
+  });
+  return counters();
+}
+
+export function identityMovePendingItem(
+  path: string,
+  reason: SyncPlanItem["reason"],
+): SyncPlanItem {
+  return {
+    type: SyncActionType.FolderDeferred,
+    path,
+    reason,
+  };
+}
+
 function conflict(
   anchor: SyncAnchorV2,
   path: string,
@@ -758,4 +1001,233 @@ function parentOf(path: string): string {
 
 function localContentKey(hash: string, size: number): string {
   return `${size}:${hash}`;
+}
+
+/**
+ * True when the local copy of a followed identity carries bytes the cloud never
+ * saw: the file stayed at its path and was edited while the cloud moved the
+ * same identity. The move must then leave those bytes alone — they are the only
+ * new content — and the ordinary same-path decision uploads them next round.
+ */
+export function localMoveFollowsLocalEdit(
+  baseAnchor: Readonly<SyncAnchorV2> | undefined,
+  item: Readonly<{
+    local?: { hash: string; size: number };
+    renameFrom?: string;
+  }>,
+): boolean {
+  return Boolean(
+    baseAnchor
+    && item.local
+    && item.renameFrom
+    && baseAnchor.lastPath === item.renameFrom
+    && baseAnchor.contentHash.toLowerCase()
+      !== item.local.hash.toLowerCase(),
+  );
+}
+
+/**
+ * Whether a settled followed move must record the ANCHOR's content as its base
+ * instead of the intent's `expectedLocal`.
+ *
+ * The planner deliberately keeps the EDIT in `expectedLocal` so the executor
+ * renames on top of the user's bytes (see the follow branch above). That field
+ * therefore describes the LOCAL side and never proves what the cloud received.
+ * The recovery classifier's sha-unknown arm only proves a SIZE, so when the
+ * committed anchor holds different content the cloud never saw the edit:
+ * recording it as the base claims a common version that does not exist, and the
+ * next ordinary same-path round reads local == base == remote and silently
+ * skips the upload forever (F46, 2026-12-09 Android field report — 25 B on the
+ * device, 4 B in the cloud, no pending indicator).
+ *
+ * A hash-known settlement is excluded: that arm already proved
+ * `remoteMatchesTarget(targetRemote, expectedLocal)`, so `expectedLocal` IS what
+ * the cloud holds there.
+ */
+function settleMoveBaseAgainstAnchor(args: {
+  remoteHashKnown: boolean;
+  anchorContent: Readonly<{ hash: string; size: number }> | undefined;
+  expectedLocal: Readonly<{ hash: string; size: number }>;
+}): Readonly<{ hash: string; size: number }> {
+  const { remoteHashKnown, anchorContent, expectedLocal } = args;
+  if (
+    !remoteHashKnown
+    && anchorContent
+    && anchorContent.hash.toLowerCase() !== expectedLocal.hash.toLowerCase()
+  ) {
+    return anchorContent;
+  }
+  return expectedLocal;
+}
+
+/**
+ * Build the checkpoint half of a followed move that settled against the anchor.
+ *
+ * `remoteUpserts` is rewritten to describe the ANCHOR's version when the cloud
+ * never received the edit, so base and remote stay self-consistent (the
+ * admission gate compares `base.size === remote.size`). The move-hint marker
+ * follows the same decision: `hintProvenMove` is the only admissible shape for
+ * "remote identity moved while the local bytes were edited".
+ */
+export function buildFollowedMoveCheckpoint(args: {
+  path: string;
+  sourcePath: string;
+  targetRemote: RemoteFileEntry;
+  expectedRemote: Readonly<{ exists: boolean; driveId?: string; sha256Hash?: string }>;
+  envelope: Readonly<SyncStateEnvelopeV2> | null;
+  expectedLocal: Readonly<{ hash: string; size: number }>;
+}): MutationCheckpointV1 {
+  const { path, sourcePath, targetRemote, expectedRemote, envelope, expectedLocal } = args;
+  const base = settleMoveBaseAgainstAnchor({
+    remoteHashKnown: expectedRemote.sha256Hash !== undefined,
+    anchorContent: committedAnchorContentFor({
+      envelope,
+      driveId: expectedRemote.exists ? expectedRemote.driveId : undefined,
+    }),
+    expectedLocal,
+  });
+  const followEdit = base.hash.toLowerCase() !== expectedLocal.hash.toLowerCase();
+  const checkpoint: MutationCheckpointV1 = {
+    baseRemovals: [sourcePath],
+    baseUpserts: [{ path, hash: base.hash, size: base.size, eTag: targetRemote.eTag }],
+    remoteDeletes: [sourcePath],
+    remoteUpserts: [
+      followEdit
+        ? { ...targetRemote, size: base.size, sha256Hash: base.hash }
+        : targetRemote,
+    ],
+    pendingConflictRemovals: [],
+    pendingDeleteRemovals: [],
+  };
+  if (followEdit) checkpoint.fileMoveHintRemovals = [targetRemote.driveId];
+  return checkpoint;
+}
+
+/**
+ * The committed anchor's content for one remote identity, or undefined. Read by
+ * `remoteId` like the rest of this module: the anchor is the only record of
+ * what the cloud received before this round, so it is the only honest source
+ * for a base upsert when `expectedLocal` turned out to carry a local edit
+ * (F46, 2026-12-09).
+ */
+export function committedAnchorContentFor(args: {
+  envelope: Readonly<SyncStateEnvelopeV2> | null | undefined;
+  driveId: string | undefined;
+}): Readonly<{ hash: string; size: number }> | undefined {
+  const { envelope, driveId } = args;
+  if (!envelope || !driveId) return undefined;
+  const anchor = Object.values(envelope.anchors.byAnchorId).find(
+    (candidate) => candidate.remoteId === driveId,
+  );
+  return anchor ? { hash: anchor.contentHash, size: anchor.size } : undefined;
+}
+
+/**
+ * Whether a followed move must rewrite the local target with the cloud bytes.
+ * Aligning over a local edit would destroy it, so callers exclude the edit case
+ * before consulting this evidence.
+ */
+export function moveTargetNeedsAlignment(args: {
+  baseAnchor: Readonly<SyncAnchorV2> | undefined;
+  item: Readonly<{
+    local?: { hash: string; size: number };
+    renameFrom?: string;
+    remote?: { size: number; cTag?: string };
+  }>;
+  remoteHash: string | undefined;
+  targetEntry: Readonly<{ hash: string; size: number }>;
+}): boolean {
+  const { baseAnchor, item, remoteHash, targetEntry } = args;
+  const localUnchanged = Boolean(
+    baseAnchor
+    && item.local
+    && baseAnchor.lastPath === item.renameFrom
+    && baseAnchor.contentHash.toLowerCase() === item.local.hash.toLowerCase(),
+  );
+  const cTagAdvanced = Boolean(
+    localUnchanged
+    && baseAnchor!.remoteCTag !== undefined
+    && baseAnchor!.remoteCTag !== ""
+    && item.remote?.cTag !== undefined
+    && item.remote.cTag !== ""
+    && baseAnchor!.remoteCTag !== item.remote.cTag,
+  );
+  return cTagAdvanced
+    || (
+      remoteHash !== undefined
+      && (
+        item.remote!.size !== targetEntry.size
+        || targetEntry.hash.toLowerCase() !== remoteHash.toLowerCase()
+      )
+    );
+}
+
+/**
+ * The conflict row a cross-path identity move contributes, or null when the
+ * shape is not a decision (not `both-paths-diverged`, or one side is missing).
+ *
+ * A cross-path identity move with both sides present is a user decision, not a
+ * deferral: the position answer is fixed (the cloud path) while the content has
+ * two defensible versions. Producing an ordinary conflict row puts it on the
+ * same review surface as every other content conflict — compared sides, diff
+ * and the three keep buttons — instead of a row no exit could ever settle.
+ */
+export function crossPathIdentityConflictItemV2(args: {
+  reason: string;
+  path: string;
+  movedTo: string | undefined;
+  localFiles: readonly LocalFileEntry[];
+  remoteFilesById: ReadonlyMap<string, RemoteFileEntry>;
+}): SyncPlanItem | null {
+  const { reason, path, movedTo, localFiles, remoteFilesById } = args;
+  if (reason !== "both-paths-diverged" || !movedTo) return null;
+  const localSide = localFiles.find((entry) =>
+    normalizeIdentityPath(entry.path) === normalizeIdentityPath(path));
+  const remoteSide = [...remoteFilesById.values()].find((entry) =>
+    normalizeIdentityPath(entry.path) === normalizeIdentityPath(movedTo));
+  if (!localSide || !remoteSide) return null;
+  return {
+    type: SyncActionType.Conflict,
+    path,
+    local: { ...localSide },
+    remote: { ...remoteSide, path: movedTo },
+    reason: "reason.identityMove.bothSidesChanged",
+    identityMovedTo: movedTo,
+  };
+}
+
+/**
+ * Receipt shape for one cross-path identity settlement ("keep local" or
+ * "keep remote"): the tracked identity lives at `targetPath` once the action
+ * lands, its base describes the settled content, and the old source path is
+ * no longer tracked. `assertFileReceiptShape`'s `moveLocal` case is the only
+ * shape that can remove an anchor at one path while creating one at another,
+ * and `applyRemoteUpsert` refuses an upsert whose identity had a different
+ * committed path unless `remoteDeletes` carries it — hence the four-path
+ * pairing below. The hint removal is the marker every executor-built
+ * file-move receipt records for the moved identity.
+ */
+export function buildCrossPathMoveCheckpointV1(input: {
+  sourcePath: string;
+  targetPath: string;
+  /** The identity's entry at its current (moved-to) location with the settled
+   *  version token and content facts. */
+  remote: RemoteFileEntry;
+  settledHash: string;
+  settledSize: number;
+}): MutationCheckpointV1 {
+  return {
+    baseUpserts: [{
+      path: input.targetPath,
+      hash: input.settledHash,
+      size: input.settledSize,
+      eTag: input.remote.eTag,
+    }],
+    baseRemovals: [input.sourcePath],
+    remoteUpserts: [{ ...input.remote, path: input.targetPath }],
+    remoteDeletes: [input.sourcePath],
+    pendingConflictRemovals: [],
+    pendingDeleteRemovals: [],
+    fileMoveHintRemovals: [input.remote.driveId],
+  };
 }

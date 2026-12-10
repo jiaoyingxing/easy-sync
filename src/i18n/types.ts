@@ -214,6 +214,10 @@ export interface LocaleStrings {
   "settings.syncExclusion.empty": string;
   "settings.syncExclusion.removeFolder": string;
   "settings.syncExclusion.pickerPlaceholder": string;
+  /** 文件列表里被排除行（文件夹或其内部文件）的状态图标 tooltip。 */
+  "settings.syncExclusion.markFolder": string;
+  /** 文件列表里超过大小限制、不会被同步的文件的状态图标 tooltip。 */
+  "settings.syncExclusion.markLargeFile": string;
   "settings.syncEditor.name": string;
   "settings.syncEditor.desc": string;
   "settings.syncAppearance.name": string;
@@ -793,6 +797,8 @@ export interface LocaleStrings {
   "cloudOnly.notice.stillInCloud": string;
   "cloudOnly.notice.recordRemoved": string;
   "cloudOnly.status.released": string;
+  /** 释放行所在文件夹已被排除时的状态气泡。 */
+  "cloudOnly.status.releasedScopeExcluded": string;
   "cloudOnly.status.downloading": string;
   "cloudOnly.status.missing": string;
   "cloudOnly.detail.title": string;
@@ -805,6 +811,8 @@ export interface LocaleStrings {
   "cloudOnly.detail.statusCloudOnly": string;
   "cloudOnly.detail.statusCloudMissing": string;
   "cloudOnly.detail.missingHint": string;
+  /** 详情卡里「所在文件夹已排除」的提示句。 */
+  "cloudOnly.detail.scopeExcludedHint": string;
   "cloudOnly.detail.removeRecord": string;
   "cloudOnly.detail.provider": string;
   "cloudOnly.detail.download": string;
@@ -833,6 +841,8 @@ export interface LocaleStrings {
   "cloudOnly.blocked.noBaseline": string;
   "cloudOnly.blocked.localChanged": string;
   "cloudOnly.blocked.remoteChanged": string;
+  /** 释放入口因路径不在同步范围（文件夹/默认排除/大文件上限）而不可用。 */
+  "cloudOnly.blocked.outOfScope": string;
   "cloudOnly.blocked.openNow": string;
   "cloudOnly.blocked.pendingWork": string;
   "cloudOnly.blocked.alreadyReleased": string;
@@ -858,6 +868,7 @@ export interface LocaleStrings {
   "notice.conflict.keptLocal": string;
   "notice.conflict.keptRemote": string;
   "notice.conflict.keptBoth": string;
+  "notice.conflict.keptBothMovedPaths": string;
   "notice.conflict.keptBothUnresolved": string;
   "notice.conflict.keepBothFailed": string;
   "notice.conflict.failed": string;
@@ -897,6 +908,10 @@ export interface LocaleStrings {
   "conflictDetail.keepBothConfirmTitle": string;
   "conflictDetail.keepBothConfirmMessage": string;
   "conflictDetail.keepBothConfirmAction": string;
+  /** Cross-path identity conflict: positions differ, content may differ too. */
+  "conflictDetail.identityMovedTo": string;
+  "conflictDetail.identityMovedConsequence": string;
+  "conflictDetail.identityKeepBothConfirmMessage": string;
   "conflictDetail.localPreview": string;
   "conflictDetail.diffTitle": string;
   "conflictDetail.diffAdded": string;
@@ -1241,10 +1256,6 @@ export interface LocaleStrings {
   "vaultJoin.listTitle": string;
   "vaultJoin.listGuideStepRename": string;
   "vaultJoin.listGuideStepSync": string;
-  "vaultJoin.detectUnknownTitle": string;
-  "vaultJoin.detectUnknownMessage": string;
-  "vaultJoin.detectUnknownRetry": string;
-  "vaultJoin.detectUnknownLater": string;
   "vaultJoin.listEmpty": string;
   "vaultJoin.nameCopied": string;
   "vaultJoin.copyUnavailable": string;

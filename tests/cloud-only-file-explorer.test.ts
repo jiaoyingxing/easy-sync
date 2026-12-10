@@ -33,12 +33,18 @@ function makeEl(): {
   attributes: Record<string, string>;
   setIconText: string;
   onclick: null;
+  removed: boolean;
+  remove: () => void;
 } {
   const el = {
     children: [] as unknown[],
     className: "",
     dataset: {} as Record<string, string>,
     parentNode: null,
+    removed: false,
+    remove() {
+      el.removed = true;
+    },
     appendChild(child: unknown) {
       el.children.push(child);
       return child;
@@ -822,10 +828,216 @@ describe("cloud-only file-list projection", () => {
     expect(iconOf("attachments/downloading.pdf").classes.has("is-downloading"))
       .toBe(true);
     expect(iconOf("attachments/missing.pdf").classes.has("is-missing")).toBe(true);
-    // The tooltip carries the file name as well as the state: the host's own
-    // full-title check is unreliable once the row has one more right-side child.
+    // The tooltip carries only the state: the row title, pointer and selection
+    // already identify the file (2026-12-10 UI review).
     expect(iconOf("attachments/released.pdf").attributes["aria-label"])
-      .toBe("released.pdf — label:released");
+      .toBe("label:released");
+    handle.uninstall();
+  });
+
+  it("passes the scope-excluded fact into the status label without naming the file", () => {
+    const { app, fileItems } = makeApp();
+    const handle = installCloudOnlyFileExplorer({
+      app: app as never,
+      getRecords: () => [{
+        path: "attachments/excluded.pdf",
+        size: 1,
+        state: "released",
+        scopeExcluded: true,
+      }],
+      onActivate: () => undefined,
+      getStatusLabel: (state, scopeExcluded) => `label:${state}:${scopeExcluded}`,
+      onContextMenu: () => undefined,
+    });
+
+    const row = fileItems["attachments/excluded.pdf"] as {
+      selfEl: { _spans: Array<{ attributes: Record<string, string> }> };
+    };
+    const label = row.selfEl._spans[0]!.attributes["aria-label"];
+    expect(label).toBe("label:released:true");
+    expect(label).not.toContain("excluded.pdf");
+    handle.uninstall();
+  });
+});
+
+interface ScopeMarkInput {
+  path: string;
+  folder: boolean;
+  size?: number;
+}
+
+/** Install the projection with a badge rule the test controls. */
+function installWithScopeMarks(
+  app: unknown,
+  resolve: (input: ScopeMarkInput) => "excluded-folder" | "oversized-file" | null,
+) {
+  return installCloudOnlyFileExplorer({
+    app: app as never,
+    getRecords: () => [],
+    onActivate: () => undefined,
+    getStatusLabel: () => "status",
+    onContextMenu: () => undefined,
+    getScopeMark: resolve,
+    getScopeMarkLabel: (mark) => `label:${mark}`,
+  });
+}
+
+function scopeIconOf(
+  row: { selfEl: { _spans: Array<{ className: string; removed: boolean }> } },
+) {
+  return row.selfEl._spans.find(
+    (span) => span.className === "easy-sync-scope-mark" && !span.removed,
+  );
+}
+
+describe("file-list exclusion badges", () => {
+  function makeMarkedApp() {
+    const appParts = makeApp();
+    const { view, realFiles } = appParts;
+    const create = (path: string) =>
+      (view as unknown as { onCreate: (file: { path: string }) => unknown })
+        .onCreate({ path });
+    create("Archive");
+    create("Archive/old.md");
+    create("big.bin");
+    create("notes.md");
+    realFiles.set("Archive", { path: "Archive", children: [] });
+    realFiles.set("Archive/old.md", {
+      path: "Archive/old.md",
+      stat: { size: 10 },
+    });
+    realFiles.set("big.bin", { path: "big.bin", stat: { size: 2048 } });
+    realFiles.set("notes.md", { path: "notes.md", stat: { size: 10 } });
+    return appParts;
+  }
+
+  it("marks an excluded folder root and an oversized file, not the folder's contents", () => {
+    vi.mocked(setIcon).mockClear();
+    const { app, fileItems } = makeMarkedApp();
+    const handle = installWithScopeMarks(app, ({ path, size }) => {
+      if (path === "Archive") return "excluded-folder";
+      if (path.startsWith("Archive/")) return null;
+      return size !== undefined && size > 1000 ? "oversized-file" : null;
+    });
+
+    const folderRow = fileItems.Archive as Parameters<typeof scopeIconOf>[0];
+    const childRow = fileItems["Archive/old.md"] as Parameters<typeof scopeIconOf>[0];
+    const bigRow = fileItems["big.bin"] as Parameters<typeof scopeIconOf>[0];
+    const normalRow = fileItems["notes.md"] as Parameters<typeof scopeIconOf>[0];
+    expect(scopeIconOf(folderRow)).toBeDefined();
+    // Only the configured root carries the badge; descendants are covered by
+    // the folder's own mark, which keeps the list quiet.
+    expect(scopeIconOf(childRow)).toBeUndefined();
+    expect(scopeIconOf(bigRow)).toBeDefined();
+    expect(scopeIconOf(normalRow)).toBeUndefined();
+
+    // The same glyph the sidebar uses for "skipped by configuration".
+    const calls = vi.mocked(setIcon).mock.calls;
+    expect(calls).toContainEqual([scopeIconOf(folderRow), "circle-slash-2"]);
+    expect(calls).toContainEqual([scopeIconOf(bigRow), "circle-slash-2"]);
+
+    // The icon is not interactive, so the tooltip is the only explanation. It
+    // carries the reason only; the row title already names the object.
+    const icon = scopeIconOf(folderRow) as unknown as {
+      attributes: Record<string, string>;
+    };
+    expect(icon.attributes["aria-label"]).toBe("label:excluded-folder");
+    handle.uninstall();
+  });
+
+  it("does not stack badges when the folder is projected again", () => {
+    const { app, view, fileItems, folderItems } = makeMarkedApp();
+    const handle = installWithScopeMarks(app, ({ path }) =>
+      path === "Archive" ? "excluded-folder" : null,
+    );
+    const row = fileItems.Archive as { selfEl: { _spans: unknown[] } };
+    const before = row.selfEl._spans.length;
+    expect(before).toBe(1);
+
+    folderItems[""] = [row];
+    for (let i = 0; i < 3; i += 1) {
+      view.getSortedFolderItems(folder(""));
+    }
+    expect(row.selfEl._spans).toHaveLength(before);
+    handle.uninstall();
+  });
+
+  it("removes badges when the rule stops matching", () => {
+    let excluded = true;
+    const { app, fileItems } = makeMarkedApp();
+    const handle = installWithScopeMarks(app, ({ path }) =>
+      excluded && path === "Archive" ? "excluded-folder" : null,
+    );
+    const row = fileItems.Archive as Parameters<typeof scopeIconOf>[0];
+    const first = scopeIconOf(row);
+    expect(first).toBeDefined();
+
+    excluded = false;
+    handle.refresh();
+
+    expect(first!.removed).toBe(true);
+    expect(scopeIconOf(row)).toBeUndefined();
+    handle.uninstall();
+  });
+
+  it("refreshes one row when its file changes on disk", () => {
+    const { app, realFiles, fileItems } = makeMarkedApp();
+    const handle = installWithScopeMarks(app, ({ size }) =>
+      size !== undefined && size > 1000 ? "oversized-file" : null,
+    );
+    const row = fileItems["big.bin"] as Parameters<typeof scopeIconOf>[0];
+    const first = scopeIconOf(row);
+    expect(first).toBeDefined();
+
+    // The file shrank below the ceiling: the mark must not survive the event.
+    (realFiles.get("big.bin") as { stat: { size: number } }).stat.size = 10;
+    handle.refreshPath("big.bin");
+
+    expect(first!.removed).toBe(true);
+    expect(scopeIconOf(row)).toBeUndefined();
+    handle.uninstall();
+  });
+
+  it("removes every badge on uninstall", () => {
+    const { app, fileItems } = makeMarkedApp();
+    const handle = installWithScopeMarks(app, ({ path }) =>
+      path === "Archive" ? "excluded-folder" : null,
+    );
+    const row = fileItems.Archive as Parameters<typeof scopeIconOf>[0];
+    const icon = scopeIconOf(row);
+    expect(icon).toBeDefined();
+
+    handle.uninstall();
+
+    expect(icon!.removed).toBe(true);
+  });
+
+  it("never badges the virtual cloud-only row", () => {
+    const { app, view, realFiles } = makeMarkedApp();
+    realFiles.delete("Archive/old.md");
+    const handle = installCloudOnlyFileExplorer({
+      app: app as never,
+      getRecords: () => [{ path: "Archive/old.md", size: 2048 }],
+      onActivate: () => undefined,
+      getStatusLabel: () => "status",
+      onContextMenu: () => undefined,
+      getScopeMark: ({ size }) =>
+        size !== undefined && size > 1000 ? "oversized-file" : null,
+      getScopeMarkLabel: (mark) => `label:${mark}`,
+    });
+
+    const items = view.getSortedFolderItems(folder("Archive")) as Array<{
+      selfEl: { _spans: Array<{ className: string; removed: boolean }> };
+      file?: { path?: string };
+    }>;
+    const virtual = items.find((row) => row.file?.path === "Archive/old.md");
+    expect(virtual).toBeDefined();
+    // The row keeps its cloud-only status icon and gains no exclusion badge.
+    expect(
+      virtual!.selfEl._spans.some(
+        (span) => span.className === "easy-sync-scope-mark" && !span.removed,
+      ),
+    ).toBe(false);
     handle.uninstall();
   });
 });

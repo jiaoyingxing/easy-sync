@@ -17,6 +17,7 @@ import {
 } from "./remote-index-v2";
 import { toRemoteScanFactsV1 } from "./remote-facts-adapter";
 import {
+  isSameDriveId,
   isSyncScope,
   sameSyncScope,
   type RemoteFileEntry,
@@ -99,11 +100,22 @@ export async function buildRemoteCommunityPluginCatalog(
   const ownPluginId = input.ownPluginId ?? "easy-sync";
   const latest = new Map<string, Readonly<DriveItem>>();
   for (const item of input.items) {
+    // Same narrow drive-id compatibility the engine already applies to
+    // SyncScope (`isSameDriveId`): OneDrive Personal drive ids are 16-hex and
+    // Graph may surface either case across sessions/endpoints (real case
+    // 2026-09-08, DECISIONS 2026-09-08). A strict compare here made the whole
+    // catalog refresh fail forever on such accounts — the catalog never went
+    // fresh again, so stale remote-only rows could not be re-verified or
+    // cleaned (2026-12-09 field report). Any difference beyond the narrow
+    // case rule still fails closed; deletion stays authorized per member by
+    // path + remoteId + eTag, never by this drive-level check alone.
     if (
       item.parentReference?.driveId
-      && item.parentReference.driveId !== input.scope.driveId
+      && !isSameDriveId(item.parentReference.driveId, input.scope.driveId)
     ) {
-      throw new Error("Remote plugin catalog item belongs to another drive");
+      throw new Error(
+        `Remote plugin catalog item belongs to another drive: ${item.id}`,
+      );
     }
     latest.set(item.id, item);
   }

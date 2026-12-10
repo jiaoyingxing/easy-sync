@@ -3837,15 +3837,13 @@ export class OneDriveClient {
           error instanceof OneDriveError
           && error.type === OneDriveErrorType.NotFound
         ) {
-          // 404 不等于"云端一个仓库都没有"（2026-12-01 现场纠正）。
-          // 这个函数从来不先确保 App Folder 存在，所以 404 同时覆盖两种
-          // 完全不同的处境：真的还没有 vaults/（新账号），以及"这次没读到"。
-          // 现场报告里同一秒出现 423（目录存在、只是被锁）与 404，就是后者：
-          // 判成 none 之后首同步直接静默建出一个空仓库，两台设备从此各同步
-          // 各的，用户全程没有任何提示。
-          //
-          // 因此这里不再当"确认无"，而是重试一次；仍失败就报 unknown，由调用
-          // 方决定怎么对用户说，绝不静默进入新建分支。
+          // 本函数不先确保 App Folder 存在，所以 404 同时覆盖"真的还没有
+          // vaults/（新账号）"与"这次没读到"（2026-12-01 现场见过 423 与
+          // 404 同秒）。2026-12-09 用户拍板撤掉当时的询问弹窗：连接正常、
+          // 路径 404 按"还没有仓库"处理，不再向用户发问。仍重试一次以尽量
+          // 排除瞬时抖动；并发的同名快通道若已证明仓库存在，以它为准。
+          // 已知 404 也可能是瞬时读失败；这次拍板接受该风险，优先消除新
+          // 账号首装的误伤弹窗。
           if (attempts++ === 0) {
             this.diag?.warn(
               "onedrive",
@@ -3854,7 +3852,8 @@ export class OneDriveClient {
             );
             continue;
           }
-          return { kind: "unknown", reason: "vaults-listing-not-found" };
+          if (await sameNameProbe) return { kind: "same-name" };
+          return { kind: "none" };
         }
         throw error;
       }
@@ -6026,15 +6025,13 @@ function hasEasySyncControlSlot(children: readonly DriveItem[]): boolean {
     (EASYSYNC_CONTROL_SLOT_NAMES as readonly string[]).includes(item.name));
 }
 
-/** 加入仓库检测的结果。`same-name` 由同名快通道给出（名单未列举，调用方在该
+/** 加入仓库检测的结果。`none` 包括"vaults 列举重试一次仍 404"（2026-12-09
+ *  拍板按无仓库处理）；`same-name` 由同名快通道给出（名单未列举，调用方在该
  *  分支不弹框、不提示，不需要数量）；`others` 的名单完整，用于弹框与计数。 */
 export type EasySyncRepositoryDetection =
   | { kind: "none" }
   | { kind: "same-name" }
-  | { kind: "others"; repositories: string[] }
-  /** 读不到云端仓库清单（如 vaults/ 列举反复 404）。**不等于云端为空**：
-   *  调用方必须把它当作"未知"处理，不能据此进入新建分支（2026-12-01）。 */
-  | { kind: "unknown"; reason: string };
+  | { kind: "others"; repositories: string[] };
 /** Filename shapes produced by rclone-crypt-style name encryption (research
  *  doc §124): a long unrecognisable token with no extension. */
 const REMOTELY_SAVE_CIPHER_NAME_PATTERN = /^[A-Za-z0-9_-]{16,}$/;

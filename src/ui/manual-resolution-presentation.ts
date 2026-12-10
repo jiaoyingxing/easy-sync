@@ -10,7 +10,9 @@ type ManualResolutionNotice =
   | { kind: "entry"; key: string }
   | { kind: "facts-changed" }
   | { kind: "name-mismatch" }
-  | { kind: "retired" };
+  | { kind: "retired" }
+  /** The row is a leftover from an earlier round: the caller retires it. */
+  | { kind: "row-outdated" };
 
 export function resolveManualResolutionNotice(
   reason: ManualResolutionEntryReason,
@@ -32,6 +34,8 @@ export function resolveManualResolutionNotice(
       return { kind: "name-mismatch" };
     case "already-gone":
       return { kind: "retired" };
+    case "row-outdated":
+      return { kind: "row-outdated" };
     default:
       return { kind: "facts-changed" };
   }

@@ -52,6 +52,11 @@ export function conflictHasMissingLocalSide(
  * delete/modify conflict has no second file to copy, one-way mode already has
  * its own local-change copy path, and plugin/config surfaces must never gain a
  * copy inside their controlled directories.
+ *
+ * The OneDrive requirement belongs to the copy-creating keep-both. A cross-path
+ * identity conflict carries `identityMovedTo`: its keep-both only retires the
+ * tracking identity (zero content writes, `settleCrossPathKeepBoth`), so it is
+ * provider-agnostic and must stay offered on every provider.
  */
 export function canOfferConflictKeepBoth(input: {
   hasLocal: boolean;
@@ -59,12 +64,13 @@ export function canOfferConflictKeepBoth(input: {
   twoWay: boolean;
   excludedPath: boolean;
   oneDrive: boolean;
+  identityMovedTo?: boolean;
 }): boolean {
   return input.hasLocal
     && input.hasRemote
     && input.twoWay
     && !input.excludedPath
-    && input.oneDrive;
+    && (input.oneDrive || input.identityMovedTo === true);
 }
 
 export type ConflictDetailSummaryEvidence =

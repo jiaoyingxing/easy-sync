@@ -646,7 +646,18 @@ export class ConfigSyncModal extends EasySyncModal {
       typeof this.plugin.refreshCommunityPluginRemoteCatalog !== "function"
     ) return;
     void this.plugin.refreshCommunityPluginRemoteCatalog()
-      .catch(() => undefined);
+      .catch(() => undefined)
+      .then(() => {
+        // Names are presentation-only evidence: after the catalog refresh,
+        // let the active cloud fill unobserved remote-only names in bounded
+        // batches. Sync rounds are untouched; failures fall back to ids.
+        if (
+          typeof this.plugin.ensureCommunityPluginDisplayNames === "function"
+        ) {
+          return this.plugin.ensureCommunityPluginDisplayNames()
+            .catch(() => undefined);
+        }
+      });
   }
 
   private async reloadCommunityPluginManager(

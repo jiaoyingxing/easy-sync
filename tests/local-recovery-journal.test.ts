@@ -9,6 +9,10 @@ function bytes(...values: number[]): ArrayBuffer {
   return new Uint8Array(values).buffer;
 }
 
+function sizedBytes(size: number, value: number): ArrayBuffer {
+  return new Uint8Array(size).fill(value).buffer;
+}
+
 function cloneBuffer(value: ArrayBuffer): ArrayBuffer {
   return value.slice(0);
 }
@@ -146,6 +150,151 @@ describe("S03 — state-neutral local recovery journal", () => {
     expect(files.has(journal.intentPath)).toBe(false);
   });
 
+  it("restores the old version when an interrupted in-place write leaves a zero-byte target", async () => {
+    const path = "note.md";
+    const oldContent = bytes(1, 2, 3, 4);
+    const downloaded = bytes(9, 9, 9, 9, 9, 9);
+    const { adapter, files } = makeMemoryAdapter({ [path]: oldContent });
+    const journal = new LocalRecoveryJournal(adapter, ".obsidian/plugins/easy-sync/tmp");
+
+    await journal.prepareCopiedOriginal(path, await entry(path, oldContent), oldContent, {
+      hash: await sha256Hex(downloaded),
+      size: downloaded.byteLength,
+    });
+    // 进程在原地覆盖的写入窗口内被杀：目标已被截断为空，第一块内容还没落地。
+    await adapter.writeBinary(path, bytes());
+    expect(files.has(journal.copiedOriginalPath)).toBe(true);
+
+    const outcome = await new LocalRecoveryJournal(adapter, ".obsidian/plugins/easy-sync/tmp").recover();
+
+    expect(outcome).toBe("restored");
+    expect(new Uint8Array(files.get(path) as ArrayBuffer)).toEqual(new Uint8Array(oldContent));
+    expect(files.has(journal.intentPath)).toBe(false);
+    expect(files.has(journal.copiedOriginalPath)).toBe(false);
+  });
+
+  it("preserves a third-party version that is larger than both known versions", async () => {
+    const path = "note.md";
+    const oldContent = bytes(1, 2);
+    const downloaded = bytes(3, 3, 3);
+    const thirdParty = bytes(7, 7, 7, 7, 7);
+    const { adapter, files } = makeMemoryAdapter({ [path]: oldContent });
+    const journal = new LocalRecoveryJournal(adapter, ".obsidian/plugins/easy-sync/tmp");
+
+    await journal.prepareCopiedOriginal(path, await entry(path, oldContent), oldContent, {
+      hash: await sha256Hex(downloaded),
+      size: downloaded.byteLength,
+    });
+    await adapter.writeBinary(path, downloaded);
+    await adapter.writeBinary(path, thirdParty);
+
+    expect(await journal.recover()).toBe("preserved-newer");
+    expect(new Uint8Array(files.get(path) as ArrayBuffer)).toEqual(new Uint8Array(thirdParty));
+  });
+
+  it("preserves a smaller non-empty third-party version instead of treating it as torn", async () => {
+    const path = "note.md";
+    const oldContent = sizedBytes(100, 1);
+    const downloaded = sizedBytes(200, 2);
+    const userShrink = sizedBytes(50, 3);
+    const { adapter, files } = makeMemoryAdapter({ [path]: oldContent });
+    const journal = new LocalRecoveryJournal(adapter, ".obsidian/plugins/easy-sync/tmp");
+
+    await journal.prepareCopiedOriginal(path, await entry(path, oldContent), oldContent, {
+      hash: await sha256Hex(downloaded),
+      size: downloaded.byteLength,
+    });
+    // 真实用户/第三方把文件缩到 50 字节：非空内容没有任何「我们写坏了」的证据，
+    // 不能被当作半截写入覆盖掉。
+    await adapter.writeBinary(path, userShrink);
+
+    expect(await journal.recover()).toBe("preserved-newer");
+    expect(new Uint8Array(files.get(path) as ArrayBuffer))
+      .toEqual(new Uint8Array(userShrink));
+    expect(files.has(journal.intentPath)).toBe(false);
+    expect(files.has(journal.copiedOriginalPath)).toBe(false);
+  });
+
+  it("restores the old version when the target is a proven prefix of the interrupted download", async () => {
+    const path = "note.md";
+    const oldContent = sizedBytes(10, 7);
+    const downloaded = sizedBytes(200, 2);
+    const tornPrefix = downloaded.slice(0, 50);
+    const { adapter, files } = makeMemoryAdapter({ [path]: oldContent });
+    const journal = new LocalRecoveryJournal(adapter, ".obsidian/plugins/easy-sync/tmp");
+
+    await journal.prepareCopiedOriginal(path, await entry(path, oldContent), oldContent, {
+      hash: await sha256Hex(downloaded),
+      size: downloaded.byteLength,
+    });
+    // 进程在原地覆盖中途被杀：目标只落了下载内容的前 50 字节，暂存文件仍完整。
+    await adapter.writeBinary(path, tornPrefix);
+
+    const outcome = await new LocalRecoveryJournal(
+      adapter,
+      ".obsidian/plugins/easy-sync/tmp",
+    ).recover({ readDownloadedContent: async () => cloneBuffer(downloaded) });
+
+    expect(outcome).toBe("restored");
+    expect(new Uint8Array(files.get(path) as ArrayBuffer))
+      .toEqual(new Uint8Array(oldContent));
+    expect(files.has(journal.intentPath)).toBe(false);
+    expect(files.has(journal.copiedOriginalPath)).toBe(false);
+  });
+
+  it("still preserves a smaller third-party version that is not a prefix of the download", async () => {
+    const path = "note.md";
+    const oldContent = sizedBytes(100, 1);
+    const downloaded = sizedBytes(200, 2);
+    const userShrink = sizedBytes(50, 3);
+    const { adapter, files } = makeMemoryAdapter({ [path]: oldContent });
+    const journal = new LocalRecoveryJournal(adapter, ".obsidian/plugins/easy-sync/tmp");
+
+    await journal.prepareCopiedOriginal(path, await entry(path, oldContent), oldContent, {
+      hash: await sha256Hex(downloaded),
+      size: downloaded.byteLength,
+    });
+    await adapter.writeBinary(path, userShrink);
+
+    const outcome = await new LocalRecoveryJournal(
+      adapter,
+      ".obsidian/plugins/easy-sync/tmp",
+    ).recover({ readDownloadedContent: async () => cloneBuffer(downloaded) });
+
+    expect(outcome).toBe("preserved-newer");
+    expect(new Uint8Array(files.get(path) as ArrayBuffer))
+      .toEqual(new Uint8Array(userShrink));
+  });
+
+  it("falls back to preserved-newer when the staged content cannot be verified", async () => {
+    const path = "note.md";
+    const oldContent = sizedBytes(10, 7);
+    const downloaded = sizedBytes(200, 2);
+    const tornPrefix = downloaded.slice(0, 50);
+
+    for (const staged of [
+      async () => null,
+      async () => cloneBuffer(sizedBytes(200, 9)),
+    ]) {
+      const { adapter, files } = makeMemoryAdapter({ [path]: oldContent });
+      const journal = new LocalRecoveryJournal(adapter, ".obsidian/plugins/easy-sync/tmp");
+      await journal.prepareCopiedOriginal(path, await entry(path, oldContent), oldContent, {
+        hash: await sha256Hex(downloaded),
+        size: downloaded.byteLength,
+      });
+      await adapter.writeBinary(path, tornPrefix);
+
+      const outcome = await new LocalRecoveryJournal(
+        adapter,
+        ".obsidian/plugins/easy-sync/tmp",
+      ).recover({ readDownloadedContent: staged });
+
+      expect(outcome).toBe("preserved-newer");
+      expect(new Uint8Array(files.get(path) as ArrayBuffer))
+        .toEqual(new Uint8Array(tornPrefix));
+    }
+  });
+
   it("refuses a single-file prepare while another recovery intent is pending", async () => {
     const firstPath = "note.md";
     const secondPath = "other.md";
@@ -272,6 +421,52 @@ describe("S03 — state-neutral local recovery journal", () => {
       .toEqual(new Uint8Array(oldMain));
     expect(new Uint8Array(files.get(manifestPath) as ArrayBuffer))
       .toEqual(new Uint8Array(userManifest));
+  });
+
+  it("restores a torn bundle member instead of retiring its recovery copy", async () => {
+    const root = ".obsidian/plugins/resojot";
+    const mainPath = `${root}/main.js`;
+    const manifestPath = `${root}/manifest.json`;
+    const oldMain = bytes(1, 2, 3, 4);
+    const oldManifest = bytes(5, 6, 7);
+    const newMain = bytes(9, 9, 9, 9, 9, 9);
+    const newManifest = bytes(8, 8, 8);
+    const { adapter, files } = makeMemoryAdapter({
+      [mainPath]: oldMain,
+      [manifestPath]: oldManifest,
+    });
+    const journal = new LocalRecoveryJournal(
+      adapter,
+      ".obsidian/plugins/easy-sync/tmp",
+    );
+
+    await journal.prepareCopiedBundleOriginals([
+      {
+        targetPath: mainPath,
+        expected: await entry(mainPath, oldMain),
+        original: oldMain,
+        downloaded: { hash: await sha256Hex(newMain), size: newMain.byteLength },
+      },
+      {
+        targetPath: manifestPath,
+        expected: await entry(manifestPath, oldManifest),
+        original: oldManifest,
+        downloaded: {
+          hash: await sha256Hex(newManifest),
+          size: newManifest.byteLength,
+        },
+      },
+    ]);
+    // 整包替换中进程被杀：main.js 已被截断为空，manifest.json 已写完新版。
+    await adapter.writeBinary(mainPath, bytes());
+    await adapter.writeBinary(manifestPath, newManifest);
+
+    expect(await journal.recover()).toBe("restored");
+    expect(new Uint8Array(files.get(mainPath) as ArrayBuffer))
+      .toEqual(new Uint8Array(oldMain));
+    expect(new Uint8Array(files.get(manifestPath) as ArrayBuffer))
+      .toEqual(new Uint8Array(oldManifest));
+    expect(files.has(journal.intentPath)).toBe(false);
   });
 
   it("keeps the intent and fails closed when the recovery copy cannot be read", async () => {

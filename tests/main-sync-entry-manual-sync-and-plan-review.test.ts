@@ -4028,4 +4028,107 @@ describe("main sync entry guards", () => {
     expect((plugin as never as { opLock: string | null }).opLock).toBeNull();
   });
 
+  it("clears the activation first-manual gate when a deferred manual round settled real work", async () => {
+    const plugin = new EasySyncPlugin();
+    plugin.activationFirstManualPending = true;
+    plugin.autoSyncPaused = false;
+    plugin.state = { planReviewActive: false } as never;
+    plugin.i18n = { t: (key: string) => key } as never;
+    vi.spyOn(plugin as never, "finishSyncNotice").mockImplementation(() => undefined);
+    vi.spyOn(plugin as never, "recordSyncHistory").mockResolvedValue(undefined);
+    const saveSyncSettings = vi.spyOn(plugin, "saveSyncSettings").mockResolvedValue(undefined);
+    const startAutoSync = vi.spyOn(plugin, "startAutoSync").mockImplementation(() => undefined);
+    vi.spyOn(plugin as never, "clearRibbonSuccess").mockImplementation(() => undefined);
+    vi.spyOn(plugin as never, "updateStatusBar").mockImplementation(() => undefined);
+
+    await (plugin as never as {
+      handleSyncResult: (result: SyncResult, mode: "manual") => Promise<void>;
+    }).handleSyncResult({
+      ...okResult(),
+      uploaded: 2,
+      deferred: 1,
+      message: "result.deferred",
+    }, "manual");
+
+    // A transient deferral did not make the round worthless: the user ran a
+    // real manual round against the new cloud, so automatic rounds resume.
+    expect(plugin.activationFirstManualPending).toBe(false);
+    expect(saveSyncSettings).toHaveBeenCalledOnce();
+    expect(startAutoSync).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the activation first-manual gate when a deferred manual round settled nothing", async () => {
+    const plugin = new EasySyncPlugin();
+    plugin.activationFirstManualPending = true;
+    plugin.autoSyncPaused = false;
+    plugin.state = { planReviewActive: false } as never;
+    plugin.i18n = { t: (key: string) => key } as never;
+    vi.spyOn(plugin as never, "finishSyncNotice").mockImplementation(() => undefined);
+    vi.spyOn(plugin as never, "recordSyncHistory").mockResolvedValue(undefined);
+    const saveSyncSettings = vi.spyOn(plugin, "saveSyncSettings").mockResolvedValue(undefined);
+    const startAutoSync = vi.spyOn(plugin, "startAutoSync").mockImplementation(() => undefined);
+    vi.spyOn(plugin as never, "clearRibbonSuccess").mockImplementation(() => undefined);
+    vi.spyOn(plugin as never, "updateStatusBar").mockImplementation(() => undefined);
+
+    await (plugin as never as {
+      handleSyncResult: (result: SyncResult, mode: "manual") => Promise<void>;
+    }).handleSyncResult({
+      ...okResult(),
+      deferred: 1,
+      message: "result.deferred",
+    }, "manual");
+
+    // Nothing was settled; the gate has not seen a real round yet.
+    expect(plugin.activationFirstManualPending).toBe(true);
+    expect(saveSyncSettings).not.toHaveBeenCalled();
+    expect(startAutoSync).not.toHaveBeenCalled();
+  });
+
+  it("releases the pause created by a V2 state load block when it self-heals", async () => {
+    const plugin = new EasySyncPlugin();
+    plugin.autoSyncPaused = false;
+    const state: Record<string, unknown> = {
+      isV2StateActive: true,
+      planReviewActive: false,
+      hasV2StateLoadRecoveryBlock: true,
+      mutationLedger: [],
+      syncHistory: [],
+      load: vi.fn(async () => {
+        state.hasV2StateLoadRecoveryBlock = false;
+      }),
+    };
+    plugin.state = state as never;
+    plugin.i18n = { t: (key: string) => key } as never;
+    vi.spyOn(plugin as never, "settleLocalChangeWatermark").mockImplementation(() => undefined);
+    vi.spyOn(plugin.cloudOnlyController, "reconcileCloudOnlyRecords").mockResolvedValue(undefined);
+    vi.spyOn(plugin.cloudOnlyController, "autoRecoverCloudOnlyRecords").mockReturnValue(undefined);
+    vi.spyOn(plugin.cloudOnlyController, "refreshExplorer").mockImplementation(() => undefined);
+    vi.spyOn(plugin as never, "finishSyncNotice").mockImplementation(() => undefined);
+    vi.spyOn(plugin as never, "recordSyncHistory").mockResolvedValue(undefined);
+    const saveSyncSettings = vi.spyOn(plugin, "saveSyncSettings").mockResolvedValue(undefined);
+    const startAutoSync = vi.spyOn(plugin, "startAutoSync").mockImplementation(() => undefined);
+    vi.spyOn(plugin as never, "clearRibbonSuccess").mockImplementation(() => undefined);
+    vi.spyOn(plugin as never, "updateStatusBar").mockImplementation(() => undefined);
+
+    await (plugin as never as {
+      handleSyncResult: (result: SyncResult, mode: "auto") => Promise<void>;
+    }).handleSyncResult({
+      ...okResult(),
+      success: false,
+      errors: 1,
+      message: "result.syncFailed",
+    }, "auto");
+    for (let index = 0; index < 10; index += 1) await Promise.resolve();
+
+    // The generic pause records the V2 block as its owner; the bounded reload
+    // clears the block and releases exactly that pause.
+    expect(plugin.autoSyncPaused).toBe(false);
+    expect((plugin as never as {
+      mutationRecoveryBlockReason: string | null;
+    }).mutationRecoveryBlockReason).toBeNull();
+    expect(state.load).toHaveBeenCalledOnce();
+    expect(saveSyncSettings).toHaveBeenCalledTimes(2);
+    expect(startAutoSync).toHaveBeenCalledOnce();
+  });
+
 });

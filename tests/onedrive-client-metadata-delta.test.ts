@@ -2038,10 +2038,10 @@ describe("OneDriveClient.detectExistingEasySyncRepositories", () => {
     return requests.filter((url) => url.includes("/.easy-sync:/children"));
   }
 
-  it("reports unknown, not absence, when the vaults listing keeps returning 404", async () => {
-    // 2026-12-01 现场纠正：这个函数从不先确保 App Folder 存在，所以 404 同时
-    // 覆盖"真是新账号"和"这次没读到"。判成 none 会让首同步静默建出重复仓库，
-    // 现场就是这样让两台设备各同步各的。因此重试一次后仍 404 报 unknown。
+  it("treats a repeatedly missing vaults listing as no repositories", async () => {
+    // 2026-12-09 用户拍板：连接正常、路径 404 就按"还没有仓库"处理，撤掉
+    // 当时的询问弹窗（新账号首次同步必然 404，弹窗反而误伤首装）。仍重试
+    // 一次以排除瞬时抖动；并发的同名快通道同为 404 时返回 none。
     let calls = 0;
     vi.spyOn(obsidian, "requestUrl").mockImplementation(async () => {
       calls++;
@@ -2049,10 +2049,29 @@ describe("OneDriveClient.detectExistingEasySyncRepositories", () => {
     });
     const client = new OneDriveClient(async () => "token");
     await expect(client.detectExistingEasySyncRepositories("任意库"))
-      .resolves.toEqual({ kind: "unknown", reason: "vaults-listing-not-found" });
+      .resolves.toEqual({ kind: "none" });
     // 列举重试一次（共 2 次）；并发的同名快通道另有 1 次，同属 404。
     // 关键是不无限重试。
     expect(calls).toBeLessThanOrEqual(3);
+  });
+
+  it("keeps the same-name probe result when the vaults listing stays 404", async () => {
+    // 404 按"无仓库"处理后，同名快通道仍是独立证据：它成功就说明仓库
+    // 确实存在，不能因为列举抖动把一个活仓库判成空。
+    vi.spyOn(obsidian, "requestUrl").mockImplementation(async (options) => {
+      const url = options.url;
+      if (url.includes("/.easy-sync:/children")) {
+        return {
+          status: 200,
+          headers: {},
+          json: { value: [{ id: "slot", name: "protocol-v3.json" }] },
+        };
+      }
+      throw httpError(404, "Not Found");
+    });
+    const client = new OneDriveClient(async () => "token");
+    await expect(client.detectExistingEasySyncRepositories("本机库"))
+      .resolves.toEqual({ kind: "same-name" });
   });
 
   it("recovers when the retried vaults listing succeeds", async () => {

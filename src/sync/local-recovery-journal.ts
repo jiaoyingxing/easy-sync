@@ -43,6 +43,21 @@ interface LocalRecoveryBundleMemberInput {
 
 type RecoveryOutcome = "none" | "restored" | "preserved-newer";
 
+interface LocalRecoveryOptions {
+  /**
+   * Read the content this replacement was writing, when the caller still has
+   * it on disk (a download's `.part` carrier survives the crash because it is
+   * removed only after the target write lands).
+   *
+   * Used for one purpose: proving a non-empty target is our own interrupted
+   * write. The proof is a strict byte prefix of `intent.downloaded` after both
+   * sides were verified against their recorded hash. Absent, unreadable, or
+   * hash-mismatched content keeps the conservative `preserved-newer`
+   * classification — never the other way around.
+   */
+  readDownloadedContent?: (targetPath: string) => Promise<ArrayBuffer | null>;
+}
+
 /**
  * A state-neutral, single-writer journal for local download replacement.
  * It deliberately contains no sync baseline, remote cursor, or manifest data.
@@ -241,7 +256,7 @@ export class LocalRecoveryJournal {
     return { removed, retained, removedPaths };
   }
 
-  async recover(): Promise<RecoveryOutcome> {
+  async recover(options: LocalRecoveryOptions = {}): Promise<RecoveryOutcome> {
     const intent = await this.readIntent();
     if (!intent) return "none";
     if (intent.version === 2) return this.recoverBundle(intent);
@@ -249,15 +264,24 @@ export class LocalRecoveryJournal {
     const current = await this.readCurrentVersion(intent.targetPath);
     const currentIsExpected = versionsEqual(current, intent.expected);
     const currentIsDownloaded = versionsEqual(current, intent.downloaded);
+    const torn = isTornWrite(current, intent.expected)
+      || await this.isProvenTornPrefix(
+        current,
+        intent,
+        options.readDownloadedContent,
+      );
 
     if (currentIsExpected) {
       await this.complete(intent);
       return "restored";
     }
 
-    // A third version can only be a newer user/external write. Never replace it
-    // with either the old recovery copy or the interrupted download.
-    if (current && !currentIsDownloaded) {
+    // A third version is normally a newer user/external write. Never replace it
+    // with either the old recovery copy or the interrupted download. A zero-byte
+    // target (or a non-empty target proven to be a prefix of the interrupted
+    // download) falls through to the restore path below instead of being retired
+    // here together with the only intact copy.
+    if (current && !currentIsDownloaded && !torn) {
       await this.complete(intent);
       return "preserved-newer";
     }
@@ -278,6 +302,57 @@ export class LocalRecoveryJournal {
     return "restored";
   }
 
+  /**
+   * Prove that a non-empty target is our own interrupted write: it must be a
+   * strict byte prefix of the content this intent was replacing it with, with
+   * both sides re-verified against their recorded hashes.
+   *
+   * Every failed precondition returns false, which keeps the caller on the
+   * conservative `preserved-newer` path. The staged download is only read here,
+   * after the cheaper version comparisons already ruled out the expected and
+   * completed versions, so ordinary recoveries never pay for it.
+   */
+  private async isProvenTornPrefix(
+    current: RecoveryVersion | null,
+    intent: LocalRecoveryIntentV1,
+    readDownloadedContent?: (targetPath: string) => Promise<ArrayBuffer | null>,
+  ): Promise<boolean> {
+    if (
+      !current
+      || current.size === 0
+      || !intent.expected
+      || !readDownloadedContent
+      || current.size >= intent.downloaded.size
+    ) return false;
+    let downloadedBytes: ArrayBuffer | null;
+    try {
+      downloadedBytes = await readDownloadedContent(intent.targetPath);
+    } catch {
+      return false;
+    }
+    if (
+      !downloadedBytes
+      || downloadedBytes.byteLength !== intent.downloaded.size
+      || await sha256Hex(downloadedBytes) !== intent.downloaded.hash
+    ) return false;
+    let currentBytes: ArrayBuffer;
+    try {
+      currentBytes = await this.adapter.readBinary(intent.targetPath);
+    } catch {
+      return false;
+    }
+    if (
+      currentBytes.byteLength !== current.size
+      || await sha256Hex(currentBytes) !== current.hash
+    ) return false;
+    const prefix = new Uint8Array(currentBytes);
+    const downloaded = new Uint8Array(downloadedBytes);
+    for (let index = 0; index < prefix.length; index += 1) {
+      if (prefix[index] !== downloaded[index]) return false;
+    }
+    return true;
+  }
+
   private async recoverBundle(
     intent: LocalRecoveryBundleIntentV2,
   ): Promise<RecoveryOutcome> {
@@ -285,9 +360,13 @@ export class LocalRecoveryJournal {
     for (const member of intent.members) {
       const current = await this.readCurrentVersion(member.targetPath);
       if (versionsEqual(current, member.expected)) continue;
-      if (!versionsEqual(current, member.downloaded)) {
+      if (
+        !versionsEqual(current, member.downloaded)
+        && !isTornWrite(current, member.expected)
+      ) {
         // A third version belongs to the user or another actor. Preserve it,
-        // while the remaining members still roll back independently.
+        // while the remaining members still roll back independently. A zero-byte
+        // member instead falls through and is restored from its recovery copy.
         preservedNewer = true;
         continue;
       }
@@ -389,6 +468,29 @@ export class LocalRecoveryJournal {
 
 function versionsEqual(a: RecoveryVersion | null, b: RecoveryVersion | null): boolean {
   return a === null ? b === null : b !== null && a.hash === b.hash && a.size === b.size;
+}
+
+/**
+ * A process killed between truncating the target and writing its first chunk
+ * leaves a zero-byte file. That content holds nothing to preserve, and the
+ * recovery copy is the only intact version, so restoring it is strictly better
+ * than retiring it together with the copy (「数据零丢失 > 文件零损坏 >
+ * 单次同步」).
+ *
+ * A non-empty strict prefix (killed after the first chunk landed) is only
+ * attributable when the caller can supply the content we were writing: the
+ * staged download (`.part`) survives the crash, and `isProvenTornPrefix`
+ * verifies it against `intent.downloaded` before comparing bytes. Without that
+ * evidence the shape cannot be told apart from a legitimate user shrink and
+ * stays `preserved-newer`. Never discard a recovery copy for unattributable
+ * non-empty content. Without `expected` there is no restore target, so the
+ * content also stays unattributed.
+ */
+function isTornWrite(
+  current: RecoveryVersion | null,
+  expected: RecoveryVersion | null,
+): boolean {
+  return current !== null && expected !== null && current.size === 0;
 }
 
 function isRecoveryVersion(value: unknown): value is RecoveryVersion {

@@ -2,7 +2,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import * as obsidian from "obsidian";
 import { AuthModule, type AuthPluginContext } from "../src/auth/auth-module";
 import { createAuthBrowserLauncher } from "../src/auth/auth-browser";
-import { MS_AUTH_CONFIG } from "../src/auth/types";
+import {
+  MS_AUTH_CONFIG,
+  SS_CREDENTIAL_ID,
+  SS_REFRESH_TOKEN,
+} from "../src/auth/types";
 
 // We mock generateCodeChallengeSync (the sync path now used by login()).
 const syncChallengeMock = vi.hoisted(() => ({
@@ -2143,6 +2147,233 @@ describe("AuthModule browser callback failure parity", () => {
     await vi.waitFor(() => expect(auth.authState.isLoggedIn).toBe(true));
 
     expect(readFailedView(auth)).toBe(false);
+    expect(auth.isPending).toBe(false);
+  });
+});
+
+describe("AuthModule.dispose (plugin unload)", () => {
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  const DEVICE_CODE_RESPONSE = {
+    status: 200,
+    headers: {},
+    json: {
+      device_code: "device-secret-dispose",
+      user_code: "ABCDEFGHI",
+      verification_uri: "https://microsoft.com/devicelogin",
+      expires_in: 900,
+      interval: 5,
+    },
+  };
+
+  function jsonResponse(
+    status: number,
+    json: unknown,
+    headers: Record<string, string> = {},
+  ): obsidian.RequestUrlResponse {
+    return { status, headers, json } as obsidian.RequestUrlResponse;
+  }
+
+  function makeSecretStore(initial: {
+    refreshToken?: string | null;
+    credentialId?: string | null;
+  } = {}) {
+    let refreshToken = initial.refreshToken ?? null;
+    let credentialId = initial.credentialId ?? null;
+    const secretStorage = {
+      get: vi.fn(async (key: string) => {
+        if (key === SS_REFRESH_TOKEN) return refreshToken;
+        if (key === SS_CREDENTIAL_ID) return credentialId;
+        return null;
+      }),
+      set: vi.fn(async (key: string, value: string) => {
+        if (key === SS_REFRESH_TOKEN) refreshToken = value;
+        else if (key === SS_CREDENTIAL_ID) credentialId = value;
+      }),
+      remove: vi.fn(async (key: string) => {
+        if (key === SS_REFRESH_TOKEN) refreshToken = null;
+        else if (key === SS_CREDENTIAL_ID) credentialId = null;
+      }),
+    };
+    return { secretStorage };
+  }
+
+  function mockRestoredSessionGraph(me: () => Promise<obsidian.RequestUrlResponse>): void {
+    vi.spyOn(obsidian, "requestUrl").mockImplementation(async (options) => {
+      if (String(options.url).includes("/oauth2/v2.0/token")) {
+        return jsonResponse(200, {
+          access_token: "at-1",
+          expires_in: 3600,
+          scope: "User.Read offline_access",
+        });
+      }
+      if (String(options.url).includes("graph.microsoft.com/v1.0/me")) {
+        return me();
+      }
+      throw new Error(`unexpected request ${options.url}`);
+    });
+  }
+
+  it("deactivates the retry chain so a later non-auth failure cannot re-arm it", async () => {
+    vi.useFakeTimers();
+    const secrets = makeSecretStore({
+      refreshToken: "rt-1",
+      credentialId: "lineage-1",
+    });
+    let meCalls = 0;
+    mockRestoredSessionGraph(async () => {
+      meCalls += 1;
+      return jsonResponse(502, { error: { code: "UnknownError" } });
+    });
+    const auth = new AuthModule(makeContext({
+      secretStorage: secrets.secretStorage,
+    }));
+    auth.setVerificationRetryActive(true);
+
+    await auth.initialize();
+    expect(auth.isSessionPending).toBe(true);
+    expect(meCalls).toBe(1);
+    expect(vi.getTimerCount()).toBe(1);
+
+    auth.dispose();
+    expect(vi.getTimerCount()).toBe(0);
+
+    (auth as unknown as {
+      recordVerificationFailure(kind: string): void;
+    }).recordVerificationFailure("network");
+    expect(vi.getTimerCount()).toBe(0);
+
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(meCalls).toBe(1);
+  });
+
+  it("clears the OAuth callback poll and the device-code poll timers", async () => {
+    vi.useFakeTimers();
+    const browserAuth = new AuthModule(makeContext());
+    await browserAuth.login();
+    expect(vi.getTimerCount()).toBe(1); // 3s OAuth callback poll
+    browserAuth.dispose();
+    expect(vi.getTimerCount()).toBe(0);
+
+    let tokenCalls = 0;
+    vi.spyOn(obsidian, "requestUrl").mockImplementation(async (options) => {
+      if (String(options.url).includes("/oauth2/v2.0/devicecode")) {
+        return DEVICE_CODE_RESPONSE as obsidian.RequestUrlResponse;
+      }
+      tokenCalls += 1;
+      return jsonResponse(400, { error: "authorization_pending" });
+    });
+    const deviceAuth = new AuthModule(makeContext());
+    await deviceAuth.beginDeviceCodeLogin();
+    expect(vi.getTimerCount()).toBe(1); // one-shot device poll chain timer
+    deviceAuth.dispose();
+    expect(vi.getTimerCount()).toBe(0);
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(tokenCalls).toBe(0);
+  });
+
+  it("drops an in-flight verification success instead of writing profile/binding/credential state", async () => {
+    vi.useFakeTimers();
+    const secrets = makeSecretStore({
+      refreshToken: "rt-1",
+      credentialId: "lineage-1",
+    });
+    const meGate = deferred<obsidian.RequestUrlResponse>();
+    const meRequested = deferred<void>();
+    vi.spyOn(obsidian, "requestUrl").mockImplementation(async (options) => {
+      if (String(options.url).includes("/oauth2/v2.0/token")) {
+        return jsonResponse(200, {
+          access_token: "at-1",
+          expires_in: 3600,
+          scope: "User.Read offline_access",
+        });
+      }
+      meRequested.resolve();
+      return meGate.promise;
+    });
+    const profileSet = vi.fn().mockResolvedValue(undefined);
+    const bindingSet = vi.fn().mockResolvedValue(undefined);
+    const auth = new AuthModule(makeContext({
+      secretStorage: secrets.secretStorage,
+      profileCache: {
+        get: vi.fn().mockResolvedValue(null),
+        set: profileSet,
+        clear: vi.fn().mockResolvedValue(undefined),
+      },
+      accountBinding: {
+        get: vi.fn().mockResolvedValue(null),
+        set: bindingSet,
+        clear: vi.fn().mockResolvedValue(undefined),
+      },
+    }));
+
+    const initialized = auth.initialize();
+    await meRequested.promise;
+    auth.dispose();
+    meGate.resolve(jsonResponse(200, { displayName: "Late User", id: "late-account" }));
+    await initialized;
+
+    expect(auth.authState.accountId).toBe("");
+    expect(auth.authState.displayName).toBe("");
+    expect(profileSet).not.toHaveBeenCalled();
+    expect(bindingSet).not.toHaveBeenCalled();
+    expect(secrets.secretStorage.set).not.toHaveBeenCalled();
+  });
+
+  it("drops an in-flight verification failure without re-arming the retry chain", async () => {
+    vi.useFakeTimers();
+    const secrets = makeSecretStore({
+      refreshToken: "rt-1",
+      credentialId: "lineage-1",
+    });
+    let rejectMe!: (error: Error) => void;
+    const meGate = new Promise<obsidian.RequestUrlResponse>((_resolve, reject) => {
+      rejectMe = reject;
+    });
+    const meRequested = deferred<void>();
+    vi.spyOn(obsidian, "requestUrl").mockImplementation(async (options) => {
+      if (String(options.url).includes("/oauth2/v2.0/token")) {
+        return jsonResponse(200, {
+          access_token: "at-1",
+          expires_in: 3600,
+          scope: "User.Read offline_access",
+        });
+      }
+      meRequested.resolve();
+      return meGate;
+    });
+    const auth = new AuthModule(makeContext({
+      secretStorage: secrets.secretStorage,
+    }));
+    auth.setVerificationRetryActive(true);
+
+    const initialized = auth.initialize();
+    await meRequested.promise;
+    auth.dispose();
+    rejectMe(new Error("offline"));
+    await initialized;
+
+    expect(auth.isSessionPending).toBe(true);
+    expect(auth.authState.accountId).toBe("");
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(auth.authState.accountId).toBe("");
+  });
+
+  it("is idempotent and safe when nothing is pending", () => {
+    vi.useFakeTimers();
+    const auth = new AuthModule(makeContext());
+
+    expect(() => {
+      auth.dispose();
+      auth.dispose();
+    }).not.toThrow();
+    expect(vi.getTimerCount()).toBe(0);
     expect(auth.isPending).toBe(false);
   });
 });

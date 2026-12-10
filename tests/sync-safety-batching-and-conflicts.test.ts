@@ -3654,6 +3654,129 @@ describe("Conflict resolution actions report standalone transfer progress", () =
     }));
   });
 
+  it("keeps the cross-path marker when a local change rebuilds the pending conflict", async () => {
+    const path = "notes/moved-local.md";
+    const movedTo = "archive/moved-local.md";
+    const reviewedLocal: LocalFileEntry = {
+      path, hash: "aa".repeat(32), size: 1, mtime: 1, binary: false,
+    };
+    const changedLocal: LocalFileEntry = {
+      ...reviewedLocal, hash: "bb".repeat(32), size: 2, mtime: 2,
+    };
+    const addPendingConflict = vi.fn().mockResolvedValue(undefined);
+    const executor = makeProgressAwareExecutor({
+      pendingConflicts: [{
+        type: SyncActionType.Conflict,
+        path,
+        local: reviewedLocal,
+        remote: {
+          path: movedTo, driveId: "moved-id", size: 1, mtime: 1,
+          eTag: "etag-reviewed", cTag: "",
+        },
+        identityMovedTo: movedTo,
+      }],
+      inspectFile: vi.fn().mockResolvedValue({ status: "present", entry: changedLocal }),
+      stateOverrides: { addPendingConflict },
+    });
+
+    await executor.resolveConflictKeepRemote(path);
+    await waitUntil(() => expect(executor.isSideActionQueued(path)).toBe(false));
+
+    expect(addPendingConflict).toHaveBeenCalledTimes(1);
+    expect(addPendingConflict).toHaveBeenCalledWith(expect.objectContaining({
+      path,
+      local: expect.objectContaining({ hash: "bb".repeat(32) }),
+      remote: expect.objectContaining({ path: movedTo }),
+      identityMovedTo: movedTo,
+    }));
+  });
+
+  it("keeps the cross-path marker when remote drift rebuilds the pending conflict", async () => {
+    const path = "notes/moved-remote.md";
+    const movedTo = "archive/moved-remote.md";
+    const local: LocalFileEntry = {
+      path, hash: "aa".repeat(32), size: 1, mtime: 1, binary: false,
+    };
+    const addPendingConflict = vi.fn().mockResolvedValue(undefined);
+    const executor = makeProgressAwareExecutor({
+      pendingConflicts: [{
+        type: SyncActionType.Conflict,
+        path,
+        local,
+        remote: {
+          path: movedTo, driveId: "old-id", size: 1, mtime: 1,
+          eTag: "etag-old", cTag: "",
+        },
+        identityMovedTo: movedTo,
+      }],
+      inspectFile: vi.fn().mockResolvedValue({ status: "present", entry: local }),
+      getFileMetadata: vi.fn().mockResolvedValue({
+        driveId: "new-id", size: 2, mtime: 2, eTag: "etag-new",
+      }),
+      stateOverrides: { addPendingConflict },
+    });
+
+    await executor.resolveConflictKeepRemote(path);
+    await waitUntil(() => expect(executor.isSideActionQueued(path)).toBe(false));
+
+    expect(addPendingConflict).toHaveBeenCalledTimes(1);
+    expect(addPendingConflict).toHaveBeenCalledWith(expect.objectContaining({
+      path,
+      remote: expect.objectContaining({ path: movedTo, eTag: "etag-new" }),
+      identityMovedTo: movedTo,
+    }));
+  });
+
+  it("does not add the cross-path marker to an ordinary same-path conflict rebuild", async () => {
+    const path = "ordinary.md";
+    const local: LocalFileEntry = {
+      path, hash: "aa".repeat(32), size: 1, mtime: 1, binary: false,
+    };
+    const changedLocal: LocalFileEntry = {
+      ...local, hash: "bb".repeat(32), size: 2, mtime: 2,
+    };
+
+    const localAdd = vi.fn().mockResolvedValue(undefined);
+    const localExecutor = makeProgressAwareExecutor({
+      pendingConflicts: [{
+        type: SyncActionType.Conflict,
+        path,
+        local,
+        remote: {
+          path, driveId: "remote-id", size: 1, mtime: 1, eTag: "etag-old", cTag: "",
+        },
+      }],
+      inspectFile: vi.fn().mockResolvedValue({ status: "present", entry: changedLocal }),
+      stateOverrides: { addPendingConflict: localAdd },
+    });
+    await localExecutor.resolveConflictKeepRemote(path);
+    await waitUntil(() => expect(localExecutor.isSideActionQueued(path)).toBe(false));
+
+    const remoteAdd = vi.fn().mockResolvedValue(undefined);
+    const remoteExecutor = makeProgressAwareExecutor({
+      pendingConflicts: [{
+        type: SyncActionType.Conflict,
+        path,
+        local,
+        remote: {
+          path, driveId: "remote-id", size: 1, mtime: 1, eTag: "etag-old", cTag: "",
+        },
+      }],
+      inspectFile: vi.fn().mockResolvedValue({ status: "present", entry: local }),
+      getFileMetadata: vi.fn().mockResolvedValue({
+        driveId: "remote-id", size: 2, mtime: 2, eTag: "etag-new",
+      }),
+      stateOverrides: { addPendingConflict: remoteAdd },
+    });
+    await remoteExecutor.resolveConflictKeepRemote(path);
+    await waitUntil(() => expect(remoteExecutor.isSideActionQueued(path)).toBe(false));
+
+    for (const add of [localAdd, remoteAdd]) {
+      expect(add).toHaveBeenCalledTimes(1);
+      expect(add.mock.calls[0]![0] as SyncPlanItem).not.toHaveProperty("identityMovedTo");
+    }
+  });
+
   it("refreshes the pending conflict when keepLocal loses the final If-Match race", async () => {
     const path = "upload-raced.md";
     const local: LocalFileEntry = {
@@ -4624,6 +4747,50 @@ describe("Conflict resolution actions report standalone transfer progress", () =
     notice.center.dispose();
   });
 
+  it("fetches a released file whose folder is excluded from sync", async () => {
+    // The user explicitly asked for this file, so the folder exclusion must not
+    // be read as "the local state is uncertain". The same cloud identity and
+    // content gates still apply; the restored file simply stays out of sync.
+    const path = "archive/report.pdf";
+    const content = new Uint8Array([1, 2, 3, 4]).buffer;
+    const hash = await sha256Hex(content);
+    const updateBaseEntry = vi.fn().mockResolvedValue(undefined);
+    const notice = makeNoticeRecorder();
+    const store = makeKeepRemoteFileStore({});
+    const inspectFile = vi.fn(async (
+      _path: string,
+      options?: { allowExcludedForReleasedFile?: boolean },
+    ) => options?.allowExcludedForReleasedFile
+      ? { status: "missing" as const }
+      : { status: "uncertain" as const, reason: "excluded" as const });
+    const downloadFile = vi.fn().mockResolvedValue(content.slice(0));
+    const executor = makeProgressAwareExecutor({
+      inspectFile,
+      getFileMetadata: vi.fn(async () => ({
+        driveId: "remote-id",
+        size: content.byteLength,
+        mtime: 5,
+        eTag: "etag-1",
+        downloadUrl: "https://download.invalid/file",
+        sha256Hash: hash,
+      })),
+      downloadFile,
+      adapterOverrides: store.adapterOverrides,
+      stateOverrides: { updateBaseEntry },
+      noticeCenter: notice.center,
+    });
+
+    const result = await executor.fetchReleasedFile(path);
+
+    expect(result.status).toBe("downloaded");
+    expect(inspectFile).toHaveBeenCalledWith(path, {
+      allowExcludedForReleasedFile: true,
+    });
+    expect(store.files.get(path)?.byteLength).toBe(content.byteLength);
+    expect(updateBaseEntry).toHaveBeenCalledOnce();
+    notice.center.dispose();
+  });
+
   it("restores the pre-release local time when the cloud version is unchanged", async () => {
     // 用户按「修改时间」排序列表（2026-12-02 现场）：取回后这一行要回到释放
     // 前的位置，而不是按云端上传时间或「下载完成的现在」重排。释放前本机时间
@@ -4951,3 +5118,302 @@ describe("Conflict resolution actions report standalone transfer progress", () =
   });
 });
 
+
+describe("cross-path identity conflict keep-local and keep-remote", () => {
+  const sourcePath = "moved-local.md";
+  const targetPath = "renamed-local.md";
+  const identityId = "moved-identity";
+  const filesRootId = TEST_SYNC_SCOPE.filesRootId;
+
+  async function waitUntil(assertion: () => void, attempts = 60): Promise<void> {
+    let lastError: unknown;
+    for (let index = 0; index < attempts; index++) {
+      try {
+        assertion();
+        return;
+      } catch (error) {
+        lastError = error;
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+    }
+    throw lastError;
+  }
+
+  interface CrossPathFixture {
+    executor: SyncExecutor;
+    state: ReturnType<typeof makeActiveV2State>;
+    pendingConflicts: SyncPlanItem[];
+    files: Map<string, ArrayBuffer>;
+    uploadFile: ReturnType<typeof vi.fn>;
+    downloadFile: ReturnType<typeof vi.fn>;
+    removePendingConflict: ReturnType<typeof vi.fn>;
+    archivedAtSourceRemoval: string[][];
+    localBytes: ArrayBuffer;
+    cloudBytes: ArrayBuffer;
+    localHash: string;
+  }
+
+  async function makeCrossPathFixture(options: {
+    driftLocalBytes?: ArrayBuffer;
+    driftRemoteETag?: string;
+  } = {}): Promise<CrossPathFixture> {
+    const baseBytes = new TextEncoder().encode("common base").buffer;
+    const localBytes = new TextEncoder().encode("this device's edit").buffer;
+    const cloudBytes = new TextEncoder().encode("the cloud edit").buffer;
+    const baseHash = await sha256Hex(baseBytes);
+    const localHash = await sha256Hex(localBytes);
+    const cloudHash = await sha256Hex(cloudBytes);
+    const store = makeDownloadLocalStore();
+    store.files.set(sourcePath, localBytes.slice(0));
+    if (options.driftLocalBytes) {
+      store.files.set(sourcePath, options.driftLocalBytes.slice(0));
+    }
+    const committedRemote: RemoteFileEntry = {
+      path: sourcePath,
+      driveId: identityId,
+      parentId: filesRootId,
+      size: baseBytes.byteLength,
+      mtime: 1,
+      eTag: "etag-at-source",
+      cTag: "ctag-base",
+      sha256Hash: baseHash,
+    };
+    const baseEntry: BaseFileEntry = {
+      path: sourcePath,
+      hash: baseHash,
+      size: baseBytes.byteLength,
+      eTag: "etag-at-source",
+    };
+    const reviewedLocal: LocalFileEntry = {
+      path: sourcePath,
+      hash: localHash,
+      size: localBytes.byteLength,
+      mtime: 2,
+      binary: true,
+    };
+    const reviewedRemote: RemoteFileEntry = {
+      path: targetPath,
+      driveId: identityId,
+      parentId: filesRootId,
+      size: cloudBytes.byteLength,
+      mtime: 3,
+      eTag: "etag-at-target",
+      cTag: "ctag-cloud",
+      sha256Hash: cloudHash,
+    };
+    const conflict: SyncPlanItem = {
+      type: SyncActionType.Conflict,
+      path: sourcePath,
+      local: reviewedLocal,
+      remote: reviewedRemote,
+      reason: "reason.identityMove.bothSidesChanged",
+      identityMovedTo: targetPath,
+      decisionToken: {
+        version: 1,
+        vaultName: "testVault",
+        accountId: "account-id",
+        scope: { ...TEST_SYNC_SCOPE, accountId: "account-id" },
+        local: { exists: true, hash: localHash, size: localBytes.byteLength },
+        remote: { exists: true, driveId: identityId, eTag: "etag-at-target" },
+        ancestorHash: baseHash,
+      },
+    };
+    const pendingConflicts: SyncPlanItem[] = [conflict];
+    const removePendingConflict = vi.fn(async (pendingPath: string) => {
+      const index = pendingConflicts.findIndex((item) => item.path === pendingPath);
+      if (index >= 0) pendingConflicts.splice(index, 1);
+    });
+    const state = makeActiveV2State([committedRemote], [baseEntry], {
+      pendingConflicts,
+      removePendingConflict,
+    });
+    const liveETag = options.driftRemoteETag ?? "etag-at-target";
+    const uploadFile = vi.fn().mockResolvedValue({
+      id: identityId,
+      name: "renamed-local.md",
+      size: localBytes.byteLength,
+      eTag: "etag-after-upload",
+      cTag: "ctag-after-upload",
+      parentReference: { id: filesRootId },
+    });
+    const downloadFile = vi.fn().mockResolvedValue(cloudBytes.slice(0));
+    const adapterRemove = store.adapter.remove as ReturnType<typeof vi.fn>;
+    const baseRemove = adapterRemove.getMockImplementation()!;
+    const archivedAtSourceRemoval: string[][] = [];
+    adapterRemove.mockImplementation(async (removedPath: string) => {
+      if (removedPath === sourcePath) {
+        archivedAtSourceRemoval.push(
+          [...store.files.keys()].filter((key) => key.includes("/archive/")),
+        );
+      }
+      return baseRemove(removedPath);
+    });
+    const executor = new SyncExecutor(
+      makeMockOneDrive({
+        uploadFile,
+        downloadFile,
+        getFileMetadata: vi.fn(async (_vault: string, path: string) =>
+          path === targetPath
+            ? {
+                driveId: identityId,
+                parentId: filesRootId,
+                size: cloudBytes.byteLength,
+                mtime: 3,
+                eTag: liveETag,
+                cTag: "ctag-cloud",
+                downloadUrl: "https://download.invalid/cross-path",
+                sha256Hash: cloudHash,
+              }
+            : null),
+      }),
+      {
+        vault: {
+          adapter: store.adapter,
+          getFiles: vi.fn().mockReturnValue([]),
+          getName: vi.fn().mockReturnValue("testVault"),
+          getFileByPath: vi.fn().mockReturnValue(null),
+          getAbstractFileByPath: vi.fn((path: string) =>
+            store.files.has(path) ? new TFile(path) : null),
+          rename: vi.fn(async (file: TFile, next: string) => {
+            const bytes = store.files.get(file.path);
+            if (!bytes) throw new Error(`missing ${file.path}`);
+            store.files.set(next, bytes);
+            store.files.delete(file.path);
+            file.path = next;
+          }),
+        },
+        scanAll: vi.fn().mockResolvedValue({
+          entries: [],
+          skippedLarge: [],
+          failedPaths: [],
+          skippedCount: 0,
+        }),
+        inspectFile: store.inspectFile,
+        scanFile: vi.fn().mockResolvedValue(null),
+        shouldSyncPath: vi.fn().mockReturnValue(true),
+        shouldSyncFolderPath: vi.fn().mockReturnValue(true),
+      } as unknown as LocalScanner,
+      state,
+      "testVault",
+    );
+    return {
+      executor,
+      state,
+      pendingConflicts,
+      files: store.files,
+      uploadFile,
+      downloadFile,
+      removePendingConflict,
+      archivedAtSourceRemoval,
+      localBytes,
+      cloudBytes,
+      localHash,
+    };
+  }
+
+  it("keep-local writes the local bytes to the moved identity and lands the identity at the moved-to path", async () => {
+    const fixture = await makeCrossPathFixture();
+
+    await fixture.executor.resolveConflictKeepLocal(sourcePath);
+    await waitUntil(() =>
+      expect(fixture.executor.isSideActionQueued(sourcePath)).toBe(false));
+
+    expect(fixture.uploadFile).toHaveBeenCalledTimes(1);
+    const uploadCall = fixture.uploadFile.mock.calls[0]!;
+    expect(uploadCall[1]).toBe(targetPath);
+    expect(uploadCall[4]).toBe("etag-at-target");
+    expect(uploadCall[5]).toBe(identityId);
+    expect(await sha256Hex(uploadCall[2] as ArrayBuffer)).toBe(fixture.localHash);
+
+    // The durable checkpoint was accepted by the V2 reducer: the fake state's
+    // real reducer moved the identity and its anchor, and cleared the ledger.
+    expect(fixture.state.mutationLedger).toEqual([]);
+    expect(fixture.state.remoteSnapshot.map((entry) => entry.path)).toEqual([targetPath]);
+    expect(fixture.state.remoteSnapshot[0]!.driveId).toBe(identityId);
+    expect(fixture.state.baseSnapshot.map((entry) => entry.path)).toEqual([targetPath]);
+    expect(fixture.state.baseSnapshot[0]!.hash).toBe(fixture.localHash);
+    expect(fixture.state.baseSnapshot[0]!.eTag).toBe("etag-after-upload");
+
+    // The local file lives at the moved-to path; the old path is gone.
+    expect(fixture.files.has(sourcePath)).toBe(false);
+    expect(fixture.files.has(targetPath)).toBe(true);
+    expect(await sha256Hex(fixture.files.get(targetPath)!)).toBe(fixture.localHash);
+
+    expect(fixture.pendingConflicts).toEqual([]);
+    expect(fixture.removePendingConflict).toHaveBeenCalledWith(sourcePath);
+  });
+
+  it("keep-local writes nothing when the reviewed local version drifted", async () => {
+    const fixture = await makeCrossPathFixture({
+      driftLocalBytes: new TextEncoder().encode("drifted after review").buffer,
+    });
+
+    await fixture.executor.resolveConflictKeepLocal(sourcePath);
+    await waitUntil(() =>
+      expect(fixture.executor.isSideActionQueued(sourcePath)).toBe(false));
+
+    expect(fixture.uploadFile).not.toHaveBeenCalled();
+    expect(fixture.state.mutationLedger).toEqual([]);
+    expect(fixture.state.remoteSnapshot.map((entry) => entry.path)).toEqual([sourcePath]);
+    expect(fixture.state.baseSnapshot.map((entry) => entry.path)).toEqual([sourcePath]);
+    expect(fixture.files.has(targetPath)).toBe(false);
+    expect(fixture.files.has(sourcePath)).toBe(true);
+    expect(fixture.pendingConflicts.map((item) => item.path)).toEqual([sourcePath]);
+    expect(fixture.removePendingConflict).not.toHaveBeenCalled();
+  });
+
+  it("keep-remote archives the local version, then materializes the cloud version at the moved-to path", async () => {
+    const fixture = await makeCrossPathFixture();
+
+    await fixture.executor.resolveConflictKeepRemote(sourcePath);
+    await waitUntil(() =>
+      expect(fixture.executor.isSideActionQueued(sourcePath)).toBe(false));
+
+    // Archive-before-delete: at the moment the old local path is removed, an
+    // archive copy holding the reviewed local bytes already exists.
+    expect(fixture.archivedAtSourceRemoval).toHaveLength(1);
+    const archiveKeys = fixture.archivedAtSourceRemoval[0]!;
+    expect(archiveKeys.length).toBeGreaterThan(0);
+    const archivedMatches = await Promise.all(archiveKeys.map(async (key) =>
+      await sha256Hex(fixture.files.get(key) ?? new ArrayBuffer(0))));
+    expect(archivedMatches).toContain(fixture.localHash);
+
+    // The cloud version now lives at the moved-to path; the old local copy is
+    // gone and the identity/anchor were moved there by the accepted reducer
+    // checkpoint (mutation ledger cleared = no unresolved record).
+    expect(fixture.state.mutationLedger).toEqual([]);
+    expect(fixture.downloadFile).toHaveBeenCalledTimes(1);
+    expect(fixture.files.has(sourcePath)).toBe(false);
+    expect(fixture.files.has(targetPath)).toBe(true);
+    expect(await sha256Hex(fixture.files.get(targetPath)!))
+      .toBe(await sha256Hex(fixture.cloudBytes));
+    expect(fixture.state.remoteSnapshot.map((entry) => entry.path)).toEqual([targetPath]);
+    expect(fixture.state.baseSnapshot.map((entry) => entry.path)).toEqual([targetPath]);
+    expect(fixture.state.baseSnapshot[0]!.hash)
+      .toBe(await sha256Hex(fixture.cloudBytes));
+    expect(fixture.state.baseSnapshot[0]!.eTag).toBe("etag-at-target");
+    expect(fixture.pendingConflicts).toEqual([]);
+    expect(fixture.removePendingConflict).toHaveBeenCalledWith(sourcePath);
+  });
+
+  it("keep-remote writes nothing and keeps the row when the reviewed remote version drifted", async () => {
+    const fixture = await makeCrossPathFixture({
+      driftRemoteETag: "etag-at-target-drifted",
+    });
+
+    await fixture.executor.resolveConflictKeepRemote(sourcePath);
+    await waitUntil(() =>
+      expect(fixture.executor.isSideActionQueued(sourcePath)).toBe(false));
+
+    expect(fixture.downloadFile).not.toHaveBeenCalled();
+    expect(fixture.state.mutationLedger).toEqual([]);
+    expect(fixture.state.remoteSnapshot.map((entry) => entry.path)).toEqual([sourcePath]);
+    expect(fixture.state.baseSnapshot.map((entry) => entry.path)).toEqual([sourcePath]);
+    expect(fixture.files.has(targetPath)).toBe(false);
+    expect(fixture.files.has(sourcePath)).toBe(true);
+    expect([...fixture.files.keys()].some((key) => key.includes("/archive/")))
+      .toBe(false);
+    expect(fixture.pendingConflicts.map((item) => item.path)).toEqual([sourcePath]);
+    expect(fixture.removePendingConflict).not.toHaveBeenCalled();
+  });
+});

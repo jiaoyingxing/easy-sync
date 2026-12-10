@@ -175,6 +175,56 @@ describe("remote community-plugin catalog", () => {
     });
   });
 
+  describe("drive identity guard", () => {
+    const PERSONAL_DRIVE_UPPER = "842E8D68B92FD8D7";
+    const PERSONAL_DRIVE_LOWER = "842e8d68b92fd8d7";
+
+    function itemsOnDrive(driveId: string): DriveItem[] {
+      return items(10).map((item) => ({
+        ...item,
+        parentReference: { ...item.parentReference, driveId },
+      }));
+    }
+
+    it("accepts OneDrive Personal drive ids that differ only by case", async () => {
+      const catalog = await buildRemoteCommunityPluginCatalog({
+        scope: { ...SCOPE, driveId: PERSONAL_DRIVE_UPPER },
+        configDir: ".obsidian",
+        items: itemsOnDrive(PERSONAL_DRIVE_LOWER),
+        manifestObservations: [],
+        observedAt: 10,
+        previous: null,
+      });
+
+      expect(catalog.entries.map((entry) => entry.pluginId))
+        .toEqual(["calendar", "partial"]);
+    });
+
+    it("rejects items from a genuinely different drive and names the item", async () => {
+      await expect(buildRemoteCommunityPluginCatalog({
+        scope: { ...SCOPE, driveId: PERSONAL_DRIVE_UPPER },
+        configDir: ".obsidian",
+        items: itemsOnDrive("1111222233334444"),
+        manifestObservations: [],
+        observedAt: 10,
+        previous: null,
+      })).rejects.toThrow(
+        "Remote plugin catalog item belongs to another drive: config",
+      );
+    });
+
+    it("keeps strict comparison for non-Personal drive id shapes", async () => {
+      await expect(buildRemoteCommunityPluginCatalog({
+        scope: { ...SCOPE, driveId: "BusinessDriveId" },
+        configDir: ".obsidian",
+        items: itemsOnDrive("businessdriveid"),
+        manifestObservations: [],
+        observedAt: 10,
+        previous: null,
+      })).rejects.toThrow("Remote plugin catalog item belongs to another drive");
+    });
+  });
+
   it("drops malformed cache instead of converting it into an empty cloud", async () => {
     const catalog = await buildRemoteCommunityPluginCatalog({
       scope: SCOPE,

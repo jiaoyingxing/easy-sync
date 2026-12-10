@@ -45,7 +45,11 @@ import {
   upsertBaseStateEnvelopeV2,
 } from "./file-state-controller-v2";
 import {
+  crossPathIdentityConflictItemV2,
+  identityMovePendingItem,
   planIdentityRenamesFromStateV2,
+  settleIdentityMoveVerificationV2,
+  type IdentityMoveVerificationV2,
   type IdentityRenameActionV2,
 } from "./identity-rename-v2";
 import {
@@ -222,15 +226,7 @@ interface CanonicalIdentityReplacementV2 {
   base: BaseFileEntry;
 }
 
-interface CanonicalIdentityMoveVerificationV2 {
-  anchorId: string;
-  remoteId: string;
-  fromPath: string;
-  toPath: string;
-  local: LocalFileEntry;
-  remote: RemoteFileEntry;
-  base: BaseFileEntry;
-}
+type CanonicalIdentityMoveVerificationV2 = IdentityMoveVerificationV2;
 
 interface PendingContentComparisonV2 {
   path: string;
@@ -1901,6 +1897,11 @@ interface ApplyIdentityConflictActionInputV2 {
   protectedRoots: ReadonlySet<string>;
   fileItems: SyncPlanItem[];
   deferredItems: SyncPlanItem[];
+  /** Local entries of this round: a cross-path identity conflict needs both
+   *  sides to become a user decision instead of an executor deferral. */
+  localFiles: readonly LocalFileEntry[];
+  /** Remote entries of this round, for the same reason (cloud side). */
+  remoteFilesById: ReadonlyMap<string, RemoteFileEntry>;
 }
 
 /**
@@ -1917,6 +1918,8 @@ function applyIdentityConflictActionV2({
   protectedRoots,
   fileItems,
   deferredItems,
+  localFiles,
+  remoteFilesById,
 }: ApplyIdentityConflictActionInputV2): SyncPlanItem[] {
   if (
     [...protectedRoots].some((root) =>
@@ -1967,6 +1970,17 @@ function applyIdentityConflictActionV2({
     action.reason === "replacement-with-local-relocation"
     || action.reason === "same-path-identity-occupied"
     || action.reason === "remote-identity-missing";
+  const crossPath = crossPathIdentityConflictItemV2({
+    reason: action.reason,
+    path: action.path,
+    movedTo: action.relatedPath,
+    localFiles,
+    remoteFilesById,
+  });
+  if (crossPath) {
+    fileItems.push(crossPath);
+    return fileItems;
+  }
   deferredItems.push({
     type: SyncActionType.FolderDeferred,
     path: action.path,
@@ -2136,6 +2150,8 @@ function applyIdentityRenameActionsV2(args: {
         protectedRoots,
         fileItems,
         deferredItems,
+        localFiles,
+        remoteFilesById,
       });
       continue;
     }
@@ -2504,7 +2520,7 @@ export async function finalizeCanonicalPlanCandidateV2(
   for (const verification of identityMoveVerifications) {
     const counters = await settleIdentityMoveVerificationV2({
       verification,
-      verifiedRemoteContentHashesById: input.verifiedRemoteContentHashesById,
+      cachedRemoteContentHashesById: input.verifiedRemoteContentHashesById,
       resolveRemoteContentHash: input.resolveRemoteContentHash,
       identityItems,
       identityResults,
@@ -2773,13 +2789,6 @@ export async function finalizeCanonicalPlanCandidateV2(
   };
 }
 
-/** Download-counter snapshot returned by one identity verification pass. */
-interface IdentityVerificationCountersV2 {
-  identityCachedEvidence: number;
-  identityDownloads: number;
-  remainingDownloadBudget: number;
-}
-
 /** Cached remote content hashes by drive id, as supplied by the caller. */
 type VerifiedRemoteContentHashesByIdV2 =
   FinalizeCanonicalPlanInputV2["verifiedRemoteContentHashesById"];
@@ -2787,122 +2796,11 @@ type VerifiedRemoteContentHashesByIdV2 =
 type ResolveRemoteContentHashV2 =
   FinalizeCanonicalPlanInputV2["resolveRemoteContentHash"];
 
-/**
- * Settle one identity move verification against the current content
- * evidence: the recorded hash, the verified-hash lookup or one budgeted
- * download decide equality, then the verification contributes either the
- * public local-move action or a pending deferral plus one result entry. The
- * caller's containers are threaded by reference; the returned counter
- * snapshot replaces the caller's bindings.
- */
-async function settleIdentityMoveVerificationV2(args: {
-  verification: CanonicalIdentityMoveVerificationV2;
-  verifiedRemoteContentHashesById: VerifiedRemoteContentHashesByIdV2;
-  resolveRemoteContentHash: ResolveRemoteContentHashV2;
-  identityItems: SyncPlanItem[];
-  identityResults: ContentVerificationResultV2[];
-  identityProgressTotal: number;
+/** Download-counter snapshot returned by one identity verification pass. */
+interface IdentityVerificationCountersV2 {
   identityCachedEvidence: number;
   identityDownloads: number;
   remainingDownloadBudget: number;
-}): Promise<IdentityVerificationCountersV2> {
-  const {
-    verification,
-    verifiedRemoteContentHashesById,
-    resolveRemoteContentHash,
-    identityItems,
-    identityResults,
-    identityProgressTotal,
-  } = args;
-  let {
-    identityCachedEvidence,
-    identityDownloads,
-    remainingDownloadBudget,
-  } = args;
-  const counters = (): IdentityVerificationCountersV2 => ({
-    identityCachedEvidence,
-    identityDownloads,
-    remainingDownloadBudget,
-  });
-
-  let remoteHash = verification.remote.sha256Hash?.toLowerCase();
-  let proof: ContentEqualityProof = remoteHash
-    ? "remoteSha256"
-    : "insufficientEvidence";
-  if (!remoteHash) {
-    remoteHash = verifiedRemoteContentHashesById
-      ?.get(verification.remote.driveId)
-      ?.toLowerCase();
-    if (remoteHash) proof = "verifiedRemoteReceipt";
-  }
-  let downloadedThisRound = false;
-  if (remoteHash) {
-    identityCachedEvidence++;
-  } else if (remainingDownloadBudget > 0) {
-    remainingDownloadBudget--;
-    identityDownloads++;
-    downloadedThisRound = true;
-    try {
-      remoteHash = (
-        await resolveRemoteContentHash({
-          type: SyncActionType.Conflict,
-          path: verification.toPath,
-          local: verification.local,
-          remote: verification.remote,
-          reason: "reason.identityMove.verificationFailed",
-        }, {
-          current: identityDownloads,
-          total: identityProgressTotal,
-        })
-      ).toLowerCase();
-      proof = "downloadedSha256";
-    } catch (error) {
-      identityItems.push(identityMovePendingItem(
-        verification.toPath,
-        "reason.identityMove.verificationFailed",
-      ));
-      identityResults.push({
-        path: verification.toPath,
-        outcome: "failed",
-        downloaded: true,
-        error: describeError(error),
-      });
-      return counters();
-    }
-  } else {
-    identityItems.push(identityMovePendingItem(
-      verification.toPath,
-      "reason.identityMove.verificationFailed",
-    ));
-    return counters();
-  }
-
-  const equal =
-    verification.local.hash === verification.base.hash
-    && verification.local.size === verification.base.size
-    && verification.remote.size === verification.base.size
-    && remoteHash === verification.base.hash;
-  if (equal) {
-    identityItems.push({
-      type: SyncActionType.MoveLocalFile,
-      path: verification.toPath,
-      renameFrom: verification.fromPath,
-      local: { ...verification.local },
-      remote: { ...verification.remote },
-    });
-  } else {
-    identityItems.push(identityMovePendingItem(
-      verification.toPath,
-      "reason.identityMove.contentChanged",
-    ));
-  }
-  identityResults.push({
-    path: verification.toPath,
-    outcome: equal ? "equal" : "different",
-    proof,
-    downloaded: downloadedThisRound,
-  });
-  return counters();
 }
 
 /**
@@ -3422,17 +3320,6 @@ function identityMoveConflictReason(
   }
 }
 
-function identityMovePendingItem(
-  path: string,
-  reason: PlanReason,
-): SyncPlanItem {
-  return {
-    type: SyncActionType.FolderDeferred,
-    path,
-    reason,
-  };
-}
-
 /**
  * Seal the only executable V2 plan identity.
  *
@@ -3909,6 +3796,8 @@ interface CanonicalPlanItemFactsV2 {
     remoteHash: string;
   } | null;
   localOnlyCopyKind: string | null;
+  /** Cloud path of a cross-path identity conflict; null for every ordinary item. */
+  identityMovedTo: string | null;
 }
 
 function canonicalPlanItemFactsV2(item: SyncPlanItem): CanonicalPlanItemFactsV2 {
@@ -3991,6 +3880,7 @@ function canonicalPlanItemFactsV2(item: SyncPlanItem): CanonicalPlanItemFactsV2 
       : null,
     // Appended last on purpose: the key list below fixes this order.
     localOnlyCopyKind: item.localOnlyCopyKind ?? null,
+    identityMovedTo: item.identityMovedTo ?? null,
   };
 }
 
@@ -4010,6 +3900,7 @@ const CANONICAL_PLAN_ITEM_FACT_NAMES_V2 = [
   "decisionToken",
   "contentComparison",
   "localOnlyCopyKind",
+  "identityMovedTo",
 ] as const;
 
 /**
