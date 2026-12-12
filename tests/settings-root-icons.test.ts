@@ -98,7 +98,7 @@ describe("settings root icons", () => {
   it("设置页签在构造期带左栏图标，补挂观察器挂在本页容器上", () => {
     const tab = new EasySyncSettingTab(createMockPlugin());
     expect(tab.icon).toBe(SETTINGS_TAB_ICON);
-    const source = readFileSync("src/ui/settings-tab.ts", "utf8");
+    const source = readFileSync("src/ui/settings/tab.ts", "utf8");
     expect(source).toContain("this.icon = SETTINGS_TAB_ICON;");
     expect(source).toContain("new MutationObserver(");
     expect(source).toContain(".observe(this.containerEl");

@@ -47,7 +47,7 @@ describe("confirm modal numbered steps (2026-10-31)", () => {
       "src/ui/config-sync-modal.ts",
       "src/ui/mutation-recovery-resolution-modal.ts",
       "src/ui/settings-page-rows.ts",
-      "src/ui/settings-tab.ts",
+      "src/ui/settings/pages/maintenance.ts",
       "src/ui/sync-view.ts",
     ];
     const offenders: string[] = [];
@@ -71,7 +71,7 @@ describe("confirm modal numbered steps (2026-10-31)", () => {
       "src/main.ts",
       "src/ui/config-sync-modal.ts",
       "src/ui/settings-page-rows.ts",
-      "src/ui/settings-tab.ts",
+      "src/ui/settings/pages/maintenance.ts",
     ];
     const offenders: string[] = [];
     for (const rel of filesToScan) {

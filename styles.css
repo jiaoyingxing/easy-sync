@@ -341,12 +341,12 @@ body.is-mobile .easy-sync-webdav-config-actions .easy-sync-modal-footer button.m
 /* 句内官方齿轮（2026-10-24 用户要求）：「同步范围」说明句以 ⚙ 字符指代
    下方每行的设置按钮，渲染时替换为与按钮同款的 lucide「settings」图标；
    随文字字号缩放、按基线对齐。 */
-.easy-sync-inline-gear {
+.easy-sync-inline-icon {
   display: inline-flex;
   vertical-align: -0.15em;
 }
 
-.easy-sync-inline-gear svg {
+.easy-sync-inline-icon svg {
   width: 1em;
   height: 1em;
 }
@@ -2393,14 +2393,14 @@ body:not(.is-mobile) .modal.mod-settings .easy-sync-settings-tab {
 .easy-sync-settings-footer-copyright {
   margin: 10px 0 0;
   color: var(--text-muted);
-  font-size: calc(var(--font-ui-smaller) - 1px);
+  font-size: var(--font-ui-smaller);
   line-height: 1.6;
 }
 
 .easy-sync-settings-footer-license {
   margin: 1px 0 0;
   color: var(--text-faint);
-  font-size: calc(var(--font-ui-smaller) - 1px);
+  font-size: var(--font-ui-smaller);
   line-height: 1.6;
 }
 
@@ -2431,14 +2431,21 @@ body.is-phone .easy-sync-settings-tab {
   min-width: 0;
 }
 
-/* 支持页「我的其他插件」插件行：保留现有图标＋chevron；整行是外链，交互与根级
-   导航行同型（mod-navigable＋role=link），焦点走宿主 `.setting-item:focus-visible`，
-   不自绘悬停／焦点底纹。 */
-.setting-group.mod-list.easy-sync-settings-support-picks {
+/* 支持页三组的共用行节奏（2026-12-11 用户拍板：顶部从「一栏文字＋两枚按钮」改成
+   三栏——说明行、GitHub 行、小红书行，与下方「我的其他插件」同构；2026-12-12 插件行
+   与联系行合并成一个行构造器与一套行类名，内衬、图标块、分隔线只在这里定义一次）。
+   整行是入口，交互由 `makeRowActivatable` 统一给（mod-navigable＋role＋tabindex＋
+   Enter／空格），焦点走宿主 `.setting-item:focus-visible`，不自绘悬停／焦点底纹。 */
+.setting-group.mod-list.easy-sync-settings-support-rows {
   --setting-items-padding-x: 16px;
 }
 
-.setting-group.mod-list.easy-sync-settings-support-picks .setting-item.easy-sync-settings-support-pick {
+/* 组内首行不画分隔线（插件行或顶部说明行都可能是首行）。 */
+.setting-group.mod-list.easy-sync-settings-support-rows .setting-item:is(.easy-sync-settings-support-row-first, .easy-sync-settings-support-intro)::before {
+  content: none;
+}
+
+.setting-group.mod-list.easy-sync-settings-support-rows .setting-item.easy-sync-settings-support-row {
   display: flex;
   align-items: center;
   gap: 12px;
@@ -2448,74 +2455,80 @@ body.is-phone .easy-sync-settings-tab {
   cursor: pointer;
 }
 
-.setting-group.mod-list.easy-sync-settings-support-picks .setting-item.easy-sync-settings-support-pick-first::before {
-  content: none;
+/* 顶部说明行：只有标题＋说明两行字，不可点，所以不占图标块那一列。上内衬 20px
+   与其它子页首个设置行的行内衬一致（2026-12-11 用户目测「最上面的字离顶部太近」
+   后对齐：实测「关于」页首个行名距卡片顶 20px，本行原为 2px）。 */
+.setting-group.mod-list.easy-sync-settings-support-rows .setting-item.easy-sync-settings-support-intro {
+  display: block;
+  padding: 20px 16px 12px;
+  border: none;
+  background: transparent;
+  cursor: default;
 }
 
-.easy-sync-settings-support-pick {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  cursor: pointer;
-}
-
-.easy-sync-settings-support-pick-icon {
+/* 行图标底块（2026-12-12 用户拍板）：插件行与联系入口同一套「实心底＋反色图标」
+   语法。默认取主题强调色（`--interactive-accent` 底＋`--text-on-accent` 图标，
+   深浅主题各给各的实心色，不写死）；联系行用品牌色修饰，灰＝GitHub、淡红＝小红书
+   （#ec6b78，比品牌红淡一档）。 */
+.easy-sync-settings-support-row-icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   width: 34px;
   height: 34px;
   flex: 0 0 auto;
-  border-radius: 9px;
-  background: hsla(var(--color-accent-hsl), 0.1);
-  color: var(--text-accent);
+  border-radius: var(--radius-m);
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
 }
 
-.easy-sync-settings-support-pick-icon svg {
+.easy-sync-settings-support-row-icon--neutral {
+  background: #4a4a4a;
+  color: #fff;
+}
+
+.easy-sync-settings-support-row-icon--brand {
+  background: #ec6b78;
+  color: #fff;
+}
+
+.easy-sync-settings-support-row-icon svg {
   display: block;
-  width: 18px;
-  height: 18px;
+  width: var(--icon-s);
+  height: var(--icon-s);
 }
 
-.easy-sync-settings-support-pick-info {
+.easy-sync-settings-support-row-info {
   flex: 1;
   min-width: 0;
 }
 
-.easy-sync-settings-support-pick-name {
+.easy-sync-settings-support-row-name {
   display: block;
   color: var(--text-normal);
   font-size: var(--font-ui-small);
   line-height: 1.35;
 }
 
-.easy-sync-settings-support-pick-desc {
+.easy-sync-settings-support-row-desc {
   display: block;
   margin-top: 1px;
   color: var(--text-muted);
-  font-size: calc(var(--font-ui-smaller) - 1px);
+  font-size: var(--font-ui-smaller);
   line-height: 1.45;
 }
 
-.easy-sync-settings-support-pick-chevron {
+.easy-sync-settings-support-row-chevron {
   display: inline-flex;
   align-items: center;
   flex: 0 0 auto;
   color: var(--text-faint);
 }
 
-.easy-sync-settings-support-pick-chevron svg {
+.easy-sync-settings-support-row-chevron svg {
   display: block;
-  width: 15px;
-  height: 15px;
-}
-
-body.is-phone .setting-group.mod-list.easy-sync-settings-support-picks {
-  --setting-items-padding-x: 16px;
-}
-
-body.is-phone .setting-group.mod-list.easy-sync-settings-support-picks .setting-item.easy-sync-settings-support-pick {
-  padding: 10px 16px;
+  width: var(--icon-s);
+  height: var(--icon-s);
 }
 
 /* 「显示」页「图标含义」说明组（2026-11-29 用户拍板）：复用「我的其他插件」
@@ -2584,52 +2597,6 @@ body.is-phone .setting-group.mod-list.easy-sync-settings-support-picks .setting-
   line-height: 1.4;
 }
 
-body.is-phone .setting-group.mod-list.easy-sync-status-legend .setting-item.easy-sync-status-legend-row {
-  padding: 8px 16px;
-}
-
-/* 支持页底部小字：复用根页页脚许可的样式，贴页面底部；页面内容用纵向 flex
-   把这一组压到底，和根页页脚的「同构」一致。 */
-.setting-page:has(.easy-sync-settings-support-note-group) .setting-page-content {
-  display: flex;
-  flex-direction: column;
-  min-height: 100%;
-}
-
-.easy-sync-settings-support-note-group {
-  margin-top: auto;
-  padding-top: var(--size-4-8);
-  background: transparent;
-  border: none;
-  border-radius: 0;
-}
-
-/* 压过宿主 `.setting-group+.setting-group` 的 24px 上边距，让页底小字真正落底。 */
-.setting-page .setting-group.easy-sync-settings-support-note-group {
-  margin-top: auto;
-}
-
-.easy-sync-settings-support-note-group .setting-items {
-  background: transparent;
-  padding: 0;
-  border: none;
-  border-radius: 0;
-}
-
-.setting-page .setting-group.easy-sync-settings-support-note-group .setting-item {
-  display: block;
-  padding: 0;
-  border: none;
-  background: transparent;
-}
-
-.setting-page .setting-group.easy-sync-settings-support-note-group .setting-item::before {
-  content: none;
-}
-
-.easy-sync-settings-support-note-row {
-  text-align: center;
-}
 
 /* Dedicated cloud cleanup affordance (route A first slice). */
 .easy-sync-plugin-cloud-cleanup-trigger {

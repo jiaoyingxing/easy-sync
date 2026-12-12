@@ -393,6 +393,9 @@ describe("F1 分账键清单的完整性", () => {
     // 切换云端后的「首轮须手动」标记：哪台设备切过就由哪台自己跑第一轮，
     // 不跟着账本走（F3-c）。
     "easy-sync-activation-first-manual",
+    // F49 观测回流：记录本机索引与实时云端的矛盾，只描述这台设备还要不要重看
+    // 一遍云端，不跟账本走（另一台设备有自己的索引与游标）。
+    "easy-sync-remote-identity-disputes",
     "sync-auto-merge",
     "sync-auto-conflict-policy",
     "notification-popups",

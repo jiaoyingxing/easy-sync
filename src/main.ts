@@ -119,12 +119,7 @@ import {
   type DiagCategory,
   type DiagEntry,
 } from "./sync/diagnostic-logger";
-import {
-  describeMissingRunSummaries,
-  DIAG_RUN_SUMMARY_LIMIT,
-  formatDiagRunSummaryTable,
-  type DiagRunSummary,
-} from "./sync/diagnostic-run-summary";
+import { type DiagRunSummary } from "./sync/diagnostic-run-summary";
 import {
   EasySyncSettingTab,
   createEasySyncSettingTab,
@@ -246,25 +241,22 @@ import {
 import { readBakedBuildVersion } from "./build-version";
 import { sha256Hex } from "./crypto";
 import {
-  collectDownloadTransferEvidence,
-  formatDownloadTransferSection,
-} from "./sync/diagnostic-download-evidence";
-import {
   buildConflictEvidence,
   computeChangedPluginDataKeys,
   type DiagnosticResetFacts,
   extractPreResetReportCore,
   findLatestAutomaticHandlingSummary,
-  findLatestNetworkSummary,
-  findLatestPhaseSummary,
   findLatestSharedProtocolProfileSummary,
-  findLatestTransferSummary,
   fingerprintOpaqueValue,
   formatBuildVersionEvidence,
+  formatCloudClientEnvironmentSection,
   formatDiagnosticAutomaticSyncSummary,
   formatRecentPluginDataWrites,
   formatSyncFileErrorFactSuffix,
   formatV2StorageAuthorityEvidence,
+  formatDiagData,
+  formatRunSummarySection,
+  countJournalAndLockErrors,
   parseDiagnosticResetFacts,
   PRE_RESET_REPORT_EMBED_CHAR_LIMIT,
   projectSyncFileErrorFactColumns,
@@ -332,6 +324,7 @@ import {
 } from "./sync/community-plugin-deletion-boundary";
 import {
   buildCommunityPluginInventory,
+  withCommunityPluginDisplayFacts,
   type CommunityPluginInventoryItem,
 } from "./sync/community-plugin-inventory";
 import {
@@ -772,10 +765,16 @@ type DiagnosticReportRenderContext = {
   reportI18n: I18n;
   fmt: (ts: number) => string;
   fmtShort: (ts: number) => string;
+  /** 带年份的完整时刻（年月日时分秒）；只用于报告顶部生成时间。 */
+  fmtFull: (ts: number) => string;
   formatActionLabel: (type?: SyncActionType) => string;
+  /** 字节数的人类可读写法，报告各节共用一份（不在节内重复定义）。 */
+  formatSize: (bytes?: number) => string;
   now: Date;
   auth: AuthModule["authState"] | undefined;
   reportState: EasySyncPlugin["state"];
+  /** 同步历史（新→旧）；无状态时为空数组。 */
+  history: StateManager["syncHistory"];
   resetFacts: DiagnosticResetFacts | null;
   platformLabel: string;
   automaticActivity: string;
@@ -797,18 +796,12 @@ type DiagnosticReportRenderContext = {
   vaultFingerprint: Awaited<ReturnType<typeof fingerprintOpaqueValue>>;
   filesRootFingerprint: Awaited<ReturnType<typeof fingerprintOpaqueValue>>;
   v2DatabaseFingerprint: Awaited<ReturnType<typeof fingerprintOpaqueValue>>;
-};
-
-/** Values declared inside a report section and consumed by a later section. */
-type DiagnosticReportProvidedValues = {
+  /** 一次日志快照（500 条窗口 + 窗口外的轮次摘要）；各节只读同一份。 */
   diagAll: DiagEntry[];
-  /** Rounds bypassed from the same snapshot before its 500-entry window. */
   runSummaries: DiagRunSummary[];
   remoteScopeRecoverySummary:
     | StateManager["syncHistory"][number]["remoteScopeRecovery"]
     | NonNullable<EasySyncPlugin["progressStore"]>["state"]["recoveryVerification"];
-  history: StateManager["syncHistory"];
-  formatSize: (bytes?: number) => string;
 };
 
 /** 宿主未公开的菜单分组名单机制：addSections 把给定名单插进 Host 已声明
@@ -881,11 +874,11 @@ export default class EasySyncPlugin extends Plugin {
   autoSyncRestoreInterval = DEFAULT_AUTO_SYNC_INTERVAL_MINUTES;
   autoSyncRestoreChangeDelaySeconds = DEFAULT_AUTO_SYNC_CHANGE_DELAY_SECONDS;
   autoSyncRestoreOnStartup = DEFAULT_AUTO_SYNC_ON_STARTUP;
-  /** EasySync self-sync is no longer a user choice: the running build has to
-   *  reach the other devices, so the plugin directory is always part of the
-   *  scope. Devices still carrying the old opt-in `false` are moved through
-   *  the scope transaction on the next state load — see
-   *  `ensureEasySyncSelfSyncScope`. */
+  /** EasySync self-sync (device-local scope switch, default on): its own
+   *  `main.js` / `manifest.json` / `styles.css` are in scope so running builds
+   *  reach the other devices by default. The stored boolean wins, so a user who
+   *  turns it off keeps it off across reloads; every change goes through
+   *  `updateSyncPathSettings` (the shared scope transaction). */
   syncPluginFiles = true;
   syncMaxFileSizeMb = DEFAULT_MAX_FILE_SIZE_MB;
   automaticHandlingPolicy: AutomaticHandlingPolicy = {
@@ -1205,9 +1198,6 @@ export default class EasySyncPlugin extends Plugin {
   private settingsSyncRefreshTimer: TimeoutHandle | null = null;
   private settingsSyncRefreshAt = 0;
   private stateLoadPromise: Promise<void> | null = null;
-  /** One attempt per reload for the retired self-sync opt-in: see
-   *  `ensureEasySyncSelfSyncScope`. */
-  private selfSyncScopeTransitionAttempted = false;
   private readonly operationLifecycle = new OperationLifecycle();
   private readonly startupPerformance = new StartupPerformanceTracker();
   private communityPluginInventoryRevision = 0;
@@ -4577,36 +4567,6 @@ export default class EasySyncPlugin extends Plugin {
       this.stateLoadPromise = null;
     });
     await this.stateLoadPromise;
-    await this.ensureEasySyncSelfSyncScope();
-  }
-
-  /**
-   * Device-local transition for the retired "EasySync self-sync" switch.
-   *
-   * The plugin directory entering the scope is a real scope expansion, so it
-   * runs the same settings transaction a user toggle used to run. Writing the
-   * value in place would not do: the persisted remote index still reads
-   * `complete` while physically missing the newly in-scope folder, and only
-   * the scope-expansion marker makes the next round rebuild it from a
-   * complete remote identity snapshot.
-   *
-   * Devices that already carry `true`, and fresh installs, are a no-op. One
-   * attempt per reload: a failure (sync in flight, recovery block, migration
-   * hold) leaves the plugin directory out of scope — the safe direction — and
-   * the next reload retries.
-   */
-  private async ensureEasySyncSelfSyncScope(): Promise<void> {
-    if (this.selfSyncScopeTransitionAttempted || this.syncPluginFiles) return;
-    this.selfSyncScopeTransitionAttempted = true;
-    try {
-      await this.updateSyncPathSettings({ syncPluginFiles: true });
-    } catch (error) {
-      this.diag.warn(
-        "state",
-        "EasySync self-sync scope transition did not run; the plugin directory stays out of scope until the next reload",
-        describeError(error),
-      );
-    }
   }
 
   /**
@@ -9939,7 +9899,8 @@ export default class EasySyncPlugin extends Plugin {
     const { configDir, pluginDir } = getEasySyncPaths(this.app.vault, this.manifest.id);
     const pluginDirPrefix = `${pluginDir}/`;
 
-    // EasySync self-sync (always on — see ensureEasySyncSelfSyncScope)
+    // EasySync self-sync (device-local switch; the scope transaction owns
+    // off→on expansion and the complete remote identity snapshot)
     if (settings.syncPluginFiles) paths.add(pluginDirPrefix);
 
     // Editor
@@ -11000,32 +10961,15 @@ export default class EasySyncPlugin extends Plugin {
     await this.ensureCommunityPluginParticipationInitialized();
     await this.scheduleCommunityPluginLocalReconciliation("settings-open");
     const inventory = await this.buildCommunityPluginInventoryFromLoadedState();
-    const participation = this.communityPluginParticipation;
-    const catalog = this.getCurrentRemoteCommunityPluginCatalog();
-    const catalogById = new Map(
-      (catalog?.entries ?? []).map((entry) => [entry.pluginId, entry]),
-    );
-    return inventory.map((item) => ({
-      ...item,
-      ...(item.name === null && catalogById.get(item.id)?.manifestName
-        ? { name: catalogById.get(item.id)!.manifestName! }
-        : {}),
-      ...(catalog?.stale && catalogById.has(item.id)
-        ? { remoteCatalogStale: true }
-        : {}),
-      ...(participation?.pluginsById[item.id]
-        ? {
-            participationPhase:
-              participation.pluginsById[item.id].phase,
-            ...(participation.pluginsById[item.id].blockedReason
-              ? {
-                  participationBlockedReason:
-                    participation.pluginsById[item.id].blockedReason,
-                }
-              : {}),
-          }
-        : {}),
-    }));
+    return withCommunityPluginDisplayFacts({
+      items: inventory,
+      catalog: this.getCurrentRemoteCommunityPluginCatalog(),
+      participation: this.communityPluginParticipation,
+      // "Both sides empty" is only a fact when the remote evidence is fresh; a
+      // stale or missing catalog leaves the cloud side unknown (issue #38).
+      remoteInventoryTrusted:
+        this.hasTrustedCommunityPluginRemoteInventoryLoaded("files"),
+    });
   }
 
   private async buildCommunityPluginInventoryFromLoadedState():
@@ -11608,6 +11552,11 @@ export default class EasySyncPlugin extends Plugin {
       const d = new Date(ts);
       return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
     };
+    const fmtFull = (ts: number) => {
+      if (!ts) return "—";
+      const d = new Date(ts);
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+    };
 
     try {
       await this.ensureStateLoaded();
@@ -11688,15 +11637,33 @@ export default class EasySyncPlugin extends Plugin {
         ? `其他操作占用中（${reportI18n.t(this.opHolderNameKey(this.opLock))}）`
         : "空闲";
 
+    const formatSize = (bytes?: number): string => {
+      if (bytes === undefined || bytes === null) return "?";
+      if (bytes < 1024) return `${bytes}B`;
+      if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
+      return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
+    };
+    // One log snapshot and one history slice feed every section: sections must
+    // not re-read them, otherwise two rows of the same report can disagree.
+    const diagSnapshot = await this.diag.snapshot(500);
+    const remoteScopeRecoverySummary =
+      this.progressStore.state.recoveryVerification
+      ?? reportState?.syncHistory.find(
+        (entry) => entry.remoteScopeRecovery !== undefined,
+      )?.remoteScopeRecovery;
+
     const renderCtx: DiagnosticReportRenderContext = {
       lines,
       reportI18n,
       fmt,
       fmtShort,
+      fmtFull,
       formatActionLabel,
+      formatSize,
       now,
       auth,
       reportState,
+      history: this.state?.syncHistory ?? [],
       resetFacts,
       platformLabel,
       automaticActivity,
@@ -11714,19 +11681,26 @@ export default class EasySyncPlugin extends Plugin {
       vaultFingerprint,
       filesRootFingerprint,
       v2DatabaseFingerprint,
+      // `entries` keeps the historical 500-entry contract; `runSummaries` is
+      // the pre-window bypass that lets the report show more than one round.
+      diagAll: diagSnapshot.entries,
+      runSummaries: diagSnapshot.runSummaries,
+      remoteScopeRecoverySummary,
     };
 
-    const headerValues = await this.renderDiagnosticHeaderSection(renderCtx);
-    const historyValues = this.renderDiagnosticSyncHistorySection(renderCtx);
-    this.renderDiagnosticFailedFileDetailsSection(renderCtx, historyValues);
-    this.renderDiagnosticConnectionSpeedSection(renderCtx, historyValues);
+    // 节序＝排查阅读顺序：现在卡在哪 → 身份与状态 → 环境与恢复 → 过程记录
+    // → 性能读数 → 原始日志。新增一节时按这个顺序找位置，不往末尾追加。
+    await this.renderDiagnosticHeaderSection(renderCtx);
+    await this.renderDiagnosticPendingIssuesSection(renderCtx);
+    this.renderDiagnosticEnvironmentSection(renderCtx);
+    this.renderDiagnosticScopeRecoverySection(renderCtx);
+    this.renderDiagnosticRecoverySection(renderCtx);
+    this.renderDiagnosticSyncHistorySection(renderCtx);
+    this.renderDiagnosticFailedFileDetailsSection(renderCtx);
+    this.renderDiagnosticConnectionSpeedSection(renderCtx);
     this.renderDiagnosticLanSection(renderCtx);
-    this.renderDiagnosticDownloadTransferSection(renderCtx, headerValues);
-    await this.renderDiagnosticPendingIssuesSection(renderCtx, historyValues);
-    await this.renderDiagnosticAnomaliesSection(renderCtx, {
-      ...headerValues,
-      formatSize: historyValues.formatSize,
-    });
+    this.renderDiagnosticRunSummarySection(renderCtx);
+    await this.renderDiagnosticAnomaliesSection(renderCtx);
 
     await this.app.vault.adapter.write(fileName, lines.join("\n"));
     this.noticeCenter.show({
@@ -12003,7 +11977,7 @@ export default class EasySyncPlugin extends Plugin {
   }
 
   /** Diagnostic report section (extracted verbatim; pushes into ctx.lines). */
-  private async renderDiagnosticHeaderSection(ctx: DiagnosticReportRenderContext): Promise<Pick<DiagnosticReportProvidedValues, "diagAll" | "runSummaries" | "remoteScopeRecoverySummary">> {
+  private async renderDiagnosticHeaderSection(ctx: DiagnosticReportRenderContext): Promise<void> {
     const {
       accountFingerprint,
       auth,
@@ -12024,7 +11998,6 @@ export default class EasySyncPlugin extends Plugin {
       resetFacts,
       storageLayoutVersion,
       v2DatabaseFingerprint,
-      v2RemoteScopeRecovery,
       v2StateLoadBlock,
       v2StorageAuthority,
       vaultFingerprint,
@@ -12032,10 +12005,13 @@ export default class EasySyncPlugin extends Plugin {
     // ── Header ──
     lines.push("# EasySync 诊断报告");
     lines.push("");
-    lines.push(`**生成时间**: ${fmt(now.getTime())}`);
+    // 报告会被长期保存与转贴：只写月/日会让读者在跨年后无法确定年份。
+    lines.push(`**生成时间**: ${ctx.fmtFull(now.getTime())}`);
     lines.push(`**插件版本**: ${this.manifest.version}`);
     lines.push(`**Obsidian 版本**: ${apiVersion}`);
     lines.push(`**仓库名**: ${this.app.vault.getName()}`);
+    // 云端类型先于账号事实：WebDAV 下账号三行是 OneDrive 遗留事实，不点名会读成断连。
+    lines.push(`**云端**: ${this.isWebDavSyncActive() ? "WebDAV" : "OneDrive"}`);
     // 昵称为空白／不可见时回退账号名（邮箱/UPN），两者都没有才按「已登录」兜底。
     lines.push(`**登录账号**: ${auth?.isLoggedIn ? resolveAccountDisplayName(auth.displayName, auth.accountName, "已登录") : "未登录"}`);
     const accountTypeLabel = !auth?.isLoggedIn
@@ -12167,7 +12143,8 @@ export default class EasySyncPlugin extends Plugin {
     lines.push(`**本机同步排除**: ${this.excludedFolders.length} 个`);
     if (this.excludedFolders.length > 0) {
       lines.push("");
-      for (const path of this.excludedFolders) {
+      // 设置里的顺序对排查无意义；排序让两份报告可以逐行对比。
+      for (const path of [...this.excludedFolders].sort()) {
         lines.push(`- \`${path.replace(/`/g, "\\`")}\``);
       }
     }
@@ -12205,7 +12182,7 @@ export default class EasySyncPlugin extends Plugin {
     );
     if (recentPluginDataWrites.length > 0) {
       lines.push("");
-      lines.push("**近期插件数据写入**（仅键名与时间，不含值；最新 20 次）:");
+      lines.push("**近期插件数据写入**（仅键名与次数，不含值）:");
       lines.push("");
       for (const writeLine of recentPluginDataWrites) {
         lines.push(writeLine);
@@ -12213,11 +12190,6 @@ export default class EasySyncPlugin extends Plugin {
     }
     lines.push("");
 
-    const diagSnapshot = await this.diag.snapshot(500);
-    // `entries` keeps the historical 500-entry contract; `runSummaries` is the
-    // pre-window bypass that lets the report show more than the newest round.
-    const diagAll = diagSnapshot.entries;
-    const runSummaries = diagSnapshot.runSummaries;
     // Diagnostics-only section: the observation file only exists when logging
     // was on, so a diagnostics-off report stays byte-for-byte unchanged.
     if (this.diagLogEnabled) {
@@ -12228,46 +12200,41 @@ export default class EasySyncPlugin extends Plugin {
       lines.push(...formatStartupTimingSection(startupRecords));
       lines.push("");
     }
-    lines.push("## 云客户端同步环境");
-    lines.push("");
-    const cloudEnvironment = detectVaultCloudClientEnvironment(
-      this.app.vault,
-      this.platformFacts,
-    );
-    if (!cloudEnvironment.assessable) {
-      lines.push("**仓库位置**: 移动端无法判定（平台不提供仓库本地路径）");
-    } else if (cloudEnvironment.detected && cloudEnvironment.service) {
-      const serviceName =
-        cloudEnvironment.service === "onedrive" ? "OneDrive 客户端" : "iCloud";
-      lines.push(
-        `**仓库位置**: 位于 ${serviceName}同步范围内（命中签名：${cloudEnvironment.signature}）`,
-      );
-      lines.push(`**风险**: ${serviceName}正在同步本仓库，与 EasySync 必然冲突，会导致同步反复失败、状态加载受阻或重置不完整。请移出仓库，确保 EasySync 是本仓库唯一的同步工具。`);
-    } else {
-      lines.push("**仓库位置**: 未命中 OneDrive/iCloud 客户端同步目录签名");
-    }
-    const lockErrorPattern = /\b(?:EPERM|EBUSY|EACCES|ENOTEMPTY)\b/;
-    const journalIntegrityPattern =
-      /already contains different bytes|blocks delta retirement|record digest does not match/;
-    const journalIntegrityCount = diagAll.filter((e) =>
-      (e.lvl === "warn" || e.lvl === "error")
-      && journalIntegrityPattern.test(e.msg)
-    ).length;
-    const lockErrorCount = diagAll.filter((e) =>
-      (e.lvl === "warn" || e.lvl === "error")
-      && (lockErrorPattern.test(e.msg)
-        || (e.data !== undefined
-          && lockErrorPattern.test(JSON.stringify(e.data))))
-    ).length;
-    lines.push(`**账本完整性异常（近期 500 条日志内）**: ${journalIntegrityCount === 0 ? "无" : `${journalIntegrityCount} 条（可能由云客户端改动状态文件引起）`}`);
-    lines.push(`**本机文件锁错误（近期 500 条日志内）**: ${lockErrorCount === 0 ? "无" : `${lockErrorCount} 条`}`);
-    lines.push("");
+  }
 
-    const remoteScopeRecoverySummary =
-      this.progressStore.state.recoveryVerification
-      ?? reportState?.syncHistory.find(
-        (entry) => entry.remoteScopeRecovery !== undefined,
-      )?.remoteScopeRecovery;
+  /** 诊断报告区块：云客户端同步环境（宿主侧位置判定＋日志窗口计数）。 */
+  private renderDiagnosticEnvironmentSection(
+    ctx: DiagnosticReportRenderContext,
+  ): void {
+    // 计数按实际读到的窗口算：日志关闭但磁盘还有旧分段时，那些异常仍是证据。
+    const counts = ctx.diagAll.length > 0
+      ? countJournalAndLockErrors(ctx.diagAll)
+      : { journalIntegrity: 0, lockErrors: 0 };
+    ctx.lines.push(
+      ...formatCloudClientEnvironmentSection({
+        environment: detectVaultCloudClientEnvironment(
+          this.app.vault,
+          this.platformFacts,
+        ),
+        diagnosticsEnabled: this.diagLogEnabled,
+        windowEntryCount: ctx.diagAll.length,
+        journalIntegrityCount: counts.journalIntegrity,
+        lockErrorCount: counts.lockErrors,
+      }),
+    );
+  }
+
+  /**
+   * 诊断报告区块：云端 Scope 恢复。
+   *
+   * 绝大多数报告既没有待恢复项也没有核验证据；这种形态整节不出现，避免用
+   * 两行「无」占掉排查者最前面的注意力。
+   */
+  private renderDiagnosticScopeRecoverySection(
+    ctx: DiagnosticReportRenderContext,
+  ): void {
+    const { lines, remoteScopeRecoverySummary, v2RemoteScopeRecovery } = ctx;
+    if (!v2RemoteScopeRecovery && !remoteScopeRecoverySummary) return;
     lines.push("## 云端 Scope 恢复");
     lines.push("");
     lines.push(`**当前状态**: ${v2RemoteScopeRecovery ? "等待或正在恢复" : "无待恢复项"}`);
@@ -12281,12 +12248,10 @@ export default class EasySyncPlugin extends Plugin {
       lines.push("**最近核验证据**: 无");
     }
     lines.push("");
-
-    return { diagAll, runSummaries, remoteScopeRecoverySummary };
   }
 
   /** Diagnostic report section (extracted verbatim; pushes into ctx.lines). */
-  private renderDiagnosticSyncHistorySection(ctx: DiagnosticReportRenderContext): Pick<DiagnosticReportProvidedValues, "history" | "formatSize"> {
+  private renderDiagnosticSyncHistorySection(ctx: DiagnosticReportRenderContext): void {
     const {
       fmt,
       lines,
@@ -12327,28 +12292,17 @@ export default class EasySyncPlugin extends Plugin {
       }
     }
     lines.push("");
-
-    const formatSize = (bytes?: number): string => {
-      if (bytes === undefined || bytes === null) return "?";
-      if (bytes < 1024) return `${bytes}B`;
-      if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
-      return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
-    };
-
-    return { history, formatSize };
   }
 
   /** Diagnostic report section (extracted verbatim; pushes into ctx.lines). */
-  private renderDiagnosticFailedFileDetailsSection(ctx: DiagnosticReportRenderContext, prior: Pick<DiagnosticReportProvidedValues, "formatSize" | "history">): void {
+  private renderDiagnosticFailedFileDetailsSection(ctx: DiagnosticReportRenderContext): void {
     const {
       fmtShort,
       formatActionLabel,
-      lines,
-    } = ctx;
-    const {
       formatSize,
       history,
-    } = prior;
+      lines,
+    } = ctx;
     // ── Failed file details from sync history ──
     const failedFiles = history
       .filter((h) => h.status === "partial" || h.status === "failed")
@@ -12378,14 +12332,12 @@ export default class EasySyncPlugin extends Plugin {
   }
 
   /** Diagnostic report section (extracted verbatim; pushes into ctx.lines). */
-  private renderDiagnosticConnectionSpeedSection(ctx: DiagnosticReportRenderContext, prior: Pick<DiagnosticReportProvidedValues, "history">): void {
+  private renderDiagnosticConnectionSpeedSection(ctx: DiagnosticReportRenderContext): void {
     const {
       fmt,
+      history,
       lines,
     } = ctx;
-    const {
-      history,
-    } = prior;
     // ── Passive connection-speed readings from recent runs ──
     // Derived from bytes real transfers already moved; no probe requests.
     const rateEntries = history.filter((h) => h.transferRates).slice(0, 10);
@@ -12417,26 +12369,6 @@ export default class EasySyncPlugin extends Plugin {
   }
 
   /**
-   * 诊断报告区块：下载通道 / 分段序列 / 回退 / 校验（2026-10-28，S1 预留）。
-   *
-   * 只在诊断日志开关打开时追加：开关关闭时必须一个字符都不多，现役报告的
-   * 逐字形状由测试钉住。数据本应来自下载写在日志里的结构化 payload（报告
-   * 不解析日志文本）；2026-10-28 回退删除了移动端分块/流式/择优三层，证据
-   * 生产者随之消失，区块照常出现、单元格显示 `—`，等未来通道重新接线。
-   */
-  private renderDiagnosticDownloadTransferSection(
-    ctx: DiagnosticReportRenderContext,
-    prior: Pick<DiagnosticReportProvidedValues, "diagAll">,
-  ): void {
-    if (!this.diagLogEnabled) return;
-    ctx.lines.push(
-      ...formatDownloadTransferSection(
-        collectDownloadTransferEvidence(prior.diagAll),
-      ),
-    );
-  }
-
-  /**
    * 诊断报告区块：局域网加速（S5b）。
    *
    * 紧邻「连接速度（被动实测）」之后，内容是纯内存事实：最近一次尝试来自
@@ -12454,17 +12386,15 @@ export default class EasySyncPlugin extends Plugin {
   }
 
   /** Diagnostic report section (extracted verbatim; pushes into ctx.lines). */
-  private async renderDiagnosticPendingIssuesSection(ctx: DiagnosticReportRenderContext, prior: Pick<DiagnosticReportProvidedValues, "formatSize">): Promise<void> {
+  private async renderDiagnosticPendingIssuesSection(ctx: DiagnosticReportRenderContext): Promise<void> {
     const {
       fmt,
       fmtShort,
       formatActionLabel,
+      formatSize,
       lines,
       reportState,
     } = ctx;
-    const {
-      formatSize,
-    } = prior;
     // ── Pending Issues ──
     const issues = this.state?.pendingIssues ?? [];
     const conflicts = this.state?.pendingConflicts ?? [];
@@ -12472,12 +12402,26 @@ export default class EasySyncPlugin extends Plugin {
     lines.push("## 当前待处理问题");
     lines.push("");
 
-    const pendingItems = issues.filter((i) =>
-      i.actionType !== SyncActionType.SkipLargeFile
-      && i.actionType !== SyncActionType.SkipIgnoredPath);
+    const pendingItems = issues
+      .filter((i) =>
+        i.actionType !== SyncActionType.SkipLargeFile
+        && i.actionType !== SyncActionType.SkipIgnoredPath)
+      // 最新尝试排最前：读者先看到「现在还在失败的那条」。
+      .sort((left, right) => right.updatedAt - left.updatedAt);
     const skippedItems = issues.filter((i) =>
       i.actionType === SyncActionType.SkipLargeFile
       || i.actionType === SyncActionType.SkipIgnoredPath);
+    // 四类都空是常态：一句「都没有」比四个「无」小节省掉 8 行注意力。
+    if (
+      pendingItems.length === 0
+      && skippedItems.length === 0
+      && conflicts.length === 0
+      && deletes.length === 0
+    ) {
+      lines.push("*无待处理项、无未同步项、无冲突、无待确认删除。*");
+      lines.push("");
+      return;
+    }
     if (pendingItems.length > 0) {
       lines.push(`### 待处理项（${pendingItems.length}）`);
       lines.push("");
@@ -12540,25 +12484,25 @@ export default class EasySyncPlugin extends Plugin {
 
   }
 
-  /** Diagnostic report section (extracted verbatim; pushes into ctx.lines). */
-  private async renderDiagnosticAnomaliesSection(ctx: DiagnosticReportRenderContext, prior: Pick<DiagnosticReportProvidedValues, "diagAll" | "runSummaries" | "remoteScopeRecoverySummary" | "formatSize">): Promise<void> {
+  /**
+   * 诊断报告区块：协议组合核对与恢复账本。
+   *
+   * 两者都是「为什么卡住」的证据，放在同一节相邻阅读。账本为空是绝大多数
+   * 报告的形态：此时只写一行，不打印四十行零值 JSON。
+   */
+  private renderDiagnosticRecoverySection(ctx: DiagnosticReportRenderContext): void {
     const {
+      diagAll,
       fmt,
-      fmtShort,
       lines,
       mutationRecoveryDisplay,
       mutationRecoveryScheduler,
+      remoteScopeRecoverySummary,
       reportState,
-      resetFacts,
+      runSummaries,
       v2RemoteScopeRecovery,
       v2StateLoadBlock,
     } = ctx;
-    const {
-      diagAll,
-      formatSize,
-      remoteScopeRecoverySummary,
-      runSummaries,
-    } = prior;
     // ── Recent Diagnostic Anomalies (from disk logs) ──
     // Prefer the newest bypassed round: the same entries when they still sit in
     // the 500-entry window, and the only copy when they already rolled out.
@@ -12610,12 +12554,6 @@ export default class EasySyncPlugin extends Plugin {
         reportState?.manualMutationResolutionAudit.slice(-1)[0] ?? null,
       autoSyncPaused: this.autoSyncPaused,
     };
-    const latestPhaseSummary = latestRunSummary?.phase
-      ?? findLatestPhaseSummary(diagAll);
-    const latestNetworkSummary = latestRunSummary?.network
-      ?? findLatestNetworkSummary(diagAll);
-    const latestTransferSummary = latestRunSummary?.transfer
-      ?? findLatestTransferSummary(diagAll);
     const latestSharedProtocolProfileSummary =
       findLatestSharedProtocolProfileSummary(diagAll);
     lines.push("## V2／V3 协议组合核对");
@@ -12643,83 +12581,55 @@ export default class EasySyncPlugin extends Plugin {
     lines.push("");
     lines.push("## 自动处理与恢复摘要");
     lines.push("");
-    lines.push("**当前恢复账本**:");
-    lines.push("```json");
-    lines.push(formatDiagData(currentRecoverySummary));
-    lines.push("```");
+    // 空账本才压一行；自动恢复仍在核对/等待/受阻时不压（blockReason 是判例读点）。
+    const ledgerEmpty = currentRecoverySummary.total === 0
+      && currentRecoverySummary.v2Quarantined === 0
+      && !currentRecoverySummary.v2QuarantineCorrupt
+      && !currentRecoverySummary.v2StateLoadBlocked
+      && mutationRecoveryDisplay === null;
+    if (ledgerEmpty) {
+      lines.push("**当前恢复账本**: 空（没有未完成操作，也没有隔离或载入受阻记录）");
+    } else {
+      lines.push("**当前恢复账本**:");
+      lines.push("```json");
+      lines.push(formatDiagData(currentRecoverySummary));
+      lines.push("```");
+    }
     if (latestAutomaticHandlingSummary) {
       lines.push("");
       lines.push(`**最近一轮自动处理**（${fmt(latestAutomaticHandlingSummary.ts)}）:`);
       lines.push("```json");
       lines.push(formatDiagData(latestAutomaticHandlingSummary.data));
       lines.push("```");
-    } else {
+    } else if (!ledgerEmpty) {
       lines.push("");
       lines.push("*暂无结构化自动处理摘要；开启诊断日志并完成一轮同步后再生成报告。*");
     }
     lines.push("");
-    lines.push("## 最近 5 轮阶段耗时与请求摘要");
-    lines.push("");
-    lines.push(`**最近 5 轮汇总**（新→旧，最多 ${DIAG_RUN_SUMMARY_LIMIT} 轮）:`);
-    lines.push("");
-    const missingSummaryNote = describeMissingRunSummaries({
-      roundCount: runSummaries.length,
-      diagnosticsEnabled: this.diag.isEnabled("lifecycle"),
-      hasLogEntries: diagAll.length > 0,
-    });
-    if (runSummaries.length > 0) {
-      for (const tableLine of formatDiagRunSummaryTable(runSummaries, {
-        time: fmt,
-        size: formatSize,
-      })) {
-        lines.push(tableLine);
-      }
-      if (missingSummaryNote) {
-        lines.push("");
-        lines.push(`*${missingSummaryNote}*`);
-      }
-      if (runSummaries.some((round) =>
-        !round.phase || !round.network || !round.transfer
-      )) {
-        lines.push("");
-        lines.push("*表中 missing = 该轮没有这条摘要：可能由诊断日志写入失败、该轮未产生，或已滚出最近 3 个日志分段。*");
-      }
-    } else if (missingSummaryNote) {
-      lines.push(`*${missingSummaryNote}*`);
-    }
-    lines.push("");
-    lines.push("**最新一轮详情**:");
-    lines.push("");
-    if (latestPhaseSummary) {
-      lines.push(`**记录时间**: ${fmt(latestPhaseSummary.ts)}`);
-      lines.push("**同步阶段**:");
-      lines.push("```json");
-      lines.push(formatDiagData(latestPhaseSummary.data));
-      lines.push("```");
-    } else {
-      lines.push("*暂无结构化阶段摘要；完成一轮同步后再生成报告。*");
-    }
-    if (latestNetworkSummary) {
-      lines.push("");
-      lines.push(`**OneDrive 请求与令牌获取**（${fmt(latestNetworkSummary.ts)}）:`);
-      lines.push("```json");
-      lines.push(formatDiagData(latestNetworkSummary.data));
-      lines.push("```");
-    } else {
-      lines.push("");
-      lines.push("*暂无结构化 OneDrive 请求摘要。*");
-    }
-    if (latestTransferSummary) {
-      lines.push("");
-      lines.push(`**文件传输与本机处理**（${fmt(latestTransferSummary.ts)}）:`);
-      lines.push("```json");
-      lines.push(formatDiagData(latestTransferSummary.data));
-      lines.push("```");
-    } else {
-      lines.push("");
-      lines.push("*暂无结构化文件传输摘要。*");
-    }
-    lines.push("");
+  }
+
+  /**
+   * 诊断报告区块：最近几轮的阶段、请求与传输摘要。
+   *
+   * 只把「日志开没开、轮次摘要、日志窗口」三件事实交给投影；空态的写法
+   * （一行说清 vs 四段「暂无」）在投影里统一。
+   */
+  private renderDiagnosticRunSummarySection(ctx: DiagnosticReportRenderContext): void {
+    ctx.lines.push(
+      ...formatRunSummarySection({
+        runSummaries: ctx.runSummaries,
+        entries: ctx.diagAll,
+        diagnosticsEnabled: this.diagLogEnabled,
+        lifecycleLoggingEnabled: this.diag.isEnabled("lifecycle"),
+        time: ctx.fmt,
+        size: ctx.formatSize,
+      }),
+    );
+  }
+
+  /** 诊断报告区块：近期异常日志与重置前档案摘录（报告的原始证据面）。 */
+  private async renderDiagnosticAnomaliesSection(ctx: DiagnosticReportRenderContext): Promise<void> {
+    const { diagAll, fmtShort, lines, resetFacts } = ctx;
     // S5b: LAN step/result lines are diagnostic evidence too — otherwise a
     // user-exported report cannot say whether the local network was ever
     // tried. They are per-file and far more numerous than warnings, so only
@@ -13102,18 +13012,5 @@ export default class EasySyncPlugin extends Plugin {
     // deleteSecret 自宿主 1.11.4 起运行时必有，minAppVersion 1.13.4 下恒走
     // 真删；官方类型仍未收录，调用经本地 cast（原空串回写兜底已退场）。
     await (ss as unknown as { deleteSecret(k: string): Promise<void> }).deleteSecret(key);
-  }
-}
-
-/** Format diag entry data for human-readable report output.
- *  Strings are returned as-is; objects/arrays are JSON-stringified. */
-function formatDiagData(data: unknown): string {
-  if (data === undefined || data === null) return "";
-  if (typeof data === "string") return data;
-  try {
-    return JSON.stringify(data, null, 2);
-  } catch {
-    // Circular/exotic structures keep a deterministic, readable form.
-    return Object.prototype.toString.call(data);
   }
 }

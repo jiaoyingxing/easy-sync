@@ -99,21 +99,21 @@ export class OneDriveError extends RemoteError {
   }
 }
 
-/** Which side of the byte budget was exceeded. "declared" is a standing fact
- *  (the metadata itself is already over the hard cap — the item can never be
- *  transferred, so it must stay a hard failure). "observed" means the response
- *  body came back larger than the declared size: the remote was rewritten
- *  between the metadata read and the body read (content race), which the
- *  download layer defers instead of failing the round.
- *  "declared-over-expected" (2026-10-16) is the same physical race caught one
- *  step earlier: the response header declares more than the size the metadata
- *  promised for this very item. It only applies where the budget came from that
- *  item's own metadata size; a budget that fell back to the class hard cap, the
- *  plugin control-plane budgets and the legacy baseline keep "declared". */
-export type ResponseByteBudgetKind =
-  | "declared"
-  | "declared-over-expected"
-  | "observed";
+/** Which capacity limit a response violated. This is a *capacity* fact, never
+ *  an identity fact (2026-12-12): "how many bytes arrived" describes the pipe,
+ *  not the file, so it can never prove that the remote changed.
+ *
+ *  - "item": the per-item capacity bound (this file's declared size plus
+ *    slack). Exceeding it means the bytes we are being handed are not provably
+ *    the planned version's content — a transport defect (host re-encode, CDN
+ *    over-size, stale edge) — so it is reported as a network-class failure and
+ *    retried, and it never claims the cloud moved. The slack exists so that a
+ *    byte-count/header artefact of a few KiB cannot block a legitimately sized
+ *    file.
+ *  - "standing": a limit no file may cross (the hard cap, plugin control-plane
+ *    budgets, the legacy baseline). The item can never transfer, so it stays a
+ *    hard failure. */
+export type ResponseByteBudgetKind = "item" | "standing";
 
 export class ResponseByteBudgetError extends OneDriveError {
   readonly kind: ResponseByteBudgetKind;
@@ -135,6 +135,28 @@ export class ResponseByteBudgetError extends OneDriveError {
 
 export function isResponseByteBudgetError(error: unknown): error is ResponseByteBudgetError {
   return error instanceof ResponseByteBudgetError;
+}
+
+/** The bytes we hold are provably not the content of the remote version we
+ *  planned against, while that version's identity never moved: a transport
+ *  defect (host re-encode, truncated body, over-size response), not a content
+ *  race. Network-class by contract, so a round whose only failure is this one
+ *  retries instead of pausing automatic sync; the row names the file and the
+ *  reason says what actually happened (2026-12-12, replaces the size-based
+ *  "the cloud changed during download" claim for every non-identity cause). */
+type DownloadTransportCause = "hash" | "size" | "version-stuck";
+
+export class DownloadedContentMismatchError extends RemoteError {
+  constructor(
+    readonly path: string,
+    readonly detail: DownloadTransportCause,
+  ) {
+    super(
+      RemoteErrorType.NetworkError,
+      `Downloaded content does not match the planned remote version (${detail}): ${path}`,
+    );
+    this.name = "DownloadedContentMismatchError";
+  }
 }
 
 /** A client-side deadline elapsed while Obsidian's requestUrl promise may

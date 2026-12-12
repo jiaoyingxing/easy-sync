@@ -11,6 +11,13 @@ import {
   type SharedSyncProtocolInconsistencyReason,
 } from "./shared-sync-protocol-profile";
 import { resolveContentEquality } from "./content-equality";
+import type { VaultCloudClientDetection } from "./cloud-client-environment";
+import {
+  describeMissingRunSummaries,
+  DIAG_RUN_SUMMARY_LIMIT,
+  formatDiagRunSummaryTable,
+  type DiagRunSummary,
+} from "./diagnostic-run-summary";
 import type { CommunityPluginInventoryItem } from "./community-plugin-inventory";
 import {
   isCommunityPluginDataSelected,
@@ -516,17 +523,219 @@ export class RecentPluginDataWriteLog {
   }
 }
 
+/** 把最近若干次 data.json 写入压成「同一组键 → 次数／首末次」。
+ *
+ *  读者要回答的是「哪些键在被反复改写」（写入风暴、键漂移），不是逐条回放
+ *  同一次写入。原始记录仍按 20 条环形保留，聚合只发生在渲染这一层。 */
 export function formatRecentPluginDataWrites(
   entries: readonly PluginDataWriteRecord[],
 ): string[] {
   const pad = (value: number) => String(value).padStart(2, "0");
-  return entries.map(({ at, keys }) => {
+  const stamp = (at: number): string => {
     const date = new Date(at);
-    const stamp = `${pad(date.getMonth() + 1)}/${pad(date.getDate())} ${
+    return `${pad(date.getMonth() + 1)}/${pad(date.getDate())} ${
       pad(date.getHours())
     }:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
-    return `- ${stamp} — ${keys.length > 0 ? keys.join(", ") : "(键值无净变化)"}`;
+  };
+  const groups = new Map<string, { count: number; first: number; last: number }>();
+  for (const { at, keys } of entries) {
+    const label = keys.length > 0 ? keys.join(", ") : "(键值无净变化)";
+    const group = groups.get(label);
+    if (!group) {
+      groups.set(label, { count: 1, first: at, last: at });
+      continue;
+    }
+    group.count++;
+    group.first = Math.min(group.first, at);
+    group.last = Math.max(group.last, at);
+  }
+  return [...groups.entries()]
+    .sort((left, right) =>
+      right[1].count - left[1].count || left[1].first - right[1].first
+    )
+    .map(([label, group]) =>
+      group.count === 1
+        ? `- ${label} — ${stamp(group.first)}`
+        : `- ${label} — ${group.count} 次（${stamp(group.first)} ~ ${stamp(group.last)}）`
+    );
+}
+
+/** 两项「云客户端把状态文件改坏」的日志计数（报告「云客户端同步环境」节）。
+ *
+ *  只读日志文本的错误类别，不判断同步方向或重试；计数为 0 也照样回报，
+ *  由调用方决定怎么呈现。 */
+export function countJournalAndLockErrors(
+  entries: readonly DiagEntry[],
+): { journalIntegrity: number; lockErrors: number } {
+  const lockErrorPattern = /\b(?:EPERM|EBUSY|EACCES|ENOTEMPTY)\b/;
+  const journalIntegrityPattern =
+    /already contains different bytes|blocks delta retirement|record digest does not match/;
+  let journalIntegrity = 0;
+  let lockErrors = 0;
+  for (const entry of entries) {
+    if (entry.lvl !== "warn" && entry.lvl !== "error") continue;
+    if (journalIntegrityPattern.test(entry.msg)) journalIntegrity++;
+    if (
+      lockErrorPattern.test(entry.msg)
+      || (entry.data !== undefined
+        && lockErrorPattern.test(JSON.stringify(entry.data)))
+    ) {
+      lockErrors++;
+    }
+  }
+  return { journalIntegrity, lockErrors };
+}
+
+/** 云客户端同步环境节的报告投影：位置签名判定 + 两项日志计数。
+ *
+ *  两个计数读的是「最近 500 条日志」。**空窗口上写「无」等于替设备出一个假的
+ *  健康结论**，所以窗口为空时降级成「无法判定」。窗口不为空但诊断日志已关闭
+ *  时，计数照写并另加一行点明窗口只覆盖关闭前留存的日志——留存的日志段仍可
+ *  读（`snapshot` 会读磁盘），此时说「无法判定」同样是假话，只是反方向。 */
+export function formatCloudClientEnvironmentSection(input: {
+  environment: VaultCloudClientDetection;
+  diagnosticsEnabled: boolean;
+  /** 本份报告实际读到的日志条数（0 ⇒ 窗口为空，两种降级之一）。 */
+  windowEntryCount: number;
+  journalIntegrityCount: number;
+  lockErrorCount: number;
+}): string[] {
+  const lines = ["## 云客户端同步环境", ""];
+  const { environment } = input;
+  if (!environment.assessable) {
+    lines.push("**仓库位置**: 移动端无法判定（平台不提供仓库本地路径）");
+  } else if (environment.detected && environment.service) {
+    const serviceName =
+      environment.service === "onedrive" ? "OneDrive 客户端" : "iCloud";
+    lines.push(
+      `**仓库位置**: 位于 ${serviceName}同步范围内（命中签名：${environment.signature}）`,
+    );
+    lines.push(`**风险**: ${serviceName}正在同步本仓库，与 EasySync 必然冲突，会导致同步反复失败、状态加载受阻或重置不完整。请移出仓库，确保 EasySync 是本仓库唯一的同步工具。`);
+  } else {
+    lines.push("**仓库位置**: 未命中 OneDrive/iCloud 客户端同步目录签名");
+  }
+  const pushCounts = (): void => {
+    lines.push(`**账本完整性异常（近期 500 条日志内）**: ${input.journalIntegrityCount === 0 ? "无" : `${input.journalIntegrityCount} 条（可能由云客户端改动状态文件引起）`}`);
+    lines.push(`**本机文件锁错误（近期 500 条日志内）**: ${input.lockErrorCount === 0 ? "无" : `${input.lockErrorCount} 条`}`);
+    lines.push("");
+  };
+  if (input.windowEntryCount > 0) {
+    pushCounts();
+    if (!input.diagnosticsEnabled) {
+      lines.push(`**日志窗口**: 诊断日志未开启；以上两项只覆盖关闭前留存的 ${input.windowEntryCount} 条日志，之后的异常不会进入报告`);
+      lines.push("");
+    }
+    return lines;
+  }
+  const reason = input.diagnosticsEnabled
+    ? "日志窗口为空：还没有产生日志"
+    : "诊断日志未开启，也没有留存的日志分段";
+  lines.push(`**账本完整性异常**: 无法判定（${reason}）`);
+  lines.push(`**本机文件锁错误**: 无法判定（${reason}）`);
+  lines.push("");
+  return lines;
+}
+
+/** Format diag entry data for human-readable report output.
+ *  Strings are returned as-is; objects/arrays are JSON-stringified. */
+export function formatDiagData(data: unknown): string {
+  if (data === undefined || data === null) return "";
+  if (typeof data === "string") return data;
+  try {
+    return JSON.stringify(data, null, 2);
+  } catch {
+    // Circular/exotic structures keep a deterministic, readable form.
+    return Object.prototype.toString.call(data);
+  }
+}
+
+/** 最近几轮的阶段、请求与传输摘要（「最近 5 轮」整节）。
+ *
+ *  全部来自诊断日志；关闭日志且没有窗口外轮次时整节压成一行，不留四段
+ *  「暂无」。最新一轮的三段详情与汇总表同样只投影已采到的摘要。 */
+export function formatRunSummarySection(input: {
+  runSummaries: readonly DiagRunSummary[];
+  entries: readonly DiagEntry[];
+  diagnosticsEnabled: boolean;
+  lifecycleLoggingEnabled: boolean;
+  time: (ts: number) => string;
+  size: (bytes?: number) => string;
+}): string[] {
+  const { entries, runSummaries, time } = input;
+  const lines = ["## 最近 5 轮阶段耗时与请求摘要", ""];
+  if (!input.diagnosticsEnabled && runSummaries.length === 0) {
+    lines.push("*诊断日志未开启：没有阶段、请求与传输摘要；开启诊断日志并完成一轮同步后再生成报告。*");
+    lines.push("");
+    return lines;
+  }
+  const latestRunSummary = runSummaries[runSummaries.length - 1];
+  const latestPhaseSummary = latestRunSummary?.phase
+    ?? findLatestPhaseSummary(entries);
+  const latestNetworkSummary = latestRunSummary?.network
+    ?? findLatestNetworkSummary(entries);
+  const latestTransferSummary = latestRunSummary?.transfer
+    ?? findLatestTransferSummary(entries);
+  lines.push(`**最近 5 轮汇总**（新→旧，最多 ${DIAG_RUN_SUMMARY_LIMIT} 轮）:`);
+  lines.push("");
+  const missingSummaryNote = describeMissingRunSummaries({
+    roundCount: runSummaries.length,
+    diagnosticsEnabled: input.lifecycleLoggingEnabled,
+    hasLogEntries: entries.length > 0,
   });
+  if (runSummaries.length > 0) {
+    for (const tableLine of formatDiagRunSummaryTable(runSummaries, {
+      time,
+      size: input.size,
+    })) {
+      lines.push(tableLine);
+    }
+    if (missingSummaryNote) {
+      lines.push("");
+      lines.push(`*${missingSummaryNote}*`);
+    }
+    if (runSummaries.some((round) =>
+      !round.phase || !round.network || !round.transfer
+    )) {
+      lines.push("");
+      lines.push("*表中 missing = 该轮没有这条摘要：可能由诊断日志写入失败、该轮未产生，或已滚出最近 3 个日志分段。*");
+    }
+  } else if (missingSummaryNote) {
+    lines.push(`*${missingSummaryNote}*`);
+  }
+  lines.push("");
+  lines.push("**最新一轮详情**:");
+  lines.push("");
+  if (latestPhaseSummary) {
+    lines.push(`**记录时间**: ${time(latestPhaseSummary.ts)}`);
+    lines.push("**同步阶段**:");
+    lines.push("```json");
+    lines.push(formatDiagData(latestPhaseSummary.data));
+    lines.push("```");
+  } else {
+    lines.push("*暂无结构化阶段摘要；完成一轮同步后再生成报告。*");
+  }
+  if (latestNetworkSummary) {
+    lines.push("");
+    lines.push(`**OneDrive 请求与令牌获取**（${time(latestNetworkSummary.ts)}）:`);
+    lines.push("```json");
+    lines.push(formatDiagData(latestNetworkSummary.data));
+    lines.push("```");
+  } else {
+    lines.push("");
+    lines.push("*暂无结构化 OneDrive 请求摘要。*");
+  }
+  if (latestTransferSummary) {
+    lines.push("");
+    lines.push(`**文件传输与本机处理**（${time(latestTransferSummary.ts)}）:`);
+    lines.push("```json");
+    lines.push(formatDiagData(latestTransferSummary.data));
+    lines.push("```");
+  } else {
+    lines.push("");
+    lines.push("*暂无结构化文件传输摘要。*");
+  }
+  lines.push("");
+  return lines;
 }
 
 /** Reset lineage recorded by the reset flow (survives the reset itself because

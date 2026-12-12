@@ -2218,14 +2218,12 @@ describe("plugin data persistence and cold-start cache", () => {
     expect(plugin.syncPluginFiles).toBe(true);
   });
 
-  it("moves a stored self-sync opt-out into scope through the scope transaction", async () => {
+  it("keeps a stored self-sync opt-out off across state loads", async () => {
     const plugin = new EasySyncPlugin();
     plugin.syncPluginFiles = false;
     const updateSyncPathSettings = vi
       .spyOn(plugin, "updateSyncPathSettings")
-      .mockImplementation(async (patch) => {
-        plugin.syncPluginFiles = patch.syncPluginFiles === true;
-      });
+      .mockResolvedValue(undefined);
     plugin.state = {
       load: vi.fn().mockResolvedValue(undefined),
       consumeCommunityPluginEnablementRetiredThisLoad: () => false,
@@ -2234,16 +2232,14 @@ describe("plugin data persistence and cold-start cache", () => {
 
     await plugin.ensureStateLoaded();
 
-    // The plugin directory may only enter the scope through the transaction a
-    // user toggle ran (scope-expansion marker plus complete remote identity
-    // snapshot), never by rewriting the stored value in place.
-    expect(updateSyncPathSettings).toHaveBeenCalledWith({
-      syncPluginFiles: true,
-    });
-    expect(plugin.syncPluginFiles).toBe(true);
+    // The switch is the only writer of this scope. Loading state must not
+    // re-enable a device the user turned off, otherwise the off choice would
+    // silently disappear on every reload.
+    expect(updateSyncPathSettings).not.toHaveBeenCalled();
+    expect(plugin.syncPluginFiles).toBe(false);
   });
 
-  it("runs the self-sync transition once when the state load is awaited concurrently", async () => {
+  it("does not write scope settings when concurrent state loads share the read", async () => {
     const plugin = new EasySyncPlugin();
     plugin.syncPluginFiles = false;
     const updateSyncPathSettings = vi
@@ -2271,7 +2267,8 @@ describe("plugin data persistence and cold-start cache", () => {
     releaseLoad?.();
     await Promise.all([firstLoad, secondLoad]);
 
-    expect(updateSyncPathSettings).toHaveBeenCalledOnce();
+    expect(updateSyncPathSettings).not.toHaveBeenCalled();
+    expect(plugin.syncPluginFiles).toBe(false);
   });
 
   it("leaves an already-enabled self-sync scope untouched", async () => {
@@ -2285,30 +2282,27 @@ describe("plugin data persistence and cold-start cache", () => {
       isV2StateActive: false,
     } as never;
 
-    // Fresh installs and devices that already ran the transition: no switch,
-    // no scope change, nothing to reconcile.
+    // Fresh installs and devices that already have it on: no switch change,
+    // no scope transaction, nothing to reconcile.
     expect(plugin.syncPluginFiles).toBe(true);
     await plugin.ensureStateLoaded();
     expect(updateSyncPathSettings).not.toHaveBeenCalled();
   });
 
-  it("keeps the plugin directory out of scope when the transition cannot run", async () => {
-    const plugin = new EasySyncPlugin();
-    plugin.syncPluginFiles = false;
-    const updateSyncPathSettings = vi
-      .spyOn(plugin, "updateSyncPathSettings")
-      .mockRejectedValue(new SyncPathSettingsUpdateError("busy"));
-    plugin.state = {
-      load: vi.fn().mockResolvedValue(undefined),
-      consumeCommunityPluginEnablementRetiredThisLoad: () => false,
-      isV2StateActive: false,
-    } as never;
+  it("defaults self-sync on and keeps an explicit stored opt-out", async () => {
+    const fresh = new EasySyncPlugin();
+    vi.spyOn(fresh, "loadData").mockResolvedValue({});
 
-    await expect(plugin.ensureStateLoaded()).resolves.toBeUndefined();
+    await fresh.loadSyncSettings();
+    expect(fresh.syncPluginFiles).toBe(true);
 
-    // Fail-closed: the scope stays closed and the next reload retries.
-    expect(plugin.syncPluginFiles).toBe(false);
-    expect(updateSyncPathSettings).toHaveBeenCalledOnce();
+    const optedOut = new EasySyncPlugin();
+    vi.spyOn(optedOut, "loadData").mockResolvedValue({
+      "sync-plugin-files": false,
+    });
+
+    await optedOut.loadSyncSettings();
+    expect(optedOut.syncPluginFiles).toBe(false);
   });
 
   it("publishes independent EasySync and community-plugin scanner ownership", () => {
@@ -2815,6 +2809,93 @@ describe("plugin data persistence and cold-start cache", () => {
     await expect(
       plugin.hasTrustedCommunityPluginRemoteInventory("data"),
     ).resolves.toBe(true);
+  });
+
+  it("marks a plugin that only survives as device history and keeps it when cloud evidence is missing", async () => {
+    const scope = {
+      accountId: "account",
+      driveId: "drive",
+      vaultFolderId: "vault",
+      filesRootId: "files",
+    };
+    const emptyTrustedCatalog = await buildRemoteCommunityPluginCatalog({
+      scope,
+      configDir: ".obsidian",
+      items: [],
+      manifestObservations: [],
+      observedAt: 1,
+      previous: null,
+    });
+    const participation = {
+      schemaVersion: 1 as const,
+      kind: "device-community-plugin-participation" as const,
+      scopeEnabled: true,
+      pluginsById: {
+        memos: { pluginId: "memos", phase: "excluded" as const },
+      },
+    };
+    const build = (catalog: unknown) => {
+      const plugin = new EasySyncPlugin();
+      Object.defineProperty(plugin, "app", {
+        configurable: true,
+        value: {
+          vault: {
+            adapter: {
+              exists: vi.fn().mockResolvedValue(false),
+              list: vi.fn().mockResolvedValue({ files: [], folders: [] }),
+              read: vi.fn().mockRejectedValue(new Error("missing")),
+            },
+            configDir: ".obsidian",
+          },
+        },
+      });
+      Object.defineProperty(plugin, "manifest", {
+        configurable: true,
+        value: { id: "easy-sync" },
+      });
+      plugin.state = {
+        isV2StateActive: true,
+        remoteScope: scope,
+        hasCompleteRemoteFolderIndex: true,
+        remoteSnapshot: [],
+        baseSnapshot: [],
+        remoteFolders: [],
+        getCommunityPluginParticipation: () => participation,
+        getRemoteCommunityPluginCatalog: () => catalog,
+        getCommunityPluginEnablementState: () => ({
+          version: 1,
+          scope: null,
+          anchors: {},
+          pending: [],
+        }),
+        getCommunityPluginManifestObservations: () => [],
+        retirePendingStateForPaths: vi.fn().mockResolvedValue(undefined),
+      } as never;
+      vi.spyOn(plugin as never, "ensureStateLoaded").mockResolvedValue(
+        undefined,
+      );
+      return plugin.getCommunityPluginInventory();
+    };
+
+    // 可信目录已经证明云端没有、本机也没有：行只剩本机记忆（issue #38）。
+    await expect(build(emptyTrustedCatalog)).resolves.toEqual([
+      expect.objectContaining({
+        id: "memos",
+        local: false,
+        remote: false,
+        historyOnly: true,
+        participationPhase: "excluded",
+      }),
+    ]);
+    // 没有可信目录时「云端没有」只是未知，行必须继续显示。
+    const untrusted = await build(null);
+    expect(untrusted).toHaveLength(1);
+    expect(untrusted[0]).toMatchObject({
+      id: "memos",
+      local: false,
+      remote: false,
+    });
+    expect(untrusted[0]?.historyOnly).toBeUndefined();
   });
 
   it("uses exact source-bound manifest evidence for a trusted remote-only plugin name", async () => {

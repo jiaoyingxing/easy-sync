@@ -12,7 +12,7 @@
  * 增量候选用泛型参数承载，执行器以真实类型实例化。
  *
  * 规则见 docs/topics/源码结构与分层约束.md §5 与
- * docs/temp/20261205-043010 刀3 轮次显式化设计稿（待过目）.md §2.4。
+ * docs/archive/2026-12/20261205-043010 刀3 轮次显式化设计稿（待过目）.md §2.4。
  */
 
 import type { AutomaticHandlingPolicy } from "./automatic-handling-policy";
@@ -24,6 +24,7 @@ import type { CanonicalPlannerStateV2 } from "./canonical-planner-state-v2";
 import type { CommunityPluginJoinAuthorization } from "./community-plugin-join";
 import type { CommunityPluginSyncPolicyV1 } from "./community-plugin-sync-policy";
 import type { MigrationHoldV2 } from "./migration-hold-v2";
+import type { PlanningDetailObservation } from "./planning-detail-observation";
 import type { StateManager } from "./state-manager";
 import type { SyncStateEnvelopeV2 } from "./state-envelope-v2";
 import type { SharedSyncProtocolBindingV2 } from "./sync-protocol-v2";
@@ -166,6 +167,8 @@ interface SyncRoundRuntimeState {
   phasesMs: SyncRunPhaseDurations;
   runStartedAt: number;
   collectNetworkMetrics: boolean;
+  /** Planning cost detail (knife 0); null until the planning phase starts. */
+  planningDetail: PlanningDetailObservation | null;
 }
 
 /** 收尾需要读取的轮级布尔事实。 */
@@ -313,6 +316,7 @@ export class SyncRoundContext<
       },
       runStartedAt: 0,
       collectNetworkMetrics: input.collectNetworkMetrics,
+      planningDetail: null,
     };
   }
 

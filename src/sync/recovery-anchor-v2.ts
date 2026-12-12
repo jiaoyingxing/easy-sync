@@ -78,8 +78,35 @@ export function exactNodeEquality(
     && remote.size === size;
 }
 
+const IDENTITY_PATH_CACHE_LIMIT = 200_000;
+const identityPathCache = new Map<string, string>();
+
+/**
+ * Fold a path the way every identity comparison in planning expects
+ * (NFC + `en-US` locale lower-case).
+ *
+ * Knife 1d (2026-12-11): the pre-plan convergence passes, identity-rename
+ * planning and the canonical plan each fold the same committed paths on every
+ * round; long CJK paths make `toLocaleLowerCase` expensive enough that the
+ * repeated work is measurable. The fold is a pure function of the path string,
+ * so results are cached per path; the executor clears the cache at the start of
+ * each planning phase to keep the table bounded by one round's live paths
+ * instead of growing with every rename in the session.
+ */
 export function identityPath(path: string): string {
-  return path.normalize("NFC").toLocaleLowerCase("en-US");
+  const cached = identityPathCache.get(path);
+  if (cached !== undefined) return cached;
+  const folded = path.normalize("NFC").toLocaleLowerCase("en-US");
+  if (identityPathCache.size >= IDENTITY_PATH_CACHE_LIMIT) {
+    identityPathCache.clear();
+  }
+  identityPathCache.set(path, folded);
+  return folded;
+}
+
+/** Drop the per-round identity-path fold table (executor planning entry). */
+export function resetIdentityPathCache(): void {
+  identityPathCache.clear();
 }
 
 export function uniqueAnchorId<T>(

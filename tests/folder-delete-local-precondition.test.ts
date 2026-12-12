@@ -146,6 +146,10 @@ function makeLocalStore(input: {
   };
 }
 
+// No fingerprint and an older version token: this descendant's download stays a
+// genuine content race (transient defer), which is the state this file's subject
+// needs. 2026-12-12: byte-count disagreements are no longer classified as races,
+// so the fixture encodes the race the way the product now recognises it.
 function movedRemoteFile(): RemoteFileEntry {
   return {
     path: MOVED_FILE_PATH,
@@ -153,9 +157,8 @@ function movedRemoteFile(): RemoteFileEntry {
     parentId: ELSEWHERE_ID,
     size: SIZE,
     mtime: 1,
-    eTag: "etag-photo",
-    cTag: "ctag-photo",
-    sha256Hash: HASH,
+    eTag: "etag-photo-old",
+    cTag: "ctag-photo-old",
   };
 }
 

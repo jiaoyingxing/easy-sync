@@ -38,8 +38,9 @@ import type { SyncResult } from "../src/sync/sync-executor";
 import { AuthError, AuthErrorType } from "../src/auth/types";
 import { OneDriveClient } from "../src/onedrive/client";
 import { OneDriveError, OneDriveErrorType, ResponseByteBudgetError, type DriveItem } from "../src/onedrive/types";
-import { RemoteError, RemoteErrorType } from "../src/remote/errors";
+import { DownloadedContentMismatchError, RemoteError, RemoteErrorType } from "../src/remote/errors";
 import type { LocalScanner } from "../src/sync/local-scanner";
+
 import type { PendingIssue } from "../src/sync/types";
 import { generateFileDecisionPlanV2 } from "../src/sync/file-decision-planner-v2";
 import { StateManager } from "../src/sync/state-manager";
@@ -108,6 +109,8 @@ describe("M17 circuit breaker retry semantics", () => {
       reason: string;
     }> = {},
     scanSkippedLarge: string[] = [],
+    /** Version token the remote answers with on the post-download re-read. */
+    metadataETag = "etag-stuck",
   ) {
     const downloadFile = vi.fn().mockResolvedValue(new Uint8Array([1, 2, 3]).buffer);
     const getFileMetadata = vi.fn().mockResolvedValue({
@@ -115,7 +118,7 @@ describe("M17 circuit breaker retry semantics", () => {
       parentId: TEST_SYNC_SCOPE.filesRootId,
       size: 3,
       mtime: 1,
-      eTag: "etag-stuck",
+      eTag: metadataETag,
     });
     const remote: RemoteFileEntry = {
       path: "stuck.m4a",
@@ -595,17 +598,17 @@ describe("M17 circuit breaker retry semantics", () => {
     expect(deferredRows[0].remoteETag).toBe("etag-stuck");
   });
 
-  it("auto sync defers a download whose response body outgrew the declared size", async () => {
-    // 2026-10-13（双轨候选，用户拍板立项）：同一物理竞态「远端在读取期间
-    // 被改写」被尺寸守卫先捕获时，与版本校验一路同规——延后该单项、不暂停
-    // 自动同步；守卫本身（拒绝写入不完整正文）不放宽。
+  it("reports a response that outgrew the per-item capacity bound as a transfer failure, not a cloud change", async () => {
+    // 2026-12-12（第一性原理重定）：字节数是管道属性，不是文件身份。正文超出
+    // 「自身声明尺寸＋余量」只说明这批字节不可能是规划中那个版本的内容——按传输
+    // 异常可见报错（网络类豁免，不暂停自动同步），不再谎称「云端在下载期间变了」。
     const { executor, downloadFile, mockState } = makeBreakerExecutor(
       "auto",
       SyncActionType.Download,
-      { issueCode: "transfer-remote-moving", consecutiveFailures: 1 },
+      { issueCode: "transfer-network", consecutiveFailures: 1 },
     );
     downloadFile.mockRejectedValue(
-      new ResponseByteBudgetError('Remote file "stuck.m4a"', 22, 27, "observed"),
+      new ResponseByteBudgetError('Remote file "stuck.m4a"', 22, 39_000_000, "item"),
     );
     const reconcileCalls: PendingIssue[][] = [];
     mockState.reconcilePendingIssues = vi.fn(async (issues: PendingIssue[]) => {
@@ -614,34 +617,26 @@ describe("M17 circuit breaker retry semantics", () => {
 
     const result = await executor.run("auto", {});
 
-    expect(result.errors).toBe(0);
-    expect(result.deferred).toBe(1);
-    expect(result.success).toBe(true);
-    const deferredRows = reconcileCalls.at(-1)?.filter(
+    expect(result.errors).toBe(1);
+    expect(result.deferred).toBe(0);
+    // 网络类豁免族：这一轮不会停摆自动同步。
+    expect(result.networkFailureErrors).toBe(1);
+    const rows = reconcileCalls.at(-1)?.filter(
       (issue) => issue.path === "stuck.m4a",
     ) ?? [];
-    expect(deferredRows).toHaveLength(1);
-    expect(deferredRows[0].issueCode).toBe("transfer-remote-moving");
-    expect(deferredRows[0].reason).toBe("syncView.failure.remoteChangedDuringDownload");
+    expect(rows).toHaveLength(1);
+    expect(rows[0].issueCode).toBe("transfer-network");
+    expect(rows[0].reason).toBe("syncView.failure.downloadedContentMismatch");
   });
 
-  it("auto sync defers a download whose response declared more than the file's own size", async () => {
-    // 2026-10-16（Q2）：同一物理竞态「远端在读取期间被改写」的第三个检测点——
-    // 响应头声明长度大于该文件自己的尺寸。此前它与「自身超硬上限」共用
-    // kind="declared" ⇒ 落硬失败、errors>0、自动同步暂停；改判后与另两个检测点
-    // 同规：延后该单项、不暂停、不产生硬失败。
+  it("reads a response header over the per-item capacity bound the same way", async () => {
     const { executor, downloadFile, mockState } = makeBreakerExecutor(
       "auto",
       SyncActionType.Download,
-      { issueCode: "transfer-remote-moving", consecutiveFailures: 1 },
+      { issueCode: "transfer-network", consecutiveFailures: 1 },
     );
     downloadFile.mockRejectedValue(
-      new ResponseByteBudgetError(
-        'Remote file "stuck.m4a"',
-        22,
-        27,
-        "declared-over-expected",
-      ),
+      new ResponseByteBudgetError('Remote file "stuck.m4a"', 22, 39_000_000, "item"),
     );
     const reconcileCalls: PendingIssue[][] = [];
     mockState.reconcilePendingIssues = vi.fn(async (issues: PendingIssue[]) => {
@@ -650,25 +645,23 @@ describe("M17 circuit breaker retry semantics", () => {
 
     const result = await executor.run("auto", {});
 
-    expect(result.errors).toBe(0);
-    expect(result.deferred).toBe(1);
-    expect(result.success).toBe(true);
-    const deferredRows = reconcileCalls.at(-1)?.filter(
+    expect(result.errors).toBe(1);
+    expect(result.deferred).toBe(0);
+    expect(result.networkFailureErrors).toBe(1);
+    const rows = reconcileCalls.at(-1)?.filter(
       (issue) => issue.path === "stuck.m4a",
     ) ?? [];
-    expect(deferredRows).toHaveLength(1);
-    expect(deferredRows[0].issueCode).toBe("transfer-remote-moving");
-    expect(deferredRows[0].reason).toBe("syncView.failure.remoteChangedDuringDownload");
+    expect(rows[0]?.reason).toBe("syncView.failure.downloadedContentMismatch");
   });
 
-  it("auto sync defers a completed download whose size no longer matches the declaration", async () => {
+  it("reports an arrived body that is not the declared version as a transfer failure", async () => {
+    // 远端声明 3 字节、回来的正文 5 字节，且远端没有内容指纹：版本令牌核对通过
+    // 后尺寸仍不符 ⇒ 这批字节不是那个版本的内容＝传输异常，不再谎称云端变了。
     const { executor, downloadFile, mockState } = makeBreakerExecutor(
       "auto",
       SyncActionType.Download,
-      { issueCode: "transfer-remote-moving", consecutiveFailures: 1 },
+      { issueCode: "transfer-network", consecutiveFailures: 1 },
     );
-    // The remote declared 3 bytes; the body that arrived has 5 (rewritten
-    // between the metadata read and the body read).
     downloadFile.mockResolvedValue(new Uint8Array([1, 2, 3, 4, 5]).buffer);
     const reconcileCalls: PendingIssue[][] = [];
     mockState.reconcilePendingIssues = vi.fn(async (issues: PendingIssue[]) => {
@@ -677,15 +670,44 @@ describe("M17 circuit breaker retry semantics", () => {
 
     const result = await executor.run("auto", {});
 
-    expect(result.errors).toBe(0);
-    expect(result.deferred).toBe(1);
-    expect(result.success).toBe(true);
-    const deferredRows = reconcileCalls.at(-1)?.filter(
+    expect(result.errors).toBe(1);
+    expect(result.deferred).toBe(0);
+    expect(result.networkFailureErrors).toBe(1);
+    const rows = reconcileCalls.at(-1)?.filter(
       (issue) => issue.path === "stuck.m4a",
     ) ?? [];
-    expect(deferredRows[0]?.issueCode).toBe("transfer-remote-moving");
+    expect(rows[0]?.reason).toBe("syncView.failure.downloadedContentMismatch");
   });
 
+  it("stops deferring once the same remote version keeps failing", async () => {
+    // 延后必须收敛（2026-12-12）：同一个版本令牌下已经延后到上限，就不再有
+    // 「下一轮会不同」的理由，改判可见的传输失败而不是继续静默延后。
+    const { executor, mockState } = makeBreakerExecutor(
+      "auto",
+      SyncActionType.Download,
+      {
+        issueCode: "transfer-remote-moving",
+        consecutiveFailures: 3,
+        remoteETag: "etag-stuck",
+      },
+      [],
+      "etag-moved",
+    );
+    const reconcileCalls: PendingIssue[][] = [];
+    mockState.reconcilePendingIssues = vi.fn(async (issues: PendingIssue[]) => {
+      reconcileCalls.push(issues);
+    });
+
+    const result = await executor.run("auto", {});
+
+    expect(result.errors).toBe(1);
+    expect(result.deferred).toBe(0);
+    expect(result.networkFailureErrors).toBe(1);
+    const rows = reconcileCalls.at(-1)?.filter(
+      (issue) => issue.path === "stuck.m4a",
+    ) ?? [];
+    expect(rows[0]?.reason).toBe("syncView.failure.downloadedContentMismatch");
+  });
   it("keeps a declared size over the hard cap a hard failure", async () => {
     // 反例护栏：声明尺寸本身超硬上限是恒久条件（这个文件永远传不了），
     // 不得被并进「瞬时延后」通道藏成永久延后。

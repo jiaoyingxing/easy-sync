@@ -72,7 +72,7 @@ describe("mutation recovery presentation", () => {
       firstPath: "notes/a.md",
       blockReason: "facts-changed",
     }, t, () => "")).toBe(
-      "文件或云端状态已经变化 · 涉及 1 项 · notes/a.md",
+      "文件或云端状态已经变化，涉及 1 项：notes/a.md",
     );
   });
 

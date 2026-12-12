@@ -66,9 +66,9 @@ export interface FileDecisionFactsV2 {
   configDir: string;
   /**
    * Installed EasySync plugin folder (`manifest.dir`) when known. The device
-   * size gate never applies to the self-sync bundle: the feature is always on
-   * and a low threshold must not cut the plugin-update path in either
-   * direction.
+   * size gate never applies to the self-sync bundle while the device keeps
+   * self-sync on; a low threshold must not cut the plugin-update path in
+   * either direction.
    */
   ownPluginDir?: string;
   /**
@@ -514,8 +514,8 @@ function classifyFileDecision(
       && Number.isFinite(maxFileSizeBytes)
       && Number.isFinite(remote.size)
       && remote.size > (maxFileSizeBytes as number)
-      // Self-sync is always on: a low device threshold must not hide the
-      // running bundle from the cloud-update download path either.
+      // The self-sync bundle has no size gate: a low device threshold must not
+      // hide the running bundle from the cloud-update download path either.
       && !isEasySyncSelfSyncFilePath(
         path,
         configDir,

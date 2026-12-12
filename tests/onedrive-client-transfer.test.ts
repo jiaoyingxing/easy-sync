@@ -402,7 +402,10 @@ describe("OneDriveClient.downloadFile", () => {
     expect(requestSpy).toHaveBeenCalledTimes(1); // downloadUrl only, no /content fallback
   });
 
-  it("stops an oversized CDN response without opening another download path", async () => {
+  it("tolerates a body a few bytes over the declared size instead of calling it a cloud change", async () => {
+    // 2026-12-12：字节数是容量事实，不是身份事实。声明 3 字节、回来 4 字节属于
+    // 宿主/传输的度量偏差（正文本身由内容指纹或版本令牌判定），下载层不再拒收，
+    // 也不再把它当成「云端在下载期间变了」。
     const requestSpy = vi.spyOn(obsidian, "requestUrl").mockResolvedValueOnce({
       status: 200,
       headers: {},
@@ -416,20 +419,46 @@ describe("OneDriveClient.downloadFile", () => {
       "https://download.example/note.md",
       "file-id",
       3,
-    )).rejects.toMatchObject({
-      name: "ResponseByteBudgetError",
-      // Body larger than the declared size = the content race the download
-      // layer defers (2026-10-13), not the declared-over-cap hard failure.
-      kind: "observed",
-      message: expect.stringContaining("4 > 3"),
-    });
+    )).resolves.toEqual(expect.any(ArrayBuffer));
     expect(requestSpy).toHaveBeenCalledTimes(1);
   });
 
-  it("reads a response declaring more than the file's own size as the content race, not a standing fact", async () => {
-    // 2026-10-16（Q2）：同一物理竞态的第三个检测点——远端在本机读到元数据之后
-    // 被改写，于是响应头声明的长度大于该文件自己的尺寸。它此前与「自身超硬上限」
-    // 共用 kind="declared" ⇒ 被当恒久条件硬失败、自动同步暂停；改判后归瞬时延后。
+  it("stops a response far past the per-item capacity bound", async () => {
+    const originalWindow = (globalThis as { window?: unknown }).window;
+    const overCapacity = 3 + 16 * 1024 * 1024 + 1;
+    const fetchSpy = vi.fn().mockResolvedValue(new Response(
+      new Uint8Array([1, 2, 3]),
+      { status: 200, headers: { "Content-Length": String(overCapacity) } },
+    ));
+    (globalThis as { window?: unknown }).window = { fetch: fetchSpy };
+    const requestSpy = vi.spyOn(obsidian, "requestUrl");
+
+    try {
+      const client = new OneDriveClient(async () => "token");
+      await expect(client.downloadFile(
+        "testVault",
+        "note.md",
+        "https://download.example/note.md",
+        "file-id",
+        3,
+      )).rejects.toMatchObject({
+        name: "ResponseByteBudgetError",
+        // "item" ＝这一条目的容量上限：按传输异常上报（网络类，不暂停自动同步）。
+        kind: "item",
+      });
+      expect(requestSpy).not.toHaveBeenCalled();
+    } finally {
+      if (originalWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = originalWindow;
+      }
+    }
+  });
+
+  it("tolerates a header that counts a few more bytes than the file itself", async () => {
+    // 2026-12-12：响应头声明的长度也是管道属性。声明 3、头部 4 落在容量余量内，
+    // 下载层照收；这批字节对不对由内容指纹/版本令牌判定，不由长度判定。
     const originalWindow = (globalThis as { window?: unknown }).window;
     const fetchSpy = vi.fn().mockResolvedValue(new Response(
       new Uint8Array([1, 2, 3, 4]),
@@ -446,11 +475,7 @@ describe("OneDriveClient.downloadFile", () => {
         "https://download.example/note.md",
         "file-id",
         3,
-      )).rejects.toMatchObject({
-        name: "ResponseByteBudgetError",
-        kind: "declared-over-expected",
-        message: expect.stringContaining("4 > 3"),
-      });
+      )).resolves.toEqual(expect.any(ArrayBuffer));
       expect(requestSpy).not.toHaveBeenCalled();
     } finally {
       if (originalWindow === undefined) {
@@ -482,7 +507,8 @@ describe("OneDriveClient.downloadFile", () => {
         "file-id",
       )).rejects.toMatchObject({
         name: "ResponseByteBudgetError",
-        kind: "declared",
+        // 元数据尺寸不可用 ⇒ 预算回落到硬上限，超上限是恒久事实（硬失败）。
+        kind: "standing",
       });
       expect(requestSpy).not.toHaveBeenCalled();
     } finally {
@@ -494,14 +520,14 @@ describe("OneDriveClient.downloadFile", () => {
     }
   });
 
-  it("removes a partial streamed file when the body exceeds its declared size", async () => {
+  it("removes a partial streamed file when the body exceeds its capacity bound", async () => {
     const originalWindow = (globalThis as { window?: unknown }).window;
     const fetchSpy = vi.fn().mockResolvedValue(
       new Response(
         new ReadableStream<Uint8Array>({
           start(controller) {
-            controller.enqueue(new Uint8Array([1, 2]));
-            controller.enqueue(new Uint8Array([3, 4]));
+            controller.enqueue(new Uint8Array(1024 * 1024));
+            controller.enqueue(new Uint8Array(16 * 1024 * 1024));
             controller.close();
           },
         }),
@@ -527,10 +553,7 @@ describe("OneDriveClient.downloadFile", () => {
         "https://download.example/note.md",
         "file-id",
         3,
-      )).rejects.toMatchObject({
-        name: "ResponseByteBudgetError",
-        message: expect.stringContaining("4 > 3"),
-      });
+      )).rejects.toMatchObject({ name: "ResponseByteBudgetError" });
       expect(adapter.writeBinary).toHaveBeenCalledTimes(1);
       expect(adapter.appendBinary).not.toHaveBeenCalled();
       expect(adapter.remove).toHaveBeenLastCalledWith(localPath);

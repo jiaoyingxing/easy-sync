@@ -10,7 +10,11 @@ import type {
   RemoteFileEntry,
   SyncScope,
 } from "./types";
-import type { DeviceCommunityPluginPhase } from "./community-plugin-participation";
+import type {
+  DeviceCommunityPluginParticipationV1,
+  DeviceCommunityPluginPhase,
+} from "./community-plugin-participation";
+import type { RemoteCommunityPluginCatalogV1 } from "./community-plugin-remote-catalog";
 
 export interface CommunityPluginInventoryItem {
   id: string;
@@ -35,11 +39,104 @@ export interface CommunityPluginInventoryItem {
   /** Historical local common-state evidence; not a claim that either current
    *  side still has data.json. */
   dataHistoricallyPresent?: boolean;
+  /**
+   * Nothing to manage: no managed code file and no data.json on either side,
+   * no in-flight participation intent, and trustworthy remote evidence. The row
+   * survives only as this device's memory, so the plugin manager does not list
+   * it (issue #38, 2026-12-11). Derived fact, never persisted.
+   */
+  historyOnly?: true;
 }
 
 interface CommunityPluginRemoteManifestEvidence {
   scope: Readonly<SyncScope>;
   observations: readonly Readonly<CommunityPluginManifestObservationV1>[];
+}
+
+/**
+ * Participation phases that still carry an in-flight or blocked intent: a row
+ * in one of them must stay listed even when both sides currently hold no
+ * managed file, because a later round may still act on it.
+ */
+const IN_FLIGHT_PARTICIPATION_PHASES: ReadonlySet<DeviceCommunityPluginPhase> =
+  new Set<DeviceCommunityPluginPhase>([
+    "join-requested",
+    "restoring",
+    "participating",
+    "exit-requested",
+    "blocked",
+  ]);
+
+/**
+ * A row is "history only" when every side is provably empty — no managed code
+ * file and no `data.json` — this device holds no in-flight participation
+ * intent, and the remote evidence is trustworthy enough to call the cloud side
+ * empty. Such a row has nothing to manage: it cannot be re-joined,
+ * re-downloaded or cloud-cleaned, and its only exit (the cloud-cleanup trash)
+ * requires a cloud bundle that no longer exists (issue #38, 2026-12-11). Any
+ * side reappearing brings the row back automatically, mirroring the
+ * cloud-cleanup marker rule.
+ */
+export function isHistoryOnlyPluginRow(input: Readonly<{
+  local: boolean;
+  remote: boolean;
+  dataRemotely: boolean;
+  phase?: DeviceCommunityPluginPhase;
+  /** Whether the current remote catalog (or committed remote index) is
+   *  trustworthy; without that evidence "no cloud files" is unknown, not
+   *  empty, so the row must stay listed. */
+  remoteInventoryTrusted: boolean;
+}>): boolean {
+  if (!input.remoteInventoryTrusted) return false;
+  if (input.local || input.remote || input.dataRemotely) return false;
+  return input.phase === undefined
+    || !IN_FLIGHT_PARTICIPATION_PHASES.has(input.phase);
+}
+
+/**
+ * Decorate the raw inventory with the presentation facts the plugin manager
+ * reads: display name, stale-catalog flag, participation phase and whether the
+ * row is history only. Pure — every fact arrives as an argument — so the
+ * manager's wording and row visibility can be verified without an
+ * assembly-root instance.
+ */
+export function withCommunityPluginDisplayFacts(input: Readonly<{
+  items: readonly CommunityPluginInventoryItem[];
+  catalog: Readonly<RemoteCommunityPluginCatalogV1> | null;
+  participation: Readonly<DeviceCommunityPluginParticipationV1> | null;
+  remoteInventoryTrusted: boolean;
+}>): CommunityPluginInventoryItem[] {
+  const catalogById = new Map(
+    (input.catalog?.entries ?? []).map((entry) => [entry.pluginId, entry]),
+  );
+  return input.items.map((item) => {
+    const entry = input.participation?.pluginsById[item.id];
+    const historyOnly = isHistoryOnlyPluginRow({
+      local: item.local,
+      remote: item.remote,
+      dataRemotely: item.dataRemotely,
+      ...(entry ? { phase: entry.phase } : {}),
+      remoteInventoryTrusted: input.remoteInventoryTrusted,
+    });
+    return {
+      ...item,
+      ...(item.name === null && catalogById.get(item.id)?.manifestName
+        ? { name: catalogById.get(item.id)!.manifestName! }
+        : {}),
+      ...(input.catalog?.stale && catalogById.has(item.id)
+        ? { remoteCatalogStale: true }
+        : {}),
+      ...(entry
+        ? {
+            participationPhase: entry.phase,
+            ...(entry.blockedReason
+              ? { participationBlockedReason: entry.blockedReason }
+              : {}),
+          }
+        : {}),
+      ...(historyOnly ? { historyOnly: true as const } : {}),
+    };
+  });
 }
 
 export async function buildCommunityPluginInventory(

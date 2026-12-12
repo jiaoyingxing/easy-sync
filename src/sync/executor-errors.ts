@@ -111,17 +111,22 @@ export class DownloadRemoteVersionChangedError extends Error {
   }
 }
 
-/** The body we received no longer matches the remote item's declared size —
- *  the same content race as DownloadRemoteVersionChangedError caught at the
- *  other guard (the declared size was read before the rewrite). Deferred like
- *  the version-changed case; the next round replans from the newer remote. */
-export class DownloadedPayloadSizeMismatchError extends Error {
-  constructor(path: string, downloadedSize: number, declaredSize: number) {
-    super(
-      `Downloaded size mismatch: ${path} (${downloadedSize} != ${declaredSize})`,
-    );
-    this.name = "DownloadedPayloadSizeMismatchError";
+/** Attach the bundle member a selected-plugin preflight failed on. The plan's
+ *  own row is `main.js`, so without this the manifest's failure reads as the
+ *  main bundle's failure. Evidence only: classification keeps using the
+ *  original error instance (2026-12-12). */
+export function withBundleMember<T>(error: T, memberPath: string): T {
+  if (error instanceof Error) {
+    (error as Error & { bundleMember?: string }).bundleMember = memberPath;
   }
+  return error;
+}
+
+export function bundleMemberOf(error: unknown): string | null {
+  const member = error instanceof Error
+    ? (error as { bundleMember?: unknown }).bundleMember
+    : undefined;
+  return typeof member === "string" ? member : null;
 }
 
 /** A local folder create was invoked but its result could not be confirmed

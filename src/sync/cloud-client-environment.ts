@@ -7,7 +7,7 @@ import {
 
 type VaultCloudClientService = "onedrive" | "icloud";
 
-interface VaultCloudClientDetection {
+export interface VaultCloudClientDetection {
   /**
    * Whether the vault base path could be inspected at all. Mobile adapters
    * expose no vault base path, so the environment stays undecidable there.

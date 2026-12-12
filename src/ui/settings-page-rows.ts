@@ -44,7 +44,7 @@ import {
 import { getConfigDir } from "../obsidian-compat";
 import { ConfirmModal, type I18nFn } from "./confirm-modal";
 import type { StatusIconLegendRow } from "./status-icon-legend";
-import { ConfigSyncModal, isPluginRowHiddenByCloudCleanup } from "./config-sync-modal";
+import { ConfigSyncModal, isCommunityPluginRowHidden } from "./config-sync-modal";
 import {
   formatDriveQuotaBytes,
   type DriveQuotaSnapshot,
@@ -392,15 +392,18 @@ export function applyCommunityPluginScopeRow(
       return "";
     }
     const cleaned = plugin.getCommunityPluginCloudCleanupMarkers();
+    const cleanedPluginIds = new Set(
+      cleaned.map((marker) => marker.pluginId),
+    );
     const rows = (column === "files"
       ? inventory
       : inventory.filter((item) =>
         isScopeParticipationEnabled(plugin, item.id, "files")))
-      .filter((item) => !isPluginRowHiddenByCloudCleanup(
+      .filter((item) => !isCommunityPluginRowHidden({
         column,
-        item.local,
-        cleaned.some((marker) => marker.pluginId === item.id),
-      ));
+        item,
+        cleanedPluginIds,
+      }));
     if (rows.length === 0) return "";
     const enabledCount = rows.filter((item) =>
       isScopeParticipationEnabled(plugin, item.id, column)).length;

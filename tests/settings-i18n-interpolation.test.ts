@@ -18,7 +18,19 @@ import { readFileSync } from "node:fs";
 /** 设置面契约涉及的文件（页面侧＋社区插件管理弹框）。 */
 const SETTINGS_FILES = [
   "src/ui/settings-page-rows.ts",
-  "src/ui/settings-tab.ts",
+  "src/ui/settings/tab.ts",
+  "src/ui/settings/root.ts",
+  "src/ui/settings/rule-row.ts",
+  "src/ui/settings/sync-mode.ts",
+  "src/ui/settings/footer.ts",
+  "src/ui/settings/pages/login.ts",
+  "src/ui/settings/pages/community-plugins.ts",
+  "src/ui/settings/pages/scope.ts",
+  "src/ui/settings/pages/auto-sync.ts",
+  "src/ui/settings/pages/display.ts",
+  "src/ui/settings/pages/about.ts",
+  "src/ui/settings/pages/maintenance.ts",
+  "src/ui/settings/pages/support.ts",
   "src/ui/config-sync-modal.ts",
 ];
 

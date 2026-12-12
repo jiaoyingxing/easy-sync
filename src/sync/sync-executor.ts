@@ -71,7 +71,13 @@ import {
   SyntheticRequestTimeoutError,
   type SharedSyncProtocolObservationComponent,
 } from "../remote/errors";
-import { isResponseByteBudgetError } from "../remote/errors";
+import { DownloadedContentMismatchError } from "../remote/errors";
+import {
+  deferralExhaustedForSameVersion,
+  isDownloadContentRace,
+  isDownloadTransportFailure,
+} from "./download-identity";
+
 import {
   DEFAULT_REMOTE_NAMING_POLICY,
   type RemoteNamingPolicy,
@@ -255,11 +261,15 @@ import {
   planCrossPathSettlementV1,
   type CrossPathSettlementDirectionV1,
 } from "./cross-path-settlement-v2";
-import type {
-  StateEnvelopeV2CorruptionEvidence,
-  SyncStateEnvelopeV2,
+import {
+  takeEnvelopeValidationStats,
+  type StateEnvelopeV2CorruptionEvidence,
+  type SyncStateEnvelopeV2,
 } from "./state-envelope-v2";
 import type { CanonicalPlannerStateV2 } from "./canonical-planner-state-v2";
+import { resetIdentityPathCache } from "./recovery-anchor-v2";
+import { PlanningDetailObservation } from "./planning-detail-observation";
+import { readPlanningCommittedEnvelope } from "./planning-envelope-snapshot";
 import type { I18n } from "../i18n/index";
 import {
   SyncProgressStore,
@@ -303,6 +313,7 @@ import {
   buildRemoteIndexV2,
   isAnchoredDescendantV2,
   projectRemoteIndexV2,
+  takeRemoteProjectionStats,
   type RemoteIndexV2,
 } from "./remote-index-v2";
 import { toRemoteScanFactsV1 } from "./remote-facts-adapter";
@@ -481,8 +492,9 @@ import {
 import {
   CommunityPluginBundleDowngradeError,
   DownloadRemoteVersionChangedError,
-  DownloadedPayloadSizeMismatchError,
   IncrementalRemoteHierarchyError,
+  bundleMemberOf,
+  withBundleMember,
   LocalCommitPreconditionError,
   LocalFolderCreateUnconfirmedError,
   LocalVersionChangedBeforeDeleteError,
@@ -1067,12 +1079,23 @@ type RemoteFolderInspection =
 type ExactEmptyRemoteFolderInspection =
   | { status: "exact"; entry: RemoteFolderEntry; contentTag?: string }
   | { status: "not-empty" }
-  | { status: "changed" };
+  | {
+      status: "changed";
+      /** Which fact failed first; diagnostics only (F49, 2026-12-11). */
+      cause?:
+        | "missing-or-type"
+        | "id"
+        | "parent"
+        | "etag"
+        | "ctag"
+        | "version-drift";
+    };
 
 /** 甲路续传 (2026-09-16): lowered from 8 MiB so 2–8 MiB files (the slow-link
  *  evidence class: 2.6–5 MB recordings) stream into the .part carrier, where
  *  reconnects resume from the received prefix instead of losing every byte. */
 const MOBILE_STREAM_DOWNLOAD_MIN_BYTES = 2 * 1024 * 1024;
+
 /** 下载提交组流水线 (2026-11-08): how many prepared commit groups may run
  *  ahead of the open group before the producer waits. One pending group plus
  *  the open group preserves the old 2-batch memory ceiling (the open group's
@@ -2443,19 +2466,11 @@ export class SyncExecutor {
     if (error instanceof LocalVersionChangedBeforeDeleteError) {
       return this.t("syncView.failure.localChangedBeforeDelete");
     }
-    if (
-      error instanceof DownloadRemoteVersionChangedError
-      || error instanceof DownloadedPayloadSizeMismatchError
-      || (isResponseByteBudgetError(error)
-        && (error.kind === "observed"
-          || error.kind === "declared-over-expected"))
-    ) {
-      // The same physical race ("the remote moved while we were reading it")
-      // has three detection points; they share one user-facing reason. The
-      // third one (2026-10-16) is the response header declaring more than the
-      // file's own metadata size — it used to share kind="declared" with the
-      // standing "this item can never transfer" fact and so failed the round.
+    if (isDownloadContentRace(error)) {
       return this.t("syncView.failure.remoteChangedDuringDownload");
+    }
+    if (isDownloadTransportFailure(error)) {
+      return this.t("syncView.failure.downloadedContentMismatch");
     }
     const graphCode = error instanceof Error && "graphCode" in error
       ? (error as { readonly graphCode?: unknown }).graphCode
@@ -5455,16 +5470,16 @@ export class SyncExecutor {
     path: string,
     records: readonly Readonly<MutationLedgerEntryV1>[],
   ): boolean {
+    if (records.length === 0) return false;
     const boundary = this.isolatedMutationRecoveryBoundary(records);
-    let key = normalizeRemotePathKey(path);
+    const pathKey = normalizeRemotePathKey(path);
+    let key = pathKey;
     while (true) {
       if (boundary.exactPathKeys.has(key)) return true;
       if (!key.includes("/")) break;
       key = key.slice(0, key.lastIndexOf("/"));
     }
-    return boundary.folderShellKeys.has(
-      normalizeRemotePathKey(path),
-    );
+    return boundary.folderShellKeys.has(pathKey);
   }
 
   /**
@@ -6651,45 +6666,58 @@ export class SyncExecutor {
       "path" | "remoteId" | "remoteCTag" | "parentRemoteId"
     > & { remoteETag?: string }>,
   ): Promise<ExactEmptyRemoteFolderInspection> {
-    const readExactIdentity = async (): Promise<DriveItem | null> => {
+    const readExactIdentity = async (): Promise<
+      | { item: DriveItem }
+      | {
+          cause:
+            | "missing-or-type"
+            | "id"
+            | "parent"
+            | "etag"
+            | "ctag";
+        }
+    > => {
       const [byId, byPath] = await Promise.all([
         this.provider.getDriveItemMetadataById(reviewed.remoteId),
         this.provider.getRemoteItemMetadata(this.vaultName, reviewed.path),
       ]);
+      if (!byId?.folder || !byPath?.folder) return { cause: "missing-or-type" };
+      if (byId.id !== reviewed.remoteId || byPath.id !== reviewed.remoteId) {
+        return { cause: "id" };
+      }
       if (
-        !byId?.folder
-        || !byPath?.folder
-        || byId.id !== reviewed.remoteId
-        || byPath.id !== reviewed.remoteId
-        || byId.parentReference?.id !== reviewed.parentRemoteId
+        byId.parentReference?.id !== reviewed.parentRemoteId
         || byPath.parentReference?.id !== reviewed.parentRemoteId
-        || (reviewed.remoteETag !== undefined
-          && byId.eTag !== reviewed.remoteETag)
-        || (reviewed.remoteETag !== undefined
-          && byPath.eTag !== reviewed.remoteETag)
-        || byId.cTag !== byPath.cTag
+      ) return { cause: "parent" };
+      if (
+        reviewed.remoteETag !== undefined
+        && (byId.eTag !== reviewed.remoteETag
+          || byPath.eTag !== reviewed.remoteETag)
+      ) return { cause: "etag" };
+      if (
+        byId.cTag !== byPath.cTag
         || (reviewed.remoteCTag !== undefined
           && byId.cTag !== reviewed.remoteCTag)
-      ) return null;
-      return byId;
+      ) return { cause: "ctag" };
+      return { item: byId };
     };
 
     const first = await readExactIdentity();
-    if (!first) return { status: "changed" };
+    if ("cause" in first) return { status: "changed", cause: first.cause };
     const children = await this.provider.listFolderChildrenById(
       reviewed.remoteId,
     );
     if (children.length !== 0) return { status: "not-empty" };
     const final = await readExactIdentity();
+    if ("cause" in final) return { status: "changed", cause: final.cause };
     if (
-      !final
-      || final.eTag !== first.eTag
-      || final.cTag !== first.cTag
-    ) return { status: "changed" };
+      final.item.eTag !== first.item.eTag
+      || final.item.cTag !== first.item.cTag
+    ) return { status: "changed", cause: "version-drift" };
     return {
       status: "exact",
-      entry: toRemoteFolderEntry(reviewed.path, final),
-      ...(final.cTag ? { contentTag: final.cTag } : {}),
+      entry: toRemoteFolderEntry(reviewed.path, final.item),
+      ...(final.item.cTag ? { contentTag: final.item.cTag } : {}),
     };
   }
 
@@ -7523,25 +7551,29 @@ export class SyncExecutor {
     downloaded: { size: number; hash: string },
     remoteVersionAlreadyVerified = false,
   ): Promise<void> {
-    if (downloaded.size !== remote.size) {
-      throw new DownloadedPayloadSizeMismatchError(path, downloaded.size, remote.size);
-    }
+    // One authority (2026-12-12): fingerprint first, else the version token.
     if (remote.sha256Hash) {
-      if (downloaded.hash !== remote.sha256Hash.toLowerCase()) {
-        throw new Error(`Downloaded SHA-256 mismatch: ${path}`);
+      if (downloaded.hash !== remote.sha256Hash.toLowerCase()) throw new DownloadedContentMismatchError(path, "hash");
+      return;
+    }
+    if (!remoteVersionAlreadyVerified) {
+      const current = await this.inspectRemotePath(path, "downloadVersionVerify");
+      if (!current || current.driveId !== remote.driveId) throw new DownloadRemoteVersionChangedError(path);
+      // "" is no version token: the byte count is then the only remaining guard.
+      if (!remote.eTag || !current.eTag) {
+        this.diag?.warn("execute", `download version unproven — ${path}`);
+      } else if (current.eTag !== remote.eTag) {
+        // Converge (2026-12-12): the same planned version failing up to the
+        // limit is no longer transient — report it instead of looping.
+        const previous = this.state.pendingIssues.find((issue) => issue.path === path);
+        if (deferralExhaustedForSameVersion(previous, remote.eTag)) {
+          throw new DownloadedContentMismatchError(path, "version-stuck");
+        }
+        throw new DownloadRemoteVersionChangedError(path);
       }
-      return;
     }
-    if (remoteVersionAlreadyVerified) return;
 
-    const current = await this.inspectRemotePath(path, "downloadVersionVerify");
-    if (!current || current.driveId !== remote.driveId) throw new DownloadRemoteVersionChangedError(path);
-    // "" is no version token: an ETag-less server cannot prove the version.
-    if (!remote.eTag || !current.eTag) {
-      this.diag?.warn("execute", `download version unproven — ${path}`);
-      return;
-    }
-    if (current.eTag !== remote.eTag) throw new DownloadRemoteVersionChangedError(path);
+    if (downloaded.size !== remote.size) throw new DownloadedContentMismatchError(path, "size");
   }
 
   // ---- 08. 本机写入/副本/删除账本 ----
@@ -7706,21 +7738,17 @@ export class SyncExecutor {
       && await sha256Hex(bytes) === expected.hash;
   }
 
-  /**
-   * Compare downloaded bytes with the remote version's declared facts. SHA-256
-   * wins when the provider exposes it; QuickXor is only a weaker fallback;
-   * size-only providers cannot prove equality, so the caller's version guards
-   * still own the decisive check.
-   */
+
+  /** A published fingerprint outranks the byte count. */
   private async bytesMatchRemoteVersion(
     bytes: ArrayBuffer,
     remote: RemoteFileEntry,
   ): Promise<boolean> {
-    if (bytes.byteLength !== remote.size) return false;
     if (remote.sha256Hash) {
       return (await sha256Hex(bytes)).toLowerCase()
         === remote.sha256Hash.toLowerCase();
     }
+    if (bytes.byteLength !== remote.size) return false;
     if (remote.quickXorHash) {
       return quickXorHashBase64(bytes) === remote.quickXorHash;
     }
@@ -8819,6 +8847,7 @@ export class SyncExecutor {
           schemaVersion: 1,
           files: items.length,
           reason: this.failureReason(error),
+          ...(bundleMemberOf(error) ? { member: bundleMemberOf(error) } : {}),
         },
       );
     }
@@ -8904,17 +8933,23 @@ export class SyncExecutor {
     const plannedManifest = groupPrepared.find(
       ([item]) => item.path === manifestPath,
     )?.[1];
-    const manifestPrepared = plannedManifest
-      ?? await stageRemote(
-        {
-          type: SyncActionType.Download,
-          path: manifestPath,
-          remote: remoteManifest,
-        },
-        false,
-        (downloaded, total) =>
-          reportFileProgress(manifestPath, downloaded, total),
-      );
+    let manifestPrepared: PreparedDownload | undefined;
+    try {
+      manifestPrepared = plannedManifest
+        ?? await stageRemote(
+          {
+            type: SyncActionType.Download,
+            path: manifestPath,
+            remote: remoteManifest,
+          },
+          false,
+          (downloaded, total) =>
+            reportFileProgress(manifestPath, downloaded, total),
+        );
+    } catch (error) {
+      // The plan's own row is `main.js`; name the member that really failed.
+      throw withBundleMember(error, manifestPath);
+    }
     if (!manifestPrepared?.content) {
       throw new Error(`Selected plugin manifest download failed: ${pluginId}`);
     }
@@ -11499,6 +11534,71 @@ export class SyncExecutor {
   }
 
   /**
+   * Retire a dead same-path folder lineage when a *different* live folder now
+   * occupies the same path and the local folder is gone (F49). State-only,
+   * stable-id providers only: the live folder is adopted as unanchored and the
+   * ordinary planner downloads it. No content write and no deletion.
+   */
+  private async convergeSamePathFolderReplacements(args: {
+    syncScope: SyncScope;
+    committedV2Envelope: SyncStateEnvelopeV2 | null;
+    prepareV2MigrationCandidate: boolean;
+    localEntries: readonly LocalFileEntry[];
+    localFolders: readonly LocalFolderEntry[];
+    localFolderScanComplete: boolean;
+    includeFilePath: (path: string) => boolean;
+    includeFolderPath: (path: string) => boolean;
+    preserveFolderPath: (path: string) => boolean;
+    scopeExpansionActive: boolean;
+  }): Promise<SyncStateEnvelopeV2 | null> {
+    if (args.prepareV2MigrationCandidate) return null;
+    if (!this.providerKeepsStableIdentity()) return null;
+    if (!args.committedV2Envelope || !args.localFolderScanComplete) return null;
+    if (!this.state.hasCompleteRemoteFolderIndex) return null;
+    // Scope re-entry owns the same-path replaced-id shape; never adopt it here.
+    if (args.scopeExpansionActive || this.state.activeSyncScopeExpansion) {
+      return null;
+    }
+    if (typeof this.state.convergeSamePathFolderReplacements !== "function") {
+      return null;
+    }
+    const outcome = await this.state.convergeSamePathFolderReplacements({
+      scope: args.syncScope,
+      localFiles: args.localEntries,
+      localFolders: args.localFolders,
+      localFolderScanComplete: args.localFolderScanComplete,
+      includeFilePath: args.includeFilePath,
+      includeFolderPath: args.includeFolderPath,
+      preserveFolderPath: args.preserveFolderPath,
+    });
+    if (outcome.status === "accepted" && outcome.replaced > 0) {
+      this.diag?.log(
+        "state",
+        "same-path folder replacements adopted — dead lineage retired, live folder downloads next",
+        {
+          replaced: outcome.replaced,
+          retiredFolderAnchors: outcome.retiredFolderAnchors,
+          retiredFileAnchors: outcome.retiredFileAnchors,
+          mutations: 0,
+        },
+      );
+      return this.state.getCommittedV2Envelope();
+    }
+    if (outcome.status === "blocked") {
+      this.diag?.warn(
+        "state",
+        "same-path folder replacement was not committed",
+        {
+          reason: outcome.reason ?? "unknown",
+          replaced: 0,
+          mutations: 0,
+        },
+      );
+    }
+    return null;
+  }
+
+  /**
    * Path-identity counterpart of the stable-id spelling convergence: when the
    * cloud renamed a folder's case and the local tree already follows it, the
    * old anchor path id is gone. Re-claim the current same-path folder as the
@@ -11837,7 +11937,7 @@ export class SyncExecutor {
 
     const localByPath = new Map(args.localFiles.map((entry) => [entry.path, entry]));
     const remoteByPath = new Map(args.remoteEntries.map((entry) => [entry.path, entry]));
-    const envelope = this.state.getCommittedV2Envelope();
+    const envelope = readPlanningCommittedEnvelope(this.state);
     const anchorByPath = new Map(
       Object.values(envelope?.anchors.byAnchorId ?? {})
         .filter((anchor) => anchor.remoteId && anchor.lastPath)
@@ -11890,6 +11990,7 @@ export class SyncExecutor {
     let { remoteEntries } = round.remote;
     let syncScope = round.scope.syncScope!;
     const { callbacks, migrationPlannerState, migrationCandidateEnvelope, v2PlanState, skippedLarge, baselineReconstructionIncomplete, prepareV2MigrationCandidate, allowAutomaticStaleIdentityRetirement, includeCanonicalFilePath, includeCanonicalFolderPath, preserveCanonicalFolderPath, resolveCanonicalRemoteContentHash, refreshVerificationDownloadUrls, deferRemoteVersionVerify } = args;
+    const planningDetail = round.runtime.planningDetail;
     this.progressStore?.setPhase("planning");
     callbacks.onProgress?.(0, 1, this.t("progress.generatingPlan"));
     const remoteIdentityMoves = await this.captureRemoteIdentityMoves({
@@ -11906,8 +12007,9 @@ export class SyncExecutor {
     const cloudOnlyRemoteIds = this.state.cloudOnlyRemoteIds;
     const rebuildCanonicalPlanCandidate = (
       envelope: SyncStateEnvelopeV2,
-    ): CanonicalPlanCandidateV2 =>
-      buildCanonicalPlanCandidateV2({
+    ): CanonicalPlanCandidateV2 => {
+      const startedAt = performance.now();
+      const candidate = buildCanonicalPlanCandidateV2({
         namingPolicy: this.providerNamingPolicy,
         envelope,
         localFiles: planningLocalEntries,
@@ -11935,6 +12037,9 @@ export class SyncExecutor {
         allowCaseOnlyFolderRename: this.providerKeepsStableIdentity(),
         allowSamePathSharedFolderReview: this.allowSamePathSharedFolderReview(),
       });
+      planningDetail?.recordPlanBuild(startedAt);
+      return candidate;
+    };
     let canonicalSourceEnvelope = args.canonicalSourceEnvelope;
     let committedV2Envelope = args.committedV2Envelope;
     let canonicalPlanCandidate: CanonicalPlanCandidateV2 | null = null;
@@ -11976,11 +12081,21 @@ export class SyncExecutor {
     // state-only (keep both objects) and must happen before the ordinary file
     // plan, otherwise the stale base would read the local relocation as a
     // deletion of the occupant. Reviewed plans never enter this branch.
+    //
+    // Knife 2a (2026-12-12): only enter when the already-built plan actually
+    // carries a replacement-ambiguity conflict row. The selector below filters
+    // exactly that reason; a healthy round has none, so this gate removes one
+    // whole-vault identity-rename scan per ordinary round without changing any
+    // executable outcome (outside-include candidates were filtered by the plan
+    // and by the settlement snapshot builder alike).
     let retiredReplacementPaths: string[] = [];
     if (
       allowAutomaticStaleIdentityRetirement
       && !migrationPlannerState
       && canonicalSourceEnvelope
+      && canonicalPlanCandidate?.items.some(
+        (item) => item.reason === PLAN_REASON.identityReplacementAmbiguous,
+      ) === true
     ) {
       let identityVerificationEntered = false;
       const resolveIdentityContentHash = async (
@@ -11998,6 +12113,7 @@ export class SyncExecutor {
         }
         return resolveCanonicalRemoteContentHash(item, progress, false);
       };
+      const settlementStartedAt = performance.now();
       const replacementSettlement =
         await this.settleProvablyReplacedFileIdentities({
           result,
@@ -12014,6 +12130,10 @@ export class SyncExecutor {
           configDir,
           resolveRemoteContentHash: resolveIdentityContentHash,
         });
+      planningDetail?.recordSettlement(
+        settlementStartedAt,
+        replacementSettlement?.retiredPaths.length ?? 0,
+      );
       if (replacementSettlement) {
         retiredReplacementPaths = replacementSettlement.retiredPaths;
         canonicalSourceEnvelope = replacementSettlement.envelope;
@@ -13565,6 +13685,7 @@ export class SyncExecutor {
     let { plan } = round.planning;
     let { verifiedFirstSyncRemoteHashesById } = round.verification;
     const { v2PlanState, baselineReconstructionIncomplete, prepareV2MigrationCandidate, resolveCanonicalRemoteContentHash, refreshVerificationDownloadUrls, localPathsPresent, localFolderPathsPresent, decisionScope } = args;
+    const planningDetail = round.runtime.planningDetail;
     let { canonicalPlanCandidate, migrationCandidateEnvelope } = args;
     // Step 5.5: Content hash dedup — for files that appear on both sides
     // without a base entry, compare actual content hashes to avoid false
@@ -13588,6 +13709,7 @@ export class SyncExecutor {
     const localOnlyPathsForReview = this.syncDirection === "one-way"
       ? collectOneWayLocalOnlyPaths(plan.items, getConfigDir(this.scanner.vault))
       : null;
+    const finalizeStartedAt = performance.now();
     const canonicalContentVerification = await this.finalizeCanonicalContentVerification({
       plan,
       canonicalPlanCandidate,
@@ -13601,6 +13723,7 @@ export class SyncExecutor {
       resolveSelfSyncBundleConflict: (items) =>
         this.selfSyncBundleOrdering.resolveEasySyncBundleConflict(items),
     });
+    planningDetail?.recordPhase("step15.finalize", finalizeStartedAt);
     finalizedCanonicalPlan = canonicalContentVerification.finalizedCanonicalPlan;
     canonicalPlanCandidate = canonicalContentVerification.canonicalPlanCandidate;
     canonicalFinalizationEnvelope = canonicalContentVerification.canonicalFinalizationEnvelope;
@@ -13635,16 +13758,13 @@ export class SyncExecutor {
     }
     if (finalizedCanonicalPlan) {
       const committedEnvelope = migrationCandidateEnvelope
-        ?? (
-          typeof v2PlanState.getCommittedV2Envelope === "function"
-            ? v2PlanState.getCommittedV2Envelope()
-            : null
-        );
+        ?? readPlanningCommittedEnvelope(v2PlanState);
       if (!canonicalFinalizationEnvelope || !committedEnvelope) {
         throw new Error(
           "V2 canonical sealing requires both source and committed envelopes",
         );
       }
+      const sealStartedAt = performance.now();
       const sealed = sealCanonicalPlanV2({
         finalized: finalizedCanonicalPlan,
         sourceEnvelope: canonicalFinalizationEnvelope,
@@ -13662,6 +13782,7 @@ export class SyncExecutor {
         localFolderPathsPresent,
         decisionScope,
       });
+      planningDetail?.recordPhase("step15.seal", sealStartedAt);
       finalizedCanonicalPlan = sealed;
       canonicalPlanCandidate = sealed;
       plan.items = sealed.items;
@@ -13750,11 +13871,7 @@ export class SyncExecutor {
     let contentEqualityBaseUpserts: BaseFileEntry[] = [];
     if (canonicalPlanCandidate) {
       const finalizedEnvelope = migrationCandidateEnvelope
-        ?? (
-          typeof v2PlanState.getCommittedV2Envelope === "function"
-            ? v2PlanState.getCommittedV2Envelope()
-            : null
-        );
+        ?? readPlanningCommittedEnvelope(v2PlanState);
       if (!finalizedEnvelope) {
         throw new Error(
           "V2 canonical finalization requires a committed envelope",
@@ -15881,6 +15998,31 @@ export class SyncExecutor {
         await this.state.clearRemoteState();
       }
     }
+    // F49 (2026-12-11): a proven "committed folder identity is gone while
+    // another object occupies the path" contradiction that repeats across
+    // rounds means the incremental delta never repaired the index. Claim a
+    // one-shot complete snapshot so the next plan sees the live identity;
+    // per tuple at most once, so an active cloud cannot loop full scans.
+    if (
+      this.state.isV2StateActive
+      && this.state.remoteScope
+      && typeof this.state.claimRemoteIdentityDisputesForSnapshot === "function"
+    ) {
+      const disputed = await this.state.claimRemoteIdentityDisputesForSnapshot({
+        scope: this.state.remoteScope,
+      });
+      if (disputed.paths.length > 0) {
+        forceCompleteRemoteIdentitySnapshot = true;
+        this.diag?.warn(
+          "onedrive",
+          "repeated remote identity contradiction — forcing a complete remote snapshot",
+          {
+            paths: disputed.paths,
+            mutations: 0,
+          },
+        );
+      }
+    }
     return {
       terminated: null,
       perRoundProtocolGate,
@@ -17354,6 +17496,7 @@ export class SyncExecutor {
     scopeExpansionPreparation:
       | Awaited<ReturnType<StateManager["prepareSyncScopeExpansion"]>>
       | { status: "none" };
+    planningDetail: PlanningDetailObservation;
   }): Promise<{
     committedV2Envelope: SyncStateEnvelopeV2 | null;
     includeCanonicalFilePath: (path: string) => boolean;
@@ -17366,6 +17509,7 @@ export class SyncExecutor {
       planningLocalEntries, localFolders, localFolderScanComplete,
       protectedMutationRecoveryRecords, communityPluginSyncPolicy,
       joinAuthorizationsByPluginId, configDir, scopeExpansionPreparation,
+      planningDetail,
     } = args;
     const includeDerivedFolderPath = (path: string): boolean =>
       this.scanner.shouldSyncFolderPath(path)
@@ -17392,44 +17536,67 @@ export class SyncExecutor {
       || (this.state as StateManager & {
         hadScopeExpansionMarker?: boolean;
       }).hadScopeExpansionMarker === true;
-    committedV2Envelope = await this.retireDeadFolderFactsBeforePlan({
-      syncScope, committedV2Envelope, prepareV2MigrationCandidate,
-      reviewedAuthorization, scopeExpansionActive,
-      localEntries: planningLocalEntries, localFolders,
-      localFolderScanComplete, includeFilePath: includeCanonicalFilePath,
-      includeFolderPath: includeDerivedFolderPath,
-      preserveFolderPath: preserveDerivedFolderPath,
-    }) ?? committedV2Envelope;
-    committedV2Envelope = await this.convergePathOnlyFileAnchors({
-      syncScope, committedV2Envelope, prepareV2MigrationCandidate,
-      localEntries: planningLocalEntries, localFolders,
-      localFolderScanComplete, includeFilePath: includeCanonicalFilePath,
-    }) ?? committedV2Envelope;
-    committedV2Envelope = await this.convergeSamePathFolderFusions({
-      syncScope, committedV2Envelope, prepareV2MigrationCandidate,
-      localEntries: planningLocalEntries, localFolders,
-      localFolderScanComplete, includeFilePath: includeCanonicalFilePath,
-      includeFolderPath: includeDerivedFolderPath,
-      preserveFolderPath: preserveDerivedFolderPath, scopeExpansionActive,
-    }) ?? committedV2Envelope;
-    committedV2Envelope = await this.convergeFolderAnchorSpellings({
-      syncScope, committedV2Envelope, prepareV2MigrationCandidate,
-      localEntries: planningLocalEntries, localFolders,
-      localFolderScanComplete, includeFolderPath: includeDerivedFolderPath,
-      preserveFolderPath: preserveDerivedFolderPath,
-    }) ?? committedV2Envelope;
-    committedV2Envelope = await this.convergePathIdentityFolderSpellings({
-      syncScope, committedV2Envelope, prepareV2MigrationCandidate,
-      localEntries: planningLocalEntries, localFolders,
-      localFolderScanComplete, includeFolderPath: includeDerivedFolderPath,
-      preserveFolderPath: preserveDerivedFolderPath,
-    }) ?? committedV2Envelope;
-    committedV2Envelope = await this.deriveMissingFolderMappings({
-      syncScope, committedV2Envelope, prepareV2MigrationCandidate,
-      localEntries: planningLocalEntries, localFolders,
-      localFolderScanComplete, includeFolderPath: includeDerivedFolderPath,
-      preserveFolderPath: preserveDerivedFolderPath,
-    }) ?? committedV2Envelope;
+    const timePass = async (
+      name: string,
+      run: () => Promise<SyncStateEnvelopeV2 | null>,
+    ): Promise<SyncStateEnvelopeV2 | null> => {
+      const startedAt = performance.now();
+      const value = await run();
+      planningDetail.recordPass(name, startedAt, value !== null);
+      return value;
+    };
+    committedV2Envelope = await timePass("retireDeadFolderFacts",
+      () => this.retireDeadFolderFactsBeforePlan({
+        syncScope, committedV2Envelope, prepareV2MigrationCandidate,
+        reviewedAuthorization, scopeExpansionActive,
+        localEntries: planningLocalEntries, localFolders,
+        localFolderScanComplete, includeFilePath: includeCanonicalFilePath,
+        includeFolderPath: includeDerivedFolderPath,
+        preserveFolderPath: preserveDerivedFolderPath,
+      })) ?? committedV2Envelope;
+    committedV2Envelope = await timePass("pathOnlyFileAnchors",
+      () => this.convergePathOnlyFileAnchors({
+        syncScope, committedV2Envelope, prepareV2MigrationCandidate,
+        localEntries: planningLocalEntries, localFolders,
+        localFolderScanComplete, includeFilePath: includeCanonicalFilePath,
+      })) ?? committedV2Envelope;
+    committedV2Envelope = await timePass("samePathFolderFusions",
+      () => this.convergeSamePathFolderFusions({
+        syncScope, committedV2Envelope, prepareV2MigrationCandidate,
+        localEntries: planningLocalEntries, localFolders,
+        localFolderScanComplete, includeFilePath: includeCanonicalFilePath,
+        includeFolderPath: includeDerivedFolderPath,
+        preserveFolderPath: preserveDerivedFolderPath, scopeExpansionActive,
+      })) ?? committedV2Envelope;
+    committedV2Envelope = await timePass("samePathFolderReplacements",
+      () => this.convergeSamePathFolderReplacements({
+        syncScope, committedV2Envelope, prepareV2MigrationCandidate,
+        localEntries: planningLocalEntries, localFolders,
+        localFolderScanComplete, includeFilePath: includeCanonicalFilePath,
+        includeFolderPath: includeDerivedFolderPath,
+        preserveFolderPath: preserveDerivedFolderPath, scopeExpansionActive,
+      })) ?? committedV2Envelope;
+    committedV2Envelope = await timePass("folderAnchorSpellings",
+      () => this.convergeFolderAnchorSpellings({
+        syncScope, committedV2Envelope, prepareV2MigrationCandidate,
+        localEntries: planningLocalEntries, localFolders,
+        localFolderScanComplete, includeFolderPath: includeDerivedFolderPath,
+        preserveFolderPath: preserveDerivedFolderPath,
+      })) ?? committedV2Envelope;
+    committedV2Envelope = await timePass("pathIdentityFolderSpellings",
+      () => this.convergePathIdentityFolderSpellings({
+        syncScope, committedV2Envelope, prepareV2MigrationCandidate,
+        localEntries: planningLocalEntries, localFolders,
+        localFolderScanComplete, includeFolderPath: includeDerivedFolderPath,
+        preserveFolderPath: preserveDerivedFolderPath,
+      })) ?? committedV2Envelope;
+    committedV2Envelope = await timePass("missingFolderMappings",
+      () => this.deriveMissingFolderMappings({
+        syncScope, committedV2Envelope, prepareV2MigrationCandidate,
+        localEntries: planningLocalEntries, localFolders,
+        localFolderScanComplete, includeFolderPath: includeDerivedFolderPath,
+        preserveFolderPath: preserveDerivedFolderPath,
+      })) ?? committedV2Envelope;
     return {
       committedV2Envelope,
       includeCanonicalFilePath,
@@ -17722,6 +17889,24 @@ export class SyncExecutor {
     const {
       collectNetworkMetrics, automaticHandlingMetrics, phasesMs, runStartedAt,
     } = round.runtime;
+    let planningDetailSnapshot: ReturnType<
+      PlanningDetailObservation["snapshot"]
+    > | null = null;
+    if (round.runtime.planningDetail) {
+      const cloneStats = typeof this.state.takeEnvelopeCloneStats === "function"
+        ? this.state.takeEnvelopeCloneStats()
+        : { clones: 0, ms: 0 };
+      const validationStats = takeEnvelopeValidationStats();
+      const projectionStats = takeRemoteProjectionStats();
+      planningDetailSnapshot = round.runtime.planningDetail.snapshot({
+        clones: cloneStats.clones,
+        cloneMs: cloneStats.ms,
+        validateHits: validationStats.hits,
+        validateMisses: validationStats.misses,
+        projectionHits: projectionStats.hits,
+        projectionMisses: projectionStats.misses,
+      });
+    }
     // Release the gate first: a throwing diagnostics/metrics hook in the
     // cleanup below must never leave every later round and side action
     // rejected as "already running" until reload.
@@ -17780,6 +17965,7 @@ export class SyncExecutor {
           readOnlyPreview: options.readOnlyPreview === true,
           counts: projectSyncRunPhaseSummaryCounts(result),
           phasesMs,
+          ...(planningDetailSnapshot ? { planningDetail: planningDetailSnapshot } : {}),
           scan: lastScanMetrics ?? null,
           queues: queueWaitObservation.snapshot(),
           ...(webdavRoundDiagnostics ? { webdav: webdavRoundDiagnostics } : {}),
@@ -17986,12 +18172,18 @@ round, options, prepareV2MigrationCandidate: round.facts.prepareV2MigrationCandi
         // Step 5: Generate sync plan
         result.runFacts!.ordinaryPlanning = "entered";
         enterPhase("planning");
+        resetIdentityPathCache();
+        const planningDetail = new PlanningDetailObservation();
+        round.runtime.planningDetail = planningDetail;
+        if (typeof this.state.takeEnvelopeCloneStats === "function") {
+          this.state.takeEnvelopeCloneStats();
+        }
+        takeEnvelopeValidationStats();
+        takeRemoteProjectionStats();
         this.progressStore?.setPhase("planningRecords");
         callbacks.onProgress?.(0, 1, this.t("progress.preparingRecords"));
         round.planning.committedV2Envelope =
-          typeof v2PlanState.getCommittedV2Envelope === "function"
-            ? v2PlanState.getCommittedV2Envelope()
-            : null;
+          readPlanningCommittedEnvelope(v2PlanState);
         const step5a = await this.runStep11PrepareMigrationCandidate({
 round, callbacks, prepareV2MigrationCandidate: round.facts.prepareV2MigrationCandidate,
 public113MigrationInput: round.facts.public113MigrationInput, migrationSourceRemoteEntries,
@@ -18002,6 +18194,7 @@ syncScope: round.scope.syncScope!, committedV2Envelope: round.planning.committed
 reviewedAuthorization, planningLocalEntries: round.local.planningLocalEntries, localFolders: round.local.localFolders,
 localFolderScanComplete: round.local.localFolderScanComplete, protectedMutationRecoveryRecords: round.recovery.protectedMutationRecoveryRecords, communityPluginSyncPolicy: round.execution.communityPluginSyncPolicy!,
 joinAuthorizationsByPluginId: round.planning.joinAuthorizationsByPluginId, configDir: round.planning.configDir, scopeExpansionPreparation,
+          planningDetail,
         });
         round.planning.committedV2Envelope = normalizedEnvelope.committedV2Envelope;
         round.planning.canonicalSourceEnvelope =
@@ -18023,6 +18216,7 @@ round, public113MigrationInput: round.facts.public113MigrationInput, prepareV2Mi
           firstSyncVerificationTools.retireFirstSyncVerificationEvidence;
         const refreshVerificationDownloadUrls =
           firstSyncVerificationTools.refreshVerificationDownloadUrls;
+        const step13StartedAt = performance.now();
         const step5c = await this.runStep13PrepareCanonicalPlanCandidate({
 round, callbacks, migrationPlannerState: round.planning.migrationPlannerState,
 migrationCandidateEnvelope: round.planning.migrationCandidateEnvelope, canonicalSourceEnvelope: round.planning.canonicalSourceEnvelope, committedV2Envelope: round.planning.committedV2Envelope,
@@ -18034,17 +18228,21 @@ allowAutomaticStaleIdentityRetirement:
 deferRemoteVersionVerify:
             firstSyncVerificationTools.firstSyncVerificationOperationId === null,
         });
+        planningDetail.recordPhase("step13", step13StartedAt);
         if (step5c.terminated) return step5c.terminated;
         if (step5c.retiredReplacementPaths.length > 0) {
           const retired = new Set(step5c.retiredReplacementPaths);
           round.remote.baseEntries = round.remote.baseEntries.filter((entry) => !retired.has(entry.path));
         }
+        const step14StartedAt = performance.now();
         const step5d = this.runStep14PrepareExecutablePlan({
 round, mode, canonicalPlanCandidate: round.planning.canonicalPlanCandidate,
 migrationPlannerState: round.planning.migrationPlannerState, canonicalSourceEnvelope: round.planning.canonicalSourceEnvelope,
         });
+        planningDetail.recordPhase("step14", step14StartedAt);
         if (step5d.terminated) return step5d.terminated;
 
+        const step15StartedAt = performance.now();
         const step5_5 = await this.runStep15FinalizeCanonicalContent({
 round, canonicalPlanCandidate: round.planning.canonicalPlanCandidate, migrationCandidateEnvelope: round.planning.migrationCandidateEnvelope,
 v2PlanState, baselineReconstructionIncomplete, prepareV2MigrationCandidate: round.facts.prepareV2MigrationCandidate,
@@ -18057,6 +18255,7 @@ decisionScope: {
           },
         });
         if (step5_5.terminated) return step5_5.terminated;
+        planningDetail.recordPhase("step15", step15StartedAt);
 
         this.runStep16LogExecutableFolderPlan({
 canonicalPlanCandidate: round.planning.canonicalPlanCandidate,
@@ -18068,14 +18267,17 @@ waitForReview, publishCommunityPluginPostAuthorityState,
         });
         if (step5_7.terminated) return step5_7.terminated;
 
+        const reviewStartedAt = performance.now();
         const step5_8 = await this.runStep18RunV2ReviewTransaction({
 round, callbacks, reviewedAuthorization,
 skipConfirmation, options, migrationCandidateEnvelope: round.planning.migrationCandidateEnvelope,
 public113MigrationInput: round.facts.public113MigrationInput, retireFirstSyncVerificationEvidence, publishCommunityPluginPostAuthorityState,
 waitForReview,
         });
+        planningDetail.recordPhase("review", reviewStartedAt);
         if (step5_8.terminated) return step5_8.terminated;
 
+        const reviewTailStartedAt = performance.now();
         const step5_10 = await this.runStep19PublishReadOnlyPreview({
 round, callbacks, options,
 waitForReview,
@@ -18120,6 +18322,7 @@ retireFirstSyncVerificationEvidence, publishCommunityPluginPostAuthorityState,
 round,
         });
         if (step7_6.terminated) return step7_6.terminated;
+        planningDetail.recordPhase("reviewTail", reviewTailStartedAt);
 
         const step8 = await this.runStep27ExecutePlanItems({
 round, callbacks, canonicalPlanCandidate: round.planning.canonicalPlanCandidate,
@@ -19258,28 +19461,12 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
         return;
       }
       transferOutcome = transferMetrics ? "failed" : null;
-      if (e instanceof DownloadRemoteVersionChangedError
-        || e instanceof DownloadedPayloadSizeMismatchError
-        || (isResponseByteBudgetError(e)
-          && (e.kind === "observed" || e.kind === "declared-over-expected"))) {
-        // A stale-version download is a transient content race — the source
-        // device was still writing while we read (hot file: recording part,
-        // in-flight photo). The next round replans from the newer remote
-        // version, so defer the item instead of failing the round; auto sync
-        // keeps running (2026-09-28). The transfer-remote-moving breaker row
-        // grants one real attempt per backoff window so a still-growing file
-        // is not re-downloaded every round. 2026-10-13: the same race is also
-        // caught by the size guards (body over the declared budget, or a
-        // completed body whose size no longer matches) — those defer too; a
-        // declared size over the hard cap stays the hard failure above.
-        const deferCause = e instanceof DownloadRemoteVersionChangedError
-          ? "remote version changed during download"
-          : e instanceof DownloadedPayloadSizeMismatchError
-            ? "downloaded size no longer matches the declared size"
-            : "response body exceeded the declared size budget";
+      // Only a moved version token is a content race (2026-12-12); a repeating
+      // one is escalated by verifyDownloadedPayload, so this branch converges.
+      if (isDownloadContentRace(e)) {
         this.diag?.warn(
           "execute",
-          `[${position}/${run.total}] download deferred — ${deferCause}: ${item.path}`,
+          `[${position}/${run.total}] download deferred — remote version changed during download: ${item.path}`,
         );
         result.deferred++;
         const reason = this.failureReason(e, item.path);
@@ -29089,6 +29276,29 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     ]);
     if (!byId) {
       if (byPath !== null) {
+        // F49: the committed identity is gone while a *different* object
+        // occupies the path. Record the proven contradiction for the bounded
+        // observation repair and name the cause in diagnostics; the plan keeps
+        // the path unchanged (fail-closed, zero write).
+        const disputedScope = this.activeSyncScope ?? this.state.remoteScope;
+        if (disputedScope) {
+          void this.state?.recordRemoteIdentityDispute?.({
+            scope: disputedScope,
+            path: item.path,
+            expectedRemoteId: item.folder.remoteId,
+            observedRemoteId: byPath.id ?? null,
+          });
+        }
+        this.diag?.warn(
+          "execute",
+          "folder delete deferred — committed identity is gone while another object occupies the path",
+          {
+            path: item.path,
+            expectedRemoteId: item.folder.remoteId,
+            observedRemoteId: byPath.id ?? null,
+            mutations: 0,
+          },
+        );
         result.deferred++;
         return {
           executed: false,
@@ -29110,6 +29320,19 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       parentRemoteId: item.folder.sourceParentRemoteId,
     });
     if (exact.status !== "exact") {
+      this.diag?.warn(
+        "execute",
+        "folder delete deferred — live folder is not the expected empty shell",
+        {
+          path: item.path,
+          expectedRemoteId: item.folder.remoteId,
+          status: exact.status,
+          ...(exact.status === "changed" && exact.cause
+            ? { cause: exact.cause }
+            : {}),
+          mutations: 0,
+        },
+      );
       result.deferred++;
       return {
         executed: false,
@@ -39206,8 +39429,17 @@ export function isAuthFailure(error: unknown): boolean {
  * automatic pause is decided by the caller through `networkFailureErrors`.
  */
 function isNetworkClassFailure(error: unknown): boolean {
+  if (error instanceof MutationNotAppliedError) {
+    // `failureReason` already unwraps the recovery wrapper; the exemption family
+    // must read the same inner failure or a wrapped network-class error would
+    // still pause automatic sync (2026-12-12).
+    return isNetworkClassFailure(error.original);
+  }
   if (error instanceof AuthError) {
     return error.type === AuthErrorType.NetworkError;
+  }
+  if (isDownloadTransportFailure(error)) {
+    return true;
   }
   return error instanceof RemoteError
     && (error.type === RemoteErrorType.NetworkError || error.statusCode === 408);

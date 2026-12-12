@@ -287,15 +287,19 @@ export class MutationRecoveryResolutionModal extends FileComparisonModal<ManualM
           value: snapshot.sourceOperationId,
         }),
       });
+      // 每条事实一行：长哈希本来就折行，分行后不需要任何分隔符，也不
+      // 依赖中英标点差异（2026-12-10 用户同意：中间点改成分行展示）。
       for (const fact of snapshot.local.filter((item) => item.exists)) {
-        detailList.createEl("li", {
-          text: `${fact.path} · SHA-256 ${fact.hash}`,
-        });
+        const row = detailList.createEl("li");
+        row.createDiv({ text: fact.path });
+        row.createDiv({ text: `SHA-256 ${fact.hash}` });
       }
       for (const fact of snapshot.remote.filter((item) => item.exists)) {
-        detailList.createEl("li", {
-          text: `${fact.path} · ID ${fact.driveId} · eTag ${fact.eTag} · SHA-256 ${fact.hash}`,
-        });
+        const row = detailList.createEl("li");
+        row.createDiv({ text: fact.path });
+        row.createDiv({ text: `ID ${fact.driveId}` });
+        row.createDiv({ text: `eTag ${fact.eTag}` });
+        row.createDiv({ text: `SHA-256 ${fact.hash}` });
       }
     }
 

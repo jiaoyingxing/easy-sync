@@ -333,7 +333,7 @@ describe("updateStatusBar item structure", () => {
     await flushStatusBarFrame();
 
     expect(el.classes.has("is-attention")).toBe(true);
-    expect(el.attrs["aria-label"]).toBe("3 冲突 · 2 待删");
+    expect(el.attrs["aria-label"]).toBe("3 冲突、2 待删");
     expect(segmentOf(el).children).toHaveLength(1);
   });
 

@@ -720,6 +720,33 @@ describe("S1a — sync run phase observability", () => {
         transfer: expect.any(Number),
         commit: expect.any(Number),
       },
+      // Knife 0: the planning bucket is split into passes and pipeline
+      // segments; every value is a stage name or a count, never a path.
+      planningDetail: {
+        schemaVersion: 1,
+        passes: expect.any(Array),
+        phasesMs: expect.objectContaining({
+          step13: expect.any(Number),
+          step14: expect.any(Number),
+          step15: expect.any(Number),
+        }),
+        planBuild: {
+          calls: expect.any(Number),
+          ms: expect.any(Number),
+          // Knife 2a: a healthy round carries no replacement-ambiguity conflict,
+          // so the settlement selector is not entered at all.
+          settlementMs: 0,
+          settlementRetired: 0,
+        },
+        envelope: {
+          clones: expect.any(Number),
+          cloneMs: expect.any(Number),
+          validateHits: expect.any(Number),
+          validateMisses: expect.any(Number),
+          projectionHits: expect.any(Number),
+          projectionMisses: expect.any(Number),
+        },
+      },
       // Scan cost facts travel with the summary so a field report can tell a
       // big vault from a stalled walk without a debug build.
       scan: {

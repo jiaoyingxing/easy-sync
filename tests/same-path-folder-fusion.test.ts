@@ -472,6 +472,51 @@ describe("same-path folder fusion", () => {
     });
   });
 
+  it("fuses only the matching identity bucket among several anchors", () => {
+    const state = envelope({
+      folderAnchors: [
+        folderAnchor("other-folder", "Archive"),
+        folderAnchor("stale-folder", "Notes"),
+      ],
+    });
+
+    expect(convergeSamePathFolderFusionsV2(input(state)).status).toBe("changed");
+  });
+
+  it("stays unchanged when includeFolderPath filters the candidate out", () => {
+    const result = convergeSamePathFolderFusionsV2(input(envelope(), {
+      includeFolderPath: (path) => path !== "Notes",
+    }));
+
+    expect(result.status).toBe("unchanged");
+  });
+
+  it("stays unchanged when the cloud spelling is preserved", () => {
+    const result = convergeSamePathFolderFusionsV2(input(envelope({
+      folderAnchors: [folderAnchor("stale-folder", "notes")],
+    }), {
+      localFiles: [
+        localFile("notes/a.md", hashA),
+        localFile("notes/b.md", hashB),
+      ],
+      localFolders: localFolders("notes"),
+      preserveFolderPath: (path) => path === "Notes",
+    }));
+
+    expect(result.status).toBe("unchanged");
+  });
+
+  it("stays unchanged when the live folder already belongs to another anchor", () => {
+    const state = envelope({
+      folderAnchors: [
+        folderAnchor("stale-folder", "Notes"),
+        folderAnchor("live-folder", "Archived"),
+      ],
+    });
+
+    expect(convergeSamePathFolderFusionsV2(input(state)).status).toBe("unchanged");
+  });
+
   it("is idempotent after the first fusion", () => {
     const first = convergeSamePathFolderFusionsV2(input(envelope()));
     expect(first.status).toBe("changed");

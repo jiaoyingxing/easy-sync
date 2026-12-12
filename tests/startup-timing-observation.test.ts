@@ -194,15 +194,21 @@ describe("startup timing observation", () => {
     expect(emitter).toContain("if (!this.diagLogEnabled) return;");
     expect(emitter).toContain("appendStartupTimingObservation(");
     expect(emitter).toContain("void ");
+    // 2026-12-11：报告头节只到「启动耗时观察」为止（环境与 Scope 恢复各自
+    // 成节）。头节里含嵌套反引号的模板串，按节边界切片比按括号配对稳。
     const reportStart = source.indexOf(
-      "private async buildDiagnosticReportFile(resetSnapshot = false): Promise<string>",
+      "private async renderDiagnosticHeaderSection(",
     );
-    const reportEnd = source.indexOf('lines.push("## 云客户端同步环境")', reportStart);
+    const reportEnd = source.indexOf(
+      "private renderDiagnosticEnvironmentSection(",
+      reportStart,
+    );
     expect(reportStart).toBeGreaterThan(-1);
     expect(reportEnd).toBeGreaterThan(reportStart);
     const report = source.slice(reportStart, reportEnd);
     expect(report).toContain("if (this.diagLogEnabled)");
     expect(report).toContain("formatStartupTimingSection(");
     expect(report).toContain("readStartupTimingObservations(");
+    expect(report).not.toContain("## 云客户端同步环境");
   });
 });

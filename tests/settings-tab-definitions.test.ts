@@ -134,6 +134,46 @@ describe("buildSettingDefinitions", () => {
     expect(defs.every((def) => (def as { type?: string }).type === "page")).toBe(true);
   });
 
+  it("keeps row names unique inside a page and distinct from its title (known exceptions registered)", () => {
+    // 2026-12-12 加的门：新增行名一旦与同页行或页标题撞车就报红，避免设置搜索里
+    // 出现两条同名结果。已知例外只登记当下确有的两处；将来改名后此表会失配，
+    // 正好提醒把例外删掉。
+    const i18n = new I18n("zh-cn");
+    const t = i18n.t.bind(i18n);
+    const pages = buildSettingDefinitions(t, createMockPlugin()) as Array<{
+      name: string;
+      items?: Array<{ name?: string; items?: Array<{ name?: string }> }>;
+    }>;
+    const collect = (
+      items: Array<{ name?: string; items?: Array<{ name?: string }> }> = [],
+    ): string[] =>
+      items.flatMap((item) => [
+        ...(item.name ? [item.name] : []),
+        ...collect(item.items ?? []),
+      ]);
+    const collisions: string[] = [];
+    for (const page of pages) {
+      const names = collect(page.items);
+      if (names.includes(page.name)) collisions.push(`${page.name} / 页标题`);
+      for (const name of new Set(names)) {
+        if (names.filter((candidate) => candidate === name).length > 1) {
+          collisions.push(`${page.name} / ${name}`);
+        }
+      }
+    }
+    expect(collisions).toHaveLength(3);
+    expect(collisions).toEqual(
+      expect.arrayContaining([
+        // 页标题与总开关行同名（2026-12-02 登记，用户尚未拍板改名）。
+        "自动同步 / 页标题",
+        // 页首与「自动处理」组各一条「规则」说明行（2026-12-02 登记）。
+        "自动同步 / 规则",
+        // 页首与「同步内容」组各一条「规则」说明行（同族，2026-12-12 本门扫出）。
+        "同步范围 / 规则",
+      ]),
+    );
+  });
+
   it("lays out each page's rows per the 2026-10-11 wireframe", () => {
     const plugin = createMockPlugin();
     const i18n = new I18n("zh-cn");
@@ -158,6 +198,7 @@ describe("buildSettingDefinitions", () => {
       t("settings.maxFileSize.name"),
       t("settings.syncContent.heading"),
       t("settings.rules.name"),
+      t("settings.syncPluginFiles.name"),
       t("settings.syncCorePlugins.name"),
       t("settings.syncEditor.name"),
       t("settings.syncAppearance.name"),
@@ -425,7 +466,7 @@ describe("buildSettingDefinitions", () => {
     expect(rowEl.classes.has("easy-sync-setting-rule-acknowledged")).toBe(false);
     expect(acknowledgeButton!.cta).toBe(true);
     await clickHandler!();
-    expect(plugin.acknowledgeSettingRule).toHaveBeenCalledWith("scopeExclusion");
+    expect(plugin.acknowledgeSettingRule).toHaveBeenCalledWith("scopeExclusionMark");
     await vi.waitFor(() => expect(ruleRow.visible?.()).toBe(false));
     // 行级显隐走行内样式（宿主隐藏会留下行壳的分隔线）。
     expect(rowEl.style.display).toBe("none");
@@ -608,7 +649,9 @@ describe("buildLoginPage", () => {
   });
 
   it("renders the sync-mode row from one single-track implementation", () => {
-    const source = readFileSync("src/ui/settings-tab.ts", "utf8");
+    const source = `${readFileSync("src/ui/settings/sync-mode.ts", "utf8")}\n${
+      readFileSync("src/ui/settings/pages/login.ts", "utf8")
+    }`;
     // 定义一处＋声明式调用一处（<1.13 命令式轨道已随 minAppVersion 1.13.4 退场）。
     expect(source.split("renderSyncModeRow(").length - 1).toBe(2);
     const row = source.slice(
@@ -861,7 +904,7 @@ describe("root navigation (2026-11-10 窄列表)", () => {
     ).not.toContain(footer.items?.[0]);
   });
 
-  it("builds the Support EasySync page as About-author row, plugin rows, and bottom note", () => {
+  it("builds the Support EasySync page as intro, contact rows, and plugin rows", () => {
     const groups = groupsOf(createMockPlugin());
     const supportPage = groups[3].items?.[0] as {
       type?: string;
@@ -882,21 +925,43 @@ describe("root navigation (2026-11-10 窄列表)", () => {
     expect(supportPage.name).toBe(t("settings.supportPage.name"));
     expect(supportPage.items).toHaveLength(3);
 
-    const aboutGroup = supportPage.items?.[0];
-    expect(aboutGroup?.type).toBe("group");
-    // 与「关于」页同构：普通分组（无 mod-list），行内边距走宿主默认 20px。
-    expect(aboutGroup?.cls).toBeUndefined();
-    expect(aboutGroup?.items).toHaveLength(1);
-    expect(aboutGroup?.items?.[0].name).toBe(
+    const introGroup = supportPage.items?.[0];
+    expect(introGroup?.type).toBe("group");
+    // 2026-12-11 用户拍板：顶部只留一条说明（标题＋「欢迎推荐给朋友」），不再带按钮；
+    // 组类与下面两个列表组共用 `-support-rows`，行节奏同源。
+    expect(introGroup?.cls).toBe("mod-list easy-sync-settings-support-rows");
+    expect(introGroup?.items).toHaveLength(1);
+    expect(introGroup?.items?.[0].name).toBe(
       t("settings.supportPage.about.name"),
     );
-    expect(aboutGroup?.items?.[0].desc).toBe(
+    expect(introGroup?.items?.[0].desc).toBe(
       t("settings.supportPage.about.desc"),
     );
 
-    const picksGroup = supportPage.items?.[1];
+    // 「联系作者」组：外侧标题＋两行外链，每行的详情就是原来那句联系方式的
+    // 一半（GitHub＝提交 Issue、小红书＝私信）。
+    const contactGroup = supportPage.items?.[1];
+    expect(contactGroup?.type).toBe("group");
+    expect(contactGroup?.cls).toBe("mod-list easy-sync-settings-support-rows");
+    expect(contactGroup?.heading).toBe(
+      t("settings.supportPage.contact.heading"),
+    );
+    expect(contactGroup?.items?.map((item) => item.name)).toEqual([
+      t("settings.about.contact.github"),
+      t("settings.about.contact.xiaohongshu"),
+    ]);
+    expect(contactGroup?.items?.[0].desc).toBe(
+      t("settings.supportPage.contact.githubDesc"),
+    );
+    expect(contactGroup?.items?.[1].desc).toBe(
+      t("settings.supportPage.contact.xiaohongshuDesc"),
+    );
+
+    const picksGroup = supportPage.items?.[2];
     expect(picksGroup?.type).toBe("group");
-    expect(picksGroup?.cls).toBe("mod-list easy-sync-settings-support-picks");
+    expect(picksGroup?.cls).toBe(
+      "mod-list easy-sync-settings-support-rows",
+    );
     expect(picksGroup?.heading).toBe(t("settings.supportPage.picksHeading"));
     expect(picksGroup?.items?.map((item) => item.name)).toEqual([
       t("settings.supportPage.resojot.name"),
@@ -917,27 +982,46 @@ describe("root navigation (2026-11-10 窄列表)", () => {
       t("settings.supportPage.aiCodingPlanCheck.desc"),
     );
 
-    const noteGroup = supportPage.items?.[2];
-    expect(noteGroup?.type).toBe("group");
-    expect(noteGroup?.cls).toBe("easy-sync-settings-support-note-group");
-    expect(noteGroup?.items).toHaveLength(1);
-    expect(noteGroup?.items?.[0].name).toBe(
-      t("settings.supportPage.note"),
-    );
-    expect(noteGroup?.items?.[0].searchable).toBe(false);
-
-    // 顶部行、四条插件行与页底小字都能在声明式行里渲染。
+    // 说明行、两条联系行与四条插件行都能在声明式行里渲染。
     for (const item of [
-      aboutGroup?.items?.[0],
+      introGroup?.items?.[0],
+      contactGroup?.items?.[0],
+      contactGroup?.items?.[1],
       picksGroup?.items?.[0],
       picksGroup?.items?.[1],
       picksGroup?.items?.[2],
       picksGroup?.items?.[3],
-      noteGroup?.items?.[0],
     ]) {
       const setting = new Setting({} as HTMLElement) as never;
       expect(() => item!.render!(setting)).not.toThrow();
     }
+
+    // 联系行是整行外链：类名、role/tabindex 与无障碍名都在，且不再走
+    // `about-contact` 那套按钮（那套只剩「关于」页作者行）。
+    const githubRow = new Setting({} as HTMLElement) as never;
+    contactGroup!.items![0].render!(githubRow);
+    const githubEl = (githubRow as unknown as { settingEl: HTMLElement })
+      .settingEl;
+    expect(githubEl.classList.contains("easy-sync-settings-support-row")).toBe(
+      true,
+    );
+    expect(githubEl.classList.contains("mod-navigable")).toBe(true);
+    expect(githubEl.getAttribute("role")).toBe("link");
+    expect(githubEl.getAttribute("tabindex")).toBe("0");
+    expect(githubEl.getAttribute("aria-label")).toBe(
+      `${t("settings.about.contact.github")}：${t("settings.supportPage.contact.githubDesc")}`,
+    );
+    expect(
+      githubEl.classList.contains("easy-sync-settings-about-contact-setting"),
+    ).toBe(false);
+
+    // 说明行只挂一个类，不生成图标块与 chevron。
+    const introRow = new Setting({} as HTMLElement) as never;
+    introGroup!.items![0].render!(introRow);
+    const introEl = (introRow as unknown as { settingEl: HTMLElement }).settingEl;
+    expect(introEl.classList.contains("easy-sync-settings-support-intro")).toBe(
+      true,
+    );
   });
 
   it("builds the four footer links with language-aware docs", () => {

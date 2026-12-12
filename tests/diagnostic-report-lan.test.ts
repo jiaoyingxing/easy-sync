@@ -191,17 +191,19 @@ describe("LAN log lines in the report", () => {
 });
 
 describe("LAN report wiring", () => {
-  it("sits right after the passive connection-speed section", () => {
+  it("sits right after the passive connection-speed section, before the run summaries", () => {
     const report = functionBody(
       readSourceFile("src/main.ts"),
       "private async buildDiagnosticReportFile(",
     );
     const speed = report.indexOf("renderDiagnosticConnectionSpeedSection");
     const lan = report.indexOf("this.renderDiagnosticLanSection(");
-    const download = report.indexOf("this.renderDiagnosticDownloadTransferSection(");
+    const runSummary = report.indexOf("this.renderDiagnosticRunSummarySection(");
     expect(speed).toBeGreaterThan(-1);
     expect(lan).toBeGreaterThan(speed);
-    expect(download).toBeGreaterThan(lan);
+    // 2026-12-11 校准：性能证据聚成一族（连接速度 → 局域网 → 最近 5 轮），
+    // 原先夹在中间的「下载通道与分段」区块随生产者退场一并删除。
+    expect(runSummary).toBeGreaterThan(lan);
     // Exactly one call site (definition + call = 2 occurrences).
     const source = readSourceFile("src/main.ts");
     expect(source.split("renderDiagnosticLanSection").length - 1).toBe(2);

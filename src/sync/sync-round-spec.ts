@@ -11,7 +11,7 @@
  * 函数体继续逐字读取。3.3–3.5 才把 `run()` 真正改为收规格。
  *
  * 规则与取舍见 docs/topics/源码结构与分层约束.md §5、
- * docs/temp/20261205-043010 刀3 轮次显式化设计稿（待过目）.md §2.2／§2.3。
+ * docs/archive/2026-12/20261205-043010 刀3 轮次显式化设计稿（待过目）.md §2.2／§2.3。
  */
 
 import type { CommunityPluginJoinAuthorization } from "./community-plugin-join";

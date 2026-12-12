@@ -1108,7 +1108,18 @@ describe("Download integrity gate", () => {
     const executor = new SyncExecutor(
       makeMockOneDrive({
         downloadFile: options.downloadFile ?? vi.fn().mockResolvedValue(options.content),
-        getFileMetadata: options.getFileMetadata,
+        // Default = "the remote version did not move": the version re-read must
+        // be answerable, otherwise a harness gap would masquerade as a race.
+        getFileMetadata: options.getFileMetadata ?? vi.fn(async () => ({
+          path: options.remote.path,
+          driveId: options.remote.driveId,
+          parentId: options.remote.parentId,
+          size: options.remote.size,
+          mtime: options.remote.mtime,
+          eTag: options.remote.eTag,
+          cTag: options.remote.cTag,
+          sha256Hash: options.remote.sha256Hash,
+        })),
       }),
       {
         vault: {
@@ -1314,7 +1325,7 @@ describe("Download integrity gate", () => {
     expect(await sha256Hex(store.files.get("note.bin")!)).toBe(hash);
   });
 
-  it("defers a truncated in-memory response instead of replacing the local file", async () => {
+  it("reports a truncated in-memory response as a transfer failure instead of replacing the local file", async () => {
     const result = await runIntegrityCase({
       remote: {
         path: "note.bin",
@@ -1327,24 +1338,26 @@ describe("Download integrity gate", () => {
       content: new Uint8Array([1, 2, 3]).buffer,
     });
 
-    // 2026-10-13（双轨候选，用户拍板立项）：正文尺寸与声明不符＝同一物理
-    // 竞态的尺寸检测点，按瞬时延后处理（不写入、不落回执），不再是整轮失败。
-    expect(result.result.errors).toBe(0);
-    expect(result.result.deferred).toBe(1);
+    // 2026-12-12：正文尺寸与声明不符是传输事实，不是「云端变了」。这条守卫
+    // 的核心不变——不写入、不落回执；差别是它现在如实报错（网络类，不暂停
+    // 自动同步），并进入点名的待处理行。
+    expect(result.result.errors).toBe(1);
+    expect(result.result.deferred).toBe(0);
+    expect(result.result.networkFailureErrors).toBe(1);
     expect(result.writeBinary).not.toHaveBeenCalled();
     expect(result.state.recordMutationReceipt).not.toHaveBeenCalled();
     expect(result.state.reconcilePendingIssues).toHaveBeenCalledWith(
       [expect.objectContaining({
         path: "note.bin",
         actionType: SyncActionType.Download,
-        reason: "syncView.failure.remoteChangedDuringDownload",
-        issueCode: "transfer-remote-moving",
+        reason: "syncView.failure.downloadedContentMismatch",
+        issueCode: "transfer-network",
       })],
       new Set(),
     );
   });
 
-  it("defers a 200 requestUrl fallback error body instead of replacing the local file", async () => {
+  it("reports a 200 requestUrl fallback error body instead of replacing the local file", async () => {
     const errorBody = new TextEncoder().encode('{"error":"quota exceeded"}').buffer;
     const requestSpy = vi.spyOn(obsidian, "requestUrl").mockResolvedValue({
       status: 200,
@@ -1369,8 +1382,9 @@ describe("Download integrity gate", () => {
       });
 
       expect(requestSpy).toHaveBeenCalled();
-      expect(result.result.errors).toBe(0);
-      expect(result.result.deferred).toBe(1);
+      expect(result.result.errors).toBe(1);
+      expect(result.result.deferred).toBe(0);
+      expect(result.result.networkFailureErrors).toBe(1);
       expect(result.writeBinary).not.toHaveBeenCalled();
     } finally {
       requestSpy.mockRestore();
@@ -1436,7 +1450,7 @@ describe("Download integrity gate", () => {
     );
   });
 
-  it("defers a truncated streamed response and removes its temp file", async () => {
+  it("reports a truncated streamed response as a transfer failure and removes its temp file", async () => {
     const size = 9 * 1024 * 1024;
     const result = await runStreamIntegrityCase({
       remote: {
@@ -1452,9 +1466,9 @@ describe("Download integrity gate", () => {
       tempContent: new ArrayBuffer(0),
     });
 
-    // 尺寸类竞态并入延后通道；"不落半个文件"不变：临时件照删、不重命名。
-    expect(result.result.errors).toBe(0);
-    expect(result.result.deferred).toBe(1);
+    // "不落半个文件"不变：临时件照删、不重命名；分类改为传输失败（如实报错）。
+    expect(result.result.errors).toBe(1);
+    expect(result.result.deferred).toBe(0);
     expect(result.rename).not.toHaveBeenCalled();
     expect(result.remove).toHaveBeenCalledWith(
       `${EASY_SYNC_TMP_DIR}/downloads/large.bin.part`,

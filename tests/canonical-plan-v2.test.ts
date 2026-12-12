@@ -3642,7 +3642,7 @@ describe("canonical plan large-file gate wiring", () => {
       );
       // 2. V2 计划重建闭包（runStep13PrepareCanonicalPlanCandidate）。
       pinSite(
-        "      buildCanonicalPlanCandidateV2({",
+        "      const candidate = buildCanonicalPlanCandidateV2({",
         "\n      });",
       );
       // 3. 迁移候选状态（同一方法内的第二个构建点）。

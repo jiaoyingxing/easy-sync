@@ -44,7 +44,6 @@ import {
   type App,
   type TAbstractFile,
   type TFile,
-  type TFolder,
 } from "obsidian";
 import type { LocalScopeMark } from "../sync/types";
 
@@ -64,9 +63,48 @@ interface FileExplorerRow {
   updateTitle?: () => void;
 }
 
+/**
+ * The host's per-folder child list ("vChildren"). Every folder — and the root —
+ * receives its rendered rows through `setChildren`, which is the one place the
+ * host hands an ordered array to the tree. Nothing that decides *order* runs
+ * here, which is exactly why the projection hooks this instead of the sorter
+ * (`getSortedFolderItems`): sorting plugins own the sorter and must keep
+ * owning it.
+ */
+interface FileExplorerContainer {
+  owner?: {
+    view?: FileExplorerView;
+    file?: { path?: string };
+  } | null;
+  children: unknown[];
+  setChildren?: (rows: unknown[]) => void;
+  addChild?: (row: unknown) => void;
+}
+
+/**
+ * One projected row: the host-built row, the stand-in file it renders, and the
+ * sibling the projector placed it after (used only to undo a third party's DOM
+ * reorder). `prevRow` stays null when the row sorts first in its folder.
+ */
+interface ProjectedRow {
+  row: FileExplorerRow;
+  file: TFile;
+  prevRow: FileExplorerRow | null;
+}
+
+/**
+ * The minimal folder shape the projector reads. The host passes a real
+ * `TFolder`, but everything here only needs its path and children, so the
+ * declaration stays structural (and avoids a `TFolder` cast at each call site).
+ */
+interface FolderLike {
+  path: string;
+  children: unknown[];
+}
+
 interface FileExplorerTree {
   infinityScroll?: {
-    rootEl?: { vChildren?: { children?: unknown[] } };
+    rootEl?: { el?: unknown; vChildren?: FileExplorerContainer };
   };
 }
 
@@ -83,7 +121,7 @@ interface FileExplorerView {
    * host 2026-12-01: calling it with "" throws `Cannot read properties of
    * undefined (reading 'slice')`).
    */
-  getSortedFolderItems?: (folder: TFolder) => unknown[];
+  getSortedFolderItems?: (folder: FolderLike) => unknown[];
   requestSort?: () => void;
   sort?: () => void;
   ready?: boolean;
@@ -189,6 +227,12 @@ const SCOPE_MARK_CLASS = "easy-sync-scope-mark";
 const SCOPE_MARK_ICON = "circle-slash-2";
 /** Marks a row this module created, so cleanup never touches a real one. */
 const ROW_MARKER = "easy-sync-cloud-only-row";
+/** Name comparison used only by the local fallback ordering (same rules the
+ *  host applies for `alphabetical`). */
+const NAME_COLLATOR = new Intl.Collator(undefined, {
+  sensitivity: "base",
+  numeric: true,
+});
 /** One projection pass re-reads the record source once, not once per folder. */
 const RECORDS_MEMO_MS = 100;
 /**
@@ -203,6 +247,104 @@ const HEAL_BACKOFF_MS = 10_000;
 
 /** One bound view → its installed handle, so a second install cannot double-patch. */
 const bindingsByView = new WeakMap<object, CloudOnlyFileExplorerHandle>();
+
+/**
+ * The container patch is installed once per container *prototype*, not per view:
+ * the host builds one class shared by every folder list. Controllers are keyed
+ * by view, so a pop-out window or a rebuilt sidebar gets exactly one projection.
+ */
+interface InstalledProjection extends CloudOnlyFileExplorerHandle {
+  /** Called by the container wrapper after the host handed rows to the tree. */
+  inject: (container: FileExplorerContainer) => void;
+  /** Diagnostics sink shared with the wrapper, so wrapper failures are logged. */
+  report: (stage: string, error: unknown) => void;
+}
+
+interface ContainerBinding {
+  app: App;
+  proto: object;
+  original: (this: FileExplorerContainer, rows: unknown[]) => void;
+  wrapper: (this: FileExplorerContainer, rows: unknown[]) => void;
+  controllers: Map<FileExplorerView, InstalledProjection>;
+}
+
+const bindingsByProto = new WeakMap<object, ContainerBinding>();
+
+/** The root container of a live view, when the host shape is the expected one. */
+function rootContainerOf(view: FileExplorerView): FileExplorerContainer | null {
+  const container = view.tree?.infinityScroll?.rootEl?.vChildren;
+  if (!container) return null;
+  return typeof container.setChildren === "function" && Array.isArray(container.children)
+    ? container
+    : null;
+}
+
+/**
+ * The view a container belongs to: folder containers carry it on `owner.view`,
+ * the root container is matched against each live view's own root container.
+ */
+function resolveOwnerView(
+  app: App,
+  container: FileExplorerContainer,
+): FileExplorerView | null {
+  const ownerView = container.owner?.view;
+  if (ownerView) return ownerView;
+  let leaves: Array<{ view?: unknown }> = [];
+  try {
+    leaves = app.workspace.getLeavesOfType("file-explorer");
+  } catch {
+    return null;
+  }
+  for (const leaf of leaves) {
+    const candidate = leaf.view as FileExplorerView | undefined;
+    if (candidate && rootContainerOf(candidate) === container) return candidate;
+  }
+  return null;
+}
+
+/**
+ * Install the one composable wrapper this module needs.
+ *
+ * It sits on the *hand-off* the host performs (`setChildren`), not on the sorter
+ * (`getSortedFolderItems`), because every sorting plugin owns the sorter and
+ * composes there; a projection that also owned it would either be shadowed or
+ * hand a fake row to a comparator that assumes vault membership.
+ */
+function bindingFor(app: App, container: FileExplorerContainer): ContainerBinding {
+  const proto = Object.getPrototypeOf(container) as object;
+  const known = bindingsByProto.get(proto);
+  if (known) return known;
+  const original = (container as { setChildren: (rows: unknown[]) => void })
+    .setChildren;
+  const binding: ContainerBinding = {
+    app,
+    proto,
+    original,
+    wrapper: () => undefined,
+    controllers: new Map(),
+  };
+  binding.wrapper = function (this: FileExplorerContainer, rows: unknown[]): void {
+    // The host's own hand-off runs untouched: whatever order the sorter chain
+    // produced lands in the tree exactly as before.
+    original.call(this, rows);
+    let view: FileExplorerView | null = null;
+    try {
+      view = resolveOwnerView(app, this);
+    } catch {
+      view = null;
+    }
+    const projection = view ? binding.controllers.get(view) : undefined;
+    if (!projection) return;
+    try {
+      projection.inject(this);
+    } catch (error) {
+      projection.report("inject", error);
+    }
+  };
+  (proto as { setChildren?: unknown }).setChildren = binding.wrapper;
+  bindingsByProto.set(proto, binding);
+  return binding;
+}
 
 /**
  * Install the projection. Returns a handle whose `installed` flag says whether
@@ -227,16 +369,25 @@ export function installCloudOnlyFileExplorer(
   }
   const bound = bindingsByView.get(view);
   if (bound?.installed) {
-    // The same live view was handed to us twice (layout-change races). Patching
-    // again would capture our own wrapper as "the original" and make uninstall
-    // restore the wrapper instead of the host method.
+    // The same live view was handed to us twice (layout-change races). A second
+    // install would register a second controller for the same view.
     bound.refresh();
     return bound;
   }
+  const container = rootContainerOf(view);
+  if (!container) return noopHandle("unsupported");
 
-  const handle = createController(view, options);
-  bindingsByView.set(view, handle);
-  return handle;
+  const binding = bindingFor(options.app, container);
+  const projection = createController(view, binding, options);
+  binding.controllers.set(view, projection);
+  bindingsByView.set(view, projection);
+  // Cold start: the list may already be drawn. The container already holds the
+  // host's rows, so project into them once; `refresh()` sorts when a row is
+  // missing, which is what makes the row appear without waiting for the next
+  // unrelated vault event. Registration happens first so the sort this triggers
+  // finds its controller.
+  projection.refresh();
+  return projection;
 }
 
 /** Locate the host's file explorer view without depending on a class name. */
@@ -276,8 +427,9 @@ function noopHandle(
 
 function createController(
   view: FileExplorerView,
+  binding: ContainerBinding,
   options: CloudOnlyFileExplorerOptions,
-): CloudOnlyFileExplorerHandle {
+): InstalledProjection {
   const {
     app,
     getRecords,
@@ -290,9 +442,8 @@ function createController(
     Pick<FileExplorerView, "fileItems" | "onCreate" | "getSortedFolderItems">
   > & FileExplorerView;
 
-  const originalGetSorted = explorer.getSortedFolderItems.bind(explorer);
   /** Row + stand-in per released path, keyed by path (never by folder). */
-  const rowByPath = new Map<string, { row: FileExplorerRow; file: TFile }>();
+  const rowByPath = new Map<string, ProjectedRow>();
   /** Exclusion badge per real row. The row identity is the idempotence key:
    *  `decorateRow` runs on every projection and on every refresh. */
   const scopeIconByRow = new WeakMap<
@@ -360,7 +511,7 @@ function createController(
    */
   const makeFakeFile = (
     record: CloudOnlyViewRecord,
-    parent: TFolder | null,
+    parent: FolderLike | null,
   ): TFile | null => {
     const real = findAnyRealFile(app);
     if (!real) return null;
@@ -397,8 +548,8 @@ function createController(
 
   const ensureRow = (
     record: CloudOnlyViewRecord,
-    folderOfRecord: TFolder | null,
-  ): { row: FileExplorerRow; file: TFile } | null => {
+    folderOfRecord: FolderLike | null,
+  ): ProjectedRow | null => {
     const existing = rowByPath.get(record.path);
     if (existing) {
       // The record carries the cloud facts; keep the stand-in's stat in step so
@@ -437,8 +588,12 @@ function createController(
       row.startRename = () => undefined;
       markRow(row);
       decorateRow(row, record);
-      const entry = { row, file: fake };
+      const entry: ProjectedRow = { row, file: fake, prevRow: null };
       rowByPath.set(record.path, entry);
+      // The tree holds this row from here on. The host's own path→row index must
+      // not contain a file that does not exist on disk: other plugins iterate it
+      // and assume vault membership. The probe re-registers it for one call.
+      releasePathKey(entry);
       return entry;
     } catch (error) {
       report("create-row", error);
@@ -446,98 +601,234 @@ function createController(
     }
   };
 
-  const project = (folderPath: string, folder: TFolder): unknown[] => {
-    const items = originalGetSorted(folder);
-    if (!Array.isArray(items)) return [];
+  /**
+   * The folder path a container belongs to. The root reports `"/"` while a
+   * top-level file's parent is `""`; normalizing both to "" is what makes a
+   * released file at the vault root project at all (verified live 2026-12-01:
+   * without this, every root-level release silently vanished).
+   */
+  const folderPathOf = (target: FileExplorerContainer): string =>
+    normalizeFolderPath(target.owner?.file?.path ?? "");
+
+  /** The live TFolder behind a container, when the host still knows it. */
+  const folderOf = (target: FileExplorerContainer): FolderLike | null => {
+    const path = folderPathOf(target);
+    const found = path === ""
+      ? app.vault.getRoot?.() ?? null
+      : app.vault.getAbstractFileByPath(path);
+    if (!found) return null;
+    return Array.isArray((found as { children?: unknown }).children)
+      ? (found as unknown as FolderLike)
+      : null;
+  };
+
+  /**
+   * Ask the whole sorter chain where a row belongs.
+   *
+   * The fake files join the folder's children and the view's own path→row index
+   * for this synchronous call only, so the answer is exactly the order a real
+   * sibling would get — including every third-party rule that wraps
+   * `getSortedFolderItems`. A chain that refuses foreign paths throws; the throw
+   * is contained here and reported as "no answer", never to the host.
+   */
+  const probeOrder = (
+    folder: FolderLike,
+    entries: readonly ProjectedRow[],
+  ): unknown[] | null => {
+    const childList = folder.children;
+    const pushed: TFile[] = [];
+    try {
+      for (const entry of entries) {
+        childList.push(entry.file);
+        pushed.push(entry.file);
+        if (!explorer.fileItems[entry.file.path]) {
+          // The host's own sorter maps children through this index; without the
+          // row here the fake sibling would be filtered out of the answer.
+          explorer.fileItems[entry.file.path] = entry.row;
+        }
+      }
+      const order = explorer.getSortedFolderItems(folder);
+      return Array.isArray(order) ? order : null;
+    } catch (error) {
+      report("probe-order", error);
+      return null;
+    } finally {
+      // Nothing outside this call may observe the stand-in as vault content.
+      for (const file of pushed) {
+        const index = childList.indexOf(file);
+        if (index >= 0) childList.splice(index, 1);
+      }
+      for (const entry of entries) releasePathKey(entry);
+    }
+  };
+
+  /** Place one row at an explicit index inside a container. */
+  const insertAt = (
+    target: FileExplorerContainer,
+    entry: ProjectedRow,
+    index: number,
+  ): void => {
+    const rows = target.children;
+    const at = Math.max(0, Math.min(index, rows.length));
+    rows.splice(at, 0, entry.row);
+    const row = entry.row as {
+      parent?: unknown;
+      info?: { computed?: boolean };
+    };
+    row.parent = target.owner ?? null;
+    if (row.info) row.info.computed = false;
+    entry.prevRow = at > 0
+      ? ((rows[at - 1] as FileExplorerRow | undefined) ?? null)
+      : null;
+  };
+
+  /** The host's own `sortOrder` semantics, applied to one row. */
+  const localCompare = (left: TFile, right: TFile, order: string): number => {
+    switch (order) {
+      case "alphabeticalReverse":
+        return NAME_COLLATOR.compare(right.basename, left.basename);
+      case "byModifiedTime":
+        return left.stat.mtime - right.stat.mtime;
+      case "byModifiedTimeReverse":
+        return right.stat.mtime - left.stat.mtime;
+      case "byCreatedTime":
+        return left.stat.ctime - right.stat.ctime;
+      case "byCreatedTimeReverse":
+        return right.stat.ctime - left.stat.ctime;
+      case "alphabetical":
+      default:
+        return NAME_COLLATOR.compare(left.basename, right.basename);
+    }
+  };
+
+  /** Folder rows sort before files in every host order. */
+  const isFolderFile = (file: unknown): boolean =>
+    !!file
+    && typeof file === "object"
+    && Array.isArray((file as { children?: unknown }).children);
+
+  /**
+   * Fallback placement used only when the sorter chain refused the foreign row
+   * (or the host no longer exposes `folder.children`). Mirrors the host: folders
+   * first, then the active `sortOrder` across files.
+   */
+  const insertByLocalOrder = (
+    target: FileExplorerContainer,
+    entry: ProjectedRow,
+  ): void => {
+    const order = typeof explorer.sortOrder === "string"
+      ? explorer.sortOrder
+      : "alphabetical";
+    const rows = target.children;
+    let index = 0;
+    for (let i = 0; i < rows.length; i += 1) {
+      const file = (rows[i] as FileExplorerRow | undefined)?.file;
+      if (!file || isFolderFile(file)) {
+        index = i + 1;
+        continue;
+      }
+      if (localCompare(file, entry.file, order) > 0) {
+        index = i;
+        break;
+      }
+      index = i + 1;
+    }
+    insertAt(target, entry, index);
+  };
+
+  /** Place every row at the slot the sorter chain gave it. */
+  const insertByProbeOrder = (
+    target: FileExplorerContainer,
+    entries: readonly ProjectedRow[],
+    order: readonly unknown[],
+  ): void => {
+    const rows = target.children;
+    for (const entry of entries) {
+      const at = order.indexOf(entry.row);
+      if (at < 0) return;
+      let index = 0;
+      for (let i = at - 1; i >= 0; i -= 1) {
+        const anchor = rows.indexOf(order[i]);
+        if (anchor >= 0) {
+          index = anchor + 1;
+          break;
+        }
+      }
+      insertAt(target, entry, index);
+    }
+  };
+
+  /**
+   * Project the released rows of one folder into the container the host just
+   * filled. Called *after* `setChildren`, i.e. after every sorting plugin has
+   * had its say: the row never enters a comparator that expects vault
+   * membership, yet still lands where the chain says a real sibling would.
+   */
+  const inject = (target: FileExplorerContainer): void => {
+    if (uninstalled) return;
+    const path = folderPathOf(target);
     // Real rows in this folder carry their exclusion badge before the virtual
     // rows are considered: the badge belongs to the host's own row, and a
     // folder with no released file must still show it.
-    decorateScopeRows(items);
-    // Only released files whose parent is this exact folder belong here.
-    const desired = readRecords().filter(
-      (record) => parentOf(record.path) === folderPath,
+    decorateScopeRows(target.children);
+    const records = readRecords().filter(
+      (record) => parentOf(record.path) === path,
     );
-    if (desired.length === 0) return items;
+    if (records.length === 0) return;
 
-    const children = (folder as unknown as { children?: unknown }).children;
-    const sortable = Array.isArray(children);
-    const childList: unknown[] | null = sortable ? (children as unknown[]) : null;
-    const pushed: TFile[] = [];
-    const appended: unknown[] = [];
-    let handedOver = false;
-    try {
-      for (const record of desired) {
-        // A path that still has a real local file must keep exactly its real
-        // row. Injecting a second row would duplicate the entry, and the host's
-        // `onCreate` guard would then make the real file's own row the loser.
-        if (readLocalFile(record.path)) {
-          if (removeRowForPath(record.path)) handedOver = true;
-          continue;
-        }
-        // Never put `undefined` into the returned array: the layout engine
-        // reads `info` off every entry, and one hole crashes the whole list.
-        const entry = ensureRow(record, folder);
-        if (!entry) continue;
-        if (!sortable) {
-          // A host shape without `folder.children` can still be enumerated;
-          // the row just cannot be placed by the host's comparator.
-          if (!items.includes(entry.row)) appended.push(entry.row);
-          continue;
-        }
-        if (items.includes(entry.row)) continue;
-        // Let the host place the row itself: the stand-in joins the folder's
-        // children for this synchronous call only, so the host's own comparator
-        // (alphabetical by basename, folders first, or the active time order)
-        // puts it exactly where a real sibling would be. The children array is
-        // restored before returning, so nothing outside this call can observe
-        // the stand-in as vault content.
-        (childList as unknown[]).push(entry.file);
-        pushed.push(entry.file);
+    const folder = folderOf(target);
+    const entries: ProjectedRow[] = [];
+    for (const record of records) {
+      // A path that still has a real local file keeps exactly its real row.
+      if (readLocalFile(record.path)) {
+        dropRow(record.path);
+        continue;
       }
-      if (!sortable) {
-        if (appended.length === 0 && !handedOver) return items;
-        return [...items, ...appended];
-      }
-      if (pushed.length === 0 && !handedOver) return items;
-      const reordered = originalGetSorted(folder);
-      return Array.isArray(reordered) ? reordered : items;
-    } finally {
-      for (const file of pushed) {
-        const index = (childList as unknown[]).indexOf(file);
-        if (index >= 0) (childList as unknown[]).splice(index, 1);
-      }
+      // Never hand the tree a hole: the layout engine reads `info` off every
+      // entry, and one undefined crashes the whole list.
+      const entry = ensureRow(record, folder);
+      if (entry) entries.push(entry);
     }
-  };
+    if (entries.length === 0) return;
 
-  const patchedGetSorted = function (
-    this: FileExplorerView,
-    folder: TFolder,
-  ): unknown[] {
-    try {
-      // The host's root folder reports `path === "/"`, while a top-level
-      // file's parent is the empty string. Normalizing both to "" is what makes
-      // a released file at the vault root project at all (verified live
-      // 2026-12-01: without this, every root-level release silently vanished).
-      const folderPath = normalizeFolderPath(folder?.path ?? "");
-      return project(folderPath, folder);
-    } catch (error) {
-      report("project", error);
-      return originalGetSorted(folder);
+    healAttempts = 0;
+    const order = folder ? probeOrder(folder, entries) : null;
+    if (order && entries.every((entry) => order.includes(entry.row))) {
+      insertByProbeOrder(target, entries, order);
+      return;
     }
+    for (const entry of entries) insertByLocalOrder(target, entry);
   };
-
-  explorer.getSortedFolderItems = patchedGetSorted;
 
   /**
-   * Remove our row for a path and hand the path key back to the host.
+   * Drop the host-side identity of a virtual row.
    *
-   * The host's `onCreate` refuses to build a row when `fileItems[path]` already
-   * exists. Our stand-in took that key, so a file that lands later (a completed
-   * download, a manual copy) would leave the key occupied while the stand-in is
-   * removed — the path ends up with no row at all. Re-creating the host's own
-   * row here is what keeps "downloaded" from meaning "vanished".
+   * The row lives in the tree container, not in the host's path→row index: a
+   * fake path there is visible to every plugin that iterates `fileItems` and
+   * assumes vault membership. This releases that key (and the element→file
+   * registry entry), and is called both after creating a row and whenever a
+   * probe needed the key back for one synchronous call.
    */
-  const removeRowForPath = (path: string): boolean => {
+  const releasePathKey = (entry: ProjectedRow): void => {
+    try {
+      if (explorer.fileItems[entry.file.path] === entry.row) {
+        delete explorer.fileItems[entry.file.path];
+      }
+      const registry = explorer.files as unknown as
+        | { delete?: (key: unknown) => unknown }
+        | undefined;
+      registry?.delete?.(entry.row.el);
+    } catch {
+      // Best effort: a stale key only costs a lookup.
+    }
+  };
+
+  /**
+   * Drop our row for a path. From here on the path belongs to the host again:
+   * a real file that landed there builds its own row on the next sort, because
+   * no key of ours holds the slot.
+   */
+  const dropRow = (path: string): boolean => {
     const entry = rowByPath.get(path);
     rowByPath.delete(path);
     if (!entry) return false;
@@ -547,27 +838,8 @@ function createController(
     } catch {
       // A row already detached by a host re-render is the goal state.
     }
-    try {
-      if (explorer.fileItems[path] === entry.row) delete explorer.fileItems[path];
-      const registry = explorer.files as unknown as
-        | { delete?: (key: unknown) => unknown }
-        | undefined;
-      registry?.delete?.(entry.row.el);
-    } catch {
-      // Registry cleanup is best-effort; the detached element is what matters.
-    }
-    const real = readLocalFile(path);
-    if (!real) return false;
-    try {
-      if (!explorer.fileItems[path]?.el) {
-        // The host builds its own row for the file that is really here now.
-        explorer.onCreate(real);
-        return true;
-      }
-    } catch (error) {
-      report("handover", error);
-    }
-    return false;
+    releasePathKey(entry);
+    return true;
   };
 
   /**
@@ -598,11 +870,11 @@ function createController(
       const wanted = new Set(records.map((record) => record.path));
       let needsSort = forceSort;
       // A released file whose record is gone (downloaded back, or the record
-      // was removed) must lose its row — and, when its bytes are now on disk,
-      // give the path back to the host in the same step.
+      // was removed) must lose its row; the next sort rebuilds the list, and
+      // the path belongs to the host again because no key of ours holds it.
       for (const path of [...rowByPath.keys()]) {
         if (!wanted.has(path)) {
-          removeRowForPath(path);
+          dropRow(path);
           needsSort = true;
         }
       }
@@ -645,35 +917,40 @@ function createController(
   };
 
   /**
-   * One cheap identity check per quiet period: has the host dropped or replaced
-   * our row for a path we still hold? The virtual scroller detaches *elements*
-   * while scrolling, so element connectivity is not a signal — the
-   * `fileItems[path]` key is.
+   * One cheap position check per quiet period.
+   *
+   * The row is injected *after* the host sorted, so a plugin that physically
+   * reorders the DOM from the sorter's output (WebNovel Assistant does exactly
+   * that) never sees it and can push it aside. This only puts our row back next
+   * to the sibling the projector chose: it never reorders anyone else's rows
+   * and never touches the sorter. Bounded, because a hostile pass and a heal
+   * could otherwise fight forever.
    */
   const heal = (): void => {
     if (uninstalled) return;
-    let lost = 0;
-    for (const [path, entry] of rowByPath) {
-      if (explorer.fileItems[path] !== entry.row) lost += 1;
-    }
-    if (lost === 0) {
-      healAttempts = 0;
-      return;
-    }
     const now = Date.now();
     if (now < healBlockedUntil) return;
-    if (healAttempts >= HEAL_MAX_ATTEMPTS) {
-      // Something keeps taking the key without a record change to explain it.
-      // Re-sorting again cannot help; wait for a real change instead of
-      // spending a layout pass every quiet period.
-      healBlockedUntil = now + HEAL_BACKOFF_MS;
-      healAttempts = 0;
-      return;
+    for (const entry of rowByPath.values()) {
+      // Only rows with a real predecessor can be positioned safely: without one
+      // the host's own pusher element may legitimately sit first.
+      const anchor = entry.prevRow?.el;
+      const el = entry.row.el;
+      if (!anchor || !el || !el.parentNode || anchor.parentNode !== el.parentNode) {
+        continue;
+      }
+      if (el.previousElementSibling === anchor) continue;
+      if (healAttempts >= HEAL_MAX_ATTEMPTS) {
+        healBlockedUntil = now + HEAL_BACKOFF_MS;
+        healAttempts = 0;
+        return;
+      }
+      healAttempts += 1;
+      try {
+        el.parentNode.insertBefore(el, anchor.nextSibling);
+      } catch {
+        // A detached parent is the next sort's problem.
+      }
     }
-    healAttempts += 1;
-    // The record set did not change; only a projection pass can rebuild a row
-    // the host dropped, so this refresh must sort regardless.
-    refresh(true);
   };
 
   const ensureObserver = (): void => {
@@ -716,9 +993,7 @@ function createController(
     uninstalled = true;
     stopObserver();
     try {
-      for (const path of [...rowByPath.keys()]) {
-        removeRowForPath(path);
-      }
+      for (const path of [...rowByPath.keys()]) dropRow(path);
       // Badges live on the host's own rows, so restoring the list means
       // removing every element we added (the rows themselves stay untouched).
       for (const icon of [...scopeIconHosts]) {
@@ -729,11 +1004,17 @@ function createController(
         }
       }
       scopeIconHosts.clear();
-      // Restore the captured original rather than deleting the property: on
-      // this host `getSortedFolderItems` is an own instance method, so a
-      // `delete` would leave the file list with no way to enumerate items at
-      // all. Restoring the bound original is correct for both shapes.
-      explorer.getSortedFolderItems = originalGetSorted;
+      binding.controllers.delete(view);
+      // Restore the container prototype only when our wrapper is still the
+      // current one. If another plugin wrapped us meanwhile, its chain keeps
+      // calling ours; ours now passes straight through because it no longer has
+      // a controller for this view.
+      if (binding.controllers.size === 0) {
+        const proto = binding.proto as { setChildren?: unknown };
+        if (proto.setChildren === binding.wrapper) {
+          proto.setChildren = binding.original;
+        }
+      }
       explorer.requestSort?.();
     } catch (error) {
       report("uninstall", error);
@@ -977,7 +1258,7 @@ function createController(
     if (row.el) row.el.dataset.easySyncCloudOnly = ROW_MARKER;
   };
 
-  const handle: CloudOnlyFileExplorerHandle = {
+  const handle: InstalledProjection = {
     refresh,
     refreshPath,
     refreshIfLive: () => {
@@ -988,10 +1269,9 @@ function createController(
     },
     uninstall,
     installed: true,
+    inject,
+    report,
   };
-  // Cold start: the list may already be drawn. Patching alone changes nothing
-  // until the host re-sorts, which on a quiet vault can be minutes away.
-  refresh();
   return handle;
 }
 
@@ -1008,7 +1288,10 @@ function hasRequiredShape(view: FileExplorerView): boolean {
     && typeof view.onCreate === "function"
     && typeof view.fileItems === "object"
     && view.fileItems !== null
-    && typeof view.sort === "function";
+    && typeof view.sort === "function"
+    // The projection hooks the *hand-off* to the tree, not the sorter: without
+    // the root container there is nothing to hook and nothing to render into.
+    && rootContainerOf(view) !== null;
 }
 
 function findAnyRealFile(app: App): TFile | null {

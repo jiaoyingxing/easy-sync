@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
+import {
+  identityPath,
+  resetIdentityPathCache,
+} from "../src/sync/recovery-anchor-v2";
 
 function listTsFiles(dir: string): string[] {
   const out: string[] = [];
@@ -52,5 +56,14 @@ describe("path locale folding", () => {
     // 命中的可能是注释、别的函数或未来新增的无关调用。
     expect(foldAt).toBeGreaterThan(0);
     expect(foldAt).toBeLessThan(body.indexOf("\n}"));
+  });
+
+  it("identityPath caches the fold without drifting across a round reset", () => {
+    resetIdentityPathCache();
+    const path = "第0001卷/Notes.MD";
+    expect(identityPath(path)).toBe("第0001卷/notes.md");
+    expect(identityPath(path)).toBe("第0001卷/notes.md");
+    resetIdentityPathCache();
+    expect(identityPath(path)).toBe("第0001卷/notes.md");
   });
 });

@@ -5,6 +5,7 @@ import {
 import type { ContentEqualityProof } from "./content-equality";
 import { describeError } from "../obsidian-compat";
 import type { RemoteNodeV2 } from "./remote-index-v2";
+import { identityPath } from "./recovery-anchor-v2";
 import {
   sameSyncScope,
   SyncActionType,
@@ -984,10 +985,12 @@ function conflict(
   };
 }
 
-/** Rename-matching path key: NFC + en-US case folding (not separator
- *  normalization). Semantically equivalent to the shared `identityPath`. */
+/** Rename-matching path key: the shared per-round NFC + en-US fold table
+ *  (`identityPath`). It is a pure function of the path string, so reusing the
+ *  table is byte-identical to folding here and lets the identity plan share
+ *  the folds the pre-plan passes already did. */
 function normalizeIdentityPath(path: string): string {
-  return path.normalize("NFC").toLocaleLowerCase("en-US");
+  return identityPath(path);
 }
 
 function nfcPath(path: string): string {

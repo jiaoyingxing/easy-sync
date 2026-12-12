@@ -621,7 +621,7 @@ async function removeIfExists(adapter: DataAdapter, path: string): Promise<void>
 function migrateBaseAnchor(
   base: BaseFileEntry,
   localEntries: LocalFileEntry[],
-  pathById: Map<string, string>,
+  pathById: ReadonlyMap<string, string>,
   itemsById: SyncStateEnvelopeV2["remoteIndex"]["itemsById"],
   v1RemoteEntries: RemoteFileEntry[],
   scope: SyncScope,
@@ -730,7 +730,7 @@ function migrateBaseAnchor(
 function migrateChangedBaseAnchor(args: {
   base: BaseFileEntry;
   localEntries: LocalFileEntry[];
-  pathById: Map<string, string>;
+  pathById: ReadonlyMap<string, string>;
   itemsById: SyncStateEnvelopeV2["remoteIndex"]["itemsById"];
   v1RemoteEntries: RemoteFileEntry[];
   scope: SyncScope;
@@ -836,7 +836,7 @@ function findExactInterruptedDownloadRemoteId(input: {
   base: BaseFileEntry;
   scope: SyncScope;
   ledger: readonly MutationLedgerEntryV1[];
-  pathById: Map<string, string>;
+  pathById: ReadonlyMap<string, string>;
   itemsById: SyncStateEnvelopeV2["remoteIndex"]["itemsById"];
 }): string | null {
   const matches = input.ledger.filter((record) => {
@@ -889,7 +889,7 @@ function findExactPendingConflictRemoteId(input: {
   pendingConflicts: readonly SyncPlanItem[];
   vaultName: string | undefined;
   v1RemoteEntries: readonly RemoteFileEntry[];
-  pathById: Map<string, string>;
+  pathById: ReadonlyMap<string, string>;
   itemsById: SyncStateEnvelopeV2["remoteIndex"]["itemsById"];
 }): string | null {
   const atPath = input.pendingConflicts.filter(
@@ -1010,7 +1010,7 @@ function samePublic113RecoveryScope(
 function isRetiredBaseAnchor(
   base: BaseFileEntry,
   localEntries: LocalFileEntry[],
-  pathById: Map<string, string>,
+  pathById: ReadonlyMap<string, string>,
   itemsById: SyncStateEnvelopeV2["remoteIndex"]["itemsById"],
 ): boolean {
   const localAtPath = localEntries.some((entry) => entry.path === base.path);
@@ -1035,7 +1035,7 @@ function isRetiredBaseAnchor(
 function isHistoricalPathUnoccupied(
   base: BaseFileEntry,
   localEntries: LocalFileEntry[],
-  pathById: Map<string, string>,
+  pathById: ReadonlyMap<string, string>,
   itemsById: SyncStateEnvelopeV2["remoteIndex"]["itemsById"],
 ): boolean {
   const localAtPath = localEntries.some((entry) => entry.path === base.path);
@@ -1048,7 +1048,7 @@ function isHistoricalPathUnoccupied(
 function migrateCloudHint(
   hint: CloudBootstrapAnchorHintV2,
   localEntries: LocalFileEntry[],
-  pathById: Map<string, string>,
+  pathById: ReadonlyMap<string, string>,
   itemsById: SyncStateEnvelopeV2["remoteIndex"]["itemsById"],
   now: number,
 ): SyncAnchorV2 | null {
@@ -1073,7 +1073,7 @@ function migrateCloudHint(
 
 function preserveUnscannedBaseAnchor(
   base: BaseFileEntry,
-  pathById: Map<string, string>,
+  pathById: ReadonlyMap<string, string>,
   itemsById: SyncStateEnvelopeV2["remoteIndex"]["itemsById"],
   now: number,
 ): SyncAnchorV2 {

@@ -948,12 +948,27 @@ export class StateEnvelopeV2Store {
  *  A draft that is later mutated must be published as a new object — the same
  *  contract every envelope-producing path already follows. */
 const validatedEnvelopes = new WeakSet<object>();
+let validationHits = 0;
+let validationMisses = 0;
+/** Diagnostic-only counters for knife 0; reset by the executor per planning phase. */
+export function takeEnvelopeValidationStats(): {
+  hits: number;
+  misses: number;
+} {
+  const stats = { hits: validationHits, misses: validationMisses };
+  validationHits = 0;
+  validationMisses = 0;
+  return stats;
+}
+
 export function validateEnvelope(value: unknown): asserts value is SyncStateEnvelopeV2 {
   if (typeof value === "object" && value !== null
     && validatedEnvelopes.has(value)) {
+    validationHits += 1;
     return;
   }
   validateEnvelopeImpl(value);
+  validationMisses += 1;
   if (typeof value === "object" && value !== null) {
     validatedEnvelopes.add(value);
   }

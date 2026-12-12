@@ -4293,7 +4293,7 @@ describe("buildSyncViewContentKey", () => {
     }, i18n.t.bind(i18n));
 
     expect(counts).toBe(
-      "文件移动/重命名 1 · 文件夹移动/重命名 2 · 删除文件夹 1",
+      "文件移动/重命名 1、文件夹移动/重命名 2、删除文件夹 1",
     );
     expect(counts).not.toContain("创建文件夹");
   });
@@ -4539,7 +4539,7 @@ describe("buildSyncViewContentKey", () => {
       ],
     }, i18n.t.bind(i18n));
 
-    expect(counts).toBe("冲突 1 · 云端删除待确认 1");
+    expect(counts).toBe("冲突 1、云端删除待确认 1");
   });
 
   it("prefers the history entry's direct remote-delete split over retained rows", () => {
@@ -6910,6 +6910,13 @@ describe("history section lazy entry bodies", () => {
     expect(body).toContain("syncView.history.skipOmitted");
     expect(body).toContain("syncView.history.noFileChanges");
     expect(body).toContain("formatSyncHistoryCounts");
+  });
+
+  it("keeps the meta line on one sentence key instead of a code-side joiner", () => {
+    // 2026-12-10：元信息由「模式 · 耗时」改成一句（`{mode}，耗时 N 秒`），
+    // 标点归句子所有；旧的分隔符拼接与 duration 键都不得回流。
+    expect(source).toContain('t("syncView.history.meta"');
+    expect(source).not.toContain("syncView.history.duration");
   });
 });
 

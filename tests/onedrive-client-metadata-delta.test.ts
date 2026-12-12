@@ -483,8 +483,9 @@ describe("OneDriveClient.downloadBaseline", () => {
 
     await expect(client.downloadBaseline("testVault")).rejects.toMatchObject({
       name: "ResponseByteBudgetError",
-      // Declared size over the hard cap is a standing condition, never deferred.
-      kind: "declared",
+      // Declared size over the hard cap is a standing condition, never a
+      // transport retry.
+      kind: "standing",
       message: expect.stringContaining("Cloud baseline"),
     });
     expect(requestSpy).toHaveBeenCalledTimes(1);

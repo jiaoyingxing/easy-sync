@@ -861,10 +861,10 @@ export class LocalScanner {
   }
 
   /** The device large-file ceiling never applies to EasySync's own bundle.
-   *  Self-sync is always on with no user switch (2026-09-23（二）); letting a
-   *  low local threshold hide the running bundle would silently cut the only
-   *  channel that delivers plugin fixes to this device. Called only after the
-   *  size comparison fails, so an ordinary round pays nothing extra. */
+   *  Self-sync is a device-local switch (default on); on a device that keeps
+   *  it on, letting a low local threshold hide the running bundle would
+   *  silently cut the only channel that delivers plugin fixes. Called only
+   *  after the size comparison fails, so an ordinary round pays nothing extra. */
   private exceedsMaxFileSize(path: string, size: number): boolean {
     return size > this.config.maxFileSize
       && !isEasySyncSelfSyncFilePath(

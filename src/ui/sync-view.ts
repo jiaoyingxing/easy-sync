@@ -1499,7 +1499,7 @@ export function formatSyncHistoryCounts(
   return values
     .filter(([, count]) => count > 0)
     .map(([key, count]) => `${t(key)} ${count}`)
-    .join(" · ");
+    .join(t("general.listSeparator"));
 }
 
 export function countOmittedSyncHistorySuccessfulFiles(
@@ -6171,10 +6171,9 @@ export class EasySyncSyncView extends ItemView {
   ): void {
     const t = this.plugin.i18n.t.bind(this.plugin.i18n);
     {
+      const seconds = Math.max(0, Math.round((entry.endedAt - entry.startedAt)/1000));
       body.createDiv("easy-sync-history-meta").setText(
-        `${t(`syncView.history.mode.${entry.mode}`)} · ${t("syncView.history.duration", {
-          seconds: Math.max(0, Math.round((entry.endedAt - entry.startedAt)/1000)),
-        })}`,
+        t("syncView.history.meta", { mode: t(`syncView.history.mode.${entry.mode}`), seconds }),
       );
       const runMessage = (entry.message ?? "").trim();
       if (entry.status !== "success" && runMessage) {

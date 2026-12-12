@@ -53,7 +53,6 @@ import {
   RemoteVaultScopeIdentityError,
   SharedSyncProtocolObservationError,
   SyntheticRequestTimeoutError,
-  ResponseByteBudgetError,
   isResponseByteBudgetError,
   type ResponseByteBudgetKind,
   GRAPH_BASE_URL,
@@ -102,6 +101,14 @@ import {
   type RangeStreamDownloader,
 } from "./range-download";
 import { planRangeDownloadWindows, DOWNLOAD_RANGE_MIN_BYTES } from "./download-range-policy";
+import {
+  MAX_REMOTE_FILE_BYTES,
+  assertByteBudget,
+  assertDeclaredRemoteSize,
+  assertResponseByteBudget,
+  remoteFileByteBudget,
+  responsePayloadByteLength,
+} from "./response-capacity";
 import {
   createRangeStreamAdaptation,
   type RangeStreamAdaptation,
@@ -262,7 +269,6 @@ const DOWNLOAD_MEDIUM_PRIMARY_TIMEOUT_MS = 25_000;
 const DOWNLOAD_CDN_TRANSPORT_FAILURE_LIMIT = 3;
 const UPLOAD_SESSION_CONTROL_TIMEOUT_MS = 15_000;
 const MAX_UPLOAD_SESSION_RECOVERIES = 3;
-const MAX_REMOTE_FILE_BYTES = 2 * 1024 * 1024 * 1024;
 const MAX_LEGACY_BASELINE_BYTES = 64 * 1024 * 1024;
 const MAX_CLOUD_BOOTSTRAP_BYTES = 64 * 1024 * 1024;
 const MAX_SHARED_PROTOCOL_BYTES = 1024 * 1024;
@@ -302,9 +308,9 @@ interface RequestOptions {
   metadataReason?: OneDriveMetadataReason;
   expectedNotFound?: boolean;
   maxResponseBytes?: number;
-  /** Kind to report when a response *declares* more than `maxResponseBytes`.
-   *  Download requests sized from one item's own metadata pass
-   *  "declared-over-expected" (the response grew after the metadata read);
+  /** Capacity kind reported when a response exceeds `maxResponseBytes`.
+   *  Requests bounded by one item's own metadata size pass "item" (the bytes
+   *  are then not provably that version's content ⇒ network-class retry);
    *  everything else keeps the standing-fact default. */
   maxResponseBytesDeclaredKind?: ResponseByteBudgetKind;
   responseLabel?: string;
@@ -3325,6 +3331,7 @@ export class OneDriveClient {
           response,
           maxResponseBytes,
           `Remote file "${filePath}"`,
+          declaredOverflowKind,
         );
         return {
           value: response.arrayBuffer,
@@ -3652,6 +3659,7 @@ export class OneDriveClient {
           maxResponseBytes,
           `Remote file "${filePath}"`,
           onProgress,
+          declaredOverflowKind,
         );
         return { value: result, bytes: result.size };
       },
@@ -5184,6 +5192,7 @@ export class OneDriveClient {
       options.maxResponseBytes,
       options.responseLabel,
       onProgress,
+      options.maxResponseBytesDeclaredKind ?? "standing",
     );
   }
 
@@ -5308,6 +5317,7 @@ export class OneDriveClient {
             response,
             options.maxResponseBytes,
             options.responseLabel ?? "Graph response",
+            options.maxResponseBytesDeclaredKind ?? "standing",
           );
         }
         const effectiveBytes = endpoint === "simpleUpload"
@@ -5606,16 +5616,6 @@ function requestPayloadByteLength(body: ArrayBuffer | string | undefined): numbe
   return typeof body === "string" ? new TextEncoder().encode(body).byteLength : 0;
 }
 
-function responsePayloadByteLength(response: RequestUrlResponse): number {
-  if (response.arrayBuffer instanceof ArrayBuffer) return response.arrayBuffer.byteLength;
-  if (typeof response.text === "string") {
-    return new TextEncoder().encode(response.text).byteLength;
-  }
-  if (response.json !== undefined) {
-    return new TextEncoder().encode(JSON.stringify(response.json)).byteLength;
-  }
-  return 0;
-}
 
 /** Case-insensitive `Location` lookup: header casing is host-provided, and the
  *  redirect target is the only way to reach a version's content when the host
@@ -5633,27 +5633,6 @@ function responseLocationHeader(
   return null;
 }
 
-/** Per-item response budget for a remote file download.
- *
- *  The budget is the size the metadata promised for this item. A response that
- *  declares more than that is the content race (the remote grew between the
- *  metadata read and the body read) — never a standing fact about the item —
- *  so the caller receives the matching kind alongside the number. When the
- *  metadata size is unusable the budget falls back to the class hard cap, and
- *  then a declared length over it *is* the standing fact ("declared"). */
-function remoteFileByteBudget(
-  fileSize: number,
-  filePath: string,
-): { maxBytes: number; declaredKind: ResponseByteBudgetKind } {
-  assertDeclaredRemoteSize(
-    fileSize,
-    MAX_REMOTE_FILE_BYTES,
-    `Remote file "${filePath}"`,
-  );
-  return Number.isFinite(fileSize) && fileSize > 0
-    ? { maxBytes: fileSize, declaredKind: "declared-over-expected" }
-    : { maxBytes: MAX_REMOTE_FILE_BYTES, declaredKind: "declared" };
-}
 
 function pluginControlByteBudget(
   label:
@@ -5692,34 +5671,6 @@ function selectSharedSyncProtocolSlot(
   return item;
 }
 
-function assertResponseByteBudget(
-  response: RequestUrlResponse,
-  maxBytes: number,
-  label: string,
-): void {
-  assertByteBudget(responsePayloadByteLength(response), maxBytes, label);
-}
-
-function assertDeclaredRemoteSize(
-  size: number | undefined,
-  maxBytes: number,
-  label: string,
-  declaredKind: ResponseByteBudgetKind = "declared",
-): void {
-  if (typeof size === "number" && Number.isFinite(size) && size > maxBytes) {
-    throw new ResponseByteBudgetError(label, maxBytes, size, declaredKind);
-  }
-}
-
-function assertByteBudget(
-  observedBytes: number,
-  maxBytes: number,
-  label: string,
-): void {
-  if (observedBytes > maxBytes) {
-    throw new ResponseByteBudgetError(label, maxBytes, observedBytes, "observed");
-  }
-}
 
 function requestAttemptStatus(
   error: OneDriveError,
@@ -6586,7 +6537,7 @@ async function readResponseBuffer(
   label: string,
   watchdog: DownloadStallWatchdog,
   onProgress?: (downloaded: number, total: number) => void,
-  declaredKind: ResponseByteBudgetKind = "declared",
+  declaredKind: ResponseByteBudgetKind = "standing",
   sink?: ResponseBufferSink,
 ): Promise<ArrayBuffer> {
   if (!res.ok) {
@@ -6601,7 +6552,7 @@ async function readResponseBuffer(
   assertDeclaredRemoteSize(contentLength, budgetBytes, label, declaredKind);
   if (!res.body) {
     const data = await watchdog.guard(res.arrayBuffer());
-    assertByteBudget(data.byteLength, budgetBytes, label);
+    assertByteBudget(data.byteLength, budgetBytes, label, declaredKind);
     if (sink) {
       if (data.byteLength !== budgetBytes) {
         throw resumeShortBodyError(label, data.byteLength, budgetBytes);
@@ -6622,7 +6573,7 @@ async function readResponseBuffer(
       throwIfAborted(watchdog.signal);
       const { done, value } = await watchdog.guard(reader.read());
       if (done) break;
-      assertByteBudget(downloaded + value.length, budgetBytes, label);
+      assertByteBudget(downloaded + value.length, budgetBytes, label, declaredKind);
       if (sink) sink.assembly.set(value, sink.offset + downloaded);
       else chunks.push(value);
       downloaded += value.length;
@@ -6693,8 +6644,9 @@ async function writeArrayBufferToBinaryFile(
   maxBytes = MAX_REMOTE_FILE_BYTES,
   label = `Remote file "${path}"`,
   onProgress?: (downloaded: number, total: number) => void,
+  declaredKind: ResponseByteBudgetKind = "standing",
 ): Promise<DownloadToPathResult> {
-  assertByteBudget(data.byteLength, maxBytes, label);
+  assertByteBudget(data.byteLength, maxBytes, label, declaredKind);
   await safeRemove(adapter, path);
   await adapter.writeBinary(path, data);
   const size = data.byteLength;
@@ -6730,7 +6682,7 @@ async function streamResponseToBinaryFile(
   watchdog: DownloadStallWatchdog,
   onProgress?: (downloaded: number, total: number) => void,
   resumeState?: DownloadResumeState,
-  declaredKind: ResponseByteBudgetKind = "declared",
+  declaredKind: ResponseByteBudgetKind = "standing",
 ): Promise<DownloadToPathResult> {
   if (!res.ok) {
     const err = new Error(`HTTP ${res.status}`) as Error & { status: number };
@@ -6783,7 +6735,7 @@ async function streamResponseToBinaryFile(
       throwIfAborted(watchdog.signal);
       const { done, value } = await watchdog.guard(reader.read());
       if (done) break;
-      assertByteBudget(downloaded + value.length, maxBytes, label);
+      assertByteBudget(downloaded + value.length, maxBytes, label, declaredKind);
       hasher.update(value);
       const chunk = exactArrayBuffer(value);
       if (!wrote) {
@@ -6884,7 +6836,7 @@ async function contentUrlFetch(
   onProgress?: (downloaded: number, total: number) => void,
   signal?: AbortSignal,
   slowGate?: SlowConnectionGate,
-  declaredKind: ResponseByteBudgetKind = "declared",
+  declaredKind: ResponseByteBudgetKind = "standing",
 ): Promise<RequestUrlResponse> {
   const watchdog = createDownloadStallWatchdog(signal, label, slowGate);
   try {
@@ -6920,7 +6872,7 @@ async function contentUrlFetchToBinaryFile(
   signal?: AbortSignal,
   slowGate?: SlowConnectionGate,
   resumeState?: DownloadResumeState,
-  declaredKind: ResponseByteBudgetKind = "declared",
+  declaredKind: ResponseByteBudgetKind = "standing",
 ): Promise<DownloadToPathResult> {
   const watchdog = createDownloadStallWatchdog(signal, label, slowGate);
   try {
@@ -6971,7 +6923,7 @@ async function downloadUrlFetch(
   onProgress?: (downloaded: number, total: number) => void,
   signal?: AbortSignal,
   slowGate?: SlowConnectionGate,
-  declaredKind: ResponseByteBudgetKind = "declared",
+  declaredKind: ResponseByteBudgetKind = "standing",
   resume?: DownloadUrlResume,
 ): Promise<RequestUrlResponse> {
   const watchdog = createDownloadStallWatchdog(signal, label, slowGate);
@@ -7035,7 +6987,7 @@ async function downloadUrlFetchToBinaryFile(
   signal?: AbortSignal,
   slowGate?: SlowConnectionGate,
   resumeState?: DownloadResumeState,
-  declaredKind: ResponseByteBudgetKind = "declared",
+  declaredKind: ResponseByteBudgetKind = "standing",
 ): Promise<DownloadToPathResult> {
   const watchdog = createDownloadStallWatchdog(signal, label, slowGate);
   try {

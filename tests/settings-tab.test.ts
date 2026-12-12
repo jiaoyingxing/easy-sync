@@ -7,9 +7,12 @@ import {
 } from "obsidian";
 import {
   ConfigSyncModal,
+  isCommunityPluginRowHidden,
   isCommunityPluginToggleEnableBlocked,
   isPluginRowHiddenByCloudCleanup,
 } from "../src/ui/config-sync-modal";
+import type { CommunityPluginInventoryItem } from "../src/sync/community-plugin-inventory";
+import { isHistoryOnlyPluginRow } from "../src/sync/community-plugin-inventory";
 import { SyncPlanAlertModal } from "../src/ui/confirm-modal";
 import { createMockElement } from "./__mocks__/obsidian";
 import {
@@ -20,20 +23,31 @@ import { I18n } from "../src/i18n";
 import en from "../src/i18n/en";
 import zhCN from "../src/i18n/zh-cn";
 import type EasySyncPlugin from "../src/main";
+import { readdirSync } from "node:fs";
 import { functionBody, readSourceFile } from "./helpers/source-scope";
 
 describe("settings tab", () => {
   it("keeps the settings page a navigation entry, not a second sync workbench", () => {
-    const source = readSourceFile("src/ui/settings-tab.ts");
-    const declarativeRoot = source.slice(
-      source.indexOf("export function buildSyncPanelActionRow("),
-      source.indexOf("export function buildCommunityPluginSyncPage("),
+    const settingsModules = (dir = "src/ui/settings"): string[] =>
+      readdirSync(dir, { withFileTypes: true }).flatMap((entry) =>
+        entry.isDirectory()
+          ? settingsModules(`${dir}/${entry.name}`)
+          : entry.name.endsWith(".ts")
+            ? [readSourceFile(`${dir}/${entry.name}`)]
+            : [],
+      );
+    const source = settingsModules().join("\n");
+    const rootSource = readSourceFile("src/ui/settings/root.ts");
+    const declarativeRoot = rootSource.slice(
+      rootSource.indexOf("export function buildSyncPanelActionRow("),
+      rootSource.indexOf("export function buildRootSettingDefinitions("),
     );
 
     // 2026-11-10：同步面板不再是按钮，根级整行就是按钮（点击／键盘同效）。
     expect(declarativeRoot).toContain('t("settings.syncPanel.openRow")');
     expect(declarativeRoot).toContain("openSyncPanelFromSettings()");
-    expect(declarativeRoot).toContain("setting.settingEl.onclick");
+    // 整行可点的键盘／点击接线统一走 makeRowActivatable（2026-12-12 抽取）。
+    expect(declarativeRoot).toContain("makeRowActivatable(");
     expect(declarativeRoot).not.toContain("addButton");
     // 同步、计划确认与取消都归侧栏工作台；设置页不得再长出第二份动作
     // （2026-10-09 拍板，取代 2026-08-16 的设置页「立即同步」动作行）。
@@ -151,7 +165,7 @@ describe("settings tab", () => {
       expect(setButtonText).toHaveBeenCalledWith("前往官网");
       // 提示页必须只用基线 API：1.11 以下宿主没有分组组件，用了连提示页
       // 自己都会抛错（2026-11-26 旧宿主「设置纯白板」的根因）。
-      const source = readSourceFile("src/ui/settings-tab.ts");
+      const source = readSourceFile("src/ui/settings/tab.ts");
       const legacy = source.slice(
         source.indexOf("class EasySyncLegacyHostSettingTab"),
         source.indexOf("export function createEasySyncSettingTab"),
@@ -1023,6 +1037,122 @@ describe("settings tab", () => {
     expect(isPluginRowHiddenByCloudCleanup("files", false, false)).toBe(false);
   });
 
+  it("treats a plugin row with nothing left on either side as history only", () => {
+    const empty = {
+      local: false,
+      remote: false,
+      dataRemotely: false,
+      remoteInventoryTrusted: true,
+    };
+    // issue #38：两侧都没有受管文件、相位也没有进行中的意图 ⇒ 行只剩本机记忆。
+    expect(isHistoryOnlyPluginRow(empty)).toBe(true);
+    expect(isHistoryOnlyPluginRow({ ...empty, phase: "excluded" })).toBe(true);
+    expect(isHistoryOnlyPluginRow({ ...empty, phase: "never-participated" }))
+      .toBe(true);
+    // 任一侧还有东西就不算历史残留：本地能管、云端能清。
+    expect(isHistoryOnlyPluginRow({ ...empty, local: true })).toBe(false);
+    expect(isHistoryOnlyPluginRow({ ...empty, remote: true })).toBe(false);
+    expect(isHistoryOnlyPluginRow({ ...empty, dataRemotely: true })).toBe(false);
+    // 远端证据不可信时「云端没有」只是未知，不能据此断言。
+    expect(isHistoryOnlyPluginRow({ ...empty, remoteInventoryTrusted: false }))
+      .toBe(false);
+    // 进行中或阻断的相位还有后续动作。
+    for (const phase of [
+      "join-requested",
+      "restoring",
+      "participating",
+      "exit-requested",
+      "blocked",
+    ] as const) {
+      expect(isHistoryOnlyPluginRow({ ...empty, phase })).toBe(false);
+    }
+  });
+
+  it("hides history-only rows behind the same row gate as cleaned rows", () => {
+    const noMarkers = new Set<string>();
+    expect(isCommunityPluginRowHidden({
+      column: "files",
+      item: { id: "obsidian-memos", local: false, historyOnly: true },
+      cleanedPluginIds: noMarkers,
+    })).toBe(true);
+    // 两个列表同一口径：数据页也不列这条行。
+    expect(isCommunityPluginRowHidden({
+      column: "data",
+      item: { id: "obsidian-memos", local: false, historyOnly: true },
+      cleanedPluginIds: noMarkers,
+    })).toBe(true);
+    // 云端仍有包的形状（F47）保持可见，垃圾桶照旧。
+    expect(isCommunityPluginRowHidden({
+      column: "files",
+      item: { id: "calendar", local: false },
+      cleanedPluginIds: noMarkers,
+    })).toBe(false);
+    // 既有清理标记规则经同一道门继续生效。
+    expect(isCommunityPluginRowHidden({
+      column: "files",
+      item: { id: "calendar", local: false },
+      cleanedPluginIds: new Set(["calendar"]),
+    })).toBe(true);
+  });
+
+  it("keeps rows that only survive as device history out of the plugin list", () => {
+    const historyOnlyItem: CommunityPluginInventoryItem = {
+      id: "obsidian-memos",
+      name: "obsidian-memos",
+      version: null,
+      local: false,
+      remote: false,
+      dataLocally: false,
+      dataRemotely: false,
+      desktopOnly: false,
+      manifestIssue: false,
+      historyOnly: true,
+    };
+    const remoteOnlyItem: CommunityPluginInventoryItem = {
+      ...historyOnlyItem,
+      id: "calendar",
+      remote: true,
+    };
+    delete (remoteOnlyItem as { historyOnly?: true }).historyOnly;
+    const render = (item: CommunityPluginInventoryItem) => {
+      const modal = Object.create(ConfigSyncModal.prototype) as ConfigSyncModal;
+      const createEl = vi.fn(() => ({}));
+      const renderPluginRow = vi.fn();
+      Object.assign(modal as object, {
+        plugin: { i18n: { t: (key: string) => key } },
+        inventory: [item],
+        cleanedPluginIds: new Set<string>(),
+        getManagerColumn: () => "files",
+        listScrollEl: {
+          scrollTop: 0,
+          empty: vi.fn(),
+          createEl,
+          createDiv: vi.fn(() => ({})),
+        },
+        managerTitleChipEl: null,
+        searchQuery: "",
+        remoteInventoryAvailable: true,
+        inventoryLoading: false,
+        inventoryLoadFailed: false,
+        renderPluginRow,
+      });
+      (modal as unknown as { renderPluginListArea(): void })
+        .renderPluginListArea();
+      return { renderPluginRow, createEl };
+    };
+
+    const history = render(historyOnlyItem);
+    expect(history.renderPluginRow).not.toHaveBeenCalled();
+    expect(history.createEl).toHaveBeenCalledWith(
+      "p",
+      expect.objectContaining({
+        cls: expect.stringContaining("easy-sync-plugin-list-message"),
+      }),
+    );
+    // 反向对照：云端仍有包的行照旧渲染。
+    expect(render(remoteOnlyItem).renderPluginRow).toHaveBeenCalledOnce();
+  });
+
   it("refreshes the range-independent remote catalog only when the plugin manager opens", () => {
     const source = readSourceFile("src/ui/config-sync-modal.ts");
     // 收窄：刷新调用只该出现在那个"只跑一次"的刷新函数体里；先后关系是
@@ -1332,10 +1462,20 @@ describe("settings tab", () => {
     expect(zhCN["settings.syncBookmarks.desc"]).toBe(
       "同步 Obsidian 书签列表（bookmarks.json）。",
     );
+    expect(zhCN["settings.syncPluginFiles.name"]).toBe("EasySync 自同步");
+    expect(zhCN["settings.syncPluginFiles.desc"]).toBe(
+      "同步 EasySync 自身的插件文件（main.js、manifest.json、styles.css）。关闭后，本设备不再上传或接收这些文件；EasySync 的设置数据不参与同步。",
+    );
     const configSource = readSourceFile("src/ui/config-sync-modal.ts");
-    // The self-sync switch is retired: EasySync's own bundle is always in
-    // scope, so no toggle may re-introduce a user-controlled opt-in.
-    expect(configSource).not.toContain('"settings.syncPluginFiles"');
+    // Self-sync is a device-local switch again (default on): the row sits
+    // directly above the core-plugin switch; the community-plugin pair leads
+    // the list.
+    expect(configSource.indexOf('"settings.syncPluginData"')).toBeLessThan(
+      configSource.indexOf('key: "settings.syncPluginFiles"'),
+    );
+    expect(configSource.indexOf('key: "settings.syncPluginFiles"')).toBeLessThan(
+      configSource.indexOf('key: "settings.syncCorePlugins"'),
+    );
     // The scope guidance must stay above every switch it explains.
     expect(configSource.indexOf('t("settings.syncScope.intro")')).toBeLessThan(
       configSource.indexOf('"settings.syncCommunityPlugins"'),
@@ -1513,11 +1653,11 @@ describe("settings tab", () => {
     // 2026-12-02 重定：同页还有「大型文件排除」，规则句须同时覆盖文件夹与大文件，
     // 并写明两端都不删。
     expect(zhCN["settings.syncExclusion.intro"]).toBe(
-      "只对本设备生效。被排除的文件夹与大文件不参与同步，也不会从本机或云端删除。",
+      "此设置仅对本设备生效。被排除的文件夹和大文件会在列表中显示 ⊘ 标记，不参与同步，也不会从本机或云端删除。",
     );
     expect(zhCN["settings.syncExclusion.folders.name"]).toBe("不同步的文件夹");
     expect(en["settings.syncExclusion.intro"]).toBe(
-      "Applies to this device only. Excluded folders and large files are not synced and are not deleted from this device or the cloud.",
+      "This setting applies to this device only. Excluded folders and large files show a ⊘ mark in the file list. They are not synced and are not deleted from this device or the cloud.",
     );
   });
 
@@ -1650,17 +1790,27 @@ describe("settings save call sites", () => {
   it("wraps every settings save with rollback and a failure notice (C10-5 同形)", () => {
     // C10-5 同形缺口(账本 §七):saveSyncSettings 调用失败时必须回滚内存与控件并
     // 提示，而不是 unhandled rejection 且其后的 apply*/渲染被跳过。
-    // 现役拆两处承接：模式行／规则行／诊断开关在 settings-tab.ts，页面行
-    // （通知／滑条×2／启动后立即同步／自动处理×2／大文件排除／移动端状态图标）
+    // 现役拆三处承接（2026-12-12 按页拆分后）：模式行在 settings/sync-mode.ts，
+    // 规则行在 settings/rule-row.ts，诊断开关在 settings/pages/maintenance.ts；
+    // 页面行（通知／滑条×2／启动后立即同步／自动处理×2／大文件排除／移动端状态图标）
     // 在 settings-page-rows.ts。<1.13 命令式轨道已随 minAppVersion 1.13.4 退场。
-    const tabSource = readSourceFile("src/ui/settings-tab.ts");
+    const writeSourceFiles = [
+      "src/ui/settings/sync-mode.ts",
+      "src/ui/settings/rule-row.ts",
+      "src/ui/settings/pages/maintenance.ts",
+    ];
     const rowsSource = readSourceFile("src/ui/settings-page-rows.ts");
     const count = (text: string, needle: string) => text.split(needle).length - 1;
-    expect(count(tabSource, "notice.settingsSaveFailed")).toBe(3);
+    const tabCount = (needle: string): number =>
+      writeSourceFiles.reduce(
+        (sum, file) => sum + count(readSourceFile(file), needle),
+        0,
+      );
+    expect(tabCount("notice.settingsSaveFailed")).toBe(3);
     // 页面行现役 9 处：原 7 处＋S4 局域网加速开关/阈值 2 处。
     expect(count(rowsSource, "notice.settingsSaveFailed")).toBe(9);
     // 回滚语义：控件拨回上一值；自动处理开关按内存现值拨回（同义）。
-    expect(count(tabSource, ".setValue(previous)")).toBe(2);
+    expect(tabCount(".setValue(previous)")).toBe(2);
     expect(count(rowsSource, ".setValue(previous)")).toBe(7);
     expect(rowsSource).toContain(
       "toggle.setValue(plugin.automaticHandlingPolicy[policyKey]);",
@@ -1671,10 +1821,10 @@ describe("settings save call sites", () => {
     // 恢复出口＝「重置同步状态」本身：重置时清空「已读」记忆，规则随之全部重现；
     // 不新增行、不新增文案（源码守卫；行为随重置链由真机/回归覆盖）。
     const mainSource = readSourceFile("src/main.ts");
-    const tabSource = readSourceFile("src/ui/settings-tab.ts");
+    const ruleRowSource = readSourceFile("src/ui/settings/rule-row.ts");
     expect(mainSource).toContain("this.acknowledgedRules = [];");
     expect(mainSource).not.toContain("restoreAcknowledgedSettingRules");
-    expect(tabSource).not.toContain("buildSettingRulesRestoreRow");
+    expect(ruleRowSource).not.toContain("buildSettingRulesRestoreRow");
   });
 
   it("wraps the max-file-size persistence with rollback and a failure notice", () => {

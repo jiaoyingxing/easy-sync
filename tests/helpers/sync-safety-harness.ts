@@ -66,6 +66,7 @@ import {
 } from "../../src/sync/file-state-controller-v2";
 import type { SyncAnchorV2 } from "../../src/sync/state-envelope-v2";
 import { convergeDeadFolderFactsV2 } from "../../src/sync/dead-folder-convergence";
+import { convergeSamePathFolderReplacementsV2 } from "../../src/sync/same-path-folder-replacement";
 import { createFileStateShadowEnvelopeV2 } from "./file-state-shadow-v2";
 import {
   makePublic113InterruptedUploadBatch,
@@ -356,6 +357,17 @@ export function makeActiveV2State(
     envelope.anchors.byAnchorId = rebound;
   }
 
+  // F49: device-local contradiction records claimed by the bounded observation
+  // repair. The double keeps the counts in memory; production persists them in
+  // plugin data with the same tuple semantics.
+  const remoteIdentityDisputes: Array<{
+    path: string;
+    expectedRemoteId: string;
+    observedRemoteId: string | null;
+    rounds: number;
+    forced: boolean;
+  }> = [];
+
   const state = {
     ...remoteStateStub(),
     legacyAutoSyncAllowed: false,
@@ -397,6 +409,93 @@ export function makeActiveV2State(
     ) => sameSyncScope(record.intent.scope, currentScope) ? record : null),
     retireMutationCheckpointIfReflected: vi.fn().mockResolvedValue(false),
     getCommittedV2Envelope: vi.fn(() => structuredClone(envelope)),
+    // F49 bounded observation repair: production records a proven folder
+    // identity contradiction per round and claims one complete remote snapshot
+    // after the tuple repeats (sync-executor Step 1.5). The double keeps the
+    // same tuple/claim semantics so the shape harness can pin the repair.
+    recordRemoteIdentityDispute: vi.fn(async (input: {
+      path: string;
+      expectedRemoteId: string;
+      observedRemoteId: string | null;
+    }) => {
+      const existing = remoteIdentityDisputes.find((entry) =>
+        entry.path === input.path
+        && entry.expectedRemoteId === input.expectedRemoteId
+        && entry.observedRemoteId === input.observedRemoteId);
+      if (existing) {
+        existing.rounds += 1;
+      } else {
+        remoteIdentityDisputes.push({
+          path: input.path,
+          expectedRemoteId: input.expectedRemoteId,
+          observedRemoteId: input.observedRemoteId,
+          rounds: 1,
+          forced: false,
+        });
+      }
+    }),
+    claimRemoteIdentityDisputesForSnapshot: vi.fn(async () => {
+      const claimable = remoteIdentityDisputes.filter((entry) =>
+        entry.rounds >= 2 && !entry.forced);
+      for (const entry of claimable) entry.forced = true;
+      return {
+        paths: [...new Set(claimable.map((entry) => entry.path))].sort(),
+      };
+    }),
+    // F49: production retires a provably dead same-path folder lineage when a
+    // different live folder occupies the path and the local folder is gone
+    // (sync-executor convergeSamePathFolderReplacements). The shape harness
+    // pins that plan-pre pass; stubs without the method are skipped by the
+    // executor's typeof guard.
+    convergeSamePathFolderReplacements: vi.fn(async (
+      input: Parameters<StateManager["convergeSamePathFolderReplacements"]>[0],
+    ): Promise<Awaited<ReturnType<StateManager["convergeSamePathFolderReplacements"]>>> => {
+      if (!sameSyncScope(envelope.scope, input.scope)) {
+        return {
+          status: "blocked",
+          replaced: 0,
+          retiredFolderAnchors: 0,
+          retiredFileAnchors: 0,
+          reason: "scope-changed",
+        };
+      }
+      const result = convergeSamePathFolderReplacementsV2({
+        envelope,
+        localFiles: input.localFiles,
+        localFolders: input.localFolders,
+        localFolderScanComplete: input.localFolderScanComplete,
+        includeFilePath: input.includeFilePath,
+        includeFolderPath: input.includeFolderPath,
+        ...(input.preserveFolderPath
+          ? { preserveFolderPath: input.preserveFolderPath }
+          : {}),
+        committedAt: input.now ?? 2,
+      });
+      if (result.status === "rejected") {
+        return {
+          status: "blocked",
+          replaced: 0,
+          retiredFolderAnchors: 0,
+          retiredFileAnchors: 0,
+          reason: result.reason,
+        };
+      }
+      if (result.status === "unchanged") {
+        return {
+          status: "none",
+          replaced: 0,
+          retiredFolderAnchors: 0,
+          retiredFileAnchors: 0,
+        };
+      }
+      envelope = result.envelope;
+      return {
+        status: "accepted",
+        replaced: result.replaced,
+        retiredFolderAnchors: result.retiredFolderAnchors,
+        retiredFileAnchors: result.retiredFileAnchors,
+      };
+    }),
     // Production folds a provably dead folder lineage state-only before the
     // plan (sync-executor retireDeadFolderFactsBeforePlan). Older tests using
     // remoteStateStub omit the method and are skipped by the executor's

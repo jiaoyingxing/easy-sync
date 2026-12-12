@@ -634,7 +634,7 @@ export function projectFileStatePathViewV2(
 function applyRemoteUpsert(
   originalIndex: RemoteIndexV2,
   itemsById: Record<string, RemoteNodeV2>,
-  originalPathById: Map<string, string>,
+  originalPathById: ReadonlyMap<string, string>,
   remoteDeletes: Set<string>,
   entry: RemoteFileEntry,
 ): void {
@@ -801,7 +801,7 @@ function assertFileReceiptShape(
 
 function applyBaseUpsert(
   remoteIndex: RemoteIndexV2,
-  pathById: Map<string, string>,
+  pathById: ReadonlyMap<string, string>,
   originalAnchors: SyncAnchorV2[],
   anchors: Record<string, SyncAnchorV2>,
   base: BaseFileEntry,
@@ -905,7 +905,7 @@ function confirmationFor(action: MutationAction): SyncAnchorV2["confirmedBy"] {
 
 function assertParentMatchesPath(
   index: RemoteIndexV2,
-  pathById: Map<string, string>,
+  pathById: ReadonlyMap<string, string>,
   parentId: string,
   parentPath: string,
 ): void {
@@ -922,7 +922,7 @@ function assertParentMatchesPath(
 }
 
 function findNodeIdByPath(
-  pathById: Map<string, string>,
+  pathById: ReadonlyMap<string, string>,
   path: string,
 ): string | undefined {
   for (const [id, projectedPath] of pathById) {

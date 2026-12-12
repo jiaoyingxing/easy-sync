@@ -137,7 +137,7 @@ export async function buildWebDavRemoteManifest(
 async function webDavRemoteFolderHashes(
   index: RemoteIndexV2,
 ): Promise<Record<string, string> | null> {
-  let pathById: Map<string, string>;
+  let pathById: ReadonlyMap<string, string>;
   try {
     pathById = projectRemoteIndexV2(index);
   } catch {

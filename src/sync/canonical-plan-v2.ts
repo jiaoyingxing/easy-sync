@@ -182,6 +182,13 @@ interface CanonicalActionCompositionFactsV2
   extends Omit<CanonicalPlanViewFactsV2, "skippedLarge"> {
   fileItems: readonly SyncPlanItem[];
   lastTotalFiles: number;
+  /**
+   * Remote file facts the candidate builder already projected from the same
+   * `state` and include predicate. Passing them lets composition reuse the
+   * projection instead of walking the whole remote index a second time
+   * (knife 1c, 2026-12-11).
+   */
+  remoteFileEntries?: readonly RemoteFileEntry[];
 }
 
 type CanonicalPlanRejectionReasonV2 =
@@ -410,6 +417,7 @@ export function buildCanonicalPlanCandidateFromStateV2(
     localFiles,
     fileItems: filePlan.items,
     lastTotalFiles: filePlan.lastTotalFiles,
+    remoteFileEntries: fileFacts.remoteEntries,
   });
 }
 
@@ -866,17 +874,10 @@ function remoteStillMatchesAnchorV2(
 }
 
 interface CanonicalPlannedFileMovementsInputV2 {
-  state: CanonicalActionCompositionFactsV2["state"];
-  localFiles: readonly LocalFileEntry[];
-  projectedFolderIdentities: readonly { path: string; remoteId: string }[];
-  plannedFolderCreates: readonly { path: string; remoteId: string }[];
+  identityActions: readonly IdentityRenameActionV2[];
   carriedFolderMoves: readonly { sourcePath: string; targetPath: string }[];
   includeFilePath: (path: string) => boolean;
   remoteFilesById: ReadonlyMap<string, RemoteFileEntry>;
-  localFileMoveHints?: readonly LocalFolderMoveHintV1[];
-  remoteIdentityMoves?: ReadonlyMap<string, { remoteId: string; path: string }>;
-  cloudOnlyPaths?: readonly string[];
-  cloudOnlyRemoteIds?: readonly string[];
 }
 
 /**
@@ -888,31 +889,13 @@ interface CanonicalPlannedFileMovementsInputV2 {
  * 「会被吞掉的动作」误当成对账依据：范围、携带、远端事实缺一不可。
  */
 function collectPlannedFileMoveTargetsV2({
-  state,
-  localFiles,
-  projectedFolderIdentities,
-  plannedFolderCreates,
+  identityActions,
   carriedFolderMoves,
   includeFilePath,
   remoteFilesById,
-  localFileMoveHints,
-  remoteIdentityMoves,
-  cloudOnlyPaths,
-  cloudOnlyRemoteIds,
 }: CanonicalPlannedFileMovementsInputV2): Map<string, string> {
   const targets = new Map<string, string>();
-  for (const action of planIdentityRenamesFromStateV2(
-    state,
-    localFiles,
-    {
-      projectedFolderIdentities,
-      plannedFolderCreates,
-      localFileMoveHints,
-      remoteIdentityMoves,
-      cloudOnlyPaths,
-      cloudOnlyRemoteIds,
-    },
-  )) {
+  for (const action of identityActions) {
     if (action.type !== "move-local") continue;
     if (
       !includeFilePath(action.fromPath)
@@ -987,12 +970,12 @@ function buildCanonicalPlanIndexesV2({
     }
   }
   const remoteFilesById = new Map(
-    projectCanonicalFileFactsFromStateV2(
-      state,
-      input.includeFilePath ?? (() => true),
-    )
-      .remoteEntries
-      .map((entry) => [entry.driveId, entry]),
+    (input.remoteFileEntries
+      ?? projectCanonicalFileFactsFromStateV2(
+        state,
+        input.includeFilePath ?? (() => true),
+      ).remoteEntries
+    ).map((entry) => [entry.driveId, entry]),
   );
   const plannedRemoteCreates = new Set(
     folderPlan.items
@@ -1092,18 +1075,27 @@ function composeCanonicalActionsV2(
     remoteFilesById,
     plannedRemoteCreates,
   } = buildCanonicalPlanIndexesV2({ state, input, folderPlan });
-  const plannedFileMoveByAnchorId = collectPlannedFileMoveTargetsV2({
+  // Knife 1d (2026-12-11): the move-target collector and the action applier
+  // below used to run the same whole-vault identity-rename plan independently
+  // (≈60k NFC+locale folds each). Plan it once for this candidate and share
+  // the action list; both consumers only filter it.
+  const identityActions = planIdentityRenamesFromStateV2(
     state,
-    localFiles: input.localFiles,
-    projectedFolderIdentities,
-    plannedFolderCreates,
+    input.localFiles,
+    {
+      projectedFolderIdentities,
+      plannedFolderCreates,
+      localFileMoveHints: input.localFileMoveHints,
+      remoteIdentityMoves: input.remoteIdentityMoves,
+      cloudOnlyPaths: input.cloudOnlyPaths,
+      cloudOnlyRemoteIds: input.cloudOnlyRemoteIds,
+    },
+  );
+  const plannedFileMoveByAnchorId = collectPlannedFileMoveTargetsV2({
+    identityActions,
     carriedFolderMoves,
     includeFilePath,
     remoteFilesById,
-    localFileMoveHints: input.localFileMoveHints,
-    remoteIdentityMoves: input.remoteIdentityMoves,
-    cloudOnlyPaths: input.cloudOnlyPaths,
-    cloudOnlyRemoteIds: input.cloudOnlyRemoteIds,
   });
   const createItems: SyncPlanItem[] = [];
   const moveItems: SyncPlanItem[] = [];
@@ -1236,18 +1228,13 @@ function composeCanonicalActionsV2(
   const identityResult = applyIdentityRenameActionsV2({
     state,
     localFiles: input.localFiles,
-    projectedFolderIdentities,
-    plannedFolderCreates,
+    identityActions,
     includeFilePath,
     carriedFolderMoves,
     remoteFilesById,
     protectedRoots,
     fileItems,
     deferredItems,
-    localFileMoveHints: input.localFileMoveHints,
-    remoteIdentityMoves: input.remoteIdentityMoves,
-    cloudOnlyPaths: input.cloudOnlyPaths,
-    cloudOnlyRemoteIds: input.cloudOnlyRemoteIds,
   });
   fileItems = identityResult.fileItems;
   const {
@@ -2074,8 +2061,7 @@ function applyReconcileRemoteIdentityActionV2({
 function applyIdentityRenameActionsV2(args: {
   state: CanonicalPlannerStateV2;
   localFiles: readonly LocalFileEntry[];
-  projectedFolderIdentities: readonly { path: string; remoteId: string }[];
-  plannedFolderCreates: readonly { path: string; remoteId: string }[];
+  identityActions: readonly IdentityRenameActionV2[];
   includeFilePath: (path: string) => boolean;
   carriedFolderMoves: readonly { sourcePath: string; targetPath: string }[];
   remoteFilesById: Map<string, RemoteFileEntry>;
@@ -2095,34 +2081,18 @@ function applyIdentityRenameActionsV2(args: {
   const {
     state,
     localFiles,
-    projectedFolderIdentities,
-    plannedFolderCreates,
+    identityActions,
     includeFilePath,
     carriedFolderMoves,
     remoteFilesById,
     protectedRoots,
     deferredItems,
-    localFileMoveHints,
-    remoteIdentityMoves,
-    cloudOnlyPaths,
-    cloudOnlyRemoteIds,
   } = args;
   let { fileItems } = args;
   const identityItems: SyncPlanItem[] = [];
   const identityReplacements: CanonicalIdentityReplacementV2[] = [];
   const identityMoveVerifications: CanonicalIdentityMoveVerificationV2[] = [];
-  for (const action of planIdentityRenamesFromStateV2(
-    state,
-    localFiles,
-    {
-      projectedFolderIdentities,
-      plannedFolderCreates,
-      localFileMoveHints,
-      remoteIdentityMoves,
-      cloudOnlyPaths,
-      cloudOnlyRemoteIds,
-    },
-  )) {
+  for (const action of identityActions) {
     if (action.type === "conflict" && !includeFilePath(action.path)) continue;
     if (
       action.type === "reconcile-remote-identity"

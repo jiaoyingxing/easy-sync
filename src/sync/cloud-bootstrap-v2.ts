@@ -284,7 +284,7 @@ export function verifyCloudBootstrapV2(
   }
   if (remoteIndex.complete !== true) return rejected("remote-index-incomplete");
 
-  let pathById: Map<string, string>;
+  let pathById: ReadonlyMap<string, string>;
   try {
     pathById = projectRemoteIndexV2(remoteIndex);
   } catch {

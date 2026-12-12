@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { projectSyncRunPhaseSummaryCounts } from "../src/sync/sync-executor";
+import { PlanningDetailObservation } from "../src/sync/planning-detail-observation";
 
 const base = {
   uploaded: 2,
@@ -60,5 +61,44 @@ describe("sync run phase summary counts", () => {
     // The phase summary must print the projection (identity included), not a
     // hand-built subset that can drift from the result.
     expect(source).toContain("counts: projectSyncRunPhaseSummaryCounts(result),");
+  });
+
+  it("snapshots planning passes and envelope costs without paths", () => {
+    const detail = new PlanningDetailObservation();
+    detail.recordPass("samePathFolderFusions", performance.now() - 4, true);
+    detail.recordPhase("step13", performance.now() - 2);
+    detail.recordPlanBuild(performance.now() - 1);
+    detail.recordSettlement(performance.now() - 1, 2);
+    const snapshot = detail.snapshot({
+      clones: 3,
+      cloneMs: 12.34,
+      validateHits: 5,
+      validateMisses: 1,
+      projectionHits: 7,
+      projectionMisses: 1,
+    });
+
+    expect(snapshot.schemaVersion).toBe(1);
+    expect(snapshot.passes).toHaveLength(1);
+    expect(snapshot.passes[0]).toMatchObject({
+      name: "samePathFolderFusions",
+      changed: true,
+    });
+    expect(snapshot.passes[0].ms).toBeGreaterThanOrEqual(0);
+    expect(snapshot.phasesMs.step13).toBeGreaterThanOrEqual(0);
+    expect(snapshot.planBuild).toMatchObject({
+      calls: 1,
+      settlementRetired: 2,
+    });
+    expect(snapshot.envelope).toMatchObject({
+      clones: 3,
+      cloneMs: 12.3,
+      validateHits: 5,
+      validateMisses: 1,
+      projectionHits: 7,
+      projectionMisses: 1,
+    });
+    // The snapshot carries stage names and counts only — no path-shaped field.
+    expect(JSON.stringify(snapshot)).not.toContain("notes/");
   });
 });

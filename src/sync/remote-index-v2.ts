@@ -46,7 +46,7 @@ export interface RemoteIndexV2 {
 
 export interface RemoteIndexProjectionV2 {
   index: RemoteIndexV2;
-  pathById: Map<string, string>;
+  pathById: ReadonlyMap<string, string>;
 }
 
 interface RemoteNodeProjectionV2 {
@@ -106,12 +106,54 @@ export function projectRemoteNodesV2(
   return { nodeById, pathById };
 }
 
-/** Rebuild the only supported path projection from a committed identity index. */
-export function projectRemoteIndexV2(index: RemoteIndexV2): Map<string, string> {
-  return projectRemoteNodesV2(
+/**
+ * Rebuild the only supported path projection from a committed identity index.
+ *
+ * Planning walks the same committed index through several pre-plan convergence
+ * passes, so the projection is cached by {@link RemoteIndexV2} object identity
+ * (issue #39 / F51, knife 1b). The cache is a `WeakMap`: replacing the index
+ * object (every V2 commit) naturally invalidates the entry, and a logically
+ * equal index object is never reused — the same `commitSeq` may carry different
+ * content (write-channel substitution defence), so content equality is not a
+ * cache key.
+ *
+ * Contract: an index is immutable once projected. The only in-place mutation
+ * path (the file-state reducer's temporary working index) mutates after its one
+ * projection and never projects that object again; callers must not reuse and
+ * mutate an index object after projecting it.
+ */
+const pathProjectionByIndex = new WeakMap<
+  RemoteIndexV2,
+  ReadonlyMap<string, string>
+>();
+let projectionHits = 0;
+let projectionMisses = 0;
+/** Diagnostic-only counters for knife 0; reset by the executor per planning phase. */
+export function takeRemoteProjectionStats(): {
+  hits: number;
+  misses: number;
+} {
+  const stats = { hits: projectionHits, misses: projectionMisses };
+  projectionHits = 0;
+  projectionMisses = 0;
+  return stats;
+}
+
+export function projectRemoteIndexV2(
+  index: RemoteIndexV2,
+): ReadonlyMap<string, string> {
+  const cached = pathProjectionByIndex.get(index);
+  if (cached) {
+    projectionHits += 1;
+    return cached;
+  }
+  projectionMisses += 1;
+  const projection = projectRemoteNodesV2(
     Object.values(index.itemsById),
     index.filesRootId,
   ).pathById;
+  pathProjectionByIndex.set(index, projection);
+  return projection;
 }
 
 /**
@@ -179,5 +221,11 @@ export function buildRemoteIndexV2(
       complete: true,
       itemsById: Object.fromEntries(nodes),
   };
-  return { index, pathById: projectRemoteIndexV2(index) };
+  // Build-time projection is intentionally not cached: callers may still stage
+  // this index (e.g. tests mutating a fixture before the first read) and the
+  // cache contract only protects indexes read as immutable committed state.
+  return {
+    index,
+    pathById: projectRemoteNodesV2([...nodes.values()], filesRootId).pathById,
+  };
 }

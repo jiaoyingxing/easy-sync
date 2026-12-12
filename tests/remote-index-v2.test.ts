@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { buildRemoteIndexV2 } from "../src/sync/remote-index-v2";
+import {
+  buildRemoteIndexV2,
+  projectRemoteIndexV2,
+} from "../src/sync/remote-index-v2";
 import { toRemoteScanFactsV1 } from "../src/sync/remote-facts-adapter";
 import type { DriveItem } from "../src/onedrive/types";
 
@@ -48,6 +51,45 @@ describe("S06 — RemoteIndexV2 staging identity and hierarchy", () => {
       file("a", "Note.md", "vault-root"),
       file("b", "note.md", "vault-root"),
     ]), "vault-root", null)).toThrow("duplicate path");
+  });
+});
+
+describe("planning path projection cache", () => {
+  const items: DriveItem[] = [
+    folder("folder", "Notes", "vault-root"),
+    file("note", "a.md", "folder"),
+  ];
+
+  it("reuses one projection for the same committed index object", () => {
+    const { index } = buildRemoteIndexV2(
+      toRemoteScanFactsV1(items),
+      "vault-root",
+      null,
+    );
+
+    const first = projectRemoteIndexV2(index);
+    expect(first.get("note")).toBe("Notes/a.md");
+    expect(projectRemoteIndexV2(index)).toBe(first);
+  });
+
+  it("recomputes for a new index object with identical content", () => {
+    const first = buildRemoteIndexV2(
+      toRemoteScanFactsV1(items),
+      "vault-root",
+      null,
+    );
+    const second = buildRemoteIndexV2(
+      toRemoteScanFactsV1(items),
+      "vault-root",
+      null,
+    );
+
+    const firstProjection = projectRemoteIndexV2(first.index);
+    const secondProjection = projectRemoteIndexV2(second.index);
+    expect(secondProjection).not.toBe(firstProjection);
+    expect([...secondProjection.entries()]).toEqual([
+      ...firstProjection.entries(),
+    ]);
   });
 });
 

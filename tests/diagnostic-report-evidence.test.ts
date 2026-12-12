@@ -371,6 +371,12 @@ describe("diagnostic report evidence", () => {
 
   it("keeps the report wired to build, scope, state, conflict, and phase evidence", () => {
     const source = readFileSync("src/main.ts", "utf8");
+    // 2026-12-11：纯排版的两节（云客户端环境、最近 5 轮摘要）落在证据模块，
+    // 装配根只留「把哪些事实交给它」。标签断言因此按模块各自核对。
+    const evidenceSource = readFileSync(
+      "src/sync/diagnostic-report-evidence.ts",
+      "utf8",
+    );
     for (const label of [
       "**构筑物指纹**",
       "**V2 状态存储权威**",
@@ -384,10 +390,15 @@ describe("diagnostic report evidence", () => {
       "**社区插件过渡或受阻项**",
       "## 自动处理与恢复摘要",
       "## V2／V3 协议组合核对",
+    ]) {
+      expect(source).toContain(label);
+    }
+    for (const label of [
+      "## 云客户端同步环境",
       "## 最近 5 轮阶段耗时与请求摘要",
       "**最近 5 轮汇总**",
     ]) {
-      expect(source).toContain(label);
+      expect(evidenceSource).toContain(label);
     }
     const overviewStart = source.indexOf('lines.push("## 当前同步概况")');
     const technicalStart = source.indexOf('lines.push("## 技术状态证据")');
@@ -405,19 +416,19 @@ describe("diagnostic report evidence", () => {
       .toBeGreaterThan(technicalStart);
     expect(source.indexOf("**同步范围指纹**")).toBeGreaterThan(technicalStart);
     expect(source.indexOf("**云端快照**")).toBeGreaterThan(technicalStart);
-    expect(source).toContain("findLatestPhaseSummary(diagAll)");
-    expect(source).toContain("findLatestNetworkSummary(diagAll)");
-    expect(source).toContain("findLatestTransferSummary(diagAll)");
+    expect(evidenceSource).toContain("findLatestPhaseSummary(entries)");
+    expect(evidenceSource).toContain("findLatestNetworkSummary(entries)");
+    expect(evidenceSource).toContain("findLatestTransferSummary(entries)");
     expect(source).toContain("findLatestAutomaticHandlingSummary(diagAll)");
     expect(source).toContain("findLatestSharedProtocolProfileSummary(diagAll)");
     // A1 (2026-10-26): the 5-round table and its missing reason come from the
     // pre-window bypass, and the latest JSON prefers that same newest round.
-    expect(source).toContain("formatDiagRunSummaryTable(runSummaries");
-    expect(source).toContain("describeMissingRunSummaries(");
-    expect(source).toContain(
-      "latestRunSummary?.phase\n      ?? findLatestPhaseSummary(diagAll)",
+    expect(evidenceSource).toContain("formatDiagRunSummaryTable(runSummaries");
+    expect(evidenceSource).toContain("describeMissingRunSummaries(");
+    expect(evidenceSource).toContain(
+      "latestRunSummary?.phase\n    ?? findLatestPhaseSummary(entries)",
     );
-    expect(source).toContain("**文件传输与本机处理**");
+    expect(evidenceSource).toContain("**文件传输与本机处理**");
     expect(source).toContain("summarizeMutationRecovery(");
     expect(source).toContain("automaticRecoverySchedulerState");
     expect(source).toContain("formatMutationRecoveryHistory(");
@@ -540,9 +551,9 @@ describe("diagnostic report reset capture and reader note", () => {
   });
 });
 
-/** Issue #18 round (P3-b4): the report must show which plugin data keys were
- *  recently written (names + time only, never values) so a mid-activation
- *  digest drift can be attributed on the device itself. */
+// Issue #18 round (P3-b4): the report must show which plugin data keys were
+// recently written (names + time only, never values) so a mid-activation
+// digest drift can be attributed on the device itself.
 describe("recent plugin data write evidence", () => {
   it("reports exactly the keys whose values changed, in stable order", () => {
     const before = {
@@ -593,6 +604,24 @@ describe("recent plugin data write evidence", () => {
     expect(lines[0]).toContain("09/15 12:20:18");
     expect(lines[0]).toContain("update-last-check-at, update-last-known-latest");
     expect(lines[0]).not.toContain("1700000000");
+  });
+
+  it("aggregates repeated key sets instead of replaying every write", () => {
+    // 2026-12-11：现场报告里同一个键（plan-review-revision）连写 12 次，把
+    // 20 行写日志变成噪声。读者要的是「哪组键在被反复改写」，所以同键组
+    // 合成一行（次数＋首末次），并按次数降序。
+    const log = new RecentPluginDataWriteLog();
+    const at = new Date(2026, 8, 15, 12, 20, 0).getTime();
+    log.record(at, ["plan-review-revision"]);
+    log.record(at + 1_000, ["plan-review-revision"]);
+    log.record(at + 2_000, ["plan-review-revision"]);
+    log.record(at + 3_000, ["history"]);
+    const lines = formatRecentPluginDataWrites(log.list());
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toBe(
+      "- plan-review-revision — 3 次（09/15 12:20:00 ~ 09/15 12:20:02）",
+    );
+    expect(lines[1]).toBe("- history — 09/15 12:20:03");
   });
 });
 

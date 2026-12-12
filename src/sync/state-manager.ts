@@ -123,6 +123,15 @@ import {
   convergeSamePathFolderFusionsV2,
 } from "./same-path-folder-fusion";
 import {
+  convergeSamePathFolderReplacementsV2,
+} from "./same-path-folder-replacement";
+import {
+  claimRemoteIdentityDisputesInStore,
+  readRemoteIdentityDisputeStore,
+  recordRemoteIdentityDisputeInStore,
+  type RemoteIdentityDisputeStoreV1,
+} from "./remote-identity-disputes";
+import {
   applyPathIdentityFolderSpellingConvergenceV2,
   derivePathIdentityFolderSpellingConvergencesV2,
   type PathIdentityFolderSpellingConvergenceV2,
@@ -849,6 +858,8 @@ const KEY_RETAINED_EMPTY_COLLECTIONS = "easy-sync-retained-empty-collections";
 const KEY_PENDING_PATH_IDENTITY_FOLDER_MOVES =
   "easy-sync-pending-path-identity-folder-moves";
 const KEY_IDENTITY_LEDGER_SNAPSHOT = "easy-sync-identity-ledger-snapshot";
+/** F49: device-local proof records for a repeated folder identity contradiction. */
+const KEY_REMOTE_IDENTITY_DISPUTES = "easy-sync-remote-identity-disputes";
 /** W2b-2: set while a rebuilt WebDAV identity ledger still awaits one successful round. */
 const KEY_WEBDAV_LEDGER_REBUILD = "easy-sync-webdav-ledger-rebuild";
 const KEY_COMMUNITY_PLUGIN_ENABLEMENT_STATE = "community-plugin-enablement-state";
@@ -1169,6 +1180,9 @@ interface PluginData {
   [KEY_RETAINED_EMPTY_COLLECTIONS]: RetainedEmptyCollectionsV1;
   [KEY_PENDING_PATH_IDENTITY_FOLDER_MOVES]: PendingPathIdentityFolderMovesV1;
   [KEY_IDENTITY_LEDGER_SNAPSHOT]: IdentityLedgerSnapshotV1 | null;
+  // F49: optional device-local proof records for a repeated folder identity
+  // contradiction; absent on untouched stores.
+  [KEY_REMOTE_IDENTITY_DISPUTES]?: RemoteIdentityDisputeStoreV1;
   [KEY_WEBDAV_LEDGER_REBUILD]: WebDavLedgerRebuildMarkerV1 | null;
   [KEY_COMMUNITY_PLUGIN_MANIFEST_OBSERVATIONS]:
     CommunityPluginManifestObservationV1[];
@@ -1451,6 +1465,9 @@ export class StateManager {
     byPath: Map<string, BaseFileEntry>;
   } | null = null;
   private lastContentFactCommitSeq: number | null = null;
+  /** Diagnostic-only clone cost for knife 0; reset by the executor per planning phase. */
+  private envelopeCloneCount = 0;
+  private envelopeCloneMs = 0;
   private v2Store: StateEnvelopeV2Store | null = null;
   private v2IndexedDbStore: StateV2IndexedDbActiveStore | null = null;
   private remoteScopeRecoveryEvidenceStore:
@@ -10105,6 +10122,186 @@ export class StateManager {
   }
 
   /**
+   * Retire a dead same-path folder lineage when a *different* live folder now
+   * occupies the same path and the local folder is gone (F49). State-only: the
+   * live folder is adopted as an unanchored remote folder and the ordinary
+   * planner downloads it; nothing is deleted or guessed. See
+   * `same-path-folder-replacement.ts` for the factual gates; the caller gates
+   * this to stable-id providers.
+   */
+  async convergeSamePathFolderReplacements(input: {
+    scope: Readonly<SyncScope>;
+    localFiles: readonly LocalFileEntry[];
+    localFolders: readonly LocalFolderEntry[];
+    localFolderScanComplete: boolean;
+    includeFilePath: (path: string) => boolean;
+    includeFolderPath: (path: string) => boolean;
+    preserveFolderPath?: (path: string) => boolean;
+    now?: number;
+  }): Promise<{
+    status: "accepted" | "none" | "blocked";
+    replaced: number;
+    retiredFolderAnchors: number;
+    retiredFileAnchors: number;
+    reason?: string;
+  }> {
+    const envelope = this.v2Envelope;
+    if (!envelope || !sameSyncScope(envelope.scope, input.scope)) {
+      return {
+        status: "blocked",
+        replaced: 0,
+        retiredFolderAnchors: 0,
+        retiredFileAnchors: 0,
+        reason: "scope-changed",
+      };
+    }
+    const committedAt = input.now ?? Date.now();
+    const converge = (current: SyncStateEnvelopeV2) =>
+      convergeSamePathFolderReplacementsV2({
+        envelope: current,
+        localFiles: input.localFiles,
+        localFolders: input.localFolders,
+        localFolderScanComplete: input.localFolderScanComplete,
+        includeFilePath: input.includeFilePath,
+        includeFolderPath: input.includeFolderPath,
+        ...(input.preserveFolderPath
+          ? { preserveFolderPath: input.preserveFolderPath }
+          : {}),
+        committedAt,
+      });
+    const preview = converge(envelope);
+    if (preview.status === "rejected") {
+      return {
+        status: "blocked",
+        replaced: 0,
+        retiredFolderAnchors: 0,
+        retiredFileAnchors: 0,
+        reason: preview.reason,
+      };
+    }
+    if (preview.status === "unchanged") {
+      return {
+        status: "none",
+        replaced: 0,
+        retiredFolderAnchors: 0,
+        retiredFileAnchors: 0,
+      };
+    }
+    if (await this.confirmedDescendantEvidenceBlocked(input.scope)) {
+      return {
+        status: "blocked",
+        replaced: 0,
+        retiredFolderAnchors: 0,
+        retiredFileAnchors: 0,
+        reason: "state-not-clean",
+      };
+    }
+    const expectedCommitSeq = envelope.meta.commitSeq;
+    const expectedLifecycleEpoch = envelope.meta.lifecycleEpoch;
+    const staleCommit = new Error(
+      "Same-path folder replacement changed before state commit",
+    );
+    try {
+      await this.commitV2State((current) => {
+        if (
+          current.meta.commitSeq !== expectedCommitSeq
+          || current.meta.lifecycleEpoch !== expectedLifecycleEpoch
+          || !sameSyncScope(current.scope, input.scope)
+        ) throw staleCommit;
+        const applied = converge(current);
+        if (
+          applied.status !== "changed"
+          || applied.replaced !== preview.replaced
+          || applied.retiredFolderAnchors !== preview.retiredFolderAnchors
+          || applied.retiredFileAnchors !== preview.retiredFileAnchors
+        ) throw staleCommit;
+        return applied.envelope;
+      });
+    } catch (error) {
+      if (error === staleCommit) {
+        return {
+          status: "blocked",
+          replaced: 0,
+          retiredFolderAnchors: 0,
+          retiredFileAnchors: 0,
+          reason: "facts-changed",
+        };
+      }
+      throw error;
+    }
+    return {
+      status: "accepted",
+      replaced: preview.replaced,
+      retiredFolderAnchors: preview.retiredFolderAnchors,
+      retiredFileAnchors: preview.retiredFileAnchors,
+    };
+  }
+
+  /**
+   * F49 (2026-12-11): remember one proven folder-identity contradiction — the
+   * committed remote id is gone while a *different* live object occupies the
+   * same path. Device-local repair state, never synced authority: it only
+   * decides whether the next round should force one complete remote snapshot so
+   * the index stops carrying the phantom identity.
+   *
+   * Bounded on purpose: newest 20 entries, entries older than six hours pruned,
+   * and one forced snapshot per (path, expected, observed) tuple. The tuple key
+   * includes the observed id, so a genuinely new replacement can earn one more
+   * snapshot while an actively changing cloud cannot loop full scans.
+   */
+  async recordRemoteIdentityDispute(input: {
+    scope: Readonly<SyncScope>;
+    path: string;
+    expectedRemoteId: string;
+    observedRemoteId: string | null;
+    now?: number;
+  }): Promise<void> {
+    if (!input.path || !input.expectedRemoteId) return;
+    const now = input.now ?? Date.now();
+    await this.save((current) => {
+      const store = readRemoteIdentityDisputeStore({
+        raw: current[KEY_REMOTE_IDENTITY_DISPUTES],
+        scope: input.scope,
+        now,
+      });
+      return {
+        ...current,
+        [KEY_REMOTE_IDENTITY_DISPUTES]: recordRemoteIdentityDisputeInStore({
+          store,
+          dispute: input,
+          now,
+        }),
+      };
+    });
+  }
+
+  /**
+   * Claim the one-shot complete remote snapshot for contradictions that were
+   * proven on at least two rounds. Marks the claimed tuples so the same
+   * contradiction never forces a second scan; returns the paths for diagnostics.
+   */
+  async claimRemoteIdentityDisputesForSnapshot(input: {
+    scope: Readonly<SyncScope>;
+    now?: number;
+  }): Promise<{ paths: string[] }> {
+    const now = input.now ?? Date.now();
+    let paths: string[] = [];
+    await this.save((current) => {
+      const store = readRemoteIdentityDisputeStore({
+        raw: current[KEY_REMOTE_IDENTITY_DISPUTES],
+        scope: input.scope,
+        now,
+      });
+      const claimed = claimRemoteIdentityDisputesInStore({ store, now });
+      paths = claimed.paths;
+      return claimed.paths.length === 0
+        ? current
+        : { ...current, [KEY_REMOTE_IDENTITY_DISPUTES]: claimed.store };
+    });
+    return { paths };
+  }
+
+  /**
    * Retire dead folder/file anchors and planner-derived folder rows when a
    * complete observation proves the path is gone on both sides. State-only:
    * no Vault or provider write. The caller has already restricted issuePaths
@@ -12844,7 +13041,22 @@ export class StateManager {
 
   /** Immutable publication input for a cloud recovery hint. */
   getCommittedV2Envelope(): SyncStateEnvelopeV2 | null {
-    return this.v2Envelope ? structuredClone(this.v2Envelope) : null;
+    const startedAt = performance.now();
+    const clone = this.v2Envelope ? structuredClone(this.v2Envelope) : null;
+    this.envelopeCloneCount += 1;
+    this.envelopeCloneMs += performance.now() - startedAt;
+    return clone;
+  }
+
+  /** Diagnostic-only clone cost for knife 0; the executor consumes it once per round. */
+  takeEnvelopeCloneStats(): { clones: number; ms: number } {
+    const stats = {
+      clones: this.envelopeCloneCount,
+      ms: this.envelopeCloneMs,
+    };
+    this.envelopeCloneCount = 0;
+    this.envelopeCloneMs = 0;
+    return stats;
   }
 
   /**

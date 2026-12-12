@@ -154,18 +154,33 @@ export function convergeSamePathFolderFusionsV2(
   const candidates: FusionCandidateV2[] = [];
   const preserve = input.preserveFolderPath ?? (() => false);
 
-  for (const localFolder of input.localFolders) {
+  // Index the folder anchors once. Scanning them per local folder re-folded
+  // every anchor path (NFC + locale lower-case), which made this pass quadratic
+  // in folder count and dominated zero-change rounds on large CJK vaults
+  // (issue #39 / F51). Buckets stay arrays so the defensive "exactly one anchor
+  // at this identity" rule is unchanged even if validation ever loosens.
+  const folderAnchorsByIdentity = new Map<string, FolderAnchorV2[]>();
+  const anchoredFolderRemoteIds = new Set<string>();
+  for (const anchor of folderAnchors) {
+    const identity = identityPath(anchor.lastPath);
+    const bucket = folderAnchorsByIdentity.get(identity);
+    if (bucket) bucket.push(anchor);
+    else folderAnchorsByIdentity.set(identity, [anchor]);
+    anchoredFolderRemoteIds.add(anchor.remoteId);
+  }
+
+  // Identity keys are already computed for the conflict check above; iterate
+  // that map so every local folder path is folded once per pass.
+  for (const [key, localFolder] of localFoldersByIdentity) {
     const path = localFolder.path;
     if (!input.includeFolderPath(path) || preserve(path)) continue;
-    const key = identityPath(path);
     const remote = remoteFoldersByIdentity.get(key);
     if (!remote) continue;
     if (!input.includeFolderPath(remote.path) || preserve(remote.path)) {
       continue;
     }
-    const anchorsAtPath = folderAnchors.filter((anchor) =>
-      identityPath(anchor.lastPath) === key);
-    if (anchorsAtPath.length !== 1) continue;
+    const anchorsAtPath = folderAnchorsByIdentity.get(key);
+    if (!anchorsAtPath || anchorsAtPath.length !== 1) continue;
     const staleAnchor = anchorsAtPath[0];
     if (staleAnchor.remoteId === remote.id) continue;
     // A live old id at another path is a real move; leave it to the planner.
@@ -173,7 +188,7 @@ export function convergeSamePathFolderFusionsV2(
       continue;
     }
     // The live folder must not already be owned by another anchor.
-    if (folderAnchors.some((anchor) => anchor.remoteId === remote.id)) continue;
+    if (anchoredFolderRemoteIds.has(remote.id)) continue;
     // A changed parent identity is a real move, not a same-path write-off —
     // unless the parent was replaced in place and its live identity is already
     // confirmed at the same path. Whole-tree delete/restore replaces every id,

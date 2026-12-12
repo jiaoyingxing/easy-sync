@@ -218,6 +218,8 @@ export interface LocaleStrings {
   "settings.syncExclusion.markFolder": string;
   /** 文件列表里超过大小限制、不会被同步的文件的状态图标 tooltip。 */
   "settings.syncExclusion.markLargeFile": string;
+  "settings.syncPluginFiles.name": string;
+  "settings.syncPluginFiles.desc": string;
   "settings.syncEditor.name": string;
   "settings.syncEditor.desc": string;
   "settings.syncAppearance.name": string;
@@ -372,12 +374,14 @@ export interface LocaleStrings {
   "settings.footer.copyright": string;
   "settings.footer.license": string;
 
-  // ---- 支持 EasySync 页（2026-11-10 用户拍板：独立开发者／免费开源／联系与作者精选） ----
+  // ---- 支持 EasySync 页（2026-11-10 用户拍板；2026-12-11 顶部只留说明句，「联系作者」组两行各带详情文本） ----
   "settings.supportPage.name": string;
   "settings.supportPage.about.name": string;
   "settings.supportPage.about.desc": string;
+  "settings.supportPage.contact.heading": string;
+  "settings.supportPage.contact.githubDesc": string;
+  "settings.supportPage.contact.xiaohongshuDesc": string;
   "settings.supportPage.picksHeading": string;
-  "settings.supportPage.note": string;
   "settings.supportPage.resojot.name": string;
   "settings.supportPage.resojot.desc": string;
   "settings.supportPage.openplug.name": string;
@@ -863,6 +867,7 @@ export interface LocaleStrings {
 
   // ---- General ----
   "general.unknown": string;
+  "general.listSeparator": string;
 
   // ---- Conflict/Delete Feedback Notices ----
   "notice.conflict.keptLocal": string;
@@ -1054,6 +1059,7 @@ export interface LocaleStrings {
   "syncView.failure.remoteInvalidNameTrailingSpace": string;
   "syncView.failure.remoteInvalidNameControlChar": string;
   "syncView.failure.remoteChangedDuringDownload": string;
+  "syncView.failure.downloadedContentMismatch": string;
   "syncView.failure.localChangedBeforeDelete": string;
   "syncView.failure.local": string;
   "syncView.failure.unknown": string;
@@ -1205,7 +1211,7 @@ export interface LocaleStrings {
   "syncView.history.mode.manual": string;
   "syncView.history.mode.auto": string;
   "syncView.history.mode.first": string;
-  "syncView.history.duration": string;
+  "syncView.history.meta": string;
 
   // ---- Confirm Modal ----
   "confirm.cancel": string;
