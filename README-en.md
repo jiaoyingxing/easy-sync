@@ -54,11 +54,7 @@ Then enable EasySync in Obsidian.
 
 ### 1.2 Prepare your vault
 
-- Keep an independent backup of important vaults before you start;
-- Keep the vault in a normal local folder, and let EasySync be the only tool managing its sync;
-- Do not put the vault on OneDrive, iCloud, or other cloud-sync storage, and do not run another sync plugin or tool on it — they will conflict with each other.
-
-Use the same vault name on every device: EasySync identifies the sync space by the vault name, and a different name is a different sync space.
+Keep an independent backup of important vaults before you start. Where the vault should live and how to name it on each device: see items 1 and 4 of **Read this first** at the top.
 
 ### 1.3 Sign in to OneDrive
 
@@ -107,7 +103,7 @@ The `files` directory contains the vault files included in sync, and you can bro
 
 Synced files stay in your own OneDrive account. EasySync connects directly to Microsoft sign-in and Microsoft Graph with no third-party relay, and its sync paths are limited to the app folder `Apps/EasySync/`. Every upload recomputes each file's content hash to confirm nothing changed in transit, and downloads are verified before overwriting local files.
 
-Downloads come from OneDrive by default. With **LAN acceleration (experimental)** on — it is on by default — a phone can download files straight from a computer instead of from OneDrive, as long as the computer is signed in to the same account, is syncing the same vault, is on the same local network, and has Obsidian open. This applies to files at or above the trigger size (8 MiB by default), and any failure or content mismatch falls back to OneDrive. Pairing information is exchanged through your own OneDrive sync folder, and file content travels directly between the two devices with no third-party server in between. One computer and one phone at a time; to turn it off, go to Settings → Maintenance → Experimental.
+When a phone downloads files and a computer on the same local network is signed in to the same account, is syncing the same vault, and has Obsidian open, files at or above the **Trigger file size** (8 MB by default) are taken straight from that computer; if it cannot connect, they come from OneDrive instead. This is **LAN acceleration** (experimental, on by default): pairing information is exchanged through your own OneDrive folder, and file content travels directly between the two devices with no third-party server in between. To turn it off, go to Settings → Maintenance → Experimental.
 
 The plugin checks for new releases through GitHub raw files (`raw.githubusercontent.com`) first and a public CDN (jsDelivr) as fallback — it reads the latest version number only. When the sidebar shows an update prompt, it reads that version’s public release notes from GitHub Releases (`api.github.com`). Neither request uploads anything; if both version-check sources fail, it silently retries after one hour.
 
@@ -115,9 +111,9 @@ The current Microsoft permissions are:
 
 - `Files.ReadWrite.AppFolder`: read and write EasySync's OneDrive app folder;
 - `Files.Read`: read and download files;
-- Basic identity and offline access: identify the active account and maintain sign-in.
+- `User.Read` and `offline_access`: identify the active account and maintain sign-in.
 
-No telemetry, ads, or behavioral analytics; diagnostic logs stay in the local plugin directory, and a diagnostic report is written to the vault only when you explicitly generate one. The source is published on GitHub for review.
+No telemetry, ads, or behavioral analytics; diagnostic logs stay in the local plugin directory, and a diagnostic report is written to the vault only when you explicitly generate one — it is redacted and contains no note content or account credentials. The source is published on GitHub for review.
 
 ### 2.3 Recovering files and the backup boundary
 
@@ -137,7 +133,7 @@ Other options can be enabled as needed:
 | Sync mode | Sign in | Two-way by default; can be set to one-way sync — see [3.3](#33-sync-modes-two-way-and-one-way) |
 | Community plugins | Community plugin sync | Plugin files can be selected individually; each plugin's `data.json` is controlled separately by **Community plugin data** |
 | Community plugin data | Community plugin sync | Each plugin's `data.json` can be selected separately; devices with this on share one copy, so a change on any device replaces the settings on the others — leave out plugins that need per-device settings |
-| Folders not synced, Large file exclusion | Sync scope | Apply only to the current device; excluded folders and files over the size limit are not synced, are never deleted from the device or the cloud, and are marked ⊘ in the list |
+| Folders not synced, Large file exclusion | Sync scope | Apply only to the current device; excluded folders and files over the size limit are not synced, are never deleted from the device or the cloud, and are marked ⊘ in Obsidian's file list |
 | Content | Sync scope | EasySync self-sync (on by default), editor settings, appearance, themes and snippets, hotkeys, bookmarks, and core plugins can be controlled separately |
 | Auto sync | Auto sync | Under the master switch, three channels — **Sync on startup**, **Scheduled sync**, and **Sync after changes** — are configured separately; **Sync now** remains available when auto sync is off |
 | Automatic handling | Auto sync | Merging non-overlapping text edits is on by default; applying remote deletions locally is off by default, and uncertain cases become conflicts or pending decisions |
@@ -172,7 +168,7 @@ Note: even with automatic merging of non-overlapping text edits enabled, files u
 - Everything under `.obsidian` outside the whitelist — configs, caches, and session files that plugins generate inside their own plugin folders, plus other files at the root of the config directory — stays on the device where it was created;
 - Hidden dot-folders (such as `.git` and `.trash`) do not participate in normal sync; `.trash/`, `.DS_Store`, and `Thumbs.db` are excluded by default;
 - EasySync's own state, caches, logs, and recovery copies never sync;
-- **Sync exclusions** remove an already-synced folder from this device only: nothing is deleted locally or in the cloud, and other devices are unaffected.
+- **Folders not synced** remove an already-synced folder from this device only: nothing is deleted locally or in the cloud, and other devices are unaffected.
 
 > Keep content you want to share across devices in a normal visible folder.
 
@@ -190,7 +186,7 @@ It suits setups where one device maintains the content and the others only read 
 
 On a device short on space, you can remove a large attachment from the device while keeping the cloud copy, and download it back when needed.
 
-- **Free up**: right-click an attachment in Obsidian's file list and choose **Free up local space (keep in cloud)**. The local copy is deleted outright — it does not go to the recycle bin — while the cloud file and your other devices are unaffected. This is offered for ordinary attachments of 1 MB and above only; it is not available for Markdown notes or for dot-prefixed directories (configuration, plugins, and so on), and when a file is not eligible the menu item is greyed out with the reason.
+- **Free up**: right-click an attachment in Obsidian's file list (on mobile, press and hold) and choose **Free up local space (keep in cloud)**. The local copy is deleted outright — it does not go to the recycle bin — while the cloud file and your other devices are unaffected. This is offered for ordinary attachments of 1 MB and above only; it is not available for Markdown notes or for dot-prefixed directories (configuration, plugins, and so on), and when a file is not eligible the menu item is greyed out with the reason.
 - **Download back**: right-click the row and choose **Download to this device**, or use **Download back to this device: all cloud-only files** from the command palette to fetch everything at once; files of 50 MB and above open the detail card first so you can check the size. Sync never downloads a released file on its own.
 - **Delete**: choosing **Delete** on the row is what deletes the cloud copy (it goes to the OneDrive recycle bin); it cannot be restored from this device afterwards.
 
@@ -255,11 +251,9 @@ Reopen Obsidian and verify that notes, attachments, and folders are complete bef
 
 ## 6. Usage boundaries
 
-EasySync is a cross-device file sync tool, not a real-time collaboration service.
+EasySync is a cross-device file sync tool, not a real-time collaboration service; do not edit the same file on several devices at the same time either.
 
-- Do not edit the same file on several devices at the same time;
-- Do not let EasySync and another sync tool manage the same local vault;
-- Sync is not a substitute for an independent backup — back up important data regularly.
+The other two long-standing boundaries are not repeated here: do not mix EasySync with other sync tools (see item 1 of **Read this first** at the top), and sync is not a substitute for an independent backup (see [2.3](#23-recovering-files-and-the-backup-boundary)).
 
 ## 7. FAQ
 
