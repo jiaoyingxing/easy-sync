@@ -54,7 +54,7 @@ Then enable EasySync in Obsidian.
 
 ### 1.2 Prepare your vault
 
-Keep an independent backup of important vaults before you start. Where the vault should live and how to name it on each device: see items 1 and 4 of **Read this first** at the top.
+Keep an independent backup of important vaults before you start. Where the vault should live and how to name it on each device: see items 1 and 4 of [**Read this first**](#1-installation--first-sync) at the top.
 
 ### 1.3 Sign in to OneDrive
 
@@ -117,7 +117,7 @@ No telemetry, ads, or behavioral analytics; diagnostic logs stay in the local pl
 
 ### 2.3 Recovering files and the backup boundary
 
-Whenever EasySync deletes a cloud file on your behalf, it records a recovery clue. Deleted files and folders can be brought back from the plugin's **Sync recycle bin** (Settings → Maintenance → Advanced): records are kept for about 30 days, and restoring asks OneDrive to put the file back at its original location, returning to your devices on the next sync. For a single file, **Recover previous versions** in the file context menu shows the history OneDrive keeps, earlier local versions kept on the device (up to 8, for 30 days), and local versions discarded during conflicts; restoring always creates a new copy and never overwrites existing files (see section 4).
+Whenever EasySync deletes a cloud file on your behalf, it records a recovery clue. Deleted files and folders can be brought back from the plugin's **Sync recycle bin** (Settings → Maintenance → Advanced): records are kept for about 30 days, and restoring asks OneDrive to put the file back at its original location, returning to your devices on the next sync. For a single file, **Recover previous versions** in the file context menu shows the history OneDrive keeps, earlier local versions kept on the device (up to 8, for 30 days), and local versions discarded during conflicts; restoring always creates a new copy and never overwrites existing files (see [section 4](#4-how-conflicts-are-handled)).
 
 Recovery and the Recycle Bin still do not replace an independent backup — keep important content backed up regularly, in a place no sync tool manages.
 
@@ -140,7 +140,7 @@ Other options can be enabled as needed:
 | Status icon | Display | On by default; shows a persistent sync status icon in the bottom corner; click it to sync now or view details. The meaning of each icon is listed under **Icon meanings** on the same page |
 | Notification popups | Display | All by default; can be set to "Important only" or "Off"; critical alerts such as sign-in expiration are always shown |
 | LAN acceleration | Maintenance → Experimental | On by default; a phone on the same local network can take files straight from the computer — see [2.2](#22-how-data-is-transferred) |
-| Diagnostic logging | Maintenance | Leave it off for normal use; enable it when investigating a problem and generating a diagnostic report |
+| Diagnostic logging | Maintenance | Off by default; enable it when investigating a problem and generating a diagnostic report |
 
 Settings are stored in the plugin data of the current device and take effect per device (for example, folders not synced and notification levels); they do not automatically change other devices or vaults.
 
@@ -155,7 +155,7 @@ When the corresponding option is enabled, these objects under `.obsidian` are sy
 - Core plugin enable states (`core-plugins.json`)
 - Bookmarks (`bookmarks.json`)
 - Community plugins: the three plugin files (`main.js`, `manifest.json`, `styles.css`) of plugins participating in sync on this device; plugin data (`data.json`) requires a separate opt-in under **Community plugin data**, and devices with it on share one copy of those settings
-- EasySync itself: the plugin files propagate to other devices by default (the **EasySync self-sync** switch on the **Sync scope** page, on by default)
+- EasySync itself: the plugin files propagate to other devices, controlled by the **EasySync self-sync** switch on the **Sync scope** page (on by default)
 
 Community plugin **enable state is not part of the sync scope**: each device can enable or disable plugins independently.
 
@@ -217,7 +217,7 @@ EasySync does not overwrite one side merely because a file "looks newer".
 
 When both sides changed the same file's content, **Keep both** is available alongside **Keep local** and **Keep cloud**: the local version stays where it is, and the cloud version is saved next to it as a conflict copy, so both survive. When a file ends up at different paths on the two devices and its content differs too, the same three options apply.
 
-When you choose the cloud version in a conflict, the local version being discarded is safely archived first; discarded content and deleted files can be recovered through the entrances in section 2.3.
+When you choose the cloud version in a conflict, the local version being discarded is safely archived first; discarded content and deleted files can be recovered through the entrances in [section 2.3](#23-recovering-files-and-the-backup-boundary).
 
 ## 5. Migrating from other sync methods
 
@@ -253,7 +253,7 @@ Reopen Obsidian and verify that notes, attachments, and folders are complete bef
 
 EasySync is a cross-device file sync tool, not a real-time collaboration service; do not edit the same file on several devices at the same time either.
 
-The other two long-standing boundaries are not repeated here: do not mix EasySync with other sync tools (see item 1 of **Read this first** at the top), and sync is not a substitute for an independent backup (see [2.3](#23-recovering-files-and-the-backup-boundary)).
+The other two long-standing boundaries are not repeated here: do not mix EasySync with other sync tools (see item 1 of [**Read this first**](#1-installation--first-sync) at the top), and sync is not a substitute for an independent backup (see [section 2.3](#23-recovering-files-and-the-backup-boundary)).
 
 ## 7. FAQ
 
@@ -263,7 +263,7 @@ Yes. There is no limit on the number of vaults; only your OneDrive storage matte
 
 ### 7.2 Is my data safe? Is there end-to-end encryption?
 
-EasySync does not provide end-to-end encryption: the cloud copies are plain files stored in your own OneDrive, where you can view them at any time (see section 2).
+EasySync does not provide end-to-end encryption: the cloud copies are plain files stored in your own OneDrive, where you can view them at any time (see [section 2](#2-data-and-privacy)).
 
 Data safety rests on three things: files stay in your own OneDrive account, with a direct connection to Microsoft and no third-party server; sensitive operations such as deletion have confirmation and protection mechanisms, and mistakenly deleted files can be recovered from the plugin's Sync recycle bin (kept for about 30 days), or from the OneDrive Recycle Bin according to your account policy; OneDrive account security — sign-in protection and optional two-step verification — protects these files too, so enabling two-step verification on your Microsoft account is recommended.
 
@@ -275,7 +275,7 @@ EasySync is built primarily around OneDrive: incremental checking, chunked uploa
 
 WebDAV has experimental support only and is still in testing; it is less stable and less capable than OneDrive (for example, deletions do not go to a recycle bin and there is no version history), so it is not recommended as your everyday option.
 
-If you are coming from another sync setup, section 5 covers migration paths from a OneDrive folder, Remotely Save, and iCloud.
+If you are coming from another sync setup, [section 5](#5-migrating-from-other-sync-methods) covers migration paths from a OneDrive folder, Remotely Save, and iCloud.
 
 ### 7.4 Is EasySync free?
 
@@ -294,7 +294,7 @@ If downloads stay slow, try in order:
 3. **Switch networks or sync off-peak**: a different Wi-Fi or an off-peak hour often fixes it by itself.
 4. **(Desktop) edit the hosts file**: point `my.microsoftpersonalcontent.com` to a reachable IP. Technical, may stop working when Microsoft changes its infrastructure, and a last resort.
 
-If it stays slow, report as described in section 8 and include a diagnostic report — it helps tell a network issue from a plugin issue.
+If it stays slow, report as described in [section 8](#8-license-and-support) and include a diagnostic report — it helps tell a network issue from a plugin issue.
 
 ## 8. License and support
 
