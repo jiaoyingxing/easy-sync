@@ -70,7 +70,7 @@ Sign-in opens your system browser for Microsoft authorization; on mobile, return
 
 ### 1.4 Run the first sync
 
-Start on the device with the most complete copy and select **Sync now**: EasySync shows the sync plan first, and nothing is uploaded, overwritten, moved, or deleted until you confirm it. Confirm the plan, wait for this round to finish, and then sync your other devices.
+Start on the device with the most complete copy and select **Sync now**: EasySync shows the sync plan first, and nothing is uploaded, overwritten, moved, or deleted until you confirm it. To exclude some folders or large files first, use **Adjust scope** on the plan page. Confirm the plan, wait for this round to finish, and then sync your other devices.
 
 If this vault previously synced with Remotely Save, the first sync will ask whether to adopt the old repository automatically — no re-upload needed (see [5.2](#52-from-remotely-save)).
 
@@ -105,7 +105,11 @@ The `files` directory contains the vault files included in sync, and you can bro
 
 ### 2.2 How data is transferred
 
-Synced files stay in your own OneDrive account. EasySync connects directly to Microsoft sign-in and Microsoft Graph with no third-party relay, and its sync paths are limited to the app folder `Apps/EasySync/`. Every upload recomputes each file's content hash to confirm nothing changed in transit, and downloads are verified before overwriting local files. The plugin checks for new releases through GitHub raw files (`raw.githubusercontent.com`) first and a public CDN (jsDelivr) as fallback — it reads the latest version number only. When the sidebar shows an update prompt, it reads that version’s public release notes from GitHub Releases (`api.github.com`). Neither request uploads anything; if both version-check sources fail, it silently retries after one hour.
+Synced files stay in your own OneDrive account. EasySync connects directly to Microsoft sign-in and Microsoft Graph with no third-party relay, and its sync paths are limited to the app folder `Apps/EasySync/`. Every upload recomputes each file's content hash to confirm nothing changed in transit, and downloads are verified before overwriting local files.
+
+Downloads come from OneDrive by default. With **LAN acceleration (experimental)** on — it is on by default — a phone can download files straight from a computer instead of from OneDrive, as long as the computer is signed in to the same account, is syncing the same vault, is on the same local network, and has Obsidian open. This applies to files at or above the trigger size (8 MiB by default), and any failure or content mismatch falls back to OneDrive. Pairing information is exchanged through your own OneDrive sync folder, and file content travels directly between the two devices with no third-party server in between. One computer and one phone at a time; to turn it off, go to Settings → Maintenance → Experimental.
+
+The plugin checks for new releases through GitHub raw files (`raw.githubusercontent.com`) first and a public CDN (jsDelivr) as fallback — it reads the latest version number only. When the sidebar shows an update prompt, it reads that version’s public release notes from GitHub Releases (`api.github.com`). Neither request uploads anything; if both version-check sources fail, it silently retries after one hour.
 
 The current Microsoft permissions are:
 
@@ -117,7 +121,7 @@ No telemetry, ads, or behavioral analytics; diagnostic logs stay in the local pl
 
 ### 2.3 Recovering files and the backup boundary
 
-Whenever EasySync deletes a cloud file on your behalf, it records a recovery clue. Deleted files and folders can be brought back from the plugin's **Sync recycle bin** (Settings → Maintenance → Advanced): records are kept for about 30 days, and restoring asks OneDrive to put the file back at its original location, returning to your devices on the next sync. For a single file, **Recover previous versions** in the file context menu shows the history OneDrive keeps, the content from before the last sync, and local versions discarded during conflicts; restoring always creates a new copy and never overwrites existing files (see section 4).
+Whenever EasySync deletes a cloud file on your behalf, it records a recovery clue. Deleted files and folders can be brought back from the plugin's **Sync recycle bin** (Settings → Maintenance → Advanced): records are kept for about 30 days, and restoring asks OneDrive to put the file back at its original location, returning to your devices on the next sync. For a single file, **Recover previous versions** in the file context menu shows the history OneDrive keeps, earlier local versions kept on the device (up to 8, for 30 days), and local versions discarded during conflicts; restoring always creates a new copy and never overwrites existing files (see section 4).
 
 Recovery and the Recycle Bin still do not replace an independent backup — keep important content backed up regularly, in a place no sync tool manages.
 
@@ -128,19 +132,21 @@ Recovery and the Recycle Bin still do not replace an independent backup — keep
 
 Other options can be enabled as needed:
 
-| Setting | Recommendation |
-| --- | --- |
-| Sync mode | Two-way by default; can be set to one-way sync — see [3.3](#33-sync-modes-two-way-and-one-way) |
-| Sync exclusions | Apply only to the current device; excluded folders are neither uploaded nor downloaded, and existing files are not deleted merely because of the exclusion |
-| Sync scope | Editor settings, appearance, themes and snippets, hotkeys, bookmarks, and core plugins can be controlled separately |
-| Community plugins | Plugin files can be selected individually; each plugin's `data.json` is controlled separately by **Community plugin data** |
-| Community plugin data | Each plugin's `data.json` can be selected separately; devices with this on share one copy, so a change on any device replaces the settings on the others — leave out plugins that need per-device settings |
-| Auto sync | Under the master switch, three channels — **Sync on startup**, **Scheduled sync**, and **Sync after changes** — are configured separately; **Sync now** remains available when auto sync is off |
-| Automatic handling | Merging non-overlapping text edits is on by default; applying remote deletions locally is off by default, and uncertain cases become conflicts or pending decisions |
-| Diagnostic logging | Leave it off for normal use; enable it when investigating a problem and generating a diagnostic report |
-| Notification popups | All by default; can be set to "Important only" or "Off"; critical alerts such as sign-in expiration are always shown |
+| Setting | Where | Notes |
+| --- | --- | --- |
+| Sync mode | Sign in | Two-way by default; can be set to one-way sync — see [3.3](#33-sync-modes-two-way-and-one-way) |
+| Community plugins | Community plugin sync | Plugin files can be selected individually; each plugin's `data.json` is controlled separately by **Community plugin data** |
+| Community plugin data | Community plugin sync | Each plugin's `data.json` can be selected separately; devices with this on share one copy, so a change on any device replaces the settings on the others — leave out plugins that need per-device settings |
+| Folders not synced, Large file exclusion | Sync scope | Apply only to the current device; excluded folders and files over the size limit are not synced, are never deleted from the device or the cloud, and are marked ⊘ in the list |
+| Content | Sync scope | EasySync self-sync (on by default), editor settings, appearance, themes and snippets, hotkeys, bookmarks, and core plugins can be controlled separately |
+| Auto sync | Auto sync | Under the master switch, three channels — **Sync on startup**, **Scheduled sync**, and **Sync after changes** — are configured separately; **Sync now** remains available when auto sync is off |
+| Automatic handling | Auto sync | Merging non-overlapping text edits is on by default; applying remote deletions locally is off by default, and uncertain cases become conflicts or pending decisions |
+| Status icon | Display | Shows a persistent sync status icon in the bottom corner; click it to sync now or view details. The meaning of each icon is listed under **Icon meanings** on the same page |
+| Notification popups | Display | All by default; can be set to "Important only" or "Off"; critical alerts such as sign-in expiration are always shown |
+| LAN acceleration | Maintenance → Experimental | On by default; a phone on the same local network can take files straight from the computer — see [2.2](#22-how-data-is-transferred) |
+| Diagnostic logging | Maintenance | Leave it off for normal use; enable it when investigating a problem and generating a diagnostic report |
 
-Settings are stored in the plugin data of the current device and take effect per device (for example, sync exclusions and notification levels); they do not automatically change other devices or vaults.
+Settings are stored in the plugin data of the current device and take effect per device (for example, folders not synced and notification levels); they do not automatically change other devices or vaults.
 
 ### 3.1 Obsidian configuration included (whitelist)
 
@@ -153,7 +159,7 @@ When the corresponding option is enabled, these objects under `.obsidian` are sy
 - Core plugin enable states (`core-plugins.json`)
 - Bookmarks (`bookmarks.json`)
 - Community plugins: the three plugin files (`main.js`, `manifest.json`, `styles.css`) of plugins participating in sync on this device; plugin data (`data.json`) requires a separate opt-in under **Community plugin data**, and devices with it on share one copy of those settings
-- EasySync itself: the plugin files always propagate to other devices, with no setting needed
+- EasySync itself: the plugin files propagate to other devices by default (the **EasySync self-sync** switch on the **Sync scope** page, on by default)
 
 Community plugin **enable state is not part of the sync scope**: each device can enable or disable plugins independently.
 
@@ -180,6 +186,16 @@ Two-way sync is the default: changes on this device and in the cloud sync to eac
 
 It suits setups where one device maintains the content and the others only read from it. Switching requires manual confirmation; when you switch back to two-way sync, everything not yet uploaded from this device is synced to the cloud.
 
+### 3.4 Freeing up local space and cloud-only files (OneDrive only)
+
+On a device short on space, you can remove a large attachment from the device while keeping the cloud copy, and download it back when needed.
+
+- **Free up**: right-click an attachment in Obsidian's file list and choose **Free up local space (keep in cloud)**. The local copy is deleted outright — it does not go to the recycle bin — while the cloud file and your other devices are unaffected. This is offered for ordinary attachments of 1 MB and above only; it is not available for Markdown notes or for dot-prefixed directories (configuration, plugins, and so on), and when a file is not eligible the menu item is greyed out with the reason.
+- **Download back**: right-click the row and choose **Download to this device**, or use **Download back to this device: all cloud-only files** from the command palette to fetch everything at once; files of 50 MB and above open the detail card first so you can check the size. Sync never downloads a released file on its own.
+- **Delete**: choosing **Delete** on the row is what deletes the cloud copy (it goes to the OneDrive recycle bin); it cannot be restored from this device afterwards.
+
+After a file is released, a **cloud-only** row stays in the file list: a blue cloud means released, a blue download arrow means downloading, and an orange crossed-out cloud means the file is no longer in the cloud. EasySync remembers that the file is missing locally because you released it, so it never treats that as a deletion or touches the cloud copy. Until you download it again, though, the cloud holds the only copy and notes that reference the file show it as missing — keep an independent backup of anything important.
+
 ## 4. How conflicts are handled
 
 EasySync records the last successfully synced content of every file as a baseline and uses content hashes to compare what changed locally and remotely.
@@ -202,6 +218,8 @@ These normally require your decision or another review:
 - A file changed again after the sync plan was created, or the account, vault scope, or remote version has changed.
 
 EasySync does not overwrite one side merely because a file "looks newer".
+
+When both sides changed the same file's content, **Keep both** is available alongside **Keep local** and **Keep cloud**: the local version stays where it is, and the cloud version is saved next to it as a conflict copy, so both survive. When a file ends up at different paths on the two devices and its content differs too, the same three options apply.
 
 When you choose the cloud version in a conflict, the local version being discarded is safely archived first; discarded content and deleted files can be recovered through the entrances in section 2.3.
 
@@ -257,9 +275,13 @@ Data safety rests on three things: files stay in your own OneDrive account, with
 
 If you need end-to-end encryption where even the cloud provider cannot read the content, EasySync does not offer it today.
 
-### 7.3 Why no WebDAV, S3, Google Drive, or other backends?
+### 7.3 Why no S3, Google Drive, or other backends?
 
-EasySync currently supports OneDrive only. Incremental checking, chunked uploads, and change detection are built on mechanisms that OneDrive's official API provides — they cannot be added by swapping in a different server address. If you are coming from another sync setup, section 5 covers migration paths from a OneDrive folder, Remotely Save, and iCloud.
+EasySync is built primarily around OneDrive: incremental checking, chunked uploads, and change detection rely on mechanisms that OneDrive's official API provides — they cannot be added by swapping in a different server address.
+
+WebDAV has experimental support only and is still in testing; it is less stable and less capable than OneDrive (for example, deletions do not go to a recycle bin and there is no version history), so it is not recommended as your everyday option.
+
+If you are coming from another sync setup, section 5 covers migration paths from a OneDrive folder, Remotely Save, and iCloud.
 
 ### 7.4 Is EasySync free?
 
@@ -267,7 +289,11 @@ Yes. EasySync is open source under the [MIT License](LICENSE), and all features 
 
 ### 7.5 Why are uploads fast but downloads slow?
 
-Different routes: uploads go straight into Microsoft's storage service, while downloads are fetched from Microsoft's file-delivery endpoint — the quality of that leg depends on your network, which the plugin cannot control. On weak cellular, during evening peaks, or on a poor carrier route, downloads can drop to tens of KB/s or fail intermittently; this is not a plugin fault. Interrupted downloads resume from their breakpoint and never restart from zero. If downloads stay slow, try in order:
+Different routes: uploads go straight into Microsoft's storage service, while downloads are fetched from Microsoft's file-delivery endpoint — the quality of that leg depends on your network, which the plugin cannot control. On weak cellular, during evening peaks, or on a poor carrier route, downloads can drop to tens of KB/s or fail intermittently; this is not a plugin fault. Interrupted downloads resume from their breakpoint and never restart from zero.
+
+If a computer signed in to the same account and syncing the same vault is nearby, keep the phone and the computer on the same local network with Obsidian open on the computer: files at or above the trigger size are taken straight from the computer instead of over this route (see [2.2](#22-how-data-is-transferred)).
+
+If downloads stay slow, try in order:
 
 1. **Switch DNS**: on phones, in the Wi-Fi settings (iOS: "Configure DNS"; Android: "Private DNS"); on computers, in network settings or on the router. Suggested values: 223.5.5.5 (AliDNS) or 119.29.29.29 (DNSPod) in mainland China; 1.1.1.1 or 8.8.8.8 elsewhere — when the default resolver cannot reach the delivery endpoint, a public one often resolves.
 2. **Check proxies and firewalls**: make sure their rules do not miss or block the Microsoft download domain `my.microsoftpersonalcontent.com`; on some networks, routing it through a proxy is actually faster.
