@@ -64,9 +64,9 @@ Use the same vault name on every device: EasySync identifies the sync space by t
 
 Open:
 
-**Obsidian Settings → EasySync → Log in with OneDrive**
+**Obsidian Settings → EasySync → OneDrive account → Log in**
 
-Sign-in opens your system browser for Microsoft authorization; on mobile, return to Obsidian when prompted after authorization.
+Sign-in opens your system browser for Microsoft authorization; on mobile, return to Obsidian when prompted after authorization. If this device cannot complete the redirect, use **Enter a code** instead.
 
 ### 1.4 Run the first sync
 
@@ -141,7 +141,7 @@ Other options can be enabled as needed:
 | Content | Sync scope | EasySync self-sync (on by default), editor settings, appearance, themes and snippets, hotkeys, bookmarks, and core plugins can be controlled separately |
 | Auto sync | Auto sync | Under the master switch, three channels — **Sync on startup**, **Scheduled sync**, and **Sync after changes** — are configured separately; **Sync now** remains available when auto sync is off |
 | Automatic handling | Auto sync | Merging non-overlapping text edits is on by default; applying remote deletions locally is off by default, and uncertain cases become conflicts or pending decisions |
-| Status icon | Display | Shows a persistent sync status icon in the bottom corner; click it to sync now or view details. The meaning of each icon is listed under **Icon meanings** on the same page |
+| Status icon | Display | On by default; shows a persistent sync status icon in the bottom corner; click it to sync now or view details. The meaning of each icon is listed under **Icon meanings** on the same page |
 | Notification popups | Display | All by default; can be set to "Important only" or "Off"; critical alerts such as sign-in expiration are always shown |
 | LAN acceleration | Maintenance → Experimental | On by default; a phone on the same local network can take files straight from the computer — see [2.2](#22-how-data-is-transferred) |
 | Diagnostic logging | Maintenance | Leave it off for normal use; enable it when investigating a problem and generating a diagnostic report |
