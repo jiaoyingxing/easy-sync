@@ -164,6 +164,7 @@ describe("public 1.1.3 state importer", () => {
       "sync-interval": 3,
       "release-1.1.3-unknown-key": { mustSurvive: true },
       "easy-sync-history": [{ round: 1 }],
+      "acknowledged-rules": ["first-sync"],
     };
     const digest = await public113MigrationInputDigestV2(createPublic113MigrationInput({
       lifecycleEpoch: 7,
@@ -185,6 +186,10 @@ describe("public 1.1.3 state importer", () => {
         "easy-sync-last-sync-time": 123,
         "auto-sync-paused": true,
         "easy-sync-transfer-rates-window": { up: 42 },
+        // 2026-12-12 现场：迁移准备期间用户在设置页点「我知道了」，这个本机
+        // 记忆键翻动把整轮打回（`Public 1.1.3 input changed before IndexedDB
+        // planner preparation`）。它不是迁移输入，也不能反过来作废迁移授权。
+        "acknowledged-rules": ["first-sync", "migration-review"],
         // 2026-11-28 现场：确认迁移时 `clearPlanReview` 清空这组派生决定，
         // 计划改版又会重写它；它不参与迁移候选，不能反过来作废迁移授权。
         "easy-sync-plan-review-active": false,

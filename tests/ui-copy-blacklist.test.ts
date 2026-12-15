@@ -4,11 +4,11 @@ import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
 /**
- * 界面文案黑名单（2026-12-10 用户拍板：把中间点「·」拉黑，以后不再出现）。
+ * 界面文案黑名单（2026-12-10 中间点「·」；2026-12-14 直角引号「」）。
  *
- * 用户的原话只要求「拉黑、以后不再出现」，并明确**没有要求处理存量**：
- * 「存量我要根据实际情况分别判断」。存量随后按用户逐条同意、照中文标点惯例
- * 与版权行惯例改完（16 处），基线随之清空；这层门现在只负责拦新增。
+ * 两轮用户原话都只要求「拉黑、以后不再出现」，并明确**没有要求处理存量**：
+ * 「存量我要根据实际情况分别判断」。中间点存量 16 处、直角引号存量 31 条
+ * 都已按用户圈定替换完，基线清空；这层门只负责拦新增。
  *
  * 扫描面（“界面文案”的实际范围）：
  * - `src/i18n/zh-cn.ts`、`src/i18n/en.ts` 的全部值；
@@ -23,15 +23,20 @@ import { describe, expect, it } from "vitest";
  * 只认字符串字面量（AST），不做文本 grep：grep 会把注释算进来，还会漏掉
  * 模板字符串里的片段。
  *
- * 基线 `ui-copy-blacklist.baseline.json` 的读法（当前为空数组）：一条＝一处经用户同意保留的命中
- * （文件＋字符＋字面量原文）。比对用多重集合，不看行号，所以代码挪行不会
- * 误报；改了那句字面量而仍带「·」会被当成新增，正好逼人再判一次。
+ * 基线 `ui-copy-blacklist.baseline.json` 的读法（当前为空数组）：一条＝一处
+ * 允许留在基线的命中（文件＋字符＋字面量原文）。比对用多重集合，不看行号，
+ * 所以代码挪行不会误报；改了那句字面量而仍带黑名单字符会被当成新增，正好逼人
+ * 再判一次。
  * 存量清掉或改写后，基线里那条要同步删掉，否则「基线条目已不存在」会报错。
  */
 
 const ROOT = process.cwd();
 const BASELINE_PATH = path.join(ROOT, "tests", "ui-copy-blacklist.baseline.json");
-const BANNED = new Map<string, string>([["\u00B7", "中间点（U+00B7）"]]);
+const BANNED = new Map<string, string>([
+  ["\u00B7", "中间点（U+00B7）"],
+  ["\u300C", "左直角引号（U+300C）"],
+  ["\u300D", "右直角引号（U+300D）"],
+]);
 
 interface Entry {
   file: string;
@@ -133,7 +138,7 @@ describe("ui copy blacklist", () => {
     expect(segments).toBeGreaterThan(2000);
     expect(Array.isArray(loadBaseline())).toBe(true);
     // 探测器真的会在一个被植入的样本上触发。
-    expect("\u00B7".includes("\u00B7")).toBe(true);
+    expect([...BANNED.keys()]).toEqual(["\u00B7", "\u300C", "\u300D"]);
   });
 
   it("fails on any use that is not in the baseline", () => {
@@ -143,10 +148,15 @@ describe("ui copy blacklist", () => {
     for (const [key, count] of current) {
       const allowed = baseline.get(key) ?? 0;
       if (count <= allowed) continue;
-      const [file, , text] = key.split("\u0000");
-      added.push(`${file} ${JSON.stringify(text)} ×${count - allowed}`);
+      const [file, character, text] = key.split("\u0000");
+      added.push(
+        `${file} ${BANNED.get(character) ?? character} ${JSON.stringify(text)} ×${count - allowed}`,
+      );
     }
-    expect(added, `新增的界面文案不得含「·」：\n${added.join("\n")}`).toEqual([]);
+    expect(
+      added,
+      `新增的界面文案不得含黑名单字符（${[...BANNED.values()].join("、")}）：\n${added.join("\n")}`,
+    ).toEqual([]);
   });
 
   it("fails when a baseline entry no longer exists, so the exception list stays honest", () => {

@@ -12,6 +12,7 @@
 import { requestUrl, type DataAdapter, type RequestUrlResponse } from "obsidian";
 import { sha256Hex, StreamingSha256 } from "../crypto";
 import type { LanContentHint, LanContentSource, LanSourceProvider } from "../sync/lan-content-source";
+import { pickLanSourceForDownload, waitLanSourceForRetry } from "../sync/lan-content-source";
 import {
   normalizeLanRouteType,
   type LanDiagnosticReason,
@@ -22,6 +23,12 @@ import {
   DEFAULT_LAN_ACCELERATION_ENABLED,
   lanAccelerationThresholdBytes,
 } from "../sync/lan-acceleration";
+import {
+  combineAbortSignals,
+  createDownloadSwitchControl,
+  isSwitchRequested,
+  type DownloadSwitchControl,
+} from "./download-cancel";
 import {
   compatClearTimeout,
   compatSetTimeout,
@@ -163,6 +170,15 @@ const LAN_ATTEMPT_MAX_TIMEOUT_MS = 300_000;
 const LAN_TRANSFER_RETRY_ATTEMPTS = 2;
 /** Let a just-settled upload commit its base receipt before the retry. */
 const LAN_TRANSFER_RETRY_DELAY_MS = 500;
+/**
+ * Take-over ceiling (S2, 2026-12-12).
+ *
+ * The channel is worth interrupting the cloud for only while enough of the file
+ * is still ahead: the bytes already paid are lost when the transfer restarts on
+ * the LAN. 85% caps that waste at the last 15% of the file and keeps a nearly
+ * finished download on its current path.
+ */
+const SWITCH_MAX_PROGRESS_RATIO = 0.85;
 
 /**
  * Failures that mean "this channel died", not "this file can never be served".
@@ -458,6 +474,13 @@ export class OneDriveClient {
   /** S5a automatic connection provider; `null` while the setting is off. */
   private lanSourceProvider: LanSourceProvider | null = null;
   /**
+   * Downloads that currently use (or are about to use) the single LAN
+   * channel. The channel serves one payload at a time, so a second file that
+   * would only queue must not abort a working cloud download (2026-12-13):
+   * both sources then make progress instead of one waiting for the other.
+   */
+  private lanTransfersInFlight = 0;
+  /**
    * Paths whose own upload is still running. A LAN serve for the same path
    * waits here instead of reading a base/eTag the upload has not committed
    * yet, or sending the receiver to the cloud.
@@ -670,62 +693,145 @@ export class OneDriveClient {
     return null;
   }
 
+  /** S1 (2026-12-12): the source this download may use right now — no wait. */
+  private pickLanSource(
+    hint: LanContentHint,
+    beginAcquire = true,
+  ): LanContentSource | null {
+    const picked = pickLanSourceForDownload({
+      cached: this.lanContentSource,
+      provider: beginAcquire ? this.lanSourceProvider : null,
+      enabled: this.lanAccelerationEnabled,
+      diagnostics: beginAcquire ? this.lanDiagnostics : null,
+      hint,
+    });
+    if (picked.stale) this.lanContentSource = null;
+    return picked.source;
+  }
+
   /**
-   * Resolve the source for one attempt: the installed one, or one acquired by
-   * the provider within its own bounded window.
+   * S2 (2026-12-12): wait for a channel in the background and take the file
+   * over when it can still pay off.
    *
-   * A provider failure is a normal fallback, never an error for the caller:
-   * `null` keeps the cloud download untouched and the diagnostic snapshot
-   * records why. No retry loop lives here.
+   * Resolves with the acquired source so the caller can use it after the abort;
+   * requests the switch only when the waterfall says the active tier can be
+   * interrupted (`requestUrl` never can) and the file still has enough ahead.
+   *
+   * 2026-12-13: a switch is also refused while another download owns the LAN
+   * channel. The channel serializes payloads, so interrupting a running cloud
+   * download only to queue behind a LAN file leaves one file stalled at zero
+   * progress — the field report's "it just hangs" — and the per-attempt
+   * deadline counts that queue time. `state` lets the caller release the
+   * channel exactly once when the claim never becomes a LAN attempt.
+   */
+  private async armLanTakeover(
+    lanHint: LanContentHint,
+    control: DownloadSwitchControl,
+    progressRatio: () => number,
+    state: { cloudSettled: boolean; done: boolean; claimed: boolean },
+  ): Promise<LanContentSource | null> {
+    const provider = this.lanSourceProvider;
+    if (provider === null) return null;
+    let acquired: LanContentSource | null = null;
+    try {
+      acquired = await provider.acquire(lanHint);
+    } catch {
+      return null;
+    }
+    if (acquired === null || isSwitchRequested(control)) return acquired;
+    if (state.cloudSettled || state.done) return acquired;
+    if (this.abortSignal?.aborted === true) return acquired;
+    if (!control.switchable) return acquired;
+    if (progressRatio() >= SWITCH_MAX_PROGRESS_RATIO) return acquired;
+    if (this.lanTransfersInFlight > 0) return acquired;
+    this.lanTransfersInFlight += 1;
+    state.claimed = true;
+    control.requestSwitch();
+    return acquired;
+  }
+
+  /** Claim the single LAN channel for one file's attempt loop. */
+  private claimLanChannel(): void {
+    this.lanTransfersInFlight += 1;
+  }
+
+  /** Release one claim; callers pair it with `claimLanChannel` or `state.claimed`. */
+  private releaseLanChannel(): void {
+    if (this.lanTransfersInFlight > 0) this.lanTransfersInFlight -= 1;
+  }
+
+  /**
+   * Bytes of `localPath` that are a usable prefix of the file being downloaded
+   * (2026-12-13).
+   *
+   * A LAN attempt truncates the temp path and writes from byte zero, and the
+   * cloud resume bookkeeping (甲路续传) asks for `Range: bytes=<offset>-`, so
+   * any surviving size is a prefix of the same remote file. `trustCurrent`
+   * covers the take-over case: the cloud wrote those bytes in this very call
+   * and the cancel deliberately kept them, so they are never a stale `.part`.
+   * Without it, a path that still has the size it had before the attempt is
+   * treated as unknown and not resumed (a stale file must not be appended to).
+   */
+  private async resumeOffset(
+    adapter: DataAdapter,
+    localPath: string,
+    prefixAtEntry: number,
+    trustCurrent: boolean,
+    totalBytes: number,
+  ): Promise<number> {
+    const current = await this.partialDownloadBytes(adapter, localPath);
+    if (current <= 0) return 0;
+    // A prefix at or past the declared size cannot be a tail this file still
+    // needs (and would make the Range request unsatisfiable).
+    if (Number.isFinite(totalBytes) && totalBytes > 0 && current >= totalBytes) {
+      return 0;
+    }
+    if (trustCurrent) return current;
+    return current === prefixAtEntry ? 0 : current;
+  }
+
+  /** Size of an existing temp file; 0 when absent or unreadable. */
+  private async partialDownloadBytes(
+    adapter: DataAdapter,
+    localPath: string,
+  ): Promise<number> {
+    try {
+      const stat = await adapter.stat(localPath);
+      if (stat === null || stat.type !== "file") return 0;
+      return Number.isFinite(stat.size) && stat.size > 0
+        ? Math.floor(stat.size)
+        : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  /**
+   * Retry-only: a channel that broke mid-transfer reconnects and retries LAN
+   * before the cloud is considered (S1, 2026-12-12). A download's first
+   * attempt never comes through here.
    */
   private async resolveLanSource(
     hint: LanContentHint,
   ): Promise<LanContentSource | null> {
-    if (this.lanContentSource !== null) {
-      // A cached source outlives its channel (the peer closed, Wi-Fi changed).
-      // Handing it to a new file would spend the whole LAN window on a dead
-      // path; drop it and let the provider acquire a fresh one.
-      if (this.lanContentSource.isHealthy?.() === false) {
-        this.lanContentSource = null;
-      } else {
-        return this.lanContentSource;
-      }
-    }
-    const provider = this.lanSourceProvider;
-    if (provider === null) return null;
-    try {
-      const acquired = await provider.acquire(hint);
-      if (acquired === null) {
-        this.recordLanAttempt({
-          outcome: "skipped",
-          reason: "no-source",
-          route: "unknown",
-          bytes: 0,
-          elapsedMs: 0,
-        });
-        return null;
-      }
-      // The provider may already have injected the source; adopting it here
-      // keeps later files from asking again.
-      this.lanContentSource = acquired;
+    const retry = await waitLanSourceForRetry({
+      cached: this.lanContentSource,
+      provider: this.lanSourceProvider,
+      diagnostics: this.lanDiagnostics,
+      hint,
+    });
+    this.lanContentSource = retry.source;
+    if (retry.error !== undefined) {
+      this.diag?.log("execute", "LAN source acquisition failed; falling back", {
+        error: describeError(retry.error),
+      });
+    } else if (retry.source !== null) {
       this.diag?.log("execute", "LAN source acquired for download", {
         path: hint.path,
         size: hint.size,
       });
-      return acquired;
-    } catch (error) {
-      this.recordLanAttempt({
-        outcome: "fallback",
-        reason: "source-error",
-        route: "unknown",
-        bytes: 0,
-        elapsedMs: 0,
-      });
-      this.diag?.log("execute", "LAN source acquisition failed; falling back", {
-        error: describeError(error),
-      });
-      return null;
     }
+    return retry.source;
   }
 
   /**
@@ -2194,11 +2300,11 @@ export class OneDriveClient {
    *  the 2026-10-27 channel breaker. Never reads error evidence fields
    *  (`tier`, `attempts`, `transferredBytes`) — only the status the transport
    *  reported, via the same classifier the run metrics already use. */
-  private noteCdnTierFailure(error: unknown): void {
+  private noteCdnTierFailure(error: unknown, signal: AbortSignal | null): void {
     if (!isTransportLevelDownloadFailure(error)) {
       this.cdnFailedThisRound = true;
     }
-    if (rawAttemptStatus(error, this.abortSignal) !== "network") return;
+    if (rawAttemptStatus(error, signal) !== "network") return;
     this.cdnTransportFailuresThisRound++;
     if (
       this.cdnTransportFailuresThisRound < DOWNLOAD_CDN_TRANSPORT_FAILURE_LIMIT
@@ -2842,8 +2948,14 @@ export class OneDriveClient {
     ) => Promise<T>;
     afterContentShortcut?: (value: T) => void;
     afterHintDownload?: (value: T) => void;
+    /** S2 (2026-12-12): per-download take-over control; absent = round signal only. */
+    switchControl?: DownloadSwitchControl;
   }): Promise<T> {
-    throwIfAborted(this.abortSignal);
+    const switchControl = input.switchControl;
+    const downloadSignal = switchControl === undefined
+      ? this.abortSignal
+      : combineAbortSignals(this.abortSignal, switchControl.signal);
+    throwIfAborted(downloadSignal);
     // The one place a download's financials are decided (2026-10-27 ladder):
     // the log line below and every deadline in this waterfall read this value.
     // Priced before the gate so the slow-connection gate can judge a window
@@ -2902,10 +3014,11 @@ export class OneDriveClient {
         observedAttempt++;
         const fetchStartedAt = this.beginMetricAttempt("downloadUrl");
         try {
+          switchControl?.setTier("downloadUrl", true);
           const result = await withAbortableTimeout(
             (signal) => input.loadDownloadUrl(url, signal, slowGate),
             channelRemaining(),
-            this.abortSignal,
+            downloadSignal,
           );
           this.finishMetricAttempt(
             "downloadUrl",
@@ -2918,15 +3031,18 @@ export class OneDriveClient {
         } catch (error) {
           this.finishMetricAttempt(
             "downloadUrl",
-            rawAttemptStatus(error, this.abortSignal),
+            rawAttemptStatus(error, downloadSignal),
             fetchStartedAt,
             0,
             0,
             transferredBytesFromError(error),
           );
+          // S2: a take-over cancel is neither a transport failure nor a host
+          // abort — stop here instead of retrying or falling back to requestUrl.
+          if (isSwitchRequested(switchControl)) throw error;
           // 宿主掐断的 AbortError（手机切后台）不是取消；改走 requestUrl。
-          const hostAborted = isUnrequestedAbortError(error, this.abortSignal);
-          if (!hostAborted && isRangeCancel(error, this.abortSignal)) throw error;
+          const hostAborted = isUnrequestedAbortError(error, downloadSignal);
+          if (!hostAborted && isRangeCancel(error, downloadSignal)) throw error;
           if (isResponseByteBudgetError(error)) throw error;
           let err = hostAborted ? this.toRequestError(error, url, false, undefined, "GET") : error;
           if (
@@ -2934,9 +3050,12 @@ export class OneDriveClient {
             || (err as { status?: number }).status === 0
           ) {
             observedAttempt++;
+            // requestUrl cannot be cancelled: from here on a take-over must not
+            // interrupt this file (the bytes would be paid twice for nothing).
+            switchControl?.setTier("downloadUrl", false);
             const fallbackStartedAt = this.beginMetricAttempt("downloadUrl");
             try {
-              throwIfAborted(this.abortSignal);
+              throwIfAborted(downloadSignal);
               const response = await withTimeout(
                 requestUrl({ url, method: "GET" }),
                 channelRemaining(),
@@ -2953,11 +3072,11 @@ export class OneDriveClient {
             } catch (fallbackErr) {
               this.finishMetricAttempt(
                 "downloadUrl",
-                rawAttemptStatus(fallbackErr, this.abortSignal),
+                rawAttemptStatus(fallbackErr, downloadSignal),
                 fallbackStartedAt,
               );
               if (isResponseByteBudgetError(fallbackErr)) throw fallbackErr;
-              err = isUnrequestedAbortError(fallbackErr, this.abortSignal) ? this.toRequestError(fallbackErr, url, false, undefined, "GET") : fallbackErr;
+              err = isUnrequestedAbortError(fallbackErr, downloadSignal) ? this.toRequestError(fallbackErr, url, false, undefined, "GET") : fallbackErr;
             }
           }
           if (isUncancellableRequestTimeout(err)) {
@@ -2976,7 +3095,7 @@ export class OneDriveClient {
             `${input.operationName} "${input.filePath}" — CDN retry ${attempt + 1}/${maxAttempts}, remainingMs=${remaining}`,
             requestErrorMessage(err),
           );
-          await sleepWithAbort(RETRY_BASE_MS, this.abortSignal);
+          await sleepWithAbort(RETRY_BASE_MS, downloadSignal);
         }
       }
       throw new OneDriveError(
@@ -3007,6 +3126,7 @@ export class OneDriveClient {
 
     if (this.downloadMethod === "content" && input.driveItemId) {
       const tierStartMs = Date.now();
+      switchControl?.setTier("content", false);
       try {
         const apiPath = `${APP_FOLDER_PATHS.filePath(
           this.getStorageVaultName(input.vaultName),
@@ -3016,6 +3136,8 @@ export class OneDriveClient {
         input.afterContentShortcut?.(value);
         return value;
       } catch (caught) {
+        // S2: a take-over cancel never falls through to another tier.
+        if (isSwitchRequested(switchControl)) throw caught;
         // A3: stamp the tier on the error itself so both this tier's warn line
         // and any error that escapes carry "where the waterfall died".
         const err = stampDownloadTier(caught, "content");
@@ -3050,6 +3172,7 @@ export class OneDriveClient {
         input.afterHintDownload?.(value);
         return value;
       } catch (caught) {
+        if (isSwitchRequested(switchControl)) throw caught;
         const err = stampDownloadTier(caught, "downloadUrl");
         if (isResponseByteBudgetError(err)) throw err;
         this.diag?.warn(
@@ -3057,7 +3180,7 @@ export class OneDriveClient {
           `${input.operationName} "${input.filePath}" — downloadUrl failed, trying item metadata`,
           { ...downloadErrorData(err), tierMs: Date.now() - tierStartMs },
         );
-        this.noteCdnTierFailure(err);
+        this.noteCdnTierFailure(err, downloadSignal);
         remainingMs();
       }
     }
@@ -3067,8 +3190,9 @@ export class OneDriveClient {
     // window is not re-opened for it.
     if (input.driveItemId && !this.cdnCircuitOpenThisRound && cdnWindowLeftMs() > 0) {
       const tierStartMs = Date.now();
+      switchControl?.setTier("itemMetadata", false);
       try {
-        throwIfAborted(this.abortSignal);
+        throwIfAborted(downloadSignal);
         const metaResp = await this.request(
           "GET",
           `/me/drive/items/${input.driveItemId}?select=id,name,size,file,@microsoft.graph.downloadUrl`,
@@ -3089,6 +3213,7 @@ export class OneDriveClient {
           return value;
         }
       } catch (caught) {
+        if (isSwitchRequested(switchControl)) throw caught;
         const err = stampDownloadTier(caught, "itemMetadata");
         if (isResponseByteBudgetError(err)) throw err;
         if (isAuthExpired(err)) metadataAuthError = err;
@@ -3097,7 +3222,7 @@ export class OneDriveClient {
           `${input.operationName} "${input.filePath}" — item metadata downloadUrl failed, trying path /content`,
           { ...downloadErrorData(err), tierMs: Date.now() - tierStartMs },
         );
-        this.noteCdnTierFailure(err);
+        this.noteCdnTierFailure(err, downloadSignal);
         remainingMs();
       }
     }
@@ -3114,6 +3239,7 @@ export class OneDriveClient {
     }
 
     const pathTierStartMs = Date.now();
+    switchControl?.setTier("contentFallback", false);
     try {
       this.diag?.log(
         "onedrive",
@@ -3127,6 +3253,7 @@ export class OneDriveClient {
       this.downloadMethod = "content";
       return value;
     } catch (caught) {
+      if (switchControl?.requested === true) throw caught;
       const err = stampDownloadTier(caught, "pathContent");
       if (isResponseByteBudgetError(err)) throw err;
       if (isUncancellableRequestTimeout(err)) {
@@ -3149,7 +3276,7 @@ export class OneDriveClient {
     if (input.driveItemId) {
       const itemTierStartMs = Date.now();
       try {
-        throwIfAborted(this.abortSignal);
+        throwIfAborted(downloadSignal);
         this.diag?.log(
           "onedrive",
           `${input.operationName} "${input.filePath}" — executing item ID /content fallback, remainingMs=${remainingMs()}`,
@@ -3162,6 +3289,7 @@ export class OneDriveClient {
         this.downloadMethod = "content";
         return value;
       } catch (caught) {
+        if (isSwitchRequested(switchControl)) throw caught;
         // The last resort: this error is the one that escapes the waterfall,
         // so its tier is what the diagnostic report reads back.
         const err = stampDownloadTier(caught, "itemContent");
@@ -3377,89 +3505,95 @@ export class OneDriveClient {
         elapsedMs: 0,
       });
     } else {
-      // S5a: the first eligible file of a session may need to acquire the
-      // channel; later files reuse the installed source with no handshake.
-      // A stalled/broken attempt reconnects and retries LAN; the cloud is the
-      // last resort, not the first response to "the sender is busy".
-      let source = await this.resolveLanSource(lanHint);
-      for (let attempt = 0; source !== null; attempt += 1) {
-        const active = source;
-        const startedAt = Date.now();
-        try {
-          const result = await this.runLanAttempt(
-            filePath,
-            lanHint.size,
-            (signal) => active.downloadFile(lanHint, onProgress, signal),
-          );
-          const actual = await sha256Hex(result.bytes);
-          const elapsedMs = Date.now() - startedAt;
-          const route = await this.readLanRoute(active);
-          if (result.bytes.byteLength === lanHint.size
-            && actual === result.sha256.toLowerCase()
-            && (lanHint.expectedSha256 === undefined
-              || actual === lanHint.expectedSha256.toLowerCase())) {
-            if (route === "relay") {
-              // A relay is not the same-LAN path this feature promises; the
-              // cloud waterfall is the fallback, not a slower detour.
-              this.recordLanAttempt({
-                outcome: "fallback",
-                reason: "route-relay",
-                route,
-                bytes: result.bytes.byteLength,
-                elapsedMs,
-              });
-              this.diag?.log("execute", `LAN relay route; falling back: ${filePath}`);
+      // S1 (2026-12-12): the download never waits for a handshake; see
+      // `pickLanSource`. A channel that breaks mid-transfer still reconnects.
+      let source = this.pickLanSource(lanHint);
+      // 2026-12-13: the buffered lane also owns the single LAN channel, so a
+      // concurrent temp-file download must not abort its cloud stream for it.
+      const claimedChannel = source !== null;
+      if (claimedChannel) this.claimLanChannel();
+      try {
+        for (let attempt = 0; source !== null; attempt += 1) {
+          const active = source;
+          const startedAt = Date.now();
+          try {
+            const result = await this.runLanAttempt(
+              filePath,
+              lanHint.size,
+              (signal) => active.downloadFile(lanHint, onProgress, signal),
+            );
+            const actual = await sha256Hex(result.bytes);
+            const elapsedMs = Date.now() - startedAt;
+            const route = await this.readLanRoute(active);
+            if (result.bytes.byteLength === lanHint.size
+              && actual === result.sha256.toLowerCase()
+              && (lanHint.expectedSha256 === undefined
+                || actual === lanHint.expectedSha256.toLowerCase())) {
+              if (route === "relay") {
+                // A relay is not the same-LAN path this feature promises; the
+                // cloud waterfall is the fallback, not a slower detour.
+                this.recordLanAttempt({
+                  outcome: "fallback",
+                  reason: "route-relay",
+                  route,
+                  bytes: result.bytes.byteLength,
+                  elapsedMs,
+                });
+                this.diag?.log("execute", `LAN relay route; falling back: ${filePath}`);
+              } else {
+                this.recordLanAttempt({
+                  outcome: "hit",
+                  route,
+                  bytes: result.bytes.byteLength,
+                  elapsedMs,
+                });
+                this.diag?.log("execute", `LAN content hit: ${filePath}`, {
+                  bytes: result.bytes.byteLength,
+                });
+                return result.bytes;
+              }
             } else {
               this.recordLanAttempt({
-                outcome: "hit",
+                outcome: "rejected",
+                reason: "hash-mismatch",
                 route,
                 bytes: result.bytes.byteLength,
                 elapsedMs,
               });
-              this.diag?.log("execute", `LAN content hit: ${filePath}`, {
-                bytes: result.bytes.byteLength,
-              });
-              return result.bytes;
+              this.diag?.log("execute", `LAN content rejected; falling back: ${filePath}`);
             }
-          } else {
+            // A completed but unusable payload is not a stall; resending it would
+            // only move the same bytes again.
+            break;
+          } catch (error) {
+            const retryable = this.abortSignal?.aborted !== true
+              && attempt + 1 < LAN_TRANSFER_RETRY_ATTEMPTS
+              && isRetryableLanFailure(error);
+            const route = await this.readLanRoute(active);
             this.recordLanAttempt({
-              outcome: "rejected",
-              reason: "hash-mismatch",
+              outcome: "fallback",
+              reason: "source-error",
               route,
-              bytes: result.bytes.byteLength,
-              elapsedMs,
+              bytes: 0,
+              elapsedMs: Date.now() - startedAt,
             });
-            this.diag?.log("execute", `LAN content rejected; falling back: ${filePath}`);
+            this.diag?.log(
+              "execute",
+              retryable
+                ? `LAN content failed; reconnecting LAN: ${filePath}`
+                : `LAN content failed; falling back: ${filePath}`,
+              { error: describeError(error) },
+            );
+            if (!retryable) break;
+            this.lanContentSource = null;
+            await new Promise<void>((resolve) => {
+              compatSetTimeout(resolve, LAN_TRANSFER_RETRY_DELAY_MS);
+            });
+            source = await this.resolveLanSource(lanHint);
           }
-          // A completed but unusable payload is not a stall; resending it would
-          // only move the same bytes again.
-          break;
-        } catch (error) {
-          const retryable = this.abortSignal?.aborted !== true
-            && attempt + 1 < LAN_TRANSFER_RETRY_ATTEMPTS
-            && isRetryableLanFailure(error);
-          const route = await this.readLanRoute(active);
-          this.recordLanAttempt({
-            outcome: "fallback",
-            reason: "source-error",
-            route,
-            bytes: 0,
-            elapsedMs: Date.now() - startedAt,
-          });
-          this.diag?.log(
-            "execute",
-            retryable
-              ? `LAN content failed; reconnecting LAN: ${filePath}`
-              : `LAN content failed; falling back: ${filePath}`,
-            { error: describeError(error) },
-          );
-          if (!retryable) break;
-          this.lanContentSource = null;
-          await new Promise<void>((resolve) => {
-            compatSetTimeout(resolve, LAN_TRANSFER_RETRY_DELAY_MS);
-          });
-          source = await this.resolveLanSource(lanHint);
         }
+      } finally {
+        if (claimedChannel) this.releaseLanChannel();
       }
     }
     return this.downloadFile(
@@ -3488,6 +3622,23 @@ export class OneDriveClient {
     onProgress: ((downloaded: number, total: number) => void) | undefined,
     lanHint: LanContentHint,
   ): Promise<DownloadToPathResult> {
+    const downloadCloud = (
+      progress: ((downloaded: number, total: number) => void) | undefined,
+      control?: DownloadSwitchControl,
+      resumeFrom = 0,
+    ): Promise<DownloadToPathResult> => this.downloadFileToPath(
+      vaultName,
+      filePath,
+      localPath,
+      adapter,
+      downloadUrl,
+      driveItemId,
+      fileSize,
+      expectedSha256,
+      progress,
+      control,
+      resumeFrom,
+    );
     const skipReason = this.lanSkipReason(lanHint);
     if (skipReason !== null) {
       this.recordLanAttempt({
@@ -3497,10 +3648,111 @@ export class OneDriveClient {
         bytes: 0,
         elapsedMs: 0,
       });
-    } else {
-      // S5a: same acquisition seam as the buffered lane. A stall reconnects
-      // and retries LAN before the cloud is considered.
-      let source = await this.resolveLanSource(lanHint);
+      return downloadCloud(onProgress);
+    }
+    // 2026-12-13: whatever this call already put on disk is an asset the cloud
+    // fallback can continue from. The baseline is read lazily, only when a LAN
+    // attempt actually starts: the cloud lane must keep starting synchronously
+    // (S1 zero-wait), and a take-over prefix is trusted without it.
+    let prefixAtEntry = 0;
+    const takeoverState = { cloudSettled: false, done: false, claimed: false };
+    let takeoverClaimed = false;
+    let cloudWroteBytes = false;
+    let takeoverPrefixUnproven = false;
+    // The single LAN channel is claimed at most once per call.
+    // `claimedByThisCall` tracks an unreleased claim so every exit path —
+    // including a take-over whose abort landed after the cloud finished —
+    // returns it exactly once.
+    let claimedByThisCall = false;
+    const takeClaim = (): void => {
+      claimedByThisCall = true;
+    };
+    const dropClaim = (): void => {
+      if (!claimedByThisCall) return;
+      claimedByThisCall = false;
+      this.releaseLanChannel();
+    };
+    try {
+      // S1 (2026-12-12): an already-open channel serves this file directly; the
+      // skip record is written after the attempt so a mid-file take-over does
+      // not count as "no source" as well.
+      let source = this.pickLanSource(lanHint, false);
+      if (source === null) {
+        // S2 (2026-12-12): the cloud starts now and a channel that opens while
+        // less than SWITCH_MAX_PROGRESS_RATIO is done takes the rest.
+        const control = createDownloadSwitchControl();
+        let ratio = 0;
+        const track = (done: number, total: number): void => {
+          if (done > 0) cloudWroteBytes = true;
+          ratio = total > 0 ? done / total : 0;
+          onProgress?.(done, total);
+        };
+        const takeover = this.armLanTakeover(
+          lanHint,
+          control,
+          () => ratio,
+          takeoverState,
+        );
+        try {
+          const clouded = await downloadCloud(track, control);
+          takeoverState.cloudSettled = true;
+          this.recordLanAttempt({
+            outcome: "skipped",
+            reason: "no-source",
+            route: "unknown",
+            bytes: 0,
+            elapsedMs: 0,
+          });
+          return clouded;
+        } catch (error) {
+          takeoverState.cloudSettled = true;
+          if (!isSwitchRequested(control)) throw error;
+          source = await takeover;
+          takeoverClaimed = takeoverState.claimed;
+          if (takeoverClaimed) {
+            // Hand the claim from the arming path to this call's release path.
+            takeoverState.claimed = false;
+            takeClaim();
+          }
+          if (source === null) {
+            // Nothing to hand the bytes to: one fresh cloud download, continuing
+            // from the prefix this attempt deliberately kept on the cancel.
+            dropClaim();
+            return downloadCloud(
+              onProgress,
+              undefined,
+              cloudWroteBytes
+                ? await this.resumeOffset(
+                    adapter,
+                    localPath,
+                    prefixAtEntry,
+                    true,
+                    lanHint.size,
+                  )
+                : 0,
+            );
+          }
+          if (takeoverClaimed && !cloudWroteBytes) {
+            // The cloud was cancelled before its first progress report, so a
+            // file on disk can only be an older attempt's leftover. Drop it
+            // before LAN starts; otherwise a LAN failure before its first
+            // write would make resumeOffset trust that stale prefix.
+            await safeRemove(adapter, localPath);
+            takeoverPrefixUnproven =
+              await this.partialDownloadBytes(adapter, localPath) > 0;
+          }
+          // The LAN writer truncates the temp path and writes from byte zero,
+          // so the kept cloud prefix is harmlessly replaced when LAN starts.
+        }
+      }
+      if (source !== null && !takeoverClaimed) {
+        this.claimLanChannel();
+        takeClaim();
+        // A path that still has the size it had before this attempt may be a
+        // stale `.part` from an earlier round; only a changed size proves the
+        // bytes on disk belong to this transfer.
+        prefixAtEntry = await this.partialDownloadBytes(adapter, localPath);
+      }
       for (let attempt = 0; source !== null; attempt += 1) {
         const active = source;
         const startedAt = Date.now();
@@ -3557,7 +3809,9 @@ export class OneDriveClient {
           }
           break;
         } catch (error) {
-          await adapter.remove(localPath).catch(() => undefined);
+          // 2026-12-13: keep the received prefix. A retry truncates and rewrites
+          // it from zero, and the cloud fallback below continues from whatever
+          // actually landed instead of restarting the whole file.
           const retryable = this.abortSignal?.aborted !== true
             && attempt + 1 < LAN_TRANSFER_RETRY_ATTEMPTS
             && isRetryableLanFailure(error);
@@ -3584,18 +3838,31 @@ export class OneDriveClient {
           source = await this.resolveLanSource(lanHint);
         }
       }
+      // The channel is free before the possibly long cloud fallback starts, so
+      // another download may take it over while this file finishes on cloud.
+      dropClaim();
+      const fallbackResumeFrom = takeoverPrefixUnproven
+        ? 0
+        : await this.resumeOffset(
+            adapter,
+            localPath,
+            prefixAtEntry,
+            takeoverClaimed,
+            lanHint.size,
+          );
+      return downloadCloud(
+        onProgress,
+        undefined,
+        fallbackResumeFrom,
+      );
+    } finally {
+      takeoverState.done = true;
+      if (takeoverState.claimed) {
+        takeoverState.claimed = false;
+        takeClaim();
+      }
+      dropClaim();
     }
-    return this.downloadFileToPath(
-      vaultName,
-      filePath,
-      localPath,
-      adapter,
-      downloadUrl,
-      driveItemId,
-      fileSize,
-      expectedSha256,
-      onProgress,
-    );
   }
 
   /** Download directly to a local temp file.
@@ -3612,6 +3879,10 @@ export class OneDriveClient {
     fileSize = 0,
     expectedSha256?: string,
     onProgress?: (downloaded: number, total: number) => void,
+    /** S2 (2026-12-12): optional take-over control; absent keeps today's behaviour. */
+    switchControl?: DownloadSwitchControl,
+    /** 2026-12-13: bytes already on disk that the cloud should continue from. */
+    resumeFrom = 0,
   ): Promise<DownloadToPathResult> {
     const {
       maxBytes: maxResponseBytes,
@@ -3622,7 +3893,11 @@ export class OneDriveClient {
     // length here; the next attempt re-requests `Range: bytes=<offset>-` and
     // re-seeds the hash from the prefix. The offset survives across tiers
     // (same file) and is reset by any full-buffer (requestUrl) write.
-    const resumeState: DownloadResumeState = { offset: 0 };
+    const resumeState: DownloadResumeState = {
+      offset: Number.isFinite(resumeFrom) && resumeFrom > 0
+        ? Math.floor(resumeFrom)
+        : 0,
+    };
     try {
       return await this.downloadWithWaterfall({
       operationName: "downloadFileToPath",
@@ -3632,6 +3907,7 @@ export class OneDriveClient {
       driveItemId,
       fileSize,
       onProgress,
+      switchControl,
       loadDownloadUrl: async (url, signal, slowGate) => {
         const result = await downloadUrlFetchToBinaryFile(
           url,
@@ -3680,7 +3956,9 @@ export class OneDriveClient {
       // prefix is unreachable by any further retry, so discard it instead of
       // leaking it in tmp (the executor's failure path and the next fresh
       // attempt each also clean up).
-      if (resumeState.offset > 0) {
+      // A take-over cancel keeps the prefix on purpose: the caller resumes the
+      // cloud fallback from those bytes instead of restarting the file.
+      if (resumeState.offset > 0 && !isSwitchRequested(switchControl)) {
         resumeState.offset = 0;
         await safeRemove(adapter, localPath);
       }

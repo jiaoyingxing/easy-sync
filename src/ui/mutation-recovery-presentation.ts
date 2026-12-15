@@ -212,6 +212,28 @@ export function resolveOrdinaryResolutionActions(
   return null;
 }
 
+/**
+ * Timestamp the paused status line names.
+ *
+ * A continuing recovery event rewrites its history row in place, and that row
+ * keeps the original round's `endedAt` so its 耗时 stays that round's real
+ * duration (F54, field report 2026-12-12). The moment the event was last
+ * observed lives in `recovery.updatedAt`; "paused since" has to name that one,
+ * otherwise the frozen `endedAt` would date the pause back to the round that
+ * first recorded the event.
+ */
+export function resolvePausedStatusTimestamp(input: {
+  autoSyncPaused: boolean;
+  latestHistory?: {
+    endedAt: number;
+    recovery?: { updatedAt: number };
+  };
+  lastSyncTime: number;
+}): number {
+  if (!input.autoSyncPaused || !input.latestHistory) return input.lastSyncTime;
+  return input.latestHistory.recovery?.updatedAt ?? input.latestHistory.endedAt;
+}
+
 export function mutationRecoveryBlockReasonText(
   reason: MutationRecoveryBlockReason | null | undefined,
   t: Translator,

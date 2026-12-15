@@ -121,6 +121,8 @@ describe("plan reason vocabulary contract (刀 1)", () => {
       "unanchored-shared-folder",
       "anchored-folder-missing-local",
       "anchored-folder-missing-remote",
+      // 见证加载域（state-v2-authority-witness.ts 的 StateV2AuthorityWitnessLoadError.reason）
+      "authority-witness-unreadable",
       // typeof 守卫（diagnostic-report-evidence.ts），非词汇比较
       "string",
     ]);

@@ -3135,6 +3135,19 @@ body.is-mobile
   stroke-width: 2;
 }
 
+/* 文件夹整夹已释放（派生标记）：与「仅云端」行同一枚蓝云，但在文件夹行上，
+   只作状态标注、不可点击。排除标记（圆圈斜杠）优先，两者不会同时画出。 */
+.easy-sync-scope-mark.is-cloud {
+  color: var(--color-blue, #4c8dff);
+}
+
+/* 文件夹行的蓝云与「仅云端」文件行同一枚图标、同一尺寸：它表示同一种状态，
+   只是挂在文件夹上；12px 的排除标记尺寸会让它看起来像另一种小标记。 */
+.easy-sync-scope-mark.is-cloud .svg-icon {
+  width: 14px;
+  height: 14px;
+}
+
 /* 「仅云端」详情卡：文件名 + 事实行列表。 */
 .easy-sync-cloud-only-detail-name {
   margin-bottom: 12px;

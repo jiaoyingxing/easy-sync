@@ -54,6 +54,7 @@ import type {
   LanContentSource,
   LanSourceProvider,
 } from "../../sync/lan-content-source";
+import { pickLanSourceForDownload } from "../../sync/lan-content-source";
 import {
   normalizeLanRouteType,
   type LanDiagnosticReason,
@@ -1413,42 +1414,19 @@ export class WebDavProvider implements SyncProvider {
   }
 
   /**
-   * Resolve the source for one attempt: the installed one, or one acquired by
-   * the provider within its own bounded window. A provider failure is a normal
-   * fallback, never an error for the caller; no retry loop lives here.
+   * S1 (2026-12-12): the source this download may use right now — never a
+   * handshake waited for. Same rule as `OneDriveClient.pickLanSource`.
    */
-  private async resolveLanSource(
-    hint: LanContentHint,
-  ): Promise<LanContentSource | null> {
-    if (this.lanContentSource !== null) return this.lanContentSource;
-    const provider = this.lanSourceProvider;
-    if (provider === null) return null;
-    try {
-      const acquired = await provider.acquire(hint);
-      if (acquired === null) {
-        this.recordLanAttempt({
-          outcome: "skipped",
-          reason: "no-source",
-          route: "unknown",
-          bytes: 0,
-          elapsedMs: 0,
-        });
-        return null;
-      }
-      // The provider may already have injected the source; adopting it here
-      // keeps later files from asking again.
-      this.lanContentSource = acquired;
-      return acquired;
-    } catch {
-      this.recordLanAttempt({
-        outcome: "fallback",
-        reason: "source-error",
-        route: "unknown",
-        bytes: 0,
-        elapsedMs: 0,
-      });
-      return null;
-    }
+  private pickLanSource(hint: LanContentHint): LanContentSource | null {
+    const picked = pickLanSourceForDownload({
+      cached: this.lanContentSource,
+      provider: this.lanSourceProvider,
+      enabled: this.lanAccelerationEnabled,
+      diagnostics: this.lanDiagnostics,
+      hint,
+    });
+    if (picked.stale) this.lanContentSource = null;
+    return picked.source;
   }
 
   private recordLanAttempt(snapshot: {
@@ -1477,6 +1455,9 @@ export class WebDavProvider implements SyncProvider {
   /**
    * S2: LAN-first buffered download. Same fallback rule as OneDrive; the LAN
    * attempt runs before the cloud read so request budgets stay clean.
+   *
+   * S1 (2026-12-12): only an already-open channel is tried here; the download
+   * never waits for a handshake (see `pickLanSource`).
    */
   async downloadFileWithLan(
     vaultName: string,
@@ -1499,7 +1480,8 @@ export class WebDavProvider implements SyncProvider {
         elapsedMs: 0,
       });
     } else {
-      const source = await this.resolveLanSource(lanHint);
+      // S1 (2026-12-12): never wait for a handshake here; see `pickLanSource`.
+      const source = this.pickLanSource(lanHint);
       if (source !== null) {
         const startedAt = Date.now();
         try {
@@ -1590,7 +1572,8 @@ export class WebDavProvider implements SyncProvider {
         elapsedMs: 0,
       });
     } else {
-      const source = await this.resolveLanSource(lanHint);
+      // S1 (2026-12-12): same no-wait rule on the temp-file lane.
+      const source = this.pickLanSource(lanHint);
       if (source !== null) {
         const startedAt = Date.now();
         try {

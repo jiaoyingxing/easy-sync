@@ -492,6 +492,185 @@ describe("main sync entry guards", () => {
     });
   });
 
+  it("freezes the original round's end on a continuing recovery row and advances only its last-observed time", async () => {
+    // F54（2026-12-12 现场）：这条历史行原位改写时若把 endedAt 推到"现在"，
+    // 耗时＝endedAt-startedAt 会一路长到几万秒（现场 22507 s，真实一轮 6.055 s）。
+    // 契约：endedAt 冻结在首轮；「最近一次核对」由 recovery.updatedAt 承载。
+    const plugin = makePlugin();
+    const originalEndedAt = 1_797_062_233_667;
+    const latestObservedAt = originalEndedAt + 22_507_000;
+    const addSyncHistory = vi.fn().mockResolvedValue(undefined);
+    plugin.state = {
+      isV2StateActive: true,
+      syncHistory: [{
+        id: "1797062227612-1797062233667",
+        mode: "auto",
+        status: "partial",
+        startedAt: 1_797_062_227_612,
+        endedAt: originalEndedAt,
+        uploaded: 1,
+        downloaded: 0,
+        deleted: 0,
+        conflicts: 0,
+        skipped: 0,
+        errors: 1,
+        message: "",
+        files: [],
+        recovery: {
+          state: "blocked",
+          total: 1,
+          settled: 0,
+          remaining: 1,
+          updatedAt: originalEndedAt,
+          blockReason: "facts-changed",
+          blockedOperationId: "1797062230296-41-upload",
+        },
+      }],
+      mutationLedger: [],
+      addSyncHistory,
+    } as never;
+
+    await (plugin as never as {
+      updatePriorMutationRecoveryHistory: (
+        result: SyncResult,
+        context: {
+          priorTotal: number;
+          priorRemaining: number;
+          newRemaining: number;
+        },
+        endedAt: number,
+      ) => Promise<unknown>;
+    }).updatePriorMutationRecoveryHistory(
+      {
+        ...okResult(),
+        success: false,
+        errors: 1,
+        mutationRecovery: {
+          state: "blocked" as const,
+          total: 1,
+          settled: 0,
+          remaining: 1,
+          retryAfterSeconds: null,
+          blockReason: "facts-changed",
+          blockedOperationId: "1797062230296-41-upload",
+        },
+      },
+      { priorTotal: 1, priorRemaining: 1, newRemaining: 0 },
+      latestObservedAt,
+    );
+
+    expect(addSyncHistory).toHaveBeenCalledOnce();
+    const written = addSyncHistory.mock.calls[0]?.[0] as SyncHistoryEntry;
+    expect(written.id).toBe("1797062227612-1797062233667");
+    // 首轮的真实耗时（6.055 s）不再被"进行中"刷新吞掉。
+    expect(written.endedAt).toBe(originalEndedAt);
+    expect(written.endedAt - written.startedAt).toBe(6_055);
+    expect(written.recovery?.state).toBe("blocked");
+    expect(written.recovery?.updatedAt).toBe(latestObservedAt);
+  });
+
+  it("keeps the original round's end when the scheduler refreshes the same recovery row", async () => {
+    // 第二条写入路径（调度器状态刷新）也必须守同一条契约：只有 updatedAt 前进。
+    const plugin = makePlugin();
+    const originalEndedAt = 1_797_062_233_667;
+    const addSyncHistory = vi.fn().mockResolvedValue(undefined);
+    plugin.state = {
+      isV2StateActive: true,
+      syncHistory: [{
+        id: "1797062227612-1797062233667",
+        mode: "auto",
+        status: "partial",
+        startedAt: 1_797_062_227_612,
+        endedAt: originalEndedAt,
+        uploaded: 1,
+        downloaded: 0,
+        deleted: 0,
+        conflicts: 0,
+        skipped: 0,
+        errors: 1,
+        message: "",
+        files: [],
+        recovery: {
+          state: "blocked",
+          total: 1,
+          settled: 0,
+          remaining: 1,
+          updatedAt: originalEndedAt,
+          blockReason: "facts-changed",
+          blockedOperationId: "1797062230296-41-upload",
+        },
+      }],
+      mutationLedger: [{
+        intent: { operationId: "1797062230296-41-upload", path: "logs/probe_all.log" },
+        receipt: null,
+      }],
+      mutationRecoveryQuarantine: [],
+      addSyncHistory,
+    } as never;
+    plugin.syncExecutor = {
+      isRunning: false,
+      hasSideActionsInFlight: false,
+      canResolveMutationRecovery: vi.fn().mockReturnValue(true),
+    } as never;
+
+    await (plugin as never as {
+      updateActiveMutationRecoveryHistory: (
+        update: (recovery: unknown) => unknown,
+      ) => Promise<void>;
+    }).updateActiveMutationRecoveryHistory((previous) => ({
+      ...(previous as Record<string, unknown>),
+      state: "waiting-network",
+      updatedAt: originalEndedAt + 60_000,
+    }));
+
+    expect(addSyncHistory).toHaveBeenCalledOnce();
+    const written = addSyncHistory.mock.calls[0]?.[0] as SyncHistoryEntry;
+    expect(written.endedAt).toBe(originalEndedAt);
+    expect(written.recovery?.updatedAt).toBe(originalEndedAt + 60_000);
+  });
+
+  it("creates a recovery history row from the current observation, not an old intent timestamp", async () => {
+    const plugin = makePlugin();
+    const now = 2_000_000_000_000;
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    const addSyncHistory = vi.fn().mockResolvedValue(undefined);
+    plugin.state = {
+      isV2StateActive: true,
+      syncHistory: [],
+      mutationLedger: [{
+        intent: {
+          operationId: "old-unreceipted-upload",
+          path: "notes/a.md",
+          createdAt: now - 7_200_000,
+        },
+        receipt: null,
+      }],
+      mutationRecoveryQuarantine: [],
+      hasMutationLedgerCorruption: false,
+      hasMutationRecoveryQuarantineCorruption: false,
+      addSyncHistory,
+    } as never;
+    plugin.syncExecutor = {
+      isRunning: false,
+      hasSideActionsInFlight: false,
+      canResolveMutationRecovery: vi.fn().mockReturnValue(false),
+    } as never;
+
+    await (plugin as never as {
+      updateActiveMutationRecoveryHistory: (
+        update: (recovery: unknown) => unknown,
+      ) => Promise<void>;
+    }).updateActiveMutationRecoveryHistory((previous) => ({
+      ...(previous as Record<string, unknown>),
+      updatedAt: now,
+    }));
+
+    expect(addSyncHistory).toHaveBeenCalledOnce();
+    const written = addSyncHistory.mock.calls[0]?.[0] as SyncHistoryEntry;
+    expect(written.startedAt).toBe(now);
+    expect(written.endedAt).toBe(now);
+  });
+
   it("derives display paths blocked-first, deduped, without changing execution state", () => {
     const plugin = makePlugin();
     plugin.state = {

@@ -64,6 +64,17 @@ export interface StateV2AuthorityWitnessPaths {
   next: string;
 }
 
+/**
+ * Facts of a witness restored from its own interrupted publication. Internal
+ * to this module: callers receive them only through the store's callback.
+ */
+interface StateV2AuthorityWitnessRecoveryFacts {
+  /** Bytes the interrupted publication left in the committed slot. */
+  committedBytes: number;
+  /** Revision of the staged candidate that was promoted back. */
+  revision: number;
+}
+
 export type StateV2AuthorityWitnessLoadFailureReason =
   | "authority-witness-presence-unreadable"
   | "authority-witness-unreadable"
@@ -86,11 +97,25 @@ export class StateV2AuthorityWitnessLoadError extends Error {
  * The manifest remains the actual cutover point. This witness is published
  * only after that manifest is committed, so a missing manifest on a later
  * startup can no longer be confused with a never-migrated V1 vault.
+ *
+ * A publication writes `next` first and promotes it to `committed`, so an
+ * interrupted promote (host killed mid-write, mobile backgrounding) can leave
+ * `committed` holding a byte prefix of the staged payload. `load()` restores
+ * exactly that shape from the staged slot; every other unreadable committed
+ * value stays fail-closed and keeps the reset exit.
  */
 export class StateV2AuthorityWitnessStore {
   constructor(
     private readonly adapter: DataAdapter,
     private readonly paths: StateV2AuthorityWitnessPaths,
+    /**
+     * Receipt for a restored interrupted publication. The caller owns the
+     * diagnostic line; the user-visible state is simply "loaded", because the
+     * restored value is the candidate that publication had already verified.
+     */
+    private readonly onInterruptedPublicationRecovered?: (
+      facts: StateV2AuthorityWitnessRecoveryFacts,
+    ) => void,
   ) {}
 
   async load(): Promise<StateV2AuthorityWitness | null> {
@@ -109,9 +134,18 @@ export class StateV2AuthorityWitnessStore {
       );
     }
 
-    const committed = committedPresent
-      ? await this.readRequired(this.paths.committed)
-      : null;
+    let committed: StateV2AuthorityWitness | null = null;
+    if (committedPresent) {
+      try {
+        committed = await this.readRequired(this.paths.committed);
+      } catch (error) {
+        if (!(error instanceof StateV2AuthorityWitnessLoadError)) throw error;
+        if (error.reason !== "authority-witness-unreadable") throw error;
+        // A restored publication consumed (or already matched) the staged
+        // slot, so the reconciliation below must not run again.
+        return this.recoverInterruptedPublication(error, stagedPresent);
+      }
+    }
     let staged: StateV2AuthorityWitness | null = null;
     if (stagedPresent) {
       try {
@@ -518,6 +552,85 @@ export class StateV2AuthorityWitnessStore {
     await this.removeIfExists(this.paths.next);
   }
 
+  /**
+   * Restore a committed witness that an interrupted publication left as a
+   * byte prefix of its own staged candidate.
+   *
+   * `publish()` writes `next` first, verifies it, and removes it only after
+   * the committed read-back matches; both slots carry the same
+   * `JSON.stringify(witness)` payload. Committed bytes that are a strict
+   * prefix of a valid staged witness can therefore only be that publication
+   * half-written — no other writer produces those bytes, and an older or
+   * foreign record is never a prefix of a longer valid one. Everything else
+   * (unusable staged slot, non-prefix content, failed promote read-back)
+   * rethrows the original block, so unproven shapes keep the reset exit.
+   */
+  private async recoverInterruptedPublication(
+    committedError: StateV2AuthorityWitnessLoadError,
+    stagedPresent: boolean,
+  ): Promise<StateV2AuthorityWitness> {
+    const facts: string[] = [];
+    const committedRaw = await this.readRawWitness(this.paths.committed);
+    facts.push(
+      committedRaw === null
+        ? "committed=unreadable"
+        : `committedBytes=${committedRaw.length}`,
+    );
+    if (!stagedPresent) {
+      facts.push("staged=none");
+      throw this.unreadableCommittedWitness(facts, committedError);
+    }
+    const stagedRaw = await this.readRawWitness(this.paths.next);
+    const staged = stagedRaw === null ? null : parseActiveWitness(stagedRaw);
+    if (staged === null || stagedRaw === null) {
+      facts.push("staged=unusable");
+      throw this.unreadableCommittedWitness(facts, committedError);
+    }
+    if (committedRaw === null) {
+      facts.push("staged=unproven");
+      throw this.unreadableCommittedWitness(facts, committedError);
+    }
+    if (!stagedRaw.startsWith(committedRaw)) {
+      facts.push("staged=not-a-prefix");
+      throw this.unreadableCommittedWitness(facts, committedError);
+    }
+    try {
+      await this.adapter.write(this.paths.committed, stagedRaw);
+      const promoted = await this.readRequired(this.paths.committed);
+      if (!sameWitness(promoted, staged)) {
+        throw new Error("V2 authority witness recovery read-back mismatch");
+      }
+    } catch {
+      facts.push("staged=promote-failed");
+      throw this.unreadableCommittedWitness(facts, committedError);
+    }
+    await this.removeIfExists(this.paths.next);
+    this.onInterruptedPublicationRecovered?.({
+      committedBytes: committedRaw.length,
+      revision: staged.revision,
+    });
+    return staged;
+  }
+
+  private async readRawWitness(path: string): Promise<string | null> {
+    try {
+      return await this.adapter.read(path);
+    } catch {
+      return null;
+    }
+  }
+
+  private unreadableCommittedWitness(
+    facts: readonly string[],
+    cause: unknown,
+  ): StateV2AuthorityWitnessLoadError {
+    return new StateV2AuthorityWitnessLoadError(
+      "authority-witness-unreadable",
+      `V2 authority witness is unreadable (${facts.join(", ")})`,
+      cause,
+    );
+  }
+
   private async readRequired(path: string): Promise<StateV2AuthorityWitness> {
     let value: unknown;
     try {
@@ -583,6 +696,21 @@ export function validateStateV2AuthorityWitness(
     )
   ) {
     throw new Error("V2 authority witness has an unsupported format");
+  }
+}
+
+/**
+ * Parse one staged witness payload, or null when it is not a complete active
+ * witness. Only the interrupted-publication recovery reads staged content
+ * this way: an unusable staged value is not an authority candidate.
+ */
+function parseActiveWitness(raw: string): StateV2AuthorityWitness | null {
+  try {
+    const value: unknown = JSON.parse(raw);
+    validateStateV2AuthorityWitness(value);
+    return value;
+  } catch {
+    return null;
   }
 }
 

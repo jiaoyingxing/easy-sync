@@ -2,15 +2,21 @@ import type { SyncScope } from "./types";
 import { sameSyncScope } from "./types";
 
 /**
- * F49 (2026-12-11): device-local proof records for a repeated folder identity
+ * F49 (2026-12-11): device-local proof records for a repeated remote identity
  * contradiction — the committed remote id is gone while a *different* live
  * object occupies the same path.
+ *
+ * F56 (2026-12-13) reuses the same store for the file-level delete-local guard:
+ * the committed index says a file was deleted while the live cloud still holds
+ * it (usually the same id). Both shapes mean "the incremental delta never
+ * repaired the index", so both resolve through the same one-shot complete
+ * snapshot instead of through a state write from the execution path.
  *
  * This module owns only the store's shape and pure transitions. It never reads
  * or writes plugin data: `StateManager` is the single writer and calls these
  * helpers inside its commit. The records never decide sync actions; they only
  * let the next round force one complete remote snapshot so the index stops
- * carrying a phantom identity.
+ * carrying a phantom identity (F49) or a phantom deletion (F56).
  *
  * Bounded on purpose: newest 20 entries, entries older than six hours pruned,
  * and one forced snapshot per (path, expected, observed) tuple. The tuple key

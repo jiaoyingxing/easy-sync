@@ -22,7 +22,7 @@
  * could diverge from the file that owns it.
  */
 
-import { sameSyncScope, type SyncScope } from "./types";
+import { sameSyncScope, SyncActionType, type SyncScope } from "./types";
 
 const CLOUD_ONLY_RECORDS_KIND = "cloud-only-records";
 const CLOUD_ONLY_RECORDS_SCHEMA_VERSION = 1;
@@ -391,6 +391,54 @@ export function upsertCloudOnlyEntryV1(
   return { ...current, everEnabled: true, entries };
 }
 
+/**
+ * Add or replace a whole batch in one family object.
+ *
+ * A folder release must not write the family once per file: every write stages
+ * and re-reads the entire family, so N sequential upserts cost O(N²) bytes and
+ * N generations. This applies the same identity rule as the single-entry
+ * upsert (remote id first, path as fallback) and returns `null` — refusing the
+ * **whole** batch — when any path is ineligible or the family would exceed its
+ * ceiling. A partial batch would record only some of the files the caller is
+ * about to delete, which is the unexplained-absence shape this family exists
+ * to prevent.
+ */
+export function upsertCloudOnlyEntriesV1(
+  current: CloudOnlyRecordsV1,
+  incoming: readonly CloudOnlyEntryV1[],
+): CloudOnlyRecordsV1 | null {
+  if (incoming.length === 0) return current;
+  const byRemoteId = new Map<string, CloudOnlyEntryV1>();
+  const byPath = new Map<string, CloudOnlyEntryV1>();
+  for (const entry of current.entries) {
+    byRemoteId.set(entry.remoteId, entry);
+    byPath.set(entry.path, entry);
+  }
+  for (const raw of incoming) {
+    if (!isCloudOnlyEligiblePath(raw.path)) return null;
+    const collisions = new Set<CloudOnlyEntryV1>();
+    const existing = byRemoteId.get(raw.remoteId) ?? byPath.get(raw.path);
+    if (existing) collisions.add(existing);
+    const bySamePath = byPath.get(raw.path);
+    if (bySamePath) collisions.add(bySamePath);
+    // Match the single-entry upsert: an identity match and a path match can be
+    // two different peers. Drop every peer before inserting, or the family
+    // would carry two records at the same path and the strict reader would
+    // reject the whole family on the next load.
+    for (const collision of collisions) {
+      byRemoteId.delete(collision.remoteId);
+      byPath.delete(collision.path);
+    }
+    if (byRemoteId.size >= CLOUD_ONLY_MAX_ENTRIES) return null;
+    const entry = { ...raw };
+    byRemoteId.set(entry.remoteId, entry);
+    byPath.set(entry.path, entry);
+  }
+  const entries = [...byRemoteId.values()].sort((left, right) =>
+    left.path < right.path ? -1 : left.path > right.path ? 1 : 0);
+  return { ...current, everEnabled: true, entries };
+}
+
 /** Drop the records for these paths. Empty input returns the same object. */
 export function removeCloudOnlyEntriesV1(
   current: CloudOnlyRecordsV1,
@@ -470,4 +518,60 @@ export function sameCloudOnlyRecordsV1(
           && entry.unresolved === other.unresolved;
       })
     );
+}
+
+/** Device-level release-record rows. Two shapes share the same empty-path
+ *  slot: the family belongs to another cloud, or out-of-scope absences block
+ *  rebuilding it. Keeping the shape here keeps the executor's row builder a
+ *  one-call seam instead of another branch in a 40k-line file. */
+const CLOUD_ONLY_DEVICE_ROW_PATH = "";
+
+type CloudOnlyDeviceRowCode =
+  | "cloud-only-records-unreadable"
+  | "cloud-only-records-blocked-by-scope";
+
+interface CloudOnlyDeviceRow {
+  path: string;
+  actionType: SyncActionType.RetryLater;
+  issueCode: CloudOnlyDeviceRowCode;
+  reason: string;
+  updatedAt: number;
+}
+
+export function isCloudOnlyDeviceRowCode(code: string | undefined): boolean {
+  return code === "cloud-only-records-unreadable"
+    || code === "cloud-only-records-blocked-by-scope";
+}
+
+export function cloudOnlyDeviceRowTitleKey(code: string | undefined): string {
+  return code === "cloud-only-records-blocked-by-scope"
+    ? "syncView.cloudOnly.recoveryBlockedTitle"
+    : "syncView.cloudOnly.recordScopeMismatchTitle";
+}
+
+export function buildCloudOnlyDeviceRow(input: {
+  corrupt: boolean;
+  blockedByScope: boolean;
+  scopeMismatch: boolean;
+  translate: (key: string) => string;
+  now: number;
+}): CloudOnlyDeviceRow | null {
+  if (!input.corrupt) return null;
+  if (input.blockedByScope) {
+    return {
+      path: CLOUD_ONLY_DEVICE_ROW_PATH,
+      actionType: SyncActionType.RetryLater,
+      issueCode: "cloud-only-records-blocked-by-scope",
+      reason: input.translate("reason.cloudOnly.recoveryBlockedByScope"),
+      updatedAt: input.now,
+    };
+  }
+  if (!input.scopeMismatch) return null;
+  return {
+    path: CLOUD_ONLY_DEVICE_ROW_PATH,
+    actionType: SyncActionType.RetryLater,
+    issueCode: "cloud-only-records-unreadable",
+    reason: input.translate("reason.cloudOnly.recordsOtherCloud"),
+    updatedAt: input.now,
+  };
 }

@@ -1274,7 +1274,9 @@ describe("P0.2 — incomplete local scan causes zero mutation (real executor)", 
       failed: 0,
     });
     expect(mockAdapter.remove).toHaveBeenCalledWith(deletedRemotely.path);
-    expect(mockPrunePendingDeletes).toHaveBeenCalledWith([deletedRemotely.path]);
+    // 2026-12-13：自动删除不再保留同路径的确认行——计划自己就在执行这个路径，
+    // 旧行（开关刚打开时留下的那条）随本轮退场，不再以「待确认」继续挂着。
+    expect(mockPrunePendingDeletes).toHaveBeenCalledWith([]);
     expect(mockUpsertPendingDeletes).not.toHaveBeenCalled();
     expect(mutationState.beginMutationIntent).toHaveBeenCalledWith(expect.objectContaining({
       action: "deleteLocal",

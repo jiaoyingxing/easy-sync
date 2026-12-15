@@ -142,12 +142,20 @@ export async function public113MigrationInputDigest(
  * preparation". The canonical plan identity/revision guard still invalidates
  * a stale plan; binding this bookkeeping only made the migration invalidate
  * its own authorization.
+ *
+ * `acknowledged-rules` (2026-12-12 field incident, Android 1.1.3 -> 1.8.0):
+ * the settings page's "我知道了" collapses a rule row by rewriting this
+ * device-local UI memory. A user doing that while the migration prepared
+ * aborted the round with "before IndexedDB planner preparation". No cutover,
+ * ledger takeover or adoption path reads it, and `reset()` clears it, so it
+ * cannot speak for migration semantics.
  */
 const PUBLIC_113_SELF_CHURNING_PLUGIN_DATA_KEYS = [
   "easy-sync-history",
   "easy-sync-last-sync-time",
   "easy-sync-transfer-rates-window",
   "auto-sync-paused",
+  "acknowledged-rules",
   "easy-sync-plan-review-active",
   "easy-sync-plan-review-counts",
   "easy-sync-plan-review-items",

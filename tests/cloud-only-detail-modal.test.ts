@@ -73,7 +73,7 @@ describe("cloud-only detail card", () => {
   it("adds the scope-excluded hint in the existing muted hint slot", () => {
     const modal = new CloudOnlyDetailModal(
       {} as never,
-      { ...baseFacts, scopeExcluded: true },
+      { ...baseFacts, scopeExclusion: "folder" },
       t,
     );
     const created: string[] = [];
@@ -96,6 +96,36 @@ describe("cloud-only detail card", () => {
     modal.open();
 
     expect(created).toContain("cloudOnly.detail.scopeExcludedHint");
+    modal.close();
+  });
+
+  it("uses the size-specific hint when the ceiling excludes the path", () => {
+    const modal = new CloudOnlyDetailModal(
+      {} as never,
+      { ...baseFacts, scopeExclusion: "size" },
+      t,
+    );
+    const created: string[] = [];
+    const content = modal.contentEl as unknown as {
+      createDiv: (cls?: string) => {
+        setText: (value: string) => void;
+      };
+    };
+    const original = content.createDiv.bind(content);
+    content.createDiv = (cls?: string) => {
+      const el = original(cls);
+      const setText = el.setText.bind(el);
+      el.setText = (value: string) => {
+        created.push(value);
+        setText(value);
+      };
+      return el;
+    };
+
+    modal.open();
+
+    expect(created).toContain("cloudOnly.detail.sizeExcludedHint");
+    expect(created).not.toContain("cloudOnly.detail.scopeExcludedHint");
     modal.close();
   });
 

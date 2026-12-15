@@ -21,8 +21,11 @@ import {
  * - 排序方法在**视图原型**上（排序插件也在这里包，可组合）；
  * - 每个文件夹与根各有一个子节点容器，`setChildren` 是宿主把顺序交给树的
  *   唯一入口（本模块只在这里补行）；
- * - `onCreate` 负责造行并登记 `fileItems[path]`（本模块造完立刻撤销登记）；
- * - `sort()` 逐个容器调用 `setChildren(view.getSortedFolderItems(folder))`。
+ * - `onCreate` 负责造行并登记 `fileItems[path]`（虚拟文件行造完立刻撤销登记；
+ *   真实文件夹的行**保留**，宿主靠它渲染与刷新子节点）；
+ * - `sort()` 只遍历 `fileItems` 中登记过的行，逐个文件夹行调用
+ *   `setChildren(view.getSortedFolderItems(folder))`，再渲染根（2026-12-14 按
+ *   宿主 `app.js` 实测行为对齐，旧版假宿主「遍历全部文件夹」掩盖了缺键问题）。
  */
 
 function makeEl(): {
@@ -155,7 +158,17 @@ function makeApp(options: FakeViewOptions = {}) {
     ["/", { path: "/", children: [] }],
   ]);
   for (const path of options.withFolders ?? ["attachments", "notes"]) {
-    folders.set(path, { path, children: [] });
+    const record: FakeFolder = { path, children: [] };
+    folders.set(path, record);
+    // The vault tree owns its children: a folder that is only in the map but
+    // not in its parent's `children` is invisible to `getSortedFolderItems`.
+    const parentPath = path.includes("/")
+      ? path.slice(0, path.lastIndexOf("/"))
+      : "/";
+    if (!folders.has(parentPath)) {
+      folders.set(parentPath, { path: parentPath, children: [] });
+    }
+    folders.get(parentPath)!.children.push(record);
   }
   const containers = new Map<string, HostContainer>();
   const realFiles = new Map<string, FakeFile>();
@@ -216,9 +229,32 @@ function makeApp(options: FakeViewOptions = {}) {
       ? {}
       : {
           onCreate: (fake: { path: string }) => {
+            // The host creates a row only for a path its index does not know
+            // (`onCreate` starts with `if (!fileItems.hasOwnProperty(path))`).
+            const existing = fileItems[fake.path] as
+              | Record<string, unknown>
+              | undefined;
+            if (existing) return existing;
             const row = makeFakeRow(fake.path);
             // The host keeps the file object it was handed, on the row.
             (row as { file?: unknown }).file = fake;
+            // A folder-shaped stand-in gets the host's folder machinery: a
+            // child container and the collapse controls the projection reads.
+            if (Array.isArray((fake as { children?: unknown }).children)) {
+              const vChildren = new HostContainer({
+                view,
+                file: fake,
+              });
+              (row as { vChildren?: unknown }).vChildren = vChildren;
+              // The row's own child container is the one `sort()` refreshes.
+              containers.set(fake.path, vChildren);
+              (row as { collapseEl?: unknown }).collapseEl = makeEl();
+              (row as { collapsed?: unknown }).collapsed = true;
+              (row as { setCollapsed?: unknown }).setCollapsed =
+                (collapsed: boolean) => {
+                  (row as { collapsed?: boolean }).collapsed = collapsed;
+                };
+            }
             rows.push(row);
             fileItems[fake.path] = row;
             return row;
@@ -227,6 +263,15 @@ function makeApp(options: FakeViewOptions = {}) {
   });
   if (options.withGetSorted === false) {
     delete (viewProto as { getSortedFolderItems?: unknown }).getSortedFolderItems;
+  }
+
+  // The host builds one row per loaded folder at startup (`load()` walks every
+  // loaded file). The fake does the same, because `sort()` below is the real
+  // host contract: only folder rows that exist in `fileItems` get their child
+  // list refreshed, and `getSortedFolderItems` drops every child without a row.
+  for (const record of folders.values()) {
+    if (record.path === "/") continue;
+    (view as { onCreate?: (f: unknown) => unknown }).onCreate?.(record);
   }
 
   const containerFor = (path: string): HostContainer => {
@@ -250,14 +295,21 @@ function makeApp(options: FakeViewOptions = {}) {
     };
   }
 
+  const sortedFor = (path: string): unknown[] =>
+    (view as { getSortedFolderItems?: (f: { path: string }) => unknown[] })
+      .getSortedFolderItems?.({ path }) ?? [];
+
+  // Faithful to `FileExplorerView.sort()` (host bundle, verified 2026-12-14):
+  // walk the host's own row index, refresh every folder row found there, then
+  // hand the root's rows to the tree. A folder whose entry is missing from the
+  // index is neither rendered nor refreshed — exactly the failure the released
+  // folder projection must not cause.
   const sort = vi.fn(() => {
-    for (const [path] of folders) {
-      const container = containerFor(path);
-      container.setChildren(
-        (view as { getSortedFolderItems?: (f: { path: string }) => unknown[] })
-          .getSortedFolderItems?.({ path }) ?? [],
-      );
+    for (const path of Object.keys(fileItems)) {
+      const row = fileItems[path] as { vChildren?: HostContainer } | undefined;
+      row?.vChildren?.setChildren(sortedFor(path));
     }
+    containerFor("/").setChildren(sortedFor("/"));
   });
   (view as { sort?: unknown }).sort = sort;
 
@@ -278,6 +330,7 @@ function makeApp(options: FakeViewOptions = {}) {
       getRoot: () => folders.get("/"),
       getAbstractFileByPath: (path: string) =>
         folders.get(path) ?? realFiles.get(path) ?? null,
+      getAllLoadedFiles: () => [...folders.values(), ...realFiles.values()],
     },
   };
 
@@ -392,6 +445,37 @@ describe("cloud-only file-list projection", () => {
     handle.uninstall();
   });
 
+  it("re-projects a released row the host dropped from a rendered folder", () => {
+    // The row lives in the host's child list, not in `fileItems`; a re-render
+    // path that bypasses the `setChildren` hand-off leaves our bookkeeping
+    // intact while the tree no longer holds the row. That shape used to stay
+    // invisible until the whole view was rebuilt (2026-12-14 field report), so
+    // `refresh()` must re-project whenever the host's list lost the row.
+    const { app, view, containerFor, rowsOf } = makeApp();
+    const handle = installCloudOnlyFileExplorer({
+      app: app as never,
+      getRecords: () => records,
+      onActivate: () => undefined,
+      getStatusLabel: () => "status",
+      onContextMenu: () => undefined,
+    });
+    view.sort();
+    expect(rowsOf("attachments")).toHaveLength(1);
+
+    // The host rebuilt the folder's children itself: our row is not in them.
+    const container = containerFor("attachments") as unknown as {
+      children: unknown[];
+    };
+    container.children = [];
+
+    handle.refresh();
+    expect(rowsOf("attachments")).toHaveLength(1);
+    expect(rowsOf("attachments")[0]!.file?.path).toBe(
+      "attachments/report.pdf",
+    );
+    handle.uninstall();
+  });
+
   it("never puts the virtual path into the host's file index", () => {
     // Other plugins iterate `fileItems` and assume every path exists on disk
     // (flexplorer indexes its own settings by it). A phantom path there crashes
@@ -465,7 +549,11 @@ describe("cloud-only file-list projection", () => {
 
     expect(container.setChildren).toBe(original);
     view.sort();
-    expect(container.children).toEqual([]);
+    // Only the host's own rows are left: the folder rows it registers at load.
+    // The injected virtual row is gone.
+    expect(
+      container.children.map((row) => (row as { file?: { path?: string } }).file?.path),
+    ).toEqual(["attachments", "notes"]);
   });
 
   it("puts the status icon on the row shell, not in a slot the host rewrites", () => {
@@ -1033,7 +1121,7 @@ describe("cloud-only file-list projection", () => {
     handle.uninstall();
   });
 
-  it("passes the scope-excluded fact into the status label without naming the file", () => {
+  it("passes the scope-exclusion fact into the status label without naming the file", () => {
     const { app, view, rowOfPath } = makeApp();
     const handle = installCloudOnlyFileExplorer({
       app: app as never,
@@ -1041,10 +1129,10 @@ describe("cloud-only file-list projection", () => {
         path: "attachments/excluded.pdf",
         size: 1,
         state: "released",
-        scopeExcluded: true,
+        scopeExclusion: "folder",
       }],
       onActivate: () => undefined,
-      getStatusLabel: (state, scopeExcluded) => `label:${state}:${scopeExcluded}`,
+      getStatusLabel: (state, scopeExclusion) => `label:${state}:${scopeExclusion}`,
       onContextMenu: () => undefined,
     });
     view.sort();
@@ -1053,7 +1141,7 @@ describe("cloud-only file-list projection", () => {
       selfEl: { _spans: Array<{ attributes: Record<string, string> }> };
     };
     const label = row.selfEl._spans[0]!.attributes["aria-label"];
-    expect(label).toBe("label:released:true");
+    expect(label).toBe("label:released:folder");
     expect(label).not.toContain("excluded.pdf");
     handle.uninstall();
   });
@@ -1204,6 +1292,9 @@ describe("file-list exclusion badges", () => {
     const { app, view, realFiles, rowOfPath } = parts;
     realFiles.delete("Archive/old.md");
     parts.folders.get("Archive")!.children = [];
+    // The host's delete event removes the file row from its index before the
+    // next sort; the release record is what keeps a row on screen instead.
+    delete parts.fileItems["Archive/old.md"];
     const handle = installCloudOnlyFileExplorer({
       app: app as never,
       getRecords: () => [{ path: "Archive/old.md", size: 2048 }],
@@ -1225,6 +1316,239 @@ describe("file-list exclusion badges", () => {
         (span) => span.className === "easy-sync-scope-mark" && !span.removed,
       ),
     ).toBe(false);
+    handle.uninstall();
+  });
+
+  it("paints a derived cloud badge on a fully released folder", () => {
+    vi.mocked(setIcon).mockClear();
+    const { app, view, fileItems } = makeMarkedApp();
+    const handle = installCloudOnlyFileExplorer({
+      app: app as never,
+      getRecords: () => [],
+      onActivate: () => undefined,
+      getStatusLabel: () => "status",
+      onContextMenu: () => undefined,
+      getFolderReleaseMark: (path) =>
+        path === "Archive" ? { label: "all cloud" } : null,
+    });
+    view.sort();
+
+    const folderRow = fileItems.Archive as Parameters<typeof scopeIconOf>[0];
+    const icon = scopeIconOf(folderRow) as unknown as {
+      attributes: Record<string, string>;
+      classes: Set<string>;
+    };
+    expect(icon).toBeDefined();
+    expect(vi.mocked(setIcon).mock.calls)
+      .toContainEqual([icon, "cloud"]);
+    expect(icon.attributes["aria-label"]).toBe("all cloud");
+    expect(icon.classes.has("is-cloud")).toBe(true);
+    // The file inside keeps its own row state; the folder badge is the only
+    // addition.
+    expect(scopeIconOf(fileItems["Archive/old.md"] as never)).toBeUndefined();
+    handle.uninstall();
+  });
+
+  it("lets the exclusion badge win over the folder release mark", () => {
+    vi.mocked(setIcon).mockClear();
+    const { app, view, fileItems } = makeMarkedApp();
+    const handle = installCloudOnlyFileExplorer({
+      app: app as never,
+      getRecords: () => [],
+      onActivate: () => undefined,
+      getStatusLabel: () => "status",
+      onContextMenu: () => undefined,
+      getScopeMark: ({ path }) =>
+        path === "Archive" ? "excluded-folder" : null,
+      getScopeMarkLabel: (mark) => `label:${mark}`,
+      getFolderReleaseMark: (path) =>
+        path === "Archive" ? { label: "all cloud" } : null,
+    });
+    view.sort();
+
+    const folderRow = fileItems.Archive as Parameters<typeof scopeIconOf>[0];
+    const icon = scopeIconOf(folderRow);
+    expect(vi.mocked(setIcon).mock.calls)
+      .toContainEqual([icon, "circle-slash-2"]);
+    expect(vi.mocked(setIcon).mock.calls)
+      .not.toContainEqual([icon, "cloud"]);
+    handle.uninstall();
+  });
+});
+
+describe("released folder rows", () => {
+  it("projects a released folder through the host's own row", () => {
+    const parts = makeApp({ withFolders: ["attachments"] });
+    const nativeRename = (parts.fileItems.attachments as { startRename?: unknown })
+      .startRename;
+    const handle = installCloudOnlyFileExplorer({
+      app: parts.app as never,
+      getRecords: () => [{ path: "attachments/a.png", size: 10 }],
+      onActivate: () => undefined,
+      getStatusLabel: () => "status",
+      onContextMenu: () => undefined,
+      getReleasedFolders: () => new Map([["attachments", 1]]),
+      getFolderReleaseMark: (path) =>
+        path === "attachments" ? { label: "1 cloud" } : null,
+      onFolderContextMenu: vi.fn(),
+    });
+
+    parts.view.sort();
+
+    const folderRow = parts.rowsOf("/")
+      .find((row) => row.file?.path === "attachments") as
+      | {
+          file?: FakeFile;
+          el: { _spans?: Array<{ attributes: Record<string, string> }> };
+          selfEl?: { _spans?: Array<{ attributes: Record<string, string> }> };
+        }
+      | undefined;
+    expect(folderRow).toBeDefined();
+    expect(Array.isArray(folderRow!.file?.children)).toBe(true);
+    // The row is the host's, and it stays in the host index: that entry is what
+    // makes `sort()` render the folder and refresh its children.
+    expect(parts.fileItems.attachments).toBe(folderRow);
+    // Native gestures belong to the host: the release entries arrive through
+    // its `file-menu` event, so the row's own rename/context-menu handlers must
+    // not be replaced by the projection.
+    expect((parts.fileItems.attachments as { startRename?: unknown }).startRename)
+      .toBe(nativeRename);
+    expect((folderRow!.selfEl as { oncontextmenu?: unknown } | undefined)?.oncontextmenu)
+      .toBeUndefined();
+    // The released file lands in the virtual folder's own child container.
+    expect(parts.rowOfPath("attachments/a.png")).toBeDefined();
+    // The folder row carries the same derived cloud badge as a real folder row.
+    const badge = (folderRow!.selfEl ?? folderRow!.el)._spans?.find(
+      (icon) => icon.attributes["aria-label"] === "1 cloud",
+    );
+    expect(badge).toBeDefined();
+
+    handle.uninstall();
+    // Uninstall removes the projection, not the host's folder row.
+    expect(parts.rowOfPath("attachments")).toBeDefined();
+  });
+
+  it("keeps the real folder row and its released child when the folder is excluded", () => {
+    const parts = makeApp({ withFolders: ["attachments"] });
+    const handle = installCloudOnlyFileExplorer({
+      app: parts.app as never,
+      getRecords: () => [{ path: "attachments/a.png", size: 10 }],
+      onActivate: () => undefined,
+      getStatusLabel: () => "status",
+      onContextMenu: () => undefined,
+      getReleasedFolders: () => new Map([["attachments", 1]]),
+      // Excluded from sync: the "all released" proof is unavailable, so only
+      // the exclusion badge may appear on the folder row.
+      getFolderReleaseMark: () => null,
+      getScopeMark: ({ path }) =>
+        path === "attachments" ? "excluded-folder" : null,
+      getScopeMarkLabel: (mark) => `label:${mark}`,
+      onFolderContextMenu: vi.fn(),
+    });
+
+    parts.view.sort();
+
+    const folderRow = parts.fileItems.attachments;
+    expect(folderRow).toBeDefined();
+    expect(parts.rowsOf("/").some((row) => row.file?.path === "attachments"))
+      .toBe(true);
+    expect(parts.rowsOf("attachments").map((row) => row.file?.path))
+      .toEqual(["attachments/a.png"]);
+
+    const icon = scopeIconOf(folderRow as never) as unknown as {
+      attributes: Record<string, string>;
+    };
+    expect(icon).toBeDefined();
+    expect(icon.attributes["aria-label"]).toBe("label:excluded-folder");
+    handle.uninstall();
+  });
+
+  it("hands the folder back to the host when the download lands", () => {
+    // Field report 2026-12-14: batch-downloading a released folder made the
+    // whole folder disappear until the list was closed and reopened. The host
+    // only renders a folder and refreshes its children while the folder's row
+    // is in `fileItems`; a projection that also removes that key leaves the
+    // folder unrenderable for the rest of the view's life.
+    const parts = makeApp({ withFolders: ["attachments"] });
+    let current: CloudOnlyViewRecord[] = [{ path: "attachments/a.png", size: 10 }];
+    let released = new Map([["attachments", 1]]);
+    const handle = installCloudOnlyFileExplorer({
+      app: parts.app as never,
+      getRecords: () => current,
+      onActivate: () => undefined,
+      getStatusLabel: () => "status",
+      onContextMenu: () => undefined,
+      getReleasedFolders: () => released,
+      getFolderReleaseMark: (path) =>
+        path === "attachments" ? { label: "1 cloud" } : null,
+    });
+    parts.view.sort();
+    const hostRow = parts.fileItems.attachments;
+    expect(hostRow).toBeDefined();
+
+    // The fetch lands: the host builds its own file row, the record retires and
+    // the folder stops being fully released.
+    current = [];
+    released = new Map();
+    parts.addRealFile("attachments/a.png");
+    handle.refresh();
+    parts.view.sort();
+
+    expect(parts.fileItems.attachments).toBe(hostRow);
+    expect(parts.rowsOf("/").map((row) => row.file?.path))
+      .toContain("attachments");
+    expect(parts.rowsOf("attachments").map((row) => row.file?.path))
+      .toEqual(["attachments/a.png"]);
+    handle.uninstall();
+  });
+
+  it("heals a folder row an older projection took out of the host index", () => {
+    // Until 2026-12-14 the stand-in also deleted the real folder's index entry.
+    // The folder then never came back, even across unrelated vault events; the
+    // heal runs once per install so an upgraded session recovers without the
+    // user reopening the list.
+    const parts = makeApp({ withFolders: ["attachments"] });
+    delete parts.fileItems.attachments;
+
+    const handle = installCloudOnlyFileExplorer({
+      app: parts.app as never,
+      getRecords: () => [],
+      onActivate: () => undefined,
+      getStatusLabel: () => "status",
+      onContextMenu: () => undefined,
+    });
+    parts.view.sort();
+
+    expect(parts.fileItems.attachments).toBeDefined();
+    expect(parts.rowsOf("/").map((row) => row.file?.path))
+      .toContain("attachments");
+    handle.uninstall();
+  });
+
+  it("still removes a stand-in row for a folder the vault no longer has", () => {
+    // Only a released folder without a vault object needs the stand-in; when
+    // the mark drops, that row must leave the container again.
+    const parts = makeApp({ withFolders: ["attachments"] });
+    let released = true;
+    const handle = installCloudOnlyFileExplorer({
+      app: parts.app as never,
+      getRecords: () => [{ path: "ghost/a.png", size: 10 }],
+      onActivate: () => undefined,
+      getStatusLabel: () => "status",
+      onContextMenu: () => undefined,
+      getReleasedFolders: () => released
+        ? new Map([["ghost", 1]])
+        : new Map(),
+      getFolderReleaseMark: () => null,
+    });
+    parts.view.sort();
+    expect(parts.rowOfPath("ghost")).toBeDefined();
+    expect(parts.fileItems.ghost).toBeUndefined();
+
+    released = false;
+    handle.refresh();
+
+    expect(parts.rowOfPath("ghost")).toBeUndefined();
     handle.uninstall();
   });
 });

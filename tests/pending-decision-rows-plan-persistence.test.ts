@@ -557,6 +557,74 @@ describe("planner-derived decision rows land with the plan", () => {
     expect(hooks.reconcilePendingIssues).not.toHaveBeenCalled();
   });
 
+  // 2026-12-13 现场：开关打开前留下的确认行，在开关打开后仍以「待确认」挂着；
+  // 自动删除失败或延后时永远不退出。确认行只应在两种情况下存活：计划本轮仍在
+  // 等这个决定，或已入列的执行任务还要按路径读它。
+  const autoFolderItem = {
+    type: SyncActionType.DeleteLocalFolder,
+    path: "Attachments",
+    requiresConfirmation: false,
+    folder: {
+      remoteId: "folder-attachments",
+      parentRemoteId: TEST_SYNC_SCOPE.filesRootId,
+      parentPath: "",
+    },
+  } as unknown as SyncPlanItem;
+  const folderConfirmationRow = {
+    ...autoFolderItem,
+    requiresConfirmation: true,
+  } as SyncPlanItem;
+
+  it("retires a pending delete row once the plan executes the same path automatically", async () => {
+    const { executor, hooks } = makeCallLevelExecutor({
+      deletes: [folderConfirmationRow],
+    });
+
+    const step = await pruneStep(executor, [autoFolderItem]);
+
+    expect(step.terminated).toBeNull();
+    const active = hooks.prunePendingDeletes.mock.calls[0][0] as Iterable<string>;
+    expect([...active]).not.toContain("Attachments");
+  });
+
+  it("retires a file confirmation row when the plan deletes the file automatically", async () => {
+    const fileRow = { ...confirmDeleteItem } as SyncPlanItem;
+    const autoFile = {
+      ...confirmDeleteItem,
+      type: SyncActionType.DeleteLocal,
+    } as SyncPlanItem;
+    const { executor, hooks } = makeCallLevelExecutor({ deletes: [fileRow] });
+
+    await pruneStep(executor, [autoFile]);
+
+    const active = hooks.prunePendingDeletes.mock.calls[0][0] as Iterable<string>;
+    expect([...active]).not.toContain("gone.md");
+  });
+
+  it("keeps a row whose plan still asks for the confirmation", async () => {
+    const { executor, hooks } = makeCallLevelExecutor({
+      deletes: [folderConfirmationRow],
+    });
+
+    await pruneStep(executor, [folderConfirmationRow]);
+
+    const active = hooks.prunePendingDeletes.mock.calls[0][0] as Iterable<string>;
+    expect([...active]).toContain("Attachments");
+  });
+
+  it("keeps a row an admitted side action still owns", async () => {
+    const { executor, hooks } = makeCallLevelExecutor({
+      deletes: [folderConfirmationRow],
+    });
+    (executor as unknown as { queuedSideActionPaths: Set<string> })
+      .queuedSideActionPaths.add("Attachments");
+
+    await pruneStep(executor, [autoFolderItem]);
+
+    const active = hooks.prunePendingDeletes.mock.calls[0][0] as Iterable<string>;
+    expect([...active]).toContain("Attachments");
+  });
+
   it("never rewrites an existing decision row's non-token state (the row carries other owners' state)", async () => {
     // 已存在的行不是纯计划派生状态：自动合并走 `state.pendingConflicts` 读回行上
     // 缓存的 `textMergeEvidence`（sync-executor 的自动合并段）——规划步若按路径覆写

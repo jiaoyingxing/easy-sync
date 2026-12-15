@@ -234,7 +234,7 @@ import {
   removeCloudOnlyEntriesByRemoteIdV1,
   removeCloudOnlyEntriesV1,
   sameCloudOnlyRecordsV1,
-  upsertCloudOnlyEntryV1,
+  upsertCloudOnlyEntriesV1,
   type CloudOnlyEntryV1,
   type CloudOnlyRecordsV1,
 } from "./cloud-only-records";
@@ -1088,6 +1088,9 @@ export interface PendingIssue {
      *  「恢复所有仅云端文件」。路径固定为空串——它描述的是整台设备的状态，
      *  不是某一行文件。 */
     | "cloud-only-records-unreadable"
+    /** 自动补名单被「范围外缺席」阻断：有已释放文件本机没有、又在排除范围里，
+     *  补名单无法证明云端副本的安全。路径固定为空串；只用于设备级说明行。 */
+    | "cloud-only-records-blocked-by-scope"
     /** 本机删掉的文件夹里只剩「仅云端」文件：普通删除走不过空壳门，云端删除
      *  永远被延后。这不是失败，是一个等用户决定的岔口——删云端（进回收站，
      *  可找回）还是取回本机。判定在 `sync-executor.ts` 的
@@ -1494,6 +1497,8 @@ export class StateManager {
    * 被释放的，所以只有全部不删是安全选择。
    */
   private cloudOnlyRecordsCorruptThisLoad = false;
+  /** Transient: auto-recovery blocked by out-of-scope absences; not persisted. */
+  cloudOnlyRecoveryBlockedByScope = false;
   /**
    * 记录族属于另一个云端（账号／仓库切换）。它仍然可读，只是不是当前 scope
    * 的事实；自动重建绝不能覆盖它，否则切回原云端时记录就真丢了。
@@ -1779,17 +1784,31 @@ export class StateManager {
    * leaving an unrecorded absent file.
    */
   async recordCloudOnlyFile(entry: CloudOnlyEntryV1): Promise<void> {
+    await this.recordCloudOnlyFiles([entry]);
+  }
+
+  /**
+   * Record a whole folder release in one family generation.
+   *
+   * Same contract as {@link recordCloudOnlyFile}: the write must be known to
+   * have succeeded before the caller deletes any bytes. Rejected as a whole
+   * when one path is ineligible or the ceiling would be crossed.
+   */
+  async recordCloudOnlyFiles(
+    entries: readonly CloudOnlyEntryV1[],
+  ): Promise<void> {
+    if (entries.length === 0) return;
     const scope = this.v2Envelope?.scope ?? this.remoteState?.scope ?? null;
-    if (!scope) throw new Error("Cannot record a cloud-only file without an active scope");
+    if (!scope) throw new Error("Cannot record cloud-only files without an active scope");
     if (this.cloudOnlyRecordsCorruptThisLoad) {
       throw new Error("Cloud-only records are unreadable; refusing to add releases");
     }
     const current = this.data[KEY_CLOUD_ONLY_RECORDS]
       ?? emptyCloudOnlyRecordsV1(scope);
-    const next = upsertCloudOnlyEntryV1(current, entry);
+    const next = upsertCloudOnlyEntriesV1(current, entries);
     if (!next) {
       throw new Error(
-        "Cloud-only record rejected: path not eligible or record family is full",
+        "Cloud-only records rejected: a path is not eligible or the family is full",
       );
     }
     if (sameCloudOnlyRecordsV1(current, next)) return;
@@ -1856,6 +1875,7 @@ export class StateManager {
    */
   async reconcileCloudOnlyRecords(
     isLocalFile: (path: string) => boolean,
+    isReleasing?: (path: string) => boolean,
   ): Promise<boolean> {
     const current = this.data[KEY_CLOUD_ONLY_RECORDS];
     if (!current || this.cloudOnlyRecordsCorruptThisLoad) return false;
@@ -1893,6 +1913,15 @@ export class StateManager {
       current.entries.map((entry) => entry.remoteId),
     );
     for (const entry of current.entries) {
+      // A folder release writes every record before deleting any bytes. While
+      // that batch is in flight the file is still on disk, but the absence it
+      // is about to create is already recorded. Treating "local file exists"
+      // as an abandoned release here would drop the record moments before the
+      // delete lands — producing an unexplained absence and a cloud delete.
+      if (isReleasing?.(entry.path) === true) {
+        entries.push(entry);
+        continue;
+      }
       let local = false;
       try {
         local = isLocalFile(entry.path);
@@ -4567,10 +4596,8 @@ export class StateManager {
   ): StateV2AuthorityWitnessStore {
     return new StateV2AuthorityWitnessStore(
       this.plugin.app.vault.adapter,
-      {
-        committed: paths.stateV2AuthorityWitnessFile,
-        next: paths.stateV2AuthorityWitnessNextFile,
-      },
+      { committed: paths.stateV2AuthorityWitnessFile, next: paths.stateV2AuthorityWitnessNextFile },
+      (facts) => this.plugin.diag?.warn("state", "V2 authority witness restored from an interrupted publication", { ...facts }),
     );
   }
 
@@ -9595,13 +9622,41 @@ export class StateManager {
     }
     this.lastScopeExpansionMarkerObserved = true;
     const state = await this.inspectSyncScopeExpansion(marker, scope);
-    if (state === "already-applied" || state === "stale") {
-      if (state === "stale") {
+    if (
+      state === "drifted"
+      && this.scopeExpansionRequirementStillInForce(marker, scope)
+    ) {
+      // The marker drifted (another state commit changed the anchor
+      // fingerprint, or the envelope went backwards), but the settings that
+      // demanded a complete remote snapshot are still in force. Keep the
+      // requirement and let this round rebuild the index instead of planning
+      // against the previous scope's one.
+      this.plugin.diag?.warn(
+        "state",
+        "device-local sync scope expansion marker drifted; keeping its required complete remote snapshot",
+        {
+          revision: marker.revision,
+          requiresCompleteRemoteIdentitySnapshot: true,
+          mutations: 0,
+        },
+      );
+      return (await this.scopeExpansionBlockedByUnsettledState())
+        ? { status: "blocked", revision: marker.revision }
+        : { status: "ready", revision: marker.revision };
+    }
+    if (
+      state === "already-applied"
+      || state === "stale"
+      || state === "drifted"
+    ) {
+      if (state === "stale" || state === "drifted") {
         // A silent retire here previously hid the one defect shape where a
         // required complete remote rebuild was dropped without any trace.
         this.plugin.diag?.warn(
           "state",
-          "device-local sync scope expansion marker retired as stale before its consuming round",
+          state === "stale"
+            ? "device-local sync scope expansion marker retired as stale before its consuming round"
+            : "device-local sync scope expansion marker retired after drifting; no complete snapshot was owed",
           {
             revision: marker.revision,
             requiresCompleteRemoteIdentitySnapshot:
@@ -9641,7 +9696,23 @@ export class StateManager {
       await this.clearSyncScopeExpansion(marker.revision);
       return { status: "accepted", accepted: 0 };
     }
-    if (state === "stale") {
+    if (state === "stale" || state === "drifted") {
+      if (
+        state === "drifted"
+        && this.scopeExpansionRequirementStillInForce(marker, input.scope)
+      ) {
+        // Drifted marker with the settings unchanged: its only remaining debt
+        // is the complete remote snapshot. Settle that debt with this round's
+        // complete facts instead of dropping the requirement.
+        if (await this.scopeExpansionBlockedByUnsettledState()) {
+          return { status: "blocked", accepted: 0 };
+        }
+        if (!input.localFolderScanComplete || !input.remoteIdentityComplete) {
+          return { status: "blocked", accepted: 0 };
+        }
+        await this.clearSyncScopeExpansion(marker.revision);
+        return { status: "accepted", accepted: 0 };
+      }
       await this.clearSyncScopeExpansion(marker.revision);
       return { status: "stale", accepted: 0 };
     }
@@ -11334,7 +11405,7 @@ export class StateManager {
   private async inspectSyncScopeExpansion(
     marker: Readonly<SyncScopeExpansionMarkerV1>,
     scope: Readonly<SyncScope>,
-  ): Promise<"ready" | "blocked" | "stale" | "already-applied"> {
+  ): Promise<"ready" | "blocked" | "stale" | "drifted" | "already-applied"> {
     const envelope = this.v2Envelope;
     if (
       !envelope
@@ -11342,23 +11413,19 @@ export class StateManager {
       || !sameSyncScope(scope, marker.source.scope)
       || !sameSyncScope(envelope.scope, marker.source.scope)
       || envelope.meta.lifecycleEpoch !== marker.source.lifecycleEpoch
-      || envelope.meta.commitSeq < marker.source.commitSeq
       || this.data[KEY_SYNC_PATH_SETTINGS_REVISION] !== marker.revision
       || this.data[KEY_SYNC_PATH_SETTINGS_FINGERPRINT]
         !== marker.targetSettingsFingerprint
     ) return "stale";
 
-    if (
-      this.mutationLedgerCorrupt
-      || this.mutationRecoveryQuarantineCorrupt
-      || this.mutationLedger.length > 0
-      || this.data[KEY_V2_RECOVERY_QUARANTINE].length > 0
-      || envelope.remoteScopeRecovery
-      || this.data[KEY_PLAN_REVIEW_ACTIVE]
-      || this.activeV2MigrationHold !== null
-      || this.v2CorruptRecoveryHold !== null
-      || await this.hasV2RecoveryJournal()
-    ) return "blocked";
+    // The marker still belongs to the same settings and cloud, but the state it
+    // was composed against moved underneath it. That invalidates its folder
+    // evidence; whether it also invalidates its requirement depends on whether
+    // it still owes a complete remote identity snapshot (see
+    // `scopeExpansionRequirementStillInForce`).
+    if (envelope.meta.commitSeq < marker.source.commitSeq) return "drifted";
+
+    if (await this.scopeExpansionBlockedByUnsettledState()) return "blocked";
 
     const authorizedFolders = materializeSyncScopeExpansionFolders(
       marker,
@@ -11384,13 +11451,55 @@ export class StateManager {
       envelope,
       exactAcceptedRemoteIds,
     );
-    if (currentFingerprint !== marker.source.anchorFingerprint) return "stale";
+    if (currentFingerprint !== marker.source.anchorFingerprint) return "drifted";
     return (
       !marker.requiresCompleteRemoteIdentitySnapshot
       && exactAcceptedRemoteIds.size === authorizedFolders.length
     )
       ? "already-applied"
       : "ready";
+  }
+
+  /**
+   * Settled-state gate shared by the scope-expansion checks: a scope change or
+   * expansion must not consume itself while recovery, review or quarantine
+   * state is still open.
+   */
+  private async scopeExpansionBlockedByUnsettledState(): Promise<boolean> {
+    return this.mutationLedgerCorrupt
+      || this.mutationRecoveryQuarantineCorrupt
+      || this.mutationLedger.length > 0
+      || this.data[KEY_V2_RECOVERY_QUARANTINE].length > 0
+      || Boolean(this.v2Envelope?.remoteScopeRecovery)
+      || this.data[KEY_PLAN_REVIEW_ACTIVE]
+      || this.activeV2MigrationHold !== null
+      || this.v2CorruptRecoveryHold !== null
+      || await this.hasV2RecoveryJournal();
+  }
+
+  /**
+   * A scope-expansion marker that drifted (commit sequence or anchor
+   * fingerprint) is retired as stale. That is only safe when its requirement
+   * is moot. A marker that still owes a **complete remote identity snapshot**
+   * is not moot while the settings that created it are still in force:
+   * dropping it lets the round plan against the old scope's index — the
+   * 2026-12-14 field log retired such a marker and then deleted a cloud copy
+   * the excluded-then-reincluded scope had not seen.
+   */
+  private scopeExpansionRequirementStillInForce(
+    marker: Readonly<SyncScopeExpansionMarkerV1>,
+    scope: Readonly<SyncScope>,
+  ): boolean {
+    const envelope = this.v2Envelope;
+    return marker.requiresCompleteRemoteIdentitySnapshot === true
+      && envelope != null
+      && !this.v2StateLoadBlock
+      && sameSyncScope(scope, marker.source.scope)
+      && sameSyncScope(envelope.scope, marker.source.scope)
+      && envelope.meta.lifecycleEpoch === marker.source.lifecycleEpoch
+      && this.data[KEY_SYNC_PATH_SETTINGS_REVISION] === marker.revision
+      && this.data[KEY_SYNC_PATH_SETTINGS_FINGERPRINT]
+        === marker.targetSettingsFingerprint;
   }
 
   private clearSyncScopeExpansion(expectedRevision: number): Promise<void> {

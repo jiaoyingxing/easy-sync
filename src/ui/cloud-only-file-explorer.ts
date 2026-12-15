@@ -51,6 +51,10 @@ import type { LocalScopeMark } from "../sync/types";
 interface FileExplorerRow {
   el?: HTMLElement;
   file?: TFile;
+  collapseEl?: HTMLElement;
+  collapsed?: boolean;
+  setCollapsed?: (collapsed: boolean) => void;
+  vChildren?: FileExplorerContainer;
   info?: {
     height?: number;
     computed?: boolean;
@@ -90,6 +94,24 @@ interface ProjectedRow {
   row: FileExplorerRow;
   file: TFile;
   prevRow: FileExplorerRow | null;
+}
+
+/** One folder the host does not render on its own (empty on disk). */
+interface ProjectedFolderRow {
+  path: string;
+  /** The object handed to the host's `onCreate`: the real `TFolder` when the
+   *  vault still has it, the folder-shaped stand-in otherwise. */
+  file: TAbstractFile;
+  row: FileExplorerRow;
+  container: FileExplorerContainer;
+  /**
+   * The row is the host's own row for a real vault folder (built at load or
+   * after `createFolder`). Such a row must keep its `fileItems` entry: the host
+   * sorts, renders and refreshes folder children only for folder rows it can
+   * find there. Only a stand-in for a folder the vault no longer has is kept
+   * out of that index.
+   */
+  hostOwned: boolean;
 }
 
 /**
@@ -147,10 +169,10 @@ export interface CloudOnlyViewRecord {
    * `"released"` so older callers keep their exact behavior.
    */
   state?: "released" | "downloading" | "missing";
-  /** The row's folder is excluded from sync. This changes only the state
-   *  text (the icon stays the cloud stage); the explicit fetch/delete actions
-   *  still work and the file remains out of sync after a fetch. */
-  scopeExcluded?: boolean;
+  /** Why the row is outside the sync scope. Folder exclusion wins over the
+   *  size ceiling; the icon stays the cloud stage, and explicit fetch/delete
+   *  still work. */
+  scopeExclusion?: "folder" | "size";
 }
 
 /** The three coarse states a released row can be in. */
@@ -174,7 +196,7 @@ interface CloudOnlyFileExplorerOptions {
    *  selection already identify the row. */
   getStatusLabel: (
     state: CloudOnlyRowState,
-    scopeExcluded?: boolean,
+    scopeExclusion?: "folder" | "size",
   ) => string;
   /**
    * Optional exclusion badge for **real** rows (the virtual cloud-only rows
@@ -189,8 +211,25 @@ interface CloudOnlyFileExplorerOptions {
    *  is provided; the icon is not interactive, so the text is the only way the
    *  reason is spelled out. */
   getScopeMarkLabel?: (mark: LocalScopeMark) => string;
+  /**
+   * Optional mark for a real **folder** row whose whole file subtree is
+   * released (derived by the caller from the release records). Shares the
+   * exclusion badge's slot; an exclusion mark wins when both apply.
+   */
+  getFolderReleaseMark?: (path: string) => { label: string } | null;
   /** Diagnostics sink; a failure here must never escape into the host. */
   onError?: (stage: string, error: unknown) => void;
+  /**
+   * Folders whose whole file subtree is released. A released folder that still
+   * exists in the vault is rendered by the host itself (its own row stays in
+   * the host index), so the projection only has to feed its child rows; a
+   * released folder the vault no longer has (a shell that could not be rebuilt)
+   * gets a stand-in row. Read on every projection; absent means no folder
+   * projection.
+   */
+  getReleasedFolders?: () => ReadonlyMap<string, number>;
+  /** Native context menu for a projected folder row. */
+  onFolderContextMenu?: (path: string, event: MouseEvent) => void;
 }
 
 interface CloudOnlyFileExplorerHandle {
@@ -601,6 +640,241 @@ function createController(
     }
   };
 
+  /*
+   * Folder rows.
+   *
+   * A fully released folder is empty on disk, and the host renders it like any
+   * other folder as long as its own row is in `fileItems`: `sort()` walks that
+   * index, refreshes each folder row's children, and `getSortedFolderItems()`
+   * drops every child without a row. The one thing this projection therefore
+   * must not do is take a real folder's row out of that index — doing so hid
+   * the folder and froze its child list until the whole view was rebuilt
+   * (2026-12-14 field report: the folder vanished the moment its download
+   * landed, and after a folder-wide release its rows never came back; both
+   * appeared only after closing and reopening the file list).
+   *
+   * The stand-in path below is kept for a released folder the vault does not
+   * have (the delete fallback could not rebuild its shell): that row borrows a
+   * real folder's prototype, stays out of `fileItems`, and has its child
+   * container pre-rendered through the same `setChildren` hand-off every real
+   * folder uses.
+   */
+  const folderRowByPath = new Map<string, ProjectedFolderRow>();
+
+  const readReleasedFolders = (): ReadonlyMap<string, number> => {
+    try {
+      return options.getReleasedFolders?.() ?? new Map();
+    } catch (error) {
+      report("released-folders", error);
+      return new Map();
+    }
+  };
+
+  /** The real vault folder at this path, when the vault still knows one. */
+  const readVaultFolder = (path: string): TAbstractFile | null => {
+    try {
+      const found = app.vault.getAbstractFileByPath(path);
+      if (!found) return null;
+      return Array.isArray((found as { children?: unknown }).children)
+        ? found
+        : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const makeFakeFolder = (
+    path: string,
+    parent: FolderLike | null,
+  ): TFile | null => {
+    const root = app.vault.getRoot?.() ?? null;
+    if (!root) return null;
+    const next: Record<string, unknown> = Object.create(
+      Object.getPrototypeOf(root) as object,
+    ) as Record<string, unknown>;
+    const name = path.slice(path.lastIndexOf("/") + 1);
+    next.path = path;
+    next.name = name;
+    next.children = [];
+    next.vault = app.vault;
+    next.parent = parent ?? app.vault.getAbstractFileByPath(parentOf(path));
+    next.deleted = false;
+    return next as unknown as TFile;
+  };
+
+  const insertFolderRow = (
+    target: FileExplorerContainer,
+    entry: ProjectedFolderRow,
+  ): void => {
+    const rows = target.children;
+    const name = entry.file.name ?? "";
+    let index = rows.length;
+    for (let i = 0; i < rows.length; i += 1) {
+      const sibling = (rows[i] as FileExplorerRow | undefined)?.file;
+      if (!sibling || !isFolderFile(sibling)) {
+        index = i;
+        break;
+      }
+    }
+    for (let i = 0; i < index; i += 1) {
+      const sibling = (rows[i] as FileExplorerRow | undefined)?.file as
+        | { name?: string; children?: unknown }
+        | undefined;
+      if (!sibling || !Array.isArray(sibling.children)) continue;
+      if (NAME_COLLATOR.compare(sibling.name ?? "", name) > 0) {
+        index = i;
+        break;
+      }
+    }
+    insertAt(
+      target,
+      { row: entry.row, prevRow: null },
+      index,
+    );
+  };
+
+  const dropFolderRow = (path: string): boolean => {
+    const entry = folderRowByPath.get(path);
+    if (!entry) return false;
+    folderRowByPath.delete(path);
+    if (entry.hostOwned && readVaultFolder(path)) {
+      // The host owns this row: leave it exactly where the host put it. Only
+      // the projection's bookkeeping ends here (the badge pass has already
+      // dropped the cloud mark, and the host keeps the row and its children in
+      // step on the next sort). A missing index entry means an older projection
+      // took it away; the folder would stay invisible until the view is
+      // rebuilt, so hand the host its row back now.
+      try {
+        if (!explorer.fileItems[path]) explorer.onCreate(entry.file);
+      } catch (error) {
+        report("restore-folder-row", error);
+      }
+      return false;
+    }
+    try {
+      entry.row.el?.remove();
+    } catch {
+      // Already detached is the goal state.
+    }
+    const index = entry.container.children.indexOf(entry.row);
+    if (index >= 0) entry.container.children.splice(index, 1);
+    try {
+      if (explorer.fileItems[path] === entry.row) {
+        delete explorer.fileItems[path];
+      }
+    } catch {
+      // A stale key only costs a lookup.
+    }
+    return true;
+  };
+
+  const ensureFolderRow = (
+    path: string,
+    target: FileExplorerContainer,
+  ): ProjectedFolderRow | null => {
+    const realFolder = readVaultFolder(path);
+    const existing = folderRowByPath.get(path);
+    if (existing) {
+      if (!existing.hostOwned && realFolder) {
+        // The folder landed on disk after the stand-in was built (the delete
+        // fallback restored the shell, or another writer recreated it). From
+        // here the host's own row is authoritative; keeping both would render
+        // the same folder twice.
+        dropFolderRow(path);
+      } else {
+        if (!target.children.includes(existing.row)) {
+          insertFolderRow(target, existing);
+          existing.container = target;
+        }
+        return existing;
+      }
+    }
+    const ownerFile = target.owner?.file ?? null;
+    const ownerChildren = (ownerFile as { children?: unknown } | null)?.children;
+    const parent = Array.isArray(ownerChildren)
+      ? ownerFile as unknown as FolderLike
+      : folderOf(target);
+    const folder = realFolder ?? makeFakeFolder(path, parent);
+    if (!folder) return null;
+    const hostOwned = realFolder !== null;
+    try {
+      // The host builds the row: it owns the row class, the geometry
+      // bookkeeping and the measurement pass. For a real folder this also
+      // re-registers a row whose index entry an older projection removed.
+      explorer.onCreate(folder);
+      const row = explorer.fileItems[path];
+      if (!row) return null;
+      if (!row.info) {
+        // Without `info` the virtual scroller reads `undefined.info`.
+        row.info = { height: 0, computed: false, hidden: false };
+      }
+      if (!hostOwned) {
+        // A stand-in has no vault object behind it, so the gestures that would
+        // reach the vault (rename, the row's own context menu) are replaced for
+        // the folder menu. A real folder keeps every native handler: the
+        // plugin's release entries arrive through the host's `file-menu` event.
+        row.startRename = () => undefined;
+        const toggle = (event: MouseEvent): void => {
+          event.preventDefault();
+          event.stopPropagation();
+          if (typeof row.setCollapsed === "function") {
+            row.setCollapsed(!row.collapsed);
+          } else {
+            row.collapsed = !row.collapsed;
+            row.el?.toggleClass("is-collapsed", row.collapsed);
+          }
+        };
+        if (row.selfEl) {
+          row.selfEl.onclick = toggle;
+          row.selfEl.oncontextmenu = (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            options.onFolderContextMenu?.(path, event);
+          };
+        }
+        if (row.collapseEl) row.collapseEl.onclick = toggle;
+      }
+      const entry: ProjectedFolderRow = {
+        path,
+        file: folder,
+        row,
+        container: target,
+        hostOwned,
+      };
+      folderRowByPath.set(path, entry);
+      if (!target.children.includes(row)) insertFolderRow(target, entry);
+      if (!hostOwned) {
+        // The host's path→row index must not contain a folder that is not on
+        // disk any more than it may contain a fake file; the row itself is kept
+        // in `folderRowByPath`.
+        try {
+          if (explorer.fileItems[path] === row) delete explorer.fileItems[path];
+        } catch {
+          // A stale key only costs a lookup.
+        }
+        // No vault children: every row inside comes from the released-file
+        // projection, through the same hand-off real folders use.
+        row.vChildren?.setChildren?.([]);
+      }
+      return entry;
+    } catch (error) {
+      report("create-folder-row", error);
+      return null;
+    }
+  };
+
+  const injectReleasedFolders = (
+    target: FileExplorerContainer,
+    parentPath: string,
+  ): void => {
+    const folders = readReleasedFolders();
+    if (folders.size === 0) return;
+    for (const path of folders.keys()) {
+      if (parentOf(path) !== parentPath) continue;
+      ensureFolderRow(path, target);
+    }
+  };
+
   /**
    * The folder path a container belongs to. The root reports `"/"` while a
    * top-level file's parent is `""`; normalizing both to "" is what makes a
@@ -665,7 +939,7 @@ function createController(
   /** Place one row at an explicit index inside a container. */
   const insertAt = (
     target: FileExplorerContainer,
-    entry: ProjectedRow,
+    entry: Pick<ProjectedRow, "row" | "prevRow">,
     index: number,
   ): void => {
     const rows = target.children;
@@ -767,9 +1041,14 @@ function createController(
   const inject = (target: FileExplorerContainer): void => {
     if (uninstalled) return;
     const path = folderPathOf(target);
+    // A released folder is empty on disk, so the host never hands us a row
+    // for it. Put the folder-shaped stand-in into this container before the
+    // file rows; its own child container is pre-rendered recursively.
+    injectReleasedFolders(target, path);
     // Real rows in this folder carry their exclusion badge before the virtual
     // rows are considered: the badge belongs to the host's own row, and a
-    // folder with no released file must still show it.
+    // folder with no released file must still show it. The folder stand-ins
+    // are in the list by now, so they get their own cloud badge here too.
     decorateScopeRows(target.children);
     const records = readRecords().filter(
       (record) => parentOf(record.path) === path,
@@ -843,6 +1122,102 @@ function createController(
   };
 
   /**
+   * Membership of the child list that should currently hold this row.
+   *
+   * `null` means the host has not built that container yet (a collapsed folder
+   * or a view that never rendered), which proves nothing about the row. The
+   * per-refresh `cache` keeps one Set per parent folder: a folder with many
+   * released rows must not turn the check into a quadratic scan.
+   */
+  const containerMembersFor = (
+    path: string,
+    cache?: Map<string, Set<unknown> | null>,
+  ): Set<unknown> | null => {
+    const parent = parentOf(path);
+    if (cache?.has(parent)) return cache.get(parent) ?? null;
+    let children: unknown[] | null = null;
+    if (parent === "") {
+      children = rootContainerOf(view)?.children ?? null;
+    } else {
+      const projected = folderRowByPath.get(parent);
+      children = projected
+        ? projected.row.vChildren?.children ?? null
+        : explorer.fileItems?.[parent]?.vChildren?.children ?? null;
+    }
+    const members = children ? new Set(children) : null;
+    cache?.set(parent, members);
+    return members;
+  };
+
+  /**
+   * Bookkeeping says the row exists; the host's tree must still hold it.
+   *
+   * The host rebuilds a folder's child list through `setChildren`, so a row
+   * missing from that list means the hand-off did not reach us (a re-render
+   * path that bypassed the hook, or a container the host replaced). Trusting
+   * `rowByPath` alone then leaves the released row invisible until the view is
+   * rebuilt, which reads as "the file is gone" (2026-12-14 field report).
+   */
+  const rowIsMounted = (
+    entry: ProjectedRow,
+    path: string,
+    cache?: Map<string, Set<unknown> | null>,
+  ): boolean => {
+    const members = containerMembersFor(path, cache);
+    if (members !== null && !members.has(entry.row)) return false;
+    // The list can still name a row whose element the host detached while
+    // rebuilding the DOM. Only judge that when the containing folder is itself
+    // rendered and expanded: a collapsed folder, or one scrolled out of the
+    // virtualized view, legitimately has no connected child elements.
+    const parent = parentOf(path);
+    if (parent !== "") {
+      const parentRow = folderRowByPath.get(parent)?.row
+        ?? explorer.fileItems?.[parent];
+      if (!parentRow) return true;
+      if (parentRow.collapsed === true) return true;
+      if (parentRow.el?.isConnected === false) return true;
+    }
+    return entry.row.el?.isConnected !== false;
+  };
+
+  let folderRowsHealed = false;
+
+  /**
+   * Hand the host back any folder row an older projection removed.
+   *
+   * Until 2026-12-14 the folder stand-in also deleted the real folder's
+   * `fileItems` entry (to keep fake paths out of the host index). The host then
+   * stopped rendering that folder and stopped refreshing its children — the
+   * folder stayed missing until the file-explorer view was rebuilt. Re-register
+   * those rows once per install so an upgraded session heals without asking the
+   * user to reopen the list. Only real folders are involved: nothing is
+   * invented, the host rebuilds exactly the row it builds at load.
+   */
+  const healMissingFolderRows = (): void => {
+    if (folderRowsHealed) return;
+    folderRowsHealed = true;
+    let loaded: TAbstractFile[] = [];
+    try {
+      loaded = app.vault.getAllLoadedFiles?.() ?? [];
+    } catch (error) {
+      report("restore-folder-rows", error);
+      return;
+    }
+    for (const file of loaded) {
+      if (!file || !file.path || file.path === "/") continue;
+      if (!Array.isArray((file as unknown as { children?: unknown }).children)) {
+        continue;
+      }
+      if (explorer.fileItems[file.path]) continue;
+      try {
+        explorer.onCreate(file);
+      } catch (error) {
+        report("restore-folder-row", error);
+      }
+    }
+  };
+
+  /**
    * Re-project after a record change.
    *
    * `sort()` is the only way to place or drop a row, but it re-renders every
@@ -863,6 +1238,7 @@ function createController(
     if (uninstalled) return;
     recordsCache = null;
     try {
+      healMissingFolderRows();
       // Settings can change the exclusion rules without any host re-sort, so
       // the badge pass runs on its own and only touches the rows' icon slot.
       decorateAllScopeRows();
@@ -878,6 +1254,17 @@ function createController(
           needsSort = true;
         }
       }
+      // A folder stops being a released shell as soon as anything real lands
+      // under it. A real folder's row stays with the host (it renders it);
+      // only a stand-in has to leave the container, so only that needs a sort.
+      const releasedFolders = readReleasedFolders();
+      for (const path of [...folderRowByPath.keys()]
+        .sort((left, right) => right.length - left.length)) {
+        if (!releasedFolders.has(path)) {
+          if (dropFolderRow(path)) needsSort = true;
+        }
+      }
+      const memberCache = new Map<string, Set<unknown> | null>();
       for (const record of records) {
         const entry = rowByPath.get(record.path);
         // A path that is back on disk belongs to the host's own row. If our
@@ -888,6 +1275,12 @@ function createController(
         }
         if (!entry) {
           // The row does not exist yet: only a projection pass can build it.
+          needsSort = true;
+          continue;
+        }
+        if (!rowIsMounted(entry, record.path, memberCache)) {
+          // The row exists in our bookkeeping but the host's tree no longer
+          // holds it: only a full projection pass can put it back.
           needsSort = true;
           continue;
         }
@@ -930,6 +1323,20 @@ function createController(
     if (uninstalled) return;
     const now = Date.now();
     if (now < healBlockedUntil) return;
+    // A row the host's own re-render dropped from its container is a
+    // projection gap, not a position problem: re-project once under the same
+    // bounded budget, then the next quiet pass sees it mounted.
+    for (const entry of rowByPath.values()) {
+      if (rowIsMounted(entry, entry.file.path)) continue;
+      if (healAttempts >= HEAL_MAX_ATTEMPTS) {
+        healBlockedUntil = now + HEAL_BACKOFF_MS;
+        healAttempts = 0;
+        return;
+      }
+      healAttempts += 1;
+      refresh(true);
+      return;
+    }
     for (const entry of rowByPath.values()) {
       // Only rows with a real predecessor can be positioned safely: without one
       // the host's own pusher element may legitimately sit first.
@@ -993,6 +1400,7 @@ function createController(
     uninstalled = true;
     stopObserver();
     try {
+      for (const path of [...folderRowByPath.keys()]) dropFolderRow(path);
       for (const path of [...rowByPath.keys()]) dropRow(path);
       // Badges live on the host's own rows, so restoring the list means
       // removing every element we added (the rows themselves stay untouched).
@@ -1060,7 +1468,7 @@ function createController(
     setIcon(icon, iconId);
     icon.toggleClass("is-downloading", rowState === "downloading");
     icon.toggleClass("is-missing", rowState === "missing");
-    const label = getStatusLabel(rowState, record.scopeExcluded === true);
+    const label = getStatusLabel(rowState, record.scopeExclusion);
     // State only, no file name: the row title, pointer and selection already
     // identify the object; repeating the name in every icon tooltip is noise.
     // The host's own title tooltip remains the place for a truncated name;
@@ -1165,10 +1573,6 @@ function createController(
   ): void => {
     const getScopeMark = options.getScopeMark;
     const getScopeMarkLabel = options.getScopeMarkLabel;
-    if (!getScopeMark || !getScopeMarkLabel) {
-      removeScopeIcon(row);
-      return;
-    }
     const host = row.selfEl ?? row.el;
     const facts = rowScopeFacts(row, fallbackPath);
     if (!host || !facts) {
@@ -1181,16 +1585,25 @@ function createController(
     const rawSize = folder
       ? undefined
       : (facts.entry as unknown as { stat?: { size?: unknown } }).stat?.size;
-    const mark = getScopeMark({
-      path: facts.path,
-      folder,
-      size: typeof rawSize === "number" ? rawSize : undefined,
-    });
-    if (!mark) {
+    const mark = getScopeMark && getScopeMarkLabel
+      ? getScopeMark({
+          path: facts.path,
+          folder,
+          size: typeof rawSize === "number" ? rawSize : undefined,
+        })
+      : null;
+    // A folder whose whole file subtree is released wears the same cloud as
+    // its rows. The exclusion badge wins when both apply: "nothing here is
+    // synced" explains the row more than "everything here is in the cloud".
+    const releasedFolder = !mark && folder
+      ? options.getFolderReleaseMark?.(facts.path) ?? null
+      : null;
+    if (!mark && !releasedFolder) {
       removeScopeIcon(row);
       return;
     }
-    const label = getScopeMarkLabel(mark);
+    const label = releasedFolder?.label
+      ?? (mark && getScopeMarkLabel ? getScopeMarkLabel(mark) : "");
     // Reason only: the row title already carries the name.
     const tooltip = label;
     let current = scopeIconByRow.get(row);
@@ -1210,8 +1623,9 @@ function createController(
       scopeIconHosts.add(icon);
       scopeIconByRow.set(row, { host, icon });
     }
-    setIcon(icon, SCOPE_MARK_ICON);
+    setIcon(icon, releasedFolder ? "cloud" : SCOPE_MARK_ICON);
     icon.toggleClass("is-oversized", mark === "oversized-file");
+    icon.toggleClass("is-cloud", releasedFolder !== null);
     icon.setAttribute("data-path", facts.path);
     icon.setAttribute("aria-label", tooltip);
     setTooltip(icon, tooltip);

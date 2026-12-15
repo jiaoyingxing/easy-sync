@@ -1018,20 +1018,18 @@ export function createLanContentSource(
           await adapter.appendBinary(localPath, bytes);
         },
       };
-      try {
-        return await session.requestToSink(
-          hint,
-          sink,
-          (downloaded, total) => {
-            onProgress?.(downloaded, total);
-            progress?.(downloaded, total);
-          },
-          signal,
-        );
-      } catch (error) {
-        await adapter.remove(localPath).catch(() => undefined);
-        throw error;
-      }
+      // The caller owns the partial file (2026-12-13): the cloud fallback may
+      // continue from the bytes already written here instead of restarting the
+      // whole download. A retry truncates and rewrites from byte zero.
+      return session.requestToSink(
+        hint,
+        sink,
+        (downloaded, total) => {
+          onProgress?.(downloaded, total);
+          progress?.(downloaded, total);
+        },
+        signal,
+      );
     },
   };
 }

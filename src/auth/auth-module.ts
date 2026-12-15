@@ -7,6 +7,9 @@
  *  3. Exchange code for tokens
  *  4. Store refresh token in SecretStorage
  *  5. Refresh expired access tokens
+ *  6. Establish the account identity: from the refresh response's own
+ *     identity token when it matches the recorded pairing, otherwise from
+ *     Graph /me (a fresh login always goes through /me)
  *
  * The module is self-contained: the sync engine only calls getAccessToken().
  */
@@ -110,6 +113,53 @@ function withAuthRequestTimeout<T>(promise: Promise<T>, ms: number): Promise<T> 
   });
 }
 
+/** Account identity carried by a token-endpoint `id_token`. */
+interface TokenIdentity {
+  oid: string;
+  tid: string;
+}
+
+/** Scopes whose absence from a grant is not a sync risk. `offline_access` is
+ *  the refresh grant; `openid` and `profile` only make the token response carry
+ *  an identity token, and a session that consented before they were requested
+ *  keeps the Graph /me path. */
+const NON_SYNC_SCOPES: ReadonlySet<string> = new Set([
+  "offline_access",
+  "openid",
+  "profile",
+]);
+
+/** Account identity named by a token-endpoint `id_token`, or null when the
+ *  token is absent, malformed, expired, or not issued to this app. The
+ *  signature is deliberately not verified; the restriction that makes that
+ *  sound lives on its only caller, `adoptPairedTokenIdentity`. */
+function readTokenIdentity(
+  idToken: string | undefined,
+  now = Date.now(),
+): TokenIdentity | null {
+  if (!idToken) return null;
+  const [header, payload, signature] = idToken.split(".");
+  if (!header || !payload || !signature) return null;
+  try {
+    const claims = JSON.parse(decodeBase64UrlUtf8(payload)) as Record<string, unknown>;
+    const { oid, tid } = claims;
+    if (typeof oid !== "string" || !oid || typeof tid !== "string" || !tid) return null;
+    if (claims.aud !== MS_AUTH_CONFIG.clientId) return null;
+    if (claims.iss !== `https://login.microsoftonline.com/${tid}/v2.0`) return null;
+    if (typeof claims.exp !== "number" || !(claims.exp * 1000 > now)) return null;
+    return { oid, tid };
+  } catch {
+    return null;
+  }
+}
+
+function decodeBase64UrlUtf8(segment: string): string {
+  const base64 = segment.replace(/-/g, "+").replace(/_/g, "/");
+  const padded = base64 + "=".repeat((4 - (base64.length % 4)) % 4);
+  const bytes = Uint8Array.from(atob(padded), (char) => char.charCodeAt(0));
+  return new TextDecoder().decode(bytes);
+}
+
 /** Classification of a single device-code token poll. */
 type DevicePollResult =
   | { status: "pending" }
@@ -120,6 +170,13 @@ type DevicePollResult =
   | { status: "mismatch" }
   | { status: "error" }
   | { status: "success"; tokens: TokenResponse };
+
+/** Display-only profile record kept by the profile cache. */
+type CachedProfile = {
+  displayName: string;
+  accountName?: string;
+  accountId: string;
+};
 
 /** Minimal interface for the Obsidian plugin context used by auth */
 export interface AuthPluginContext {
@@ -140,11 +197,7 @@ export interface AuthPluginContext {
    *  network call on every startup. `accountName` is optional so caches written
    *  before it existed stay readable. */
   profileCache?: {
-    get(): Promise<{
-      displayName: string;
-      accountName?: string;
-      accountId: string;
-    } | null>;
+    get(): Promise<CachedProfile | null>;
     set(profile: {
       displayName: string;
       accountName: string;
@@ -153,7 +206,8 @@ export interface AuthPluginContext {
     clear(): Promise<void>;
   };
   /** Vault-local persistence for the verified-account binding. The record
-   *  carries the account id and the credential-lineage id, never the token. */
+   *  carries the account id, the credential-lineage id and — once a live /me
+   *  paired it — the token identity; never the token. */
   accountBinding?: {
     get(): Promise<AccountCredentialBindingV1 | null>;
     set(binding: AccountCredentialBindingV1): Promise<void>;
@@ -225,8 +279,9 @@ export class AuthModule {
    *  cadence and the honest "provider unavailable" presentation. */
   private lastVerificationFailure: AccountVerificationFailure | null = null;
 
-  /** How accountId was established (diagnostics/tests only). */
-  private accountIdSource: "none" | "me" | "credential-binding" | "credential-bootstrap" = "none";
+  /** How accountId was established (diagnostics/tests only). `id-token` = the
+   *  refresh response's own identity token matched the recorded pairing. */
+  private accountIdSource: "none" | "me" | "id-token" | "credential-binding" | "credential-bootstrap" = "none";
 
   /** Foreground verification retry chain (one timer, one in-flight attempt). */
   private verificationRetryTimer: TimeoutHandle | null = null;
@@ -394,9 +449,10 @@ export class AuthModule {
   /** A stored session exists, but the account has not been verified yet.
    *
    *  A transient restore or refresh failure keeps `isLoggedIn` true (so no
-   *  surface claims "logged out") while `accountId` stays empty until Graph
-   *  /me succeeds. Sync authorization is fail-closed in that window, so
-   *  surfaces must not present it as a healthy ready/synced state. */
+   *  surface claims "logged out") while `accountId` stays empty until /me
+   *  succeeds or the refresh response's identity token matches the recorded
+   *  pairing. Sync authorization is fail-closed in that window, so surfaces
+   *  must not present it as a healthy ready/synced state. */
   get isSessionPending(): boolean {
     return this.state.isLoggedIn
       && this.state.accountId === ""
@@ -491,8 +547,14 @@ export class AuthModule {
         // Refresh token exists — try to get a fresh access token
         await this.refreshAccessTokenForGeneration(storedRefreshToken, generation);
         this.assertGeneration(generation);
-        // Fetch user profile (displayName, accountId) for UI display
-        await this.fetchUserProfile(generation, this.accessToken);
+        if (this.state.accountId) {
+          // The refresh response carried the paired token identity: only the
+          // display profile is still missing. This guard belongs here and not
+          // inside fetchUserProfile — a fresh login must always reach /me.
+          await this.applyCachedProfile();
+        } else {
+          await this.fetchUserProfile(generation, this.accessToken);
+        }
         this.assertGeneration(generation);
         this.diag?.log("auth", "restored auth session from SecretStorage");
       }
@@ -1026,8 +1088,13 @@ export class AuthModule {
     this.warnOnMissingScopes(tokenResponse.scope);
     this.resetRefreshBackoff();
 
-    // Fetch user profile (displayName, accountId) for UI display
-    await this.fetchUserProfile(generation, tokenResponse.access_token);
+    // A fresh login always binds the account through /me. The identity token
+    // only lets this live verification record a pairing for later cold starts.
+    await this.fetchUserProfile(
+      generation,
+      tokenResponse.access_token,
+      readTokenIdentity(tokenResponse.id_token) ?? undefined,
+    );
     this.assertGeneration(generation);
 
     this.diag?.log("auth", "OAuth login successful");
@@ -1121,6 +1188,7 @@ export class AuthModule {
       this.state.grantedScopes = tokenResponse.scope ?? "";
       this.warnOnMissingScopes(tokenResponse.scope);
       this.resetRefreshBackoff();
+      await this.adoptPairedTokenIdentity(tokenResponse.id_token, generation);
 
       return this.accessToken;
     } catch (error) {
@@ -1156,6 +1224,50 @@ export class AuthModule {
           details: error instanceof Error ? error.message : "unknown",
         }),
       );
+    }
+  }
+
+  /** Token-refresh fast path (`DECISIONS` 2026-12-13.04): the identity token in
+   *  the refresh response names the account the access token belongs to. When
+   *  it matches the pairing a live /me recorded, the account is established
+   *  without a Graph request. The identity never stands alone: it arrives in
+   *  the same TLS response as the access token, and it is only ever compared
+   *  with that pairing. Anything else — no identity token, an expired or
+   *  foreign one, no or different pairing, an unreadable binding — leaves the
+   *  account untouched, so the caller's /me path decides. */
+  private async adoptPairedTokenIdentity(
+    idToken: string | undefined,
+    generation: number,
+  ): Promise<void> {
+    const identity = readTokenIdentity(idToken);
+    const bindingStore = this.ctx.accountBinding;
+    if (!identity || !bindingStore) return;
+    let binding: AccountCredentialBindingV1 | null;
+    try {
+      binding = await bindingStore.get();
+    } catch {
+      return;
+    }
+    this.assertGeneration(generation);
+    const paired = binding?.tokenIdentity;
+    if (!binding || !paired || paired.oid !== identity.oid || paired.tid !== identity.tid) {
+      return;
+    }
+    const wasUnverified = this.state.accountId === "";
+    this.state.accountId = binding.accountId;
+    this.state.userType = binding.userType ?? "";
+    this.accountIdSource = "id-token";
+    this.clearVerificationFailure();
+    if (wasUnverified) {
+      // Background verification can arrive after initialize() has already
+      // exposed the pending session. Mirror the live-/me path here: restore
+      // the display cache only for this account and let surfaces leave the
+      // "connecting" presentation. During initialize() the tail notification
+      // covers this window.
+      this.state.displayName = "";
+      this.state.accountName = "";
+      await this.applyCachedProfile();
+      if (!this._initializing) this.notifyChange();
     }
   }
 
@@ -1461,12 +1573,14 @@ export class AuthModule {
 
   /** A reduced OAuth grant is a plausible cause of later Graph 403/404s.
    *  Log it at warning level so it reaches the diagnostic report; do not
-   *  block login or change the existing flow. */
+   *  block login or change the existing flow. The identity scopes are not
+   *  sync permissions: a session that consented before they were requested
+   *  simply keeps the Graph /me path, so their absence is not a warning. */
   private warnOnMissingScopes(scope: string | undefined): void {
     if (!scope || !scope.trim()) return;
     const granted = new Set(scope.toLowerCase().split(/\s+/).filter(Boolean));
     const missing = MS_AUTH_CONFIG.scopes.filter((required) =>
-      required !== "offline_access" && !granted.has(required.toLowerCase())
+      !NON_SYNC_SCOPES.has(required) && !granted.has(required.toLowerCase())
     );
     if (missing.length > 0) {
       this.diag?.warn("auth", "OAuth token is missing required scopes", {
@@ -1493,11 +1607,15 @@ export class AuthModule {
   }
 
   /** Fetch user profile from Microsoft Graph to populate displayName, accountName
-   *  and accountId. Cached profile data is display-only: account authorization
-   *  must always be anchored to /me for the current access token. */
+   *  and accountId. Cached profile data is display-only. Account authorization
+   *  is anchored either to /me for the current access token or, on a token
+   *  refresh, to the token's own identity token matching the recorded pairing
+   *  (`adoptPairedTokenIdentity`). `tokenIdentity` is the identity carried by
+   *  the token this /me verifies. */
   private fetchUserProfile(
     generation: number,
     accessToken: string,
+    tokenIdentity?: TokenIdentity,
   ): Promise<void> {
     const inFlight = this.profileFetchInFlight;
     if (
@@ -1507,7 +1625,7 @@ export class AuthModule {
     ) {
       return inFlight.promise;
     }
-    const promise = this.fetchUserProfileOnce(generation, accessToken)
+    const promise = this.fetchUserProfileOnce(generation, accessToken, tokenIdentity)
       .finally(() => {
         if (this.profileFetchInFlight?.promise === promise) {
           this.profileFetchInFlight = null;
@@ -1517,17 +1635,32 @@ export class AuthModule {
     return promise;
   }
 
+  /** Display name and account name from the profile cache. Display-only:
+   *  never an identity source. Returns the cached record so a caller can tell
+   *  whether a live /me changed anything. */
+  private async applyCachedProfile(): Promise<CachedProfile | null> {
+    const cached = await this.enqueueProfileCache(
+      async () => this.ctx.profileCache?.get() ?? null,
+    );
+    if (
+      cached
+      && (this.state.accountId === "" || cached.accountId === this.state.accountId)
+    ) {
+      this.state.displayName = cached.displayName;
+      this.state.accountName = cached.accountName ?? "";
+      return cached;
+    }
+    return null;
+  }
+
   private async fetchUserProfileOnce(
     generation: number,
     accessToken: string,
+    tokenIdentity?: TokenIdentity,
   ): Promise<void> {
-    const cached = await this.enqueueProfileCache(
-      async () => this.ctx.profileCache?.get(),
-    );
+    const cached = await this.applyCachedProfile();
     this.assertGeneration(generation);
     if (cached) {
-      this.state.displayName = cached.displayName;
-      this.state.accountName = cached.accountName ?? "";
       this.diag?.log("auth", `profile display cache hit: ${cached.displayName}`);
     }
     this.state.accountId = "";
@@ -1568,7 +1701,19 @@ export class AuthModule {
           this.state.accountId = data.id;
           this.accountIdSource = "me";
           this.clearVerificationFailure();
-          await this.persistAccountBinding(generation);
+          // The identity token arrives in the same response as the access
+          // token, so pairing it here binds this accountId to the token's own
+          // name under a live /me. The two may use different id forms (personal
+          // accounts: a GUID vs Graph's 16-hex id), so equality is not required
+          // — a disagreement is only recorded for diagnostics
+          // (`DECISIONS` 2026-12-13.04 修订).
+          if (tokenIdentity && tokenIdentity.oid !== data.id) {
+            this.diag?.log(
+              "auth",
+              "identity token and Graph /me use different id forms; pairing recorded from the token",
+            );
+          }
+          await this.persistAccountBinding(generation, tokenIdentity);
           this.assertGeneration(generation);
           // Binding the account reopens sync authorization, so a surface still
           // showing the pending-session state must refresh. During
@@ -1631,8 +1776,13 @@ export class AuthModule {
   }
 
   /** Persist the binding between the live-verified account and the current
-   *  credential lineage. Best effort: a failed write never blocks the bind. */
-  private async persistAccountBinding(generation: number): Promise<void> {
+   *  credential lineage. Best effort: a failed write never blocks the bind.
+   *  `tokenIdentity` is recorded only when it was seen agreeing with this live
+   *  /me; a verification without one rewrites the binding without a pairing. */
+  private async persistAccountBinding(
+    generation: number,
+    tokenIdentity?: TokenIdentity,
+  ): Promise<void> {
     const bindingStore = this.ctx.accountBinding;
     const accountId = this.state.accountId;
     if (!bindingStore || !accountId) return;
@@ -1647,23 +1797,30 @@ export class AuthModule {
       return;
     }
     try {
+      const next: AccountCredentialBindingV1 = {
+        version: 1,
+        accountId,
+        credentialId,
+        verifiedAt: Date.now(),
+        ...(tokenIdentity
+          ? { tokenIdentity, ...(this.state.userType ? { userType: this.state.userType } : {}) }
+          : {}),
+      };
       const existing = await bindingStore.get();
       if (generation !== this.authGeneration || this.state.accountId !== accountId) {
         return;
       }
       if (
         existing
-        && existing.accountId === accountId
-        && existing.credentialId === credentialId
+        && existing.accountId === next.accountId
+        && existing.credentialId === next.credentialId
+        && existing.tokenIdentity?.oid === next.tokenIdentity?.oid
+        && existing.tokenIdentity?.tid === next.tokenIdentity?.tid
+        && (existing.userType ?? "") === (next.userType ?? "")
       ) {
         return;
       }
-      await bindingStore.set({
-        version: 1,
-        accountId,
-        credentialId,
-        verifiedAt: Date.now(),
-      });
+      await bindingStore.set(next);
     } catch (error) {
       this.diag?.warn("auth", "failed to persist the verified account binding", error);
     }
@@ -1807,7 +1964,8 @@ export class AuthModule {
   }
 
   /** One manual/local verification attempt. Returns true once accountId is
-   *  bound (live /me, credential binding, or the legacy bootstrap). */
+   *  bound (live /me, the paired identity token on a refresh, the credential
+   *  binding, or the legacy bootstrap). */
   async verifyAccountNow(options: { allowBootstrap?: boolean } = {}): Promise<boolean> {
     if (!this.canContinue()) return false;
     if (this.state.accountId) return true;
@@ -1835,7 +1993,11 @@ export class AuthModule {
     try {
       const token = await this.ensureFreshAccessToken(generation);
       this.assertGeneration(generation);
-      await this.fetchUserProfile(generation, token);
+      // A refresh inside ensureFreshAccessToken may already have established
+      // the account through the paired token identity.
+      if (!this.state.accountId) {
+        await this.fetchUserProfile(generation, token);
+      }
       this.assertGeneration(generation);
       if (!this.state.accountId && options.allowBootstrap !== false) {
         await this.tryBootstrapCredentialBinding();

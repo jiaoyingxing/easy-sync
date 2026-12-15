@@ -12,6 +12,7 @@ import {
   removeCloudOnlyEntriesByRemoteIdV1,
   removeCloudOnlyEntriesV1,
   sameCloudOnlyRecordsV1,
+  upsertCloudOnlyEntriesV1,
   upsertCloudOnlyEntryV1,
   type CloudOnlyEntryV1,
   type CloudOnlyRecordsV1,
@@ -337,5 +338,72 @@ describe("cloud-only record family", () => {
     expect(cloudOnlyContentMatches(etagOnly, etagOnly)).toBe(true);
     expect(cloudOnlyContentMatches(etagOnly, { ...etagOnly, eTag: "etag-2" }))
       .toBe(false);
+  });
+
+  it("writes a whole folder batch in one family and refuses it as a whole", () => {
+    const family: CloudOnlyRecordsV1 = {
+      ...emptyCloudOnlyRecordsV1(SCOPE),
+      everEnabled: true,
+      entries: [entry("attachments/keep.pdf")],
+    };
+    const batch = upsertCloudOnlyEntriesV1(family, [
+      entry("attachments/a.png"),
+      entry("attachments/b.png"),
+    ]);
+    expect(batch?.entries.map((item) => item.path)).toEqual([
+      "attachments/a.png",
+      "attachments/b.png",
+      "attachments/keep.pdf",
+    ]);
+    // One bad path rejects everything: a partial batch would leave some bytes
+    // deleted with no record explaining their absence.
+    expect(upsertCloudOnlyEntriesV1(family, [
+      entry("attachments/c.png"),
+      entry(".obsidian/plugins/x/a.bin"),
+    ])).toBeNull();
+    expect(upsertCloudOnlyEntriesV1(family, [])).toBe(family);
+  });
+
+  it("drops every path/identity collision in one batch so the family stays readable", () => {
+    // A cloud-side rename can leave the old remote id on one record while a
+    // replacement already owns the new path. The single-entry upsert drops
+    // both peers; the batch used by folder release must do the same or the
+    // written family carries two records at one path and the strict reader
+    // rejects the whole family on the next load.
+    const family: CloudOnlyRecordsV1 = {
+      ...emptyCloudOnlyRecordsV1(SCOPE),
+      everEnabled: true,
+      entries: [
+        entry("attachments/old-name.png", { remoteId: "id-stable" }),
+        entry("attachments/new-name.png", { remoteId: "id-stale" }),
+      ],
+    };
+
+    const next = upsertCloudOnlyEntriesV1(family, [
+      entry("attachments/new-name.png", { remoteId: "id-stable" }),
+    ]);
+
+    expect(next?.entries.map((item) => ({
+      path: item.path,
+      remoteId: item.remoteId,
+    }))).toEqual([
+      { path: "attachments/new-name.png", remoteId: "id-stable" },
+    ]);
+    expect(readCloudOnlyRecordsV1(JSON.parse(JSON.stringify(next)))).not.toBeNull();
+  });
+
+  it("refuses a batch that would cross the record ceiling", () => {
+    const full: CloudOnlyRecordsV1 = {
+      ...emptyCloudOnlyRecordsV1(SCOPE),
+      everEnabled: true,
+      entries: Array.from({ length: CLOUD_ONLY_MAX_ENTRIES }, (_, index) =>
+        entry(`attachments/${index}.png`)),
+    };
+    expect(upsertCloudOnlyEntriesV1(full, [entry("attachments/new.png")]))
+      .toBeNull();
+    // Replacing an existing entry does not grow the family.
+    expect(upsertCloudOnlyEntriesV1(full, [
+      entry("attachments/0.png", { eTag: "etag-2" }),
+    ])?.entries.length).toBe(CLOUD_ONLY_MAX_ENTRIES);
   });
 });

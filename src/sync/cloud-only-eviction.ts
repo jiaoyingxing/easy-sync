@@ -8,7 +8,10 @@
  *
  * - **只开放 OneDrive**。WebDAV 路径即身份，一次整夹改名会让一批已释放文件
  *   变成「新远端文件」触发批量回下载，正好抵消释放的收益。
- * - **最小 1 MiB**。为几百 KB 的文件频繁释放/下载只增加状态噪音。
+ * - **不开放宿主当作文档打开的 `.md`／`.canvas`／`.base`**。宿主的未解析链接
+ *   在用户输入时会在原路径建一份新文件，对账随即清掉释放记录，下一轮就会把
+ *   这份存根上传覆盖云端原文件；画布与数据库同理（它们由宿主自己的编辑器写回）。
+ *   文件大小不再设下限：文件夹级标记负责聚合小文件带来的状态噪音。
  * - **排除点号段路径**。配置目录、插件自身存储、回收站都在这里，释放它们
  *   会让插件自己失去运行依据。
  */
@@ -105,8 +108,22 @@ export function resolveCloudOnlyReleaseIconId(host: {
   return CLOUD_ONLY_RELEASE_ICON_ID;
 }
 
-/** 释放的最小文件大小（字节）。低于此值不提供入口。 */
-export const CLOUD_ONLY_MIN_EVICT_BYTES = 1 * 1024 * 1024;
+/**
+ * 宿主会当作「文档」打开并在原路径写回的类型。
+ *
+ * 这不是按扩展名猜内容，而是按宿主的编辑能力划线：`.md` 有未解析链接新建、
+ * `.canvas` 有画布编辑器、`.base` 有数据库编辑器。释放其中任何一个，宿主都
+ * 可能在原路径重建一份新文件，而释放记录描述的旧内容还在云端——再上传就是
+ * 用存根覆盖正本。新增宿主可编辑类型时，只在这一处补。
+ */
+const CLOUD_ONLY_DOCUMENT_EXTENSIONS = [".md", ".canvas", ".base"] as const;
+
+/** True for a type the host opens as an editable document. */
+export function isCloudOnlyDocumentPath(path: string): boolean {
+  const lower = path.toLowerCase();
+  return CLOUD_ONLY_DOCUMENT_EXTENSIONS.some((extension) =>
+    lower.endsWith(extension));
+}
 
 /** 详情卡里尺寸开始显眼的第一档（橙色加粗）。 */
 export const CLOUD_ONLY_DOWNLOAD_LARGE_BYTES = 50 * 1024 * 1024;
@@ -117,9 +134,8 @@ export const CLOUD_ONLY_DOWNLOAD_VERY_LARGE_BYTES = 500 * 1024 * 1024;
 type CloudOnlyEvictRejectionV1 =
   | "not-stable-identity"
   | "path-not-eligible"
-  | "markdown-note"
+  | "document-file"
   | "out-of-scope"
-  | "below-min-size"
   | "no-committed-base"
   | "local-differs-from-base"
   | "remote-moved-since-base"
@@ -179,13 +195,11 @@ export function evaluateCloudOnlyEvictionV1(
   // the filtered remote index by construction, and calling that "cloud copy
   // changed" would name a fact the plugin never observed.
   if (facts.outsideSyncScope) return { ok: false, reason: "out-of-scope" };
-  // Notes are the user's primary content and are always small; releasing them
-  // saves almost nothing while making the vault read as incomplete.
-  if (facts.path.toLowerCase().endsWith(".md")) {
-    return { ok: false, reason: "markdown-note" };
-  }
-  if (!Number.isFinite(facts.size) || facts.size < CLOUD_ONLY_MIN_EVICT_BYTES) {
-    return { ok: false, reason: "below-min-size" };
+  // Releasing a document the host can rebuild at the same path is the one
+  // shape that can overwrite the cloud original with a stub (see the module
+  // header). Attachments have no such editor, so they are not affected.
+  if (isCloudOnlyDocumentPath(facts.path)) {
+    return { ok: false, reason: "document-file" };
   }
   if (facts.recordsUnreadable) return { ok: false, reason: "records-unreadable" };
   if (facts.alreadyReleased) return { ok: false, reason: "already-released" };

@@ -33,7 +33,7 @@ describe("update reminder finalized copy", () => {
 
   it("modal body points to the host check-for-updates page", () => {
     expect(zhCN["updateCheck.modalBody"]).toBe(
-      "你随时可以在「设置/第三方插件」页面检查更新。",
+      "你随时可以在设置 → 第三方插件里检查更新。",
     );
     expect(en["updateCheck.modalBody"]).toBe(
       "You can always check for updates in Settings → Community plugins.",

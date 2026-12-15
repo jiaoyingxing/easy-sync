@@ -197,7 +197,10 @@ describe("LAN content source streaming path", () => {
     expect(adapter.remove).not.toHaveBeenCalled();
   });
 
-  it("removes the temporary file when the sink request rejects", async () => {
+  it("leaves the partial file to the caller when the sink request rejects", async () => {
+    // 2026-12-13: the caller keeps the received prefix so the cloud fallback
+    // can continue from it (Range resume) instead of restarting the file. The
+    // source must therefore not delete what already landed.
     const remove = vi.fn().mockResolvedValue(undefined);
     const adapter = {
       writeBinary: vi.fn(),
@@ -214,7 +217,7 @@ describe("LAN content source streaming path", () => {
       ".easy-sync/tmp/downloads/payload.part",
       adapter,
     )).rejects.toThrow("LAN hash mismatch");
-    expect(remove).toHaveBeenCalledWith(".easy-sync/tmp/downloads/payload.part");
+    expect(remove).not.toHaveBeenCalled();
   });
 });
 

@@ -18,7 +18,7 @@ describe("migration presentation", () => {
     // 加入流程或本机登记；这句也不得出现协议版本词。2026-12-02 起首建也
     // 复用同一句，两类激活审阅不再各写一句。
     expect(zh.t("syncPlan.cloudJoinSummary")).toBe(
-      "点击上方「确认执行」后，才会按计划同步。",
+      "点击上方“确认执行”后，才会按计划同步。",
     );
     expect(en.t("syncPlan.cloudJoinSummary")).toBe(
       "EasySync will sync according to the plan only after you click “Confirm and execute” above.",

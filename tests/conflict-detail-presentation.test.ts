@@ -472,7 +472,7 @@ describe("cross-path identity conflict presentation", () => {
 
     expect(zhCN).toContain('"conflictDetail.identityMovedTo": "云端路径"');
     expect(en).toContain('"conflictDetail.identityMovedTo": "Cloud path"');
-    expect(zhCN).toContain("文件都会保存到云端路径「{path}」");
+    expect(zhCN).toContain("文件都会保存到云端路径“{path}”");
     expect(en).toContain("saved at the cloud path");
   });
 

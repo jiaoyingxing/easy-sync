@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
+import EasySyncPlugin from "../src/main";
 import {
   deriveTransferRateFacts,
   formatTransferRate,
@@ -160,16 +161,30 @@ describe("transfer rate sampler (live reading)", () => {
     expect(sampler.getReading(2000)!.level).toBe("high");
   });
 
+  it("replaces a previous rate with the fresh zero signal when bytes stop", () => {
+    const sampler = new TransferRateSampler();
+    sampler.beginRun();
+    sampler.sampleRunTick(snapshot(0, 0, MIB, 1000), 1000);
+    expect(sampler.getReading(1000)?.kbps).toBe(1024);
+    // Same direction, same run: it keeps trying for five seconds but not a
+    // byte arrives. The old high rate is no longer a current-speed fact.
+    sampler.sampleRunTick(snapshot(0, 0, MIB, 6000), 6000);
+    expect(sampler.getReading(6000)).toEqual({ level: "zero", kbps: null });
+  });
+
   it("resets tick baselines when a new run begins", () => {
     const sampler = new TransferRateSampler();
     sampler.beginRun();
     sampler.sampleRunTick(snapshot(MIB, 1000), 1000);
     sampler.beginRun();
+    // 新一轮开始就不该继续把上一轮的速度当成当前速度显示。
+    expect(sampler.getReading(1500)).toBeNull();
     // Cumulative counters restart from zero on the new run: the tick must
     // read Δ = 512 KiB / 1 s, not a clamped negative delta against the old
-    // run's totals (which would fold nothing and freeze the figure).
+    // run's totals, and the first sample of the new run seeds it outright
+    // instead of inheriting the old run's EWMA weight.
     sampler.sampleRunTick(snapshot(512 * 1024, 1000), 2000);
-    expect(sampler.getReading(2000)!.kbps).toBe(911);
+    expect(sampler.getReading(2000)!.kbps).toBe(512);
   });
 
   it("levels the reading by the worse direction while both sample together", () => {
@@ -210,6 +225,33 @@ describe("transfer rate sampler (live reading)", () => {
       200_000,
     );
     expect(sampler.getReading(200_000)).toEqual({ level: "high", kbps: 1024 });
+  });
+
+  it("drops the old direction as soon as the next tick measures only the new one", () => {
+    const sampler = new TransferRateSampler();
+    sampler.beginRun();
+    // Upload at 512 KB/s, then the next tick measures a 1 MB/s download and
+    // no upload. The upload's sample is still fresh and only one tick old;
+    // treating that recency as "active" would cap the download at 512 KB/s.
+    sampler.sampleRunTick(snapshot(512 * KIB, 1000), 1000);
+    sampler.sampleRunTick(
+      snapshot(512 * KIB, 1000, MIB, 1000),
+      2000,
+    );
+    expect(sampler.getReading(2000)).toEqual({ level: "high", kbps: 1024 });
+  });
+
+  it("does not show the old direction while the new direction is still filling its first sample", () => {
+    const sampler = new TransferRateSampler();
+    sampler.beginRun();
+    sampler.sampleRunTick(snapshot(512 * KIB, 1000), 1000);
+    // Download has moved 128 KiB in the next second: enough to prove it is
+    // the moving direction, not enough to form its first 256 KiB sample.
+    sampler.sampleRunTick(
+      snapshot(512 * KIB, 1000, 128 * KIB, 1000),
+      2000,
+    );
+    expect(sampler.getReading(2000)).toBeNull();
   });
 
   it("idle reading quotes the latest measured direction, not the worse one", () => {
@@ -375,6 +417,33 @@ describe("connection-speed sample quality (bottom reading gate)", () => {
 });
 
 describe("busy wall clock (combined throughput, not per stream)", () => {
+  it("starts a fresh reading window when a new round starts without an idle poll", () => {
+    const plugin = new EasySyncPlugin();
+    const snapshot = {
+      upload: { bytes: MIB, ms: 1000 },
+      download: { bytes: 0, ms: 0 },
+    };
+    const executor = {
+      isRunning: true,
+      providerReportsWholeBodyTransfers: () => false,
+      getActiveTransferMetrics: () => snapshot,
+    };
+    Object.assign(plugin as unknown as Record<string, unknown>, {
+      syncExecutor: executor,
+      progressStore: { state: { startedAt: 1000 } },
+    });
+    plugin.pollTransferRateTick();
+    expect(plugin.getTransferRateReading()?.kbps).toBe(1024);
+    // The view stayed closed across the boundary: no idle poll ever observed
+    // `isRunning=false`. The new round's startedAt still resets the sampler,
+    // so its empty first tick cannot keep showing the old round's 1 MB/s.
+    (plugin as unknown as { progressStore: { state: { startedAt: number } } })
+      .progressStore.state.startedAt = 2000;
+    snapshot.upload = { bytes: 0, ms: 0 };
+    plugin.pollTransferRateTick();
+    expect(plugin.getTransferRateReading()).toBeNull();
+  });
+
   it("reads two parallel 1 MiB calls settling in the same second as 2 MiB/s", () => {
     const sampler = new TransferRateSampler();
     sampler.beginRun();

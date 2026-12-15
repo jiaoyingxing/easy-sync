@@ -33,9 +33,9 @@ interface CloudOnlyDetailFacts {
   providerLabel: string;
   /** The committed remote index says the cloud copy no longer exists. */
   missing?: boolean;
-  /** The row's folder is excluded from sync; downloading still works, but the
-   *  restored file stays out of sync. */
-  scopeExcluded?: boolean;
+  /** Why the row is outside the sync scope; downloading still works, but the
+   *  restored file stays out of sync. Folder exclusion wins over size. */
+  scopeExclusion?: "folder" | "size";
 }
 
 interface CloudOnlyDetailChoice {
@@ -147,11 +147,14 @@ export class CloudOnlyDetailModal extends EasySyncModal<CloudOnlyDetailChoice> {
           provider: this.facts.providerLabel,
         }),
       );
-    } else if (this.facts.scopeExcluded) {
+    } else if (this.facts.scopeExclusion === "folder") {
       // Same muted hint slot as the missing state: reason plus the consequence
       // of the only action this card offers. No new row, icon or warning box.
       const hint = contentEl.createDiv("easy-sync-cloud-only-detail-hint");
       hint.setText(this.t("cloudOnly.detail.scopeExcludedHint"));
+    } else if (this.facts.scopeExclusion === "size") {
+      const hint = contentEl.createDiv("easy-sync-cloud-only-detail-hint");
+      hint.setText(this.t("cloudOnly.detail.sizeExcludedHint"));
     }
 
     const footer = createEasySyncModalFooter(contentEl);

@@ -63,7 +63,7 @@ describe("plan confirm boundary sentence and cloud join summary", () => {
       "This device will switch to the new sync method. After you confirm, EasySync will sync according to the plan below.",
     );
     expect(zh.t("syncPlan.cloudJoinSummary")).toBe(
-      "点击上方「确认执行」后，才会按计划同步。",
+      "点击上方“确认执行”后，才会按计划同步。",
     );
     expect(en.t("syncPlan.cloudJoinSummary")).toBe(
       "EasySync will sync according to the plan only after you click “Confirm and execute” above.",

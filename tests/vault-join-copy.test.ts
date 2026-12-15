@@ -73,7 +73,7 @@ describe("vault join offer copy", () => {
     expect(zh.t("vaultJoin.createGatePhrase")).toBe("新建仓库");
     expect(zh.t("vaultJoin.createGateInput", {
       phrase: zh.t("vaultJoin.createGatePhrase"),
-    })).toBe("请输入「新建仓库」以继续");
+    })).toBe("请输入“新建仓库”以继续");
     expect(zh.t("vaultJoin.createGateConfirm")).toBe("新建");
 
     expect(en.t("vaultJoin.createGatePhrase")).toBe("Create repository");
@@ -103,7 +103,7 @@ describe("vault join offer copy", () => {
       expect(step).not.toContain("点击名称可复制");
     }
     expect(zh.t("vaultJoin.listEmpty")).toBe(
-      "未找到可加入的仓库。关闭后可选择「作为新仓库同步」。",
+      "未找到可加入的仓库。关闭后可选择“作为新仓库同步”。",
     );
   });
 
@@ -112,7 +112,7 @@ describe("vault join offer copy", () => {
     const freshTitle = zh.t("vaultJoin.offerFreshTitle");
 
     expect(freshTitle).toBe("作为新仓库同步");
-    expect(zh.t("vaultJoin.listEmpty")).toContain(`「${freshTitle}」`);
+    expect(zh.t("vaultJoin.listEmpty")).toContain(`“${freshTitle}”`);
   });
 
   it("drops the \u201c单独\u201d wording across every join string", () => {

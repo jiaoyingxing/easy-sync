@@ -419,6 +419,31 @@ export function isEasySyncSelfSyncFilePath(
     && EASY_SYNC_SELF_SYNC_FILE_NAMES.has(relativePath);
 }
 
+/** Device large-file ceiling as a scope rule (2026-12-14): a path over it is
+ *  outside the sync scope. Missing size is fail-open; the self-sync bundle is
+ *  exempt so a low ceiling cannot cut the plugin's update channel. Both the
+ *  scanner and the pure planner already import this module, so the shared
+ *  predicate adds no startup module. */
+export function isPathOverSizeLimit(
+  path: string,
+  size: number | undefined,
+  maxFileSize: number | undefined,
+  configDir: string,
+  installedPluginDir?: string,
+): boolean {
+  return typeof size === "number"
+    && Number.isFinite(size)
+    && typeof maxFileSize === "number"
+    && Number.isFinite(maxFileSize)
+    && size > maxFileSize
+    && !isEasySyncSelfSyncFilePath(
+      path,
+      configDir,
+      undefined,
+      installedPluginDir,
+    );
+}
+
 /**
  * `manifest.json` under the actually installed plugin folder.
  *

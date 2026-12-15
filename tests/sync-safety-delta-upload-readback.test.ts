@@ -95,6 +95,12 @@ describe("Persistent remote delta state", () => {
       observationOnly?: boolean;
       localEntryOmitted?: boolean;
       readbackETagDrift?: boolean;
+      /** R1 标本：本机文件已不在（删除/轮转），用来验证「本机已不在」也走同一裁决。 */
+      localMissing?: boolean;
+      /** R1 反例：本轮已提交的远端观察里是**旧** eTag（内容还没进观察）。 */
+      observedETag?: string;
+      /** G3：捕获 warn 级取证行（诊断报告默认收 warn，不需要先开诊断日志）。 */
+      captureWarnings?: boolean;
     }) {
       const activeScope: SyncScope = { ...TEST_SYNC_SCOPE, accountId: "account-id" };
       const intendedHash = await sha256Hex(options.intendedBytes);
@@ -120,7 +126,9 @@ describe("Persistent remote delta state", () => {
         mtime: 9,
         binary: false,
       };
-      const state = makeActiveV2State([remote], [], {
+      const state = makeActiveV2State([
+        options.observedETag ? { ...remote, eTag: options.observedETag } : remote,
+      ], [], {
         mutationLedger: [{
           intent: {
             version: 1 as const,
@@ -172,16 +180,28 @@ describe("Persistent remote delta state", () => {
           ),
         }),
         Object.assign(emptyScanner(), {
-          // localEntryOmitted＝「文件在、但读不出内容」的检查面。
+          // localEntryOmitted＝「文件在、但读不出内容」的检查面；
+          // localMissing＝「本机已不在」的检查面（R1）。
           inspectFile: vi.fn().mockResolvedValue(
-            options.localEntryOmitted
-              ? { status: "present" }
-              : { status: "present", entry: local },
+            options.localMissing
+              ? { status: "missing" }
+              : options.localEntryOmitted
+                ? { status: "present" }
+                : { status: "present", entry: local },
           ),
         }),
         state,
         "testVault",
       );
+      const diagWarn = vi.fn();
+      if (options.captureWarnings) {
+        (executor as unknown as { diag: unknown }).diag = {
+          warn: diagWarn,
+          log: vi.fn(),
+          error: vi.fn(),
+          isEnabled: () => false,
+        };
+      }
       let summary: MutationRecoveryRunSummary;
       try {
         summary = await (executor as unknown as {
@@ -205,7 +225,7 @@ describe("Persistent remote delta state", () => {
         }
         summary = (error as unknown as { summary: MutationRecoveryRunSummary }).summary;
       }
-      return { summary, state, downloadFile };
+      return { summary, state, downloadFile, diagWarn };
     }
 
     async function runC1MixedRecovery() {
@@ -258,7 +278,13 @@ describe("Persistent remote delta state", () => {
         },
         receipt: null,
       });
-      const state = makeActiveV2State([settleRemote, movedOnRemote], [], {
+      const state = makeActiveV2State([
+        settleRemote,
+        // other.md 的观察故意停在旧 eTag：那份第三方内容还没进本轮已提交的
+        // 远端观察，R1 的证明不成立 ⇒ 它继续留在账本里（混合账本里"一条结算、
+        // 一条保留"的分支仍由这条记录覆盖）。
+        { ...movedOnRemote, eTag: "other-observed-before" },
+      ], [], {
         mutationLedger: [
           recordFor("op-c1-settles", "note.md", null),
           recordFor("op-c1b-stays", "other.md", "uploaded-other"),
@@ -349,6 +375,82 @@ describe("Persistent remote delta state", () => {
       expect(summary.state).not.toBe("settled");
       expect(state.mutationLedger.map((record) => record.intent.operationId))
         .toEqual(["op-c1-upload"]);
+    });
+
+    it("retires the record when the remote holds a provable third version (R1, 2026-12-13)", async () => {
+      // R1（判例 F54）：本机已变、远端既不是所传版本也不是上传前那版，但它是
+      // 一份**可证**的第三方完整内容（尺寸与所传版本不同、读取期间对象未变、
+      // 且该节点已进本轮已提交的远端观察）⇒ 按「未发生」退休。上传意图不授权
+      // 任何删除，下一轮普通计划用三份版本产出冲突行，比冻结安全也更自然。
+      const intendedBytes = new Uint8Array([1, 2, 3]).buffer;
+      const { summary, state } = await runC1Recovery({
+        intendedBytes,
+        localBytes: new Uint8Array([4, 5, 6, 7]).buffer,
+        // 第三方 4 字节：与所传 3 字节不同尺寸，也与本机当前版本不同内容。
+        downloadedBytes: new Uint8Array([7, 7, 7, 7]).buffer,
+        expectedRemoteDriveId: "uploaded-note",
+      });
+
+      expect(summary).toMatchObject({ state: "settled", settled: 1, remaining: 0 });
+      expect(state.mutationLedger).toEqual([]);
+      // 零写入退休：不写基线、不删任一侧。
+      expect(state.baseSnapshot).toEqual([]);
+    });
+
+    it("retires the same shape when the local file is already gone (R1)", async () => {
+      // 现场常见：日志被轮转/删掉，「本机已不在」不该和「本机已变」分成两条死路。
+      const { summary, state } = await runC1Recovery({
+        intendedBytes: new Uint8Array([1, 2, 3]).buffer,
+        localBytes: new Uint8Array([4, 5, 6, 7]).buffer,
+        downloadedBytes: new Uint8Array([7, 7, 7, 7]).buffer,
+        expectedRemoteDriveId: "uploaded-note",
+        localMissing: true,
+      });
+
+      expect(summary).toMatchObject({ state: "settled", settled: 1, remaining: 0 });
+      expect(state.mutationLedger).toEqual([]);
+      expect(state.baseSnapshot).toEqual([]);
+    });
+
+    it("still keeps the record when the third version has not entered this round's remote observation (R1 boundary)", async () => {      // 保留边界：内容还没进本轮已提交的观察时不得退休——否则下一轮计划可能
+      // 看不到它而直接上传，覆盖掉第三方内容。这里观察里是旧 eTag。
+      const { summary, state } = await runC1Recovery({
+        intendedBytes: new Uint8Array([1, 2, 3]).buffer,
+        localBytes: new Uint8Array([4, 5, 6, 7]).buffer,
+        downloadedBytes: new Uint8Array([7, 7, 7, 7]).buffer,
+        expectedRemoteDriveId: "uploaded-note",
+        observedETag: "etag-before-upload",
+      });
+
+      expect(summary.state).not.toBe("settled");
+      expect(state.mutationLedger.map((record) => record.intent.operationId))
+        .toEqual(["op-c1-upload"]);
+    });
+
+    it("records both-sided evidence from the report for a blocked upload that had no cloud object before (G3)", async () => {
+      // 现场（判例 F54）在报告里只有一行计数：旧取证入口对「上传前云端不存在这个
+      // 文件」的记录直接早退。现在按路径取节点、warn 级落盘，报告默认就能看到
+      // 「云端现在是什么」与「我们当时想发什么」的对照。
+      const { diagWarn } = await runC1Recovery({
+        intendedBytes: new Uint8Array([1, 2, 3]).buffer,
+        localBytes: new Uint8Array([4, 5, 6, 7]).buffer,
+        // 同尺寸 + 元数据自称所传版本 ⇒ R1 证明不成立、记录保持阻塞。
+        downloadedBytes: new Uint8Array([7, 7, 7]).buffer,
+        captureWarnings: true,
+      });
+
+      const evidence = diagWarn.mock.calls.find(
+        ([category, message]) => category === "state"
+          && String(message).startsWith("blocked upload evidence"),
+      );
+      expect(evidence).toBeDefined();
+      expect(evidence?.[2]).toMatchObject({
+        path: "note.md",
+        receipted: false,
+        intentExpectedRemoteExisted: false,
+        remotePresent: true,
+        intentExpectedLocalSize: 3,
+      });
     });
 
     it("keeps the record fail-closed when the remote identity was replaced", async () => {

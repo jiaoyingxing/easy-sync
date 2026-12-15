@@ -60,6 +60,7 @@ import {
   type LocalRenameDeps,
 } from "./local-write-ops";
 import {
+  buildCloudOnlyDeviceRow,
   cloudOnlyContentMatches,
   type CloudOnlyEntryV1,
 } from "./cloud-only-records";
@@ -90,6 +91,7 @@ import type {
 } from "./provider-types";
 import { AuthError, AuthErrorType } from "../auth/types";
 import { PLAN_REASON } from "./plan-reason";
+import { buildPendingIssueFromPlanItem, isPendingIssueAction } from "./pending-issue-facts";
 import {
   isV2BaseUpsertRejectionError,
   isV2RemoteUpsertParentMismatchError,
@@ -116,6 +118,7 @@ import type {
   SyncProviderV2,
 } from "./sync-provider";
 import { countChangedRemoteSnapshotItems } from "./remote-snapshot-stability";
+import { keepRemovalsTheCloudStillHas } from "./remote-removal-verification";
 import {
   isEasySyncInternalPath,
   isHostIndexInvisibleUserPath,
@@ -223,10 +226,8 @@ import type {
 } from "./types";
 import type { DeletionLedgerEntryV1 } from "./deletion-ledger";
 import type { DiagnosticLogger } from "./diagnostic-logger";
-import {
-  BlockedUploadVersionHistoryProbe,
-  buildBlockedUploadRemoteFacts,
-} from "./blocked-upload-version-history";
+import { BlockedUploadVersionHistoryProbe } from "./blocked-upload-version-history";
+import { buildBlockedUploadEvidence } from "./diagnostic-report-evidence";
 import {
   type SyncIdleObservationInput,
 } from "./sync-idle-observation";
@@ -2116,6 +2117,8 @@ export class SyncExecutor {
    *  and never persisted — it is evidence about *this* pass only. */
   private verifiedReceiptRefusedAbsorption = new Set<string>();
   private staleFirstSyncEvidenceChecked = false;
+  /** 每条被阻塞上传记录最近一次取证的云端摘要：同摘要不再重复落盘。 */
+  private readonly blockedUploadEvidenceDigests = new Map<string, string>();
   /** Blocked-upload read-only evidence (2026-10-13 field case): the retained
    *  version history is fetched at most once per operation per session, only
    *  to enrich the diag surface — never to settle the record. */
@@ -7013,23 +7016,26 @@ export class SyncExecutor {
     return "deleted";
   }
 
-  /** Remove one already-proven-empty folder shell. Ordinary paths go through
-   *  the host trash preference; config shells use the host's non-recursive
-   *  directory remove (see the comment below). */
+  /** Remove one already-proven-empty folder shell: host trash when the folder is
+   *  indexed, otherwise the host's non-recursive directory remove. */
   private async deleteLocalFolderShell(path: string): Promise<void> {
     const configDir = getConfigDir(this.scanner.vault);
     if (isProtectedFolderDeletePath(path, configDir)) {
       throw new Error(`Protected config folder cannot be deleted by folder sync: ${path}`);
     }
-    // 宿主把配置目录整棵子树排除在库索引外（2026-11-25 真宿主实测：
-    // `.obsidian` 及其后代在 `getAbstractFileByPath` 里都是 null），
-    // FileManager 拿不到可擦除的 TFolder，主题/代码片段的空壳删除会永久
-    // 失败并卡在「需要处理」。配置目录里的空壳没有可保留的内容，也不写进
-    // 宿主管理的 `.trash`（那是黑箱）；空壳已由上面证明为空，直接用目录
-    // 删除接口移除。非递归删除是第二道闸：判空与删除之间若落进内容，宿主
-    // 会拒绝而不是把新内容一起删掉（可逆性优先）。普通目录仍走库索引 +
-    // 回收站；索引里缺身份时保持失败关闭。
-    if (path === configDir || path.startsWith(`${configDir}/`)) {
+    // 配置目录整棵子树不在库索引里（2026-11-25 实测），FileManager 拿不到 TFolder；
+    // 普通空目录也可能从未进索引（外部同步客户端留下的空壳，2026-12-13 现场）。
+    // 空壳已被逐层证明为空，两种形状都直接用目录删除接口移除；非递归删除是第二道闸。
+    // 索引里有 TFolder 的普通目录仍走回收站，索引返回非目录对象保持失败关闭。
+    const isConfigShell = path === configDir || path.startsWith(`${configDir}/`);
+    const vault = this.scanner.vault as LocalScanner["vault"] & {
+      getAbstractFileByPath?: (folderPath: string) => unknown;
+    };
+    const indexed = isConfigShell ? null : vault.getAbstractFileByPath?.(path);
+    if (!isConfigShell && indexed instanceof TFolder && this.fileManager) {
+      this.onSelfLocalOperation?.(path, "begin");
+      await this.fileManager.trashFile(indexed);
+    } else if (isConfigShell || indexed === null) {
       const adapter = this.scanner.vault.adapter as DataAdapter & {
         rmdir?: (folderPath: string, recursive: boolean) => Promise<void>;
       };
@@ -7042,7 +7048,7 @@ export class SyncExecutor {
       } catch (error) {
         this.diag?.warn(
           "execute",
-          `config folder shell remove failed — ${path}`,
+          `folder shell remove failed — ${path}`,
           { reason: describeError(error), mutations: 0 },
         );
         const after = await this.inspectLocalFolder(path);
@@ -7058,15 +7064,7 @@ export class SyncExecutor {
         }
       }
     } else {
-      const vault = this.scanner.vault as LocalScanner["vault"] & {
-        getAbstractFileByPath?: (folderPath: string) => unknown;
-      };
-      const folder = vault.getAbstractFileByPath?.(path);
-      if (!(folder instanceof TFolder) || !this.fileManager) {
-        throw new Error(`Local folder cannot be moved to trash safely: ${path}`);
-      }
-      this.onSelfLocalOperation?.(path, "begin");
-      await this.fileManager.trashFile(folder);
+      throw new Error(`Local folder cannot be moved to trash safely: ${path}`);
     }
     if ((await this.inspectLocalFolder(path)).status !== "missing") {
       throw new Error(`Local folder delete read-back failed: ${path}`);
@@ -7430,6 +7428,13 @@ export class SyncExecutor {
         current,
       );
       if (classification === "resolved") return false;
+    }
+    if (pendingKind === "delete" && !token.remote.exists && current) {
+      // The reviewed row said the cloud deleted this path, yet the live read
+      // found it. Record the same contradiction the automatic DeleteLocal
+      // branch records, or the bounded complete-snapshot repair never learns
+      // about the manual confirm-delete entry and the row reappears forever.
+      await this.noteStaleCloudDeletionPremise(item.path, current.driveId);
     }
 
     const refreshed: SyncPlanItem = {
@@ -14142,18 +14147,23 @@ export class SyncExecutor {
       ],
     );
     if (this.shouldStop(result, operationEpoch)) return { terminated: result };
+    // A pending delete row waits for a user decision. When this round's plan
+    // already executes the same path automatically, the row has nothing left to
+    // ask (2026-12-13 field: switch on, two empty folders stayed 待确认). Rows an
+    // admitted side action owns survive — its queue entry reads them by path.
     await this.state.prunePendingDeletes(
       [
         ...plan.items
           .filter((item) => item.type === SyncActionType.ConfirmLocalDelete
-          || item.type === SyncActionType.DeleteLocal
-          || item.type === SyncActionType.DeleteLocalFolder)
+          || (item.type === SyncActionType.DeleteLocalFolder
+            && item.requiresConfirmation === true))
           .map((item) => item.path),
         ...this.state.pendingRemoteDeletes
-          .filter((item) => this.isPathProtectedByIsolatedRecovery(
-            item.path,
-            protectedMutationRecoveryRecords,
-          ))
+          .filter((item) => this.isSideActionQueued(item.path)
+            || this.isPathProtectedByIsolatedRecovery(
+              item.path,
+              protectedMutationRecoveryRecords,
+            ))
           .map((item) => item.path),
       ],
     );
@@ -15999,10 +16009,12 @@ export class SyncExecutor {
       }
     }
     // F49 (2026-12-11): a proven "committed folder identity is gone while
-    // another object occupies the path" contradiction that repeats across
-    // rounds means the incremental delta never repaired the index. Claim a
-    // one-shot complete snapshot so the next plan sees the live identity;
-    // per tuple at most once, so an active cloud cannot loop full scans.
+    // another object occupies the path" contradiction — and, since F56, the
+    // file-level "the cloud still holds the file the index calls deleted" —
+    // that repeats across rounds means the incremental delta never repaired the
+    // index. Claim a one-shot complete snapshot so the next plan sees the live
+    // identity; per tuple at most once, so an active cloud cannot loop full
+    // scans.
     if (
       this.state.isV2StateActive
       && this.state.remoteScope
@@ -25876,38 +25888,32 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     record: Readonly<MutationLedgerEntryV1>,
   ): void {
     const intent = record.intent;
-    if (intent.action !== "upload" || !intent.expectedRemote.exists) return;
+    if (intent.action !== "upload") return;
     const envelope = this.state.getCommittedV2Envelope();
     if (!envelope) return;
-    const node = envelope.remoteIndex.itemsById[intent.expectedRemote.driveId];
     const pathById = projectRemoteIndexV2(envelope.remoteIndex);
-    const currentPath = pathById.get(intent.expectedRemote.driveId);
-    const movedElsewhere = currentPath !== undefined
-      && normalizeRemotePathKey(currentPath)
-        !== normalizeRemotePathKey(intent.path);
-    if (!node && !movedElsewhere) return;
-    this.diag?.log(
-      "state",
-      "blocked upload evidence: remote mtime and current location",
-      {
-        operationId: intent.operationId,
-        intentCreatedAt: intent.createdAt,
-        remoteMtime: node?.mtime,
-        remoteMtimeOlderByMs:
-          node?.mtime === undefined
-            ? undefined
-            : intent.createdAt - node.mtime,
-        remoteCurrentPath: movedElsewhere ? currentPath : null,
-        // 2026-10-13 field case: telling "our write landed, then someone
-        // replaced it" apart from "our write never landed" needed these
-        // dimensions, gathered by hand from three sources that round.
-        // remoteVersionDelta counts writes (retained version numbers) after
-        // the recorded base — our own write included.
-        ...buildBlockedUploadRemoteFacts(node, intent),
-        mutations: 0,
-      },
-      { urgent: true },
-    );
+    // 按**路径**取节点：上传前云端没有这个文件时没有 expectedRemote.driveId，
+    // 而这正是热日志最常见的形态（判例 F54）。两种形态共用同一份取证输出。
+    const nodeId = intent.expectedRemote.exists
+      ? intent.expectedRemote.driveId
+      : [...pathById].find(([, path]) =>
+        normalizeRemotePathKey(path)
+          === normalizeRemotePathKey(intent.path))?.[0];
+    const remoteCurrentPath = nodeId ? pathById.get(nodeId) : undefined;
+    const evidence = buildBlockedUploadEvidence({
+      intent,
+      receipted: record.receipt !== null,
+      node: nodeId ? envelope.remoteIndex.itemsById[nodeId] : undefined,
+      remoteCurrentPath,
+      movedElsewhere: remoteCurrentPath !== undefined
+        && normalizeRemotePathKey(remoteCurrentPath)
+          !== normalizeRemotePathKey(intent.path),
+    });
+    if (this.blockedUploadEvidenceDigests.get(intent.operationId)
+      === evidence.digest) return;
+    this.blockedUploadEvidenceDigests.set(intent.operationId, evidence.digest);
+    // warn 级：诊断报告的「近期异常日志」默认收 warn，不需要用户先开诊断日志。
+    this.diag?.warn("state", evidence.headline, evidence.payload);
   }
 
   /** Evidence for a blocked download intent: what both sides looked like when
@@ -26184,15 +26190,25 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       const localStillIntended = localPresent
         && local.entry?.hash === localExpectation.hash
         && local.entry?.size === localExpectation.size;
+      // R1（2026-12-13，判例 F54）：普通上传的「写没写进去」不改变任何决定——写进去
+      // 了云端是新版，没写进去是旧版，下一步都是拿三份版本重比。本机已变/已不在、远端
+      // 仍是意图指向的那个对象、而它的内容是可证的第三方完整值（尺寸或指纹不同、读取
+      // 期间未变、已进本轮观察）时按「未发生」退休，让下一轮产出冲突行。其余（读不到
+      // 正文／期间又变／未进观察／身份已换／上传前云端没有）维持严格。
+      if (!localStillIntended && !intent.sourcePath
+        && intent.expectedRemote.exists
+        && remote !== undefined
+        && remote.driveId === intent.expectedRemote.driveId
+        && await this.remoteIsSupersededContent(remote, localExpectation)) {
+        this.diag?.warn("execute", `unreceipted upload retired as superseded by remote content — ${intent.path}`);
+        return "not-applied";
+      }
       // C1 (2026-10-13, user-approved): the upload landed but its receipt was
-      // lost, and the local source moved on afterwards. When the remote still
-      // holds exactly the intended version — forced readback, and the item is
-      // still the object the intent targeted — the effect we wanted exists, so
-      // settle zero-write with the intended version as the baseline; the local
-      // edit is then handled by the next three-way comparison. Anything weaker
-      // (the remote moved too, the identity was replaced, the readback cannot
-      // prove the bytes) stays fail-closed — that is the C1b shape we
-      // deliberately do not open.
+      // lost and the local source moved on. When the remote still holds exactly
+      // the intended version (forced readback, same item) the effect we wanted
+      // exists: settle zero-write with that version as the baseline and let the
+      // next three-way comparison handle the local edit. Anything weaker stays
+      // fail-closed — that is the C1b shape we deliberately do not open.
       const adoptRemoteIntendedVersion = !localStillIntended
         && localPresent
         && !intent.sourcePath;
@@ -27776,6 +27792,59 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     return { executed: true, mutationApplied: true, baseRemoval: item.path };
   }
 
+  /** F56: execution just proved the opposite of the row's premise — the cloud
+   *  still holds the reviewed file, so the committed remote index lost a live
+   *  entry (the "cloud deleted it" fact never happened).
+   *
+   *  Record the contradiction in the bounded device-local store. Once the same
+   *  tuple repeats, Step 1.5 (`claimRemoteIdentityDisputesForSnapshot`) claims
+   *  it and forces one complete remote snapshot, so the index relearns the live
+   *  file and ordinary planning retires the pending row instead of re-emitting
+   *  the same impossible delete every round. Zero writes of any user file: the
+   *  guard still fails closed and never erases a local copy on a premise the
+   *  cloud contradicts.
+   *
+   *  The expected identity comes from the committed anchor (the object the row
+   *  believes was deleted); without one there is nothing the index can have
+   *  lost, so this only logs. */
+  private async noteStaleCloudDeletionPremise(
+    path: string,
+    observedRemoteId: string | null,
+  ): Promise<void> {
+    const scope = this.activeSyncScope ?? this.state.remoteScope;
+    const expectedRemoteId = this.state.remoteIdForPath(path) ?? "";
+    if (!scope || !expectedRemoteId) return;
+    await this.recordRemoteIdentityDisputeSafely({
+      scope,
+      path,
+      expectedRemoteId,
+      observedRemoteId,
+    });
+    this.diag?.warn(
+      "execute",
+      "delete-local kept the local copy — the cloud still holds the reviewed file, so the committed remote index lost a live entry",
+      { path, expectedRemoteId, observedRemoteId, mutations: 0 },
+    );
+  }
+
+  /** Observation repair must never turn an unreadable disk write into an
+   *  unhandled rejection or stop the fail-closed decision that follows. */
+  private async recordRemoteIdentityDisputeSafely(input: {
+    scope: SyncScope;
+    path: string;
+    expectedRemoteId: string;
+    observedRemoteId: string | null;
+  }): Promise<void> {
+    try {
+      await this.state?.recordRemoteIdentityDispute?.(input);
+    } catch (error) {
+      this.diag?.warn("state", "failed to record remote identity dispute", {
+        path: input.path,
+        error: describeError(error),
+      });
+    }
+  }
+
   /** Extracted verbatim from the executeItem switch (case DeleteLocal). */
   private async executeDeleteLocalItem(args: {
     item: SyncPlanItem;
@@ -27808,7 +27877,10 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
         ? null
         : await this.provider.getFileMetadata(this.vaultName, item.path);
       if (!this.canContinue(operationEpoch, result)) return { executed: false };
-      if (remote) throw new Error(this.t("notice.decisionExpired"));
+      if (remote) {
+        await this.noteStaleCloudDeletionPremise(item.path, remote.driveId);
+        throw new Error(this.t("notice.decisionExpired"));
+      }
 
       const inspected = await this.inspectLocalPath(item.path);
       if (!inspected || inspected.status === "uncertain") {
@@ -29282,7 +29354,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
         // the path unchanged (fail-closed, zero write).
         const disputedScope = this.activeSyncScope ?? this.state.remoteScope;
         if (disputedScope) {
-          void this.state?.recordRemoteIdentityDispute?.({
+          await this.recordRemoteIdentityDisputeSafely({
             scope: disputedScope,
             path: item.path,
             expectedRemoteId: item.folder.remoteId,
@@ -32826,7 +32898,21 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     scope: SyncScope,
     folders: RemoteFolderEntry[] = [],
   ): Promise<void> {
-    await this.state.setRemoteState(entries, deltaLink, scope, folders);
+    // F57: 索引条目是「云端有这份文件」的记忆，丢掉它之前必须看一眼云端。
+    // 只核对「被移除但本机仍留着」的条目；批量清理按上限放行。
+    const verified = await keepRemovalsTheCloudStillHas({
+      nextEntries: entries,
+      committedEntries: this.state.remoteSnapshot,
+      isPathIncluded: (path) => this.shouldIncludeRemotePath(path),
+      isLocalPresent: async (path) => (await this.inspectLocalPath(path).catch(() => null))?.status === "present",
+      readLive: (paths) => this.inspectRemoteEvidenceVersions(paths),
+    });
+    if (verified.kept.length > 0) {
+      this.diag?.warn("onedrive", "remote snapshot would have dropped entries the cloud still holds — kept them", { kept: verified.kept.length, checked: verified.checked, firstPath: verified.kept[0]?.path, mutations: 0 });
+    } else if (verified.skippedForVolume) {
+      this.diag?.log("onedrive", "remote snapshot removal batch is a bulk change — committed without path verification");
+    }
+    await this.state.setRemoteState(verified.entries as RemoteFileEntry[], deltaLink, scope, folders);
     this.isolatedMutationRecoveryPathCache = null;
   }
 
@@ -37907,15 +37993,13 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
    * Returns `null` in every other state, which is what clears the row.
    */
   private buildCloudOnlyRecordsIssueRow(): PendingIssue | null {
-    if (!this.state.cloudOnlyRecordsCorrupt) return null;
-    if (!this.state.cloudOnlyRecordsScopeMismatch) return null;
-    return {
-      path: CLOUD_ONLY_RECORDS_ISSUE_PATH,
-      actionType: SyncActionType.RetryLater,
-      issueCode: "cloud-only-records-unreadable",
-      reason: this.t("reason.cloudOnly.recordsOtherCloud"),
-      updatedAt: Date.now(),
-    };
+    return buildCloudOnlyDeviceRow({
+      corrupt: this.state.cloudOnlyRecordsCorrupt,
+      blockedByScope: this.state.cloudOnlyRecoveryBlockedByScope,
+      scopeMismatch: this.state.cloudOnlyRecordsScopeMismatch,
+      translate: (key) => this.t(key),
+      now: Date.now(),
+    });
   }
 
   private deleteLocalPath(path: string): Promise<void> {
@@ -39321,89 +39405,6 @@ const PLANNER_DERIVED_PENDING_ISSUE_CODES: ReadonlySet<  NonNullable<PendingIssu
   "parent-chain-incomplete",
   "scope-crossing",
 ]);
-
-/**
- * Stable, localization-independent route from a plan item's reason to the
- * resolution entry the sidebar offers. Kept as one table so the planner-derived
- * row written right after planning and the row written at the end of a round
- * can never drift apart.
- */
-function plannerIssueCodeForReason(
-  reason: string | undefined,
-): PendingIssue["issueCode"] {
-  switch (reason) {
-    case "reason.folder.anchored-folder-missing-local":
-      return "anchored-folder-missing-local";
-    case "reason.folder.anchored-folder-missing-remote":
-      return "anchored-folder-missing-remote";
-    case "reason.identityReplacement.ambiguous":
-      return "identity-replacement-ambiguous";
-    case "reason.folder.unanchored-shared-folder":
-      return "unanchored-shared-folder";
-    case "reason.folder.both-sides-moved":
-      return "folder-location-choice";
-    case "reason.folder.local-rename-evidence-conflict":
-      return "local-rename-evidence-conflict";
-    case "reason.folder.local-subtree-changed":
-      return "local-subtree-changed";
-    case "reason.folder.remote-subtree-changed":
-      return "remote-subtree-changed";
-    case "reason.folder.target-occupied":
-      return "target-occupied";
-    case "reason.folder.parent-chain-incomplete":
-      return "parent-chain-incomplete";
-    case "reason.circuitBreaker.network":
-      return "transfer-network";
-    case "reason.circuitBreaker.remoteMoving":
-      return "transfer-remote-moving";
-    case "reason.file.scope-crossing":
-    case "reason.folder.scope-crossing":
-      return "scope-crossing";
-    case "reason.oneWay.folderRetained":
-      return "one-way-folder-retained";
-    default:
-      return undefined;
-  }
-}
-
-/** One pending-issue row for a plan item that is not an executable action. */
-function buildPendingIssueFromPlanItem(
-  item: SyncPlanItem,
-  translate: (key: string) => string,
-  now: number,
-): PendingIssue {
-  const issueCode = plannerIssueCodeForReason(item.reason);
-  return {
-    path: item.path,
-    actionType: item.type,
-    ...(issueCode ? { issueCode } : {}),
-    reason: item.reason ? translate(item.reason) : translate("syncView.failure.local"),
-    updatedAt: now,
-    fileSize: item.local?.size ?? item.remote?.size,
-    localHash: item.local?.hash,
-    remoteETag: item.remote?.eTag,
-    ...(item.type === SyncActionType.RetryLater
-      ? { consecutiveFailures: 1 }
-      : {}),
-  };
-}
-
-function isPendingIssueAction(type: SyncActionType): boolean {  return type === SyncActionType.Upload
-    || type === SyncActionType.Download
-    || type === SyncActionType.CreateRemoteFolder
-    || type === SyncActionType.CreateLocalFolder
-    || type === SyncActionType.MoveRemoteFolder
-    || type === SyncActionType.MoveLocalFolder
-    || type === SyncActionType.DeleteRemoteFolder
-    || type === SyncActionType.DeleteLocalFolder
-    || type === SyncActionType.MoveLocalFile
-    || type === SyncActionType.FolderDeferred
-    || type === SyncActionType.DeleteRemote
-    || type === SyncActionType.DeleteLocal
-    || type === SyncActionType.RenameRemote
-    || type === SyncActionType.SkipLargeFile
-    || type === SyncActionType.RetryLater;
-}
 
 /** Unified auth failure check — covers OneDrive token expiry and AuthModule
  *  errors, excluding transient refresh NetworkErrors: those keep the session

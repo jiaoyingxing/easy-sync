@@ -199,8 +199,10 @@ describe("public release 1.1.3 upgrade boundary", () => {
     expect(MS_AUTH_CONFIG).toMatchObject({
       clientId: fixture.oauth.clientId,
       redirectUri: fixture.oauth.redirectUri,
-      scopes: fixture.oauth.scopes,
     });
+    // A 1.1.3 session was granted exactly these scopes. The request list may
+    // grow (it later added the identity scopes) but must keep covering them.
+    expect(MS_AUTH_CONFIG.scopes).toEqual(expect.arrayContaining(fixture.oauth.scopes));
   });
 
   it("loads the complete 1.1.3 PluginData and sidecar shapes without treating current main as the source", async () => {

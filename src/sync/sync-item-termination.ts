@@ -258,7 +258,10 @@ export function resolvePendingIssueDisposition(input: {
   // The device-level「仅云端」记录说明 waits for the user to switch back to the
   // cloud that owns the records. There is no in-app exit, but this build is
   // not at fault either; a two-round "cannot finish" diagnosis would misdirect.
-  if (input.issueCode === "cloud-only-records-unreadable") {
+  if (
+    input.issueCode === "cloud-only-records-unreadable"
+    || input.issueCode === "cloud-only-records-blocked-by-scope"
+  ) {
     return "retryable-external";
   }
   if (

@@ -8,7 +8,7 @@
  * sha256/sidecar is required; the V2 base is the upload/sync receipt.
  */
 import type { DataAdapter } from "obsidian";
-import type { LanRouteType } from "./lan-diagnostics";
+import type { LanDiagnostics, LanRouteType } from "./lan-diagnostics";
 
 export interface LanContentHint {
   /** Vault-relative path the receiver is downloading. */
@@ -78,4 +78,77 @@ export interface LanSourceProvider {
   prewarm?(): void;
   /** Stop all background polling and drop any cached source immediately. */
   stop(): void;
+}
+
+/**
+ * The source one download may use right now (S1, 2026-12-12).
+ *
+ * A download never waits for a handshake. A healthy installed channel is used
+ * immediately; otherwise the acquisition keeps running in the background and
+ * this file goes to the cloud. That is what makes the feature strictly
+ * additive: a device that cannot reach any sender loses no time at all.
+ *
+ * `stale` reports a cached source whose channel is gone (the peer closed, the
+ * network changed) so the caller can drop it before it reaches a later file.
+ */
+export function pickLanSourceForDownload(input: {
+  cached: LanContentSource | null;
+  provider: LanSourceProvider | null;
+  enabled: boolean;
+  diagnostics: LanDiagnostics | null;
+  hint: LanContentHint;
+}): { source: LanContentSource | null; stale: boolean } {
+  const { cached, provider, enabled, diagnostics, hint } = input;
+  if (cached !== null && cached.isHealthy?.() !== false) {
+    return { source: cached, stale: false };
+  }
+  if (enabled && provider !== null) {
+    // `acquire` never throws (provider contract) and the manager dedupes
+    // in-flight attempts plus its own failure cooldown; the result is not
+    // awaited because this file does not depend on it.
+    void provider.acquire(hint).catch(() => undefined);
+  }
+  recordLanSkip(diagnostics);
+  return { source: null, stale: cached !== null };
+}
+
+/**
+ * Wait for a source, used only after an installed channel broke mid-transfer
+ * (S1, 2026-12-12). A download's first attempt never comes through here.
+ */
+export async function waitLanSourceForRetry(input: {
+  cached: LanContentSource | null;
+  provider: LanSourceProvider | null;
+  diagnostics: LanDiagnostics | null;
+  hint: LanContentHint;
+}): Promise<{ source: LanContentSource | null; error?: unknown }> {
+  const { cached, provider, diagnostics, hint } = input;
+  if (cached !== null && cached.isHealthy?.() !== false) return { source: cached };
+  if (provider === null) return { source: null };
+  try {
+    const acquired = await provider.acquire(hint);
+    if (acquired === null) recordLanSkip(diagnostics);
+    return { source: acquired };
+  } catch (error) {
+    diagnostics?.record({
+      outcome: "fallback",
+      reason: "source-error",
+      route: "unknown",
+      bytes: 0,
+      elapsedMs: 0,
+      at: Date.now(),
+    });
+    return { source: null, error };
+  }
+}
+
+function recordLanSkip(diagnostics: LanDiagnostics | null): void {
+  diagnostics?.record({
+    outcome: "skipped",
+    reason: "no-source",
+    route: "unknown",
+    bytes: 0,
+    elapsedMs: 0,
+    at: Date.now(),
+  });
 }

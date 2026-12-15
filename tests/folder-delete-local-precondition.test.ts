@@ -57,6 +57,7 @@ function makeLocalStore(input: {
   folders?: string[];
   files?: Record<string, string>;
   listErrorPath?: string;
+  unindexedFolders?: string[];
 }): LocalStore {
   const folders = new Set(input.folders ?? []);
   const files = new Map(
@@ -112,8 +113,10 @@ function makeLocalStore(input: {
   const vault = {
     configDir: ".obsidian",
     adapter,
+    // Empty directories the host never indexed (external sync client shape):
+    // the adapter sees them, `getAbstractFileByPath` returns null.
     getAbstractFileByPath: vi.fn((path: string) =>
-      folders.has(path)
+      folders.has(path) && !(input.unindexedFolders ?? []).includes(path)
         ? new TFolder(path)
         : files.has(path)
           ? new TFile(path)
@@ -197,11 +200,13 @@ function makeExecutor(input: {
   files?: Record<string, string>;
   skippedLarge?: string[];
   listErrorPath?: string;
+  unindexedFolders?: string[];
 }) {
   const local = makeLocalStore({
     folders: input.folders,
     files: input.files,
     listErrorPath: input.listErrorPath,
+    unindexedFolders: input.unindexedFolders,
   });
   const remoteEntries = input.liveDescendantIdentity
     ? [movedRemoteFile()]
@@ -425,5 +430,40 @@ describe("cloud-deleted folder: local follow-delete precondition", () => {
     expect(local.hasFolder(FOLDER_PATH)).toBe(true);
     expect(local.hasFile(`${FOLDER_PATH}/big.bin`)).toBe(true);
     expect(local.fileManager.trashFile).not.toHaveBeenCalled();
+  });
+
+  it("removes an empty shell the host never indexed through the non-recursive adapter remove", async () => {
+    // 2026-12-13 现场：Windows + OneDrive，云端删了文件夹，本机只剩空目录；
+    // 空目录是外部同步客户端留下的、宿主从未登记，`getAbstractFileByPath` 为
+    // null。修复前这里抛「无法安全移入废纸篓」，每轮失败，行一直挂着。
+    const { executor, local } = makeExecutor({
+      liveDescendantIdentity: false,
+      folders: [FOLDER_PATH],
+      unindexedFolders: [FOLDER_PATH],
+    });
+
+    const result = await executor.run("manual", {});
+
+    expect(result.errors).toBe(0);
+    expect(result.foldersDeleted).toBe(1);
+    expect(local.hasFolder(FOLDER_PATH)).toBe(false);
+    expect(local.fileManager.trashFile).not.toHaveBeenCalled();
+    expect(local.adapter.rmdir).toHaveBeenCalledWith(FOLDER_PATH, false);
+  });
+
+  it("removes a multi-level unindexed shell tree child-first through the adapter", async () => {
+    const { executor, local } = makeExecutor({
+      liveDescendantIdentity: false,
+      folders: [FOLDER_PATH, `${FOLDER_PATH}/Sub`],
+      unindexedFolders: [FOLDER_PATH, `${FOLDER_PATH}/Sub`],
+    });
+
+    const result = await executor.run("manual", {});
+
+    expect(result.errors).toBe(0);
+    expect(local.hasFolder(FOLDER_PATH)).toBe(false);
+    expect(local.hasFolder(`${FOLDER_PATH}/Sub`)).toBe(false);
+    expect(local.adapter.rmdir).toHaveBeenCalledWith(`${FOLDER_PATH}/Sub`, false);
+    expect(local.adapter.rmdir).toHaveBeenCalledWith(FOLDER_PATH, false);
   });
 });

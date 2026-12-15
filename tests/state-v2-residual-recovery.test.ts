@@ -561,6 +561,62 @@ describe("V1 to V2 controlled production activation", () => {
     expect(harness.state.activeSyncScopeExpansion).toBeNull();
   });
 
+  it("keeps a drifted marker's required complete remote snapshot until a round pays it", async () => {
+    const harness = makeHarness();
+    await harness.state.load();
+    expect((await harness.executor.run(
+      "manual",
+      {},
+      false,
+      undefined,
+      { activateV2State: true },
+    )).success).toBe(true);
+    await harness.state.commitSyncPathSettingsChange(
+      () => true,
+      () => undefined,
+      undefined,
+      {
+        previousSettingsFingerprint: "excluded:obsidian",
+        targetSettingsFingerprint: "included:obsidian",
+        expandedFolderPaths: [],
+        folderScopeTransition: {
+          previous: createFolderSyncScopeSnapshotV1({
+            excludedFolders: [".obsidian"],
+          }),
+          target: createFolderSyncScopeSnapshotV1({}),
+        },
+        requiresCompleteRemoteIdentitySnapshot: true,
+      },
+    );
+    const marker = harness.state.activeSyncScopeExpansion!;
+    expect(marker.requiresCompleteRemoteIdentitySnapshot).toBe(true);
+    // Another state commit moved the committed anchors after the marker was
+    // composed. The 2026-12-14 field log retired exactly this shape as stale
+    // and then planned against the previous scope's index.
+    (harness.pluginData["easy-sync-sync-scope-expansion"] as {
+      source: { anchorFingerprint: string };
+    }).source.anchorFingerprint = "drifted-identity-digest";
+
+    const restarted = new StateManager(harness.plugin);
+    await restarted.load();
+
+    expect(await restarted.prepareSyncScopeExpansion(scope)).toEqual({
+      status: "ready",
+      revision: marker.revision,
+    });
+    expect(restarted.activeSyncScopeExpansion?.revision).toBe(marker.revision);
+
+    expect(await restarted.acceptSyncScopeExpansionFolders({
+      expectedRevision: marker.revision,
+      scope,
+      localFiles: harness.localEntryState,
+      localFolders: [...harness.localFolderPaths].map((path) => ({ path })),
+      localFolderScanComplete: true,
+      remoteIdentityComplete: true,
+    })).toEqual({ status: "accepted", accepted: 0 });
+    expect(restarted.activeSyncScopeExpansion).toBeNull();
+  });
+
   it("blocks scope-expansion identity acceptance while mutation recovery is unresolved", async () => {
     const expandedPaths = [
       ".obsidian",

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import * as obsidian from "obsidian";
 import { AuthModule, type AuthPluginContext } from "../src/auth/auth-module";
 import {
+  MS_AUTH_CONFIG,
   SS_CREDENTIAL_ID,
   SS_REFRESH_TOKEN,
   isAccountCredentialBindingV1,
@@ -9,7 +10,15 @@ import {
 } from "../src/auth/types";
 
 const ACCOUNT_ID = "account-a";
+const OTHER_ACCOUNT_ID = "account-b";
 const DRIVE_ID = "drive-a";
+const TENANT_ID = "tenant-a";
+/** Personal-account shapes measured on a real vault (2026-12-13): the identity
+ *  token carries a GUID `oid` in the consumer tenant, while Graph returns the
+ *  same account as a 16-character hex id. */
+const CONSUMER_TENANT_ID = "9188040d-6c67-4c5b-b112-36a304b66dad";
+const MSA_OID = "6f1a7c2e-8b3d-4a5f-9c0e-1d2b3a4c5d6e";
+const MSA_ACCOUNT_ID = "0000001a2b3c4d5e";
 
 vi.mock("../src/auth/pkce", async () => {
   const actual = await vi.importActual<typeof import("../src/auth/pkce")>(
@@ -593,6 +602,399 @@ describe("AuthModule foreground verification retry", () => {
     await expect(auth.verifyAccountNow({ allowBootstrap: true })).resolves.toBe(true);
     expect(auth.authState.accountId).toBe(ACCOUNT_ID);
     expect(auth.isSessionPending).toBe(false);
+  });
+});
+
+/** Unsigned JWT shaped like the `id_token` Microsoft returns from the token
+ *  endpoint. Built with Node's own encoder so a broken decoder in the source
+ *  turns these cases red instead of agreeing with itself. */
+function idToken(claims: Record<string, unknown>): string {
+  const segment = (value: unknown) =>
+    Buffer.from(JSON.stringify(value)).toString("base64url");
+  return `${segment({ alg: "RS256", typ: "JWT" })}.${segment(claims)}.signature`;
+}
+
+function tokenIdentityClaims(oid = ACCOUNT_ID, tid = TENANT_ID): Record<string, unknown> {
+  return {
+    oid,
+    tid,
+    iss: `https://login.microsoftonline.com/${tid}/v2.0`,
+    aud: MS_AUTH_CONFIG.clientId,
+    exp: Math.floor(Date.now() / 1000) + 3600,
+  };
+}
+
+/** A token-endpoint response; `claims` null models a session that never
+ *  consented to the identity scopes (no `id_token` in the response). */
+function tokenWithIdentity(claims: Record<string, unknown> | null) {
+  return response(200, {
+    access_token: "access-token",
+    refresh_token: "rt-1",
+    expires_in: 3600,
+    scope: "User.Read offline_access Files.ReadWrite.AppFolder Files.Read",
+    ...(claims ? { id_token: idToken(claims) } : {}),
+  });
+}
+
+function pairedBinding(oid = ACCOUNT_ID): AccountCredentialBindingV1 {
+  return {
+    version: 1,
+    accountId: ACCOUNT_ID,
+    credentialId: "lineage-1",
+    verifiedAt: 1,
+    tokenIdentity: { oid, tid: TENANT_ID },
+    userType: "Member",
+  };
+}
+
+/** A stored session plus the network doubles for a cold start. */
+function pairedSession(input: {
+  binding?: AccountCredentialBindingV1 | null;
+  token?: () => obsidian.RequestUrlResponse;
+  me: () => obsidian.RequestUrlResponse;
+  profileCache?: ReturnType<typeof makeProfileCache>;
+}) {
+  const binding = makeBindingStore(
+    input.binding === undefined ? pairedBinding() : input.binding,
+  );
+  const me = countingMe(input.me);
+  mockGraph({ token: input.token, me: me.handler });
+  const auth = new AuthModule(makeContext({
+    secretStorage: makeSecretStore({
+      refreshToken: "rt-1",
+      credentialId: "lineage-1",
+    }).secretStorage,
+    accountBinding: binding,
+    profileCache: input.profileCache
+      ?? makeProfileCache({ displayName: "User A", accountId: ACCOUNT_ID }),
+  }));
+  return { auth, binding, me };
+}
+
+function fakeDiag() {
+  return { log: vi.fn(), warn: vi.fn(), error: vi.fn() };
+}
+
+describe("AuthModule token identity pairing (cold start without /me)", () => {
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("skips /me on cold start when the refresh response carries the paired token identity", async () => {
+    const { auth, me } = pairedSession({
+      token: () => tokenWithIdentity(tokenIdentityClaims()),
+      me: () => meOk(),
+    });
+
+    await auth.initialize();
+
+    expect(me.calls()).toBe(0);
+    expect(auth.authState.accountId).toBe(ACCOUNT_ID);
+    expect(auth.accountVerificationSource).toBe("id-token");
+    expect(auth.isSessionPending).toBe(false);
+    expect(auth.authState.displayName).toBe("User A");
+    expect(auth.authState.userType).toBe("Member");
+  });
+
+  it("falls back to /me when no token identity was ever paired", async () => {
+    const { auth, me } = pairedSession({
+      binding: {
+        version: 1,
+        accountId: ACCOUNT_ID,
+        credentialId: "lineage-1",
+        verifiedAt: 1,
+      },
+      token: () => tokenWithIdentity(tokenIdentityClaims()),
+      me: () => meOk(),
+    });
+
+    await auth.initialize();
+
+    expect(me.calls()).toBe(1);
+    expect(auth.accountVerificationSource).toBe("me");
+  });
+
+  it("falls back to /me when the refresh response carries no identity token", async () => {
+    const { auth, me } = pairedSession({
+      token: () => tokenWithIdentity(null),
+      me: () => meOk(),
+    });
+
+    await auth.initialize();
+
+    expect(me.calls()).toBe(1);
+    expect(auth.accountVerificationSource).toBe("me");
+  });
+
+  it("falls back to /me when the identity token names another account than the pairing", async () => {
+    const { auth, me } = pairedSession({
+      token: () => tokenWithIdentity(tokenIdentityClaims(OTHER_ACCOUNT_ID)),
+      me: () => meOk(OTHER_ACCOUNT_ID),
+    });
+
+    await auth.initialize();
+
+    expect(me.calls()).toBe(1);
+    expect(auth.authState.accountId).toBe(OTHER_ACCOUNT_ID);
+    expect(auth.accountVerificationSource).toBe("me");
+  });
+
+  const REJECTED_IDENTITY_OVERRIDES: Array<[string, Record<string, unknown>]> = [
+    ["issued to another app", { aud: "another-client" }],
+    ["expired", { exp: Math.floor(Date.now() / 1000) - 60 }],
+    ["issued by another identity provider", { iss: "https://login.example.com/tenant-a/v2.0" }],
+  ];
+
+  it.each(REJECTED_IDENTITY_OVERRIDES)(
+    "ignores an identity token that is %s",
+    async (_label, override) => {
+      const { auth, me } = pairedSession({
+        token: () => tokenWithIdentity({ ...tokenIdentityClaims(), ...override }),
+        me: () => meOk(),
+      });
+
+      await auth.initialize();
+
+      expect(me.calls()).toBe(1);
+      expect(auth.accountVerificationSource).toBe("me");
+    },
+  );
+
+  it("does not re-run /me when a verification attempt refreshes an expired token", async () => {
+    let tokenEndpointDown = true;
+    const binding = makeBindingStore(pairedBinding());
+    const me = countingMe(() => meOk());
+    const profileCache = makeProfileCache({
+      displayName: "User A",
+      accountId: ACCOUNT_ID,
+    });
+    mockGraph({
+      token: () => (tokenEndpointDown
+        ? response(503, { error: "server_error" })
+        : tokenWithIdentity(tokenIdentityClaims())),
+      me: me.handler,
+    });
+    const auth = new AuthModule(makeContext({
+      secretStorage: makeSecretStore({
+        refreshToken: "rt-1",
+        credentialId: "lineage-1",
+      }).secretStorage,
+      accountBinding: binding,
+      profileCache,
+    }));
+    await auth.initialize();
+    expect(auth.isSessionPending).toBe(true);
+    const onChange = vi.fn();
+    auth.onStateChange(onChange);
+
+    tokenEndpointDown = false;
+    await expect(auth.verifyAccountNow()).resolves.toBe(true);
+
+    expect(me.calls()).toBe(0);
+    expect(auth.authState.accountId).toBe(ACCOUNT_ID);
+    // The pending screen must leave its "connecting" presentation when the
+    // background verification succeeds through the token-identity fast path.
+    expect(auth.authState.displayName).toBe("User A");
+    expect(onChange).toHaveBeenCalled();
+  });
+
+  it("does not apply a cached display profile that belongs to another account", async () => {
+    const { auth } = pairedSession({
+      profileCache: makeProfileCache({
+        displayName: "Other User",
+        accountId: OTHER_ACCOUNT_ID,
+      }),
+      token: () => tokenWithIdentity(tokenIdentityClaims()),
+      me: () => meOk(),
+    });
+
+    await auth.initialize();
+
+    expect(auth.authState.accountId).toBe(ACCOUNT_ID);
+    expect(auth.accountVerificationSource).toBe("id-token");
+    expect(auth.authState.displayName).toBe("");
+  });
+
+  it("still verifies a fresh login through /me when the session already carries a paired identity", async () => {
+    // Cold start on one account through the pairing …
+    let tokenClaims: Record<string, unknown> | null = tokenIdentityClaims();
+    let liveAccount = ACCOUNT_ID;
+    const binding = makeBindingStore(pairedBinding());
+    const me = countingMe(() => meOk(liveAccount));
+    let callback: ((params: Record<string, string>) => void) | undefined;
+    mockGraph({ token: () => tokenWithIdentity(tokenClaims), me: me.handler });
+    const auth = new AuthModule(makeContext({
+      secretStorage: makeSecretStore({
+        refreshToken: "rt-1",
+        credentialId: "lineage-1",
+      }).secretStorage,
+      accountBinding: binding,
+      profileCache: makeProfileCache(null),
+      registerProtocolHandler: (_action, handler) => {
+        callback = handler;
+      },
+    }));
+    await auth.initialize();
+    expect(auth.authState.accountId).toBe(ACCOUNT_ID);
+    expect(me.calls()).toBe(0);
+
+    // … then a new login with another account, without logging out first.
+    tokenClaims = tokenIdentityClaims(OTHER_ACCOUNT_ID);
+    liveAccount = OTHER_ACCOUNT_ID;
+    await auth.login();
+    callback?.({ code: "auth-code", state: "state-fixed" });
+
+    await vi.waitFor(() => expect(auth.authState.accountId).toBe(OTHER_ACCOUNT_ID));
+    expect(me.calls()).toBe(1);
+    expect(auth.accountVerificationSource).toBe("me");
+  });
+
+  it("records the token identity pairing after a login when it names the account /me returned", async () => {
+    const secrets = makeSecretStore({ refreshToken: null, credentialId: "lineage-old" });
+    const binding = makeBindingStore(null);
+    let callback: ((params: Record<string, string>) => void) | undefined;
+    mockGraph({
+      token: () => tokenWithIdentity(tokenIdentityClaims()),
+      me: () => response(200, { displayName: "User A", id: ACCOUNT_ID, userType: "Member" }),
+    });
+    const auth = new AuthModule(makeContext({
+      secretStorage: secrets.secretStorage,
+      accountBinding: binding,
+      profileCache: makeProfileCache(null),
+      registerProtocolHandler: (_action, handler) => {
+        callback = handler;
+      },
+    }));
+    await auth.initialize();
+    await auth.login();
+    callback?.({ code: "auth-code", state: "state-fixed" });
+
+    await vi.waitFor(() => expect(auth.authState.accountId).toBe(ACCOUNT_ID));
+
+    expect(binding.current()).toMatchObject({
+      accountId: ACCOUNT_ID,
+      credentialId: secrets.current().credentialId,
+      tokenIdentity: { oid: ACCOUNT_ID, tid: TENANT_ID },
+      userType: "Member",
+    });
+  });
+
+  it("records the pairing from the token when it and /me use different id forms", async () => {
+    // A personal account reports the same user twice: a GUID `oid` in the
+    // identity token, a 16-character hex id from Graph. Equality is not the
+    // rule; the token's own name is what the next refresh is compared with.
+    const diag = fakeDiag();
+    const secrets = makeSecretStore({ refreshToken: null, credentialId: null });
+    const binding = makeBindingStore(null);
+    let callback: ((params: Record<string, string>) => void) | undefined;
+    mockGraph({
+      token: () => tokenWithIdentity(tokenIdentityClaims(MSA_OID, CONSUMER_TENANT_ID)),
+      me: () => meOk(MSA_ACCOUNT_ID),
+    });
+    const auth = new AuthModule(makeContext({
+      secretStorage: secrets.secretStorage,
+      accountBinding: binding,
+      profileCache: makeProfileCache(null),
+      registerProtocolHandler: (_action, handler) => {
+        callback = handler;
+      },
+      diag: diag as never,
+    }));
+    await auth.initialize();
+    await auth.login();
+    callback?.({ code: "auth-code", state: "state-fixed" });
+
+    await vi.waitFor(() => expect(auth.authState.accountId).toBe(MSA_ACCOUNT_ID));
+
+    expect(binding.current()).toMatchObject({
+      accountId: MSA_ACCOUNT_ID,
+      tokenIdentity: { oid: MSA_OID, tid: CONSUMER_TENANT_ID },
+    });
+    expect(diag.warn.mock.calls).toHaveLength(0);
+    expect(
+      diag.log.mock.calls.some(
+        ([, message]) => message === "identity token and Graph /me use different id forms; pairing recorded from the token",
+      ),
+    ).toBe(true);
+  });
+
+  it("skips /me on a personal account whose pairing uses the GUID form", async () => {
+    const { auth, me } = pairedSession({
+      binding: {
+        version: 1,
+        accountId: MSA_ACCOUNT_ID,
+        credentialId: "lineage-1",
+        verifiedAt: 1,
+        tokenIdentity: { oid: MSA_OID, tid: CONSUMER_TENANT_ID },
+        userType: "Personal",
+      },
+      token: () => tokenWithIdentity(tokenIdentityClaims(MSA_OID, CONSUMER_TENANT_ID)),
+      me: () => meOk(MSA_ACCOUNT_ID),
+    });
+
+    await auth.initialize();
+
+    expect(me.calls()).toBe(0);
+    expect(auth.authState.accountId).toBe(MSA_ACCOUNT_ID);
+    expect(auth.accountVerificationSource).toBe("id-token");
+    expect(auth.authState.userType).toBe("Personal");
+  });
+
+  it("pairs the token identity after a device code login", async () => {
+    vi.useFakeTimers();
+    const binding = makeBindingStore(null);
+    vi.spyOn(obsidian, "requestUrl").mockImplementation(async (options) => {
+      const url = String(options.url);
+      if (url.includes("/oauth2/v2.0/devicecode")) {
+        return response(200, {
+          device_code: "device-secret-1",
+          user_code: "ABCDEFGHI",
+          verification_uri: "https://microsoft.com/devicelogin",
+          expires_in: 900,
+          interval: 5,
+        });
+      }
+      if (url.includes("/oauth2/v2.0/token")) {
+        return tokenWithIdentity(tokenIdentityClaims());
+      }
+      if (url.includes("/me?")) {
+        return response(200, { displayName: "User A", id: ACCOUNT_ID, userType: "Member" });
+      }
+      throw new Error(`unexpected request: ${url}`);
+    });
+    const auth = new AuthModule(makeContext({
+      secretStorage: makeSecretStore().secretStorage,
+      accountBinding: binding,
+      profileCache: makeProfileCache(null),
+    }));
+
+    await auth.beginDeviceCodeLogin();
+    await vi.advanceTimersByTimeAsync(5000);
+
+    expect(auth.authState.accountId).toBe(ACCOUNT_ID);
+    expect(binding.current()?.tokenIdentity).toEqual({ oid: ACCOUNT_ID, tid: TENANT_ID });
+  });
+
+  it("does not flag a legacy grant for lacking the identity scopes", async () => {
+    const diag = fakeDiag();
+    const binding = makeBindingStore(null);
+    mockGraph({ me: () => meOk() });
+    const auth = new AuthModule(makeContext({
+      secretStorage: makeSecretStore({ refreshToken: "rt-1", credentialId: null }).secretStorage,
+      accountBinding: binding,
+      profileCache: makeProfileCache(null),
+      diag: diag as never,
+    }));
+
+    await auth.initialize();
+
+    expect(auth.authState.accountId).toBe(ACCOUNT_ID);
+    const scopeWarnings = diag.warn.mock.calls.filter(
+      ([, message]) => message === "OAuth token is missing required scopes",
+    );
+    expect(scopeWarnings).toEqual([]);
   });
 });
 

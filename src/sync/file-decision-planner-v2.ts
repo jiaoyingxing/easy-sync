@@ -14,6 +14,7 @@
 
 import {
   isEasySyncSelfSyncFilePath,
+  isPathOverSizeLimit,
   normalizeVaultPathKey,
 } from "../obsidian-compat";
 import {
@@ -346,8 +347,24 @@ export function generateFileDecisionPlanV2(
   const localMap = toMap(localEntries);
   const remoteMap = toMap(remoteEntries);
   const baseMap = toMap(baseEntries);
-  const skippedSet = new Set(skippedLarge);
   const cloudOnlySet = new Set(cloudOnlyPaths ?? []);
+  // Both sides feed one size gate: the scan reports local files it refused to
+  // read, and the remote index reports cloud files this device refuses to
+  // fetch. A path over the ceiling is out of scope on either side, so it never
+  // reaches a delete/conflict/rename decision; the final loop still emits the
+  // zero-action summary row the sync view folds.
+  const sizeGated = new Set(skippedLarge);
+  for (const entry of remoteEntries) {
+    if (isPathOverSizeLimit(
+      entry.path,
+      entry.size,
+      maxFileSizeBytes,
+      configDir,
+      ownPluginDir,
+    )) {
+      sizeGated.add(entry.path);
+    }
+  }
 
   const plan: SyncPlanItem[] = [];
 
@@ -357,7 +374,7 @@ export function generateFileDecisionPlanV2(
     localMap,
     remoteMap,
     baseMap,
-    skippedSet,
+    sizeGated,
     cloudOnlySet,
   );
   const renamedOldPaths = new Set(renames.keys());
@@ -368,7 +385,7 @@ export function generateFileDecisionPlanV2(
     localMap,
     remoteMap,
     baseMap,
-    skippedSet,
+    sizeGated,
     cloudOnlySet,
     renamedOldPaths,
   );
@@ -415,8 +432,9 @@ export function generateFileDecisionPlanV2(
     // and destroyed the cloud copy (2026-12-01 field data loss).
     if (cloudOnlySet.has(path)) continue;
     // Oversized files are intentionally absent from localEntries. They must
-    // never be mistaken for a local deletion.
-    if (skippedSet.has(path)) continue;
+    // never be mistaken for a local deletion; the same set also carries cloud
+    // files this device refuses to fetch.
+    if (sizeGated.has(path)) continue;
     if (renamedOldPaths.has(path) || renamedNewPaths.has(path)) continue;
     // A path OneDrive can never store can never exist remotely, so no upload,
     // conflict or delete decision can ever succeed for it. Skip it visibly
@@ -453,8 +471,6 @@ export function generateFileDecisionPlanV2(
       remote,
       base,
       configDir,
-      maxFileSizeBytes,
-      ownPluginDir,
     );
     if (item) {
       // A provider without resumable upload cannot take a file over its
@@ -480,7 +496,7 @@ export function generateFileDecisionPlanV2(
     }
   }
 
-  for (const path of skippedLarge) {
+  for (const path of sizeGated) {
     // A path can be both oversized and cloud-only. Emitting the large-file row
     // here would surface a "skipped" entry for a file the user deliberately
     // released, so the cloud-only set keeps it out of the visible plan.
@@ -505,30 +521,11 @@ function classifyFileDecision(
   remote: RemoteFileEntry | undefined,
   base: BaseFileEntry | undefined,
   configDir: string,
-  maxFileSizeBytes: number | undefined,
-  ownPluginDir: string | undefined,
 ): SyncPlanItem | null {
-  const gatedDownload = (localEntry?: LocalFileEntry): SyncPlanItem => {
-    if (
-      remote
-      && Number.isFinite(maxFileSizeBytes)
-      && Number.isFinite(remote.size)
-      && remote.size > (maxFileSizeBytes as number)
-      // The self-sync bundle has no size gate: a low device threshold must not
-      // hide the running bundle from the cloud-update download path either.
-      && !isEasySyncSelfSyncFilePath(
-        path,
-        configDir,
-        undefined,
-        ownPluginDir,
-      )
-    ) {
-      return { type: SyncActionType.SkipLargeFile, path, reason: "reason.fileExceedsSizeLimit" };
-    }
-    return localEntry
+  const download = (localEntry?: LocalFileEntry): SyncPlanItem =>
+    localEntry
       ? { type: SyncActionType.Download, path, local: localEntry, remote }
       : { type: SyncActionType.Download, path, remote };
-  };
   if (!base) {
     if (local && remote) {
       return {
@@ -543,7 +540,7 @@ function classifyFileDecision(
       return { type: SyncActionType.Upload, path, local };
     }
     if (remote && !local) {
-      return gatedDownload();
+      return download();
     }
     return null;
   }
@@ -560,7 +557,7 @@ function classifyFileDecision(
 
   if (!local && remote) {
     if (isObsidianManagedConfigPath(path, configDir)) {
-      return gatedDownload();
+      return download();
     }
     if (remoteChanged) {
       return {
@@ -620,7 +617,7 @@ function classifyFileDecision(
       };
     }
     if (!localChanged && remoteChanged) {
-      return gatedDownload(local);
+      return download(local);
     }
   }
 

@@ -94,6 +94,8 @@ describe("AuthModule.login", () => {
       "offline_access",
       "Files.ReadWrite.AppFolder",
       "Files.Read",
+      "openid",
+      "profile",
     ]);
     expect(openWindow).not.toHaveBeenCalledWith("about:blank", "_blank");
     expect(auth.pendingAuthUrl).toBe(openWindow.mock.calls[0][0]);

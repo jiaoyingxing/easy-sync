@@ -487,4 +487,94 @@ describe("StateV2AuthorityWitnessStore", () => {
       }),
     );
   });
+
+  // 2026-12-12 现场（Android／1.8.0）：切权后发布见证时被打断，正式槽只剩半个
+  // JSON。发布协议保证正式槽与暂存件写的是同一份 `JSON.stringify(witness)`，
+  // 且暂存件只在 promote 成功后才删——所以「正式槽字节是暂存载荷的前缀」唯一指认
+  // 这一次被打断的发布，可以就地补写；别的形状一律维持 fail-closed。
+  it("restores a committed witness left half-written by its own publication", async () => {
+    const harness = makeHarness();
+    const staged = {
+      schemaVersion: 1 as const,
+      kind: "state-v2-authority-witness" as const,
+      revision: 1,
+      status: "active" as const,
+      createdAt: 20,
+      updatedAt: 20,
+      manifest,
+    };
+    const raw = JSON.stringify(staged);
+    harness.files.set(paths.stateV2AuthorityWitnessFile, raw.slice(0, 14));
+    harness.files.set(paths.stateV2AuthorityWitnessNextFile, raw);
+    const recovered: Array<{ committedBytes: number; revision: number }> = [];
+    const observing = new StateV2AuthorityWitnessStore(
+      harness.rawAdapter as unknown as DataAdapter,
+      {
+        committed: paths.stateV2AuthorityWitnessFile,
+        next: paths.stateV2AuthorityWitnessNextFile,
+      },
+      (facts) => recovered.push(facts),
+    );
+
+    await expect(observing.load()).resolves.toEqual(staged);
+    expect(harness.files.get(paths.stateV2AuthorityWitnessFile)).toBe(raw);
+    expect(harness.files.has(paths.stateV2AuthorityWitnessNextFile)).toBe(false);
+    // 恢复不是静默成功：调用方拿到一行可落 diag 的事实。
+    expect(recovered).toEqual([{ committedBytes: 14, revision: 1 }]);
+  });
+
+  it("keeps failing closed when the committed bytes are not the staged payload", async () => {
+    const harness = makeHarness();
+    const staged = {
+      schemaVersion: 1 as const,
+      kind: "state-v2-authority-witness" as const,
+      revision: 1,
+      status: "active" as const,
+      createdAt: 20,
+      updatedAt: 20,
+      manifest,
+    };
+    harness.files.set(paths.stateV2AuthorityWitnessFile, "{not-json");
+    harness.files.set(
+      paths.stateV2AuthorityWitnessNextFile,
+      JSON.stringify(staged),
+    );
+
+    await expect(harness.store.load()).rejects.toEqual(
+      expect.objectContaining<StateV2AuthorityWitnessLoadError>({
+        reason: "authority-witness-unreadable",
+        message: expect.stringContaining("staged=not-a-prefix"),
+      }),
+    );
+    // 不是这次发布的半截就不动任何字节：正式槽原样、暂存件原位。
+    expect(harness.files.get(paths.stateV2AuthorityWitnessFile)).toBe(
+      "{not-json",
+    );
+    expect(harness.files.has(paths.stateV2AuthorityWitnessNextFile)).toBe(true);
+  });
+
+  it("keeps failing closed when the staged witness is unusable", async () => {
+    const harness = makeHarness();
+    const staged = {
+      schemaVersion: 1 as const,
+      kind: "state-v2-authority-witness" as const,
+      revision: 1,
+      status: "active" as const,
+      createdAt: 20,
+      updatedAt: 20,
+      manifest,
+    };
+    const raw = JSON.stringify(staged);
+    harness.files.set(paths.stateV2AuthorityWitnessFile, raw.slice(0, 14));
+    harness.files.set(paths.stateV2AuthorityWitnessNextFile, "{");
+
+    await expect(harness.store.load()).rejects.toEqual(
+      expect.objectContaining<StateV2AuthorityWitnessLoadError>({
+        reason: "authority-witness-unreadable",
+        message: expect.stringContaining("staged=unusable"),
+      }),
+    );
+    expect(harness.files.get(paths.stateV2AuthorityWitnessFile))
+      .toBe(raw.slice(0, 14));
+  });
 });

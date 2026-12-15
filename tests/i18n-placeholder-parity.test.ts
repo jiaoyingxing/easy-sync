@@ -140,7 +140,7 @@ describe("i18n placeholder parity", () => {
     expect(zhCN["status.occupiedPathSettings"]).toBe("同步设置处理中");
     expect(zhCN["status.occupiedPluginCheck"]).toBe("插件核对进行中");
     expect(zhCN["status.occupiedLogout"]).toBe("退出登录中");
-    expect(zhCN["result.lockBusyWithHolder"]).toBe("「{holder}」正在进行中，请稍候。");
+    expect(zhCN["result.lockBusyWithHolder"]).toBe("“{holder}”正在进行中，请稍候。");
     expect(zhCN["opHolder.sync"]).toBe("同步");
     expect(zhCN["opHolder.reset"]).toBe("重置");
     expect(zhCN["opHolder.pathSettings"]).toBe("同步范围设置");
@@ -162,7 +162,7 @@ describe("i18n placeholder parity", () => {
     );
     expect(zhCN["rsMigration.offerTitle"]).toBe("检测到 Remotely Save 云端仓库");
     expect(zhCN["rsMigration.offerBody"]).toBe(
-      "「{vault}」之前用 Remotely Save 同步。可以接管，不用重新上传。",
+      "“{vault}”之前用 Remotely Save 同步。可以接管，不用重新上传。",
     );
     expect(zhCN["rsMigration.offerMigrateTitle"]).toBe("迁移");
     expect(zhCN["rsMigration.offerMigrateDesc"]).toBe(
@@ -196,10 +196,10 @@ describe("i18n placeholder parity", () => {
       "Automatic migration is unavailable",
     );
     expect(zhCN["rsMigration.guideBodyDestination"]).toBe(
-      "EasySync 的云端目录里已有内容。手动移动时如果遇到同名文件，请先核对再决定保留哪一个，不要直接覆盖。\n1. 打开 onedrive.live.com，进入「应用」文件夹中的「remotely-save」。\n2. 进入与你笔记本同名的文件夹，全选内容。\n3. 移动到「应用」→「EasySync」→「vaults」→ 同名文件夹 →「files」。\n4. 回到 EasySync 点「立即同步」，确认迁移计划即可。",
+      "EasySync 的云端目录里已有内容。\n手动移动时如果遇到同名文件，请先核对再决定保留哪一个，不要直接覆盖。\n1. 打开 onedrive.live.com，进入“应用”文件夹中的“remotely-save”。\n2. 进入与你笔记本同名的文件夹，全选内容。\n3. 移动到 OneDrive 里的以下位置：\n应用 → EasySync → vaults → 与你笔记本同名的文件夹 → files\n4. 回到 EasySync，点“立即同步”，确认迁移计划即可。",
     );
     expect(en["rsMigration.guideBodyDestination"]).toBe(
-      "EasySync’s cloud folder already has content. If you see files with the same name while moving, compare them first and decide which to keep — do not overwrite blindly.\n1. Open onedrive.live.com and go to the “Apps” folder, then “remotely-save”.\n2. Open the folder named after your vault and select everything.\n3. Move it into “Apps” → “EasySync” → “vaults” → the matching folder → “files”.\n4. Back in EasySync, click “Sync now” and confirm the migration plan.",
+      "EasySync’s cloud folder already has content.\nIf you see files with the same name while moving, compare them first and decide which to keep — do not overwrite blindly.\n1. Open onedrive.live.com and go to the “Apps” folder, then “remotely-save”.\n2. Open the folder named after your vault and select everything.\n3. Move it to this location in OneDrive:\nApps → EasySync → vaults → the matching folder → files\n4. Back in EasySync, click “Sync now” and confirm the migration plan.",
     );
   });
 });

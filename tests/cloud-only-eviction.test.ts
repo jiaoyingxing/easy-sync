@@ -3,11 +3,11 @@ import {
   CLOUD_ONLY_DOWNLOAD_LARGE_BYTES,
   CLOUD_ONLY_DOWNLOAD_VERY_LARGE_BYTES,
   CLOUD_ONLY_FALLBACK_ICON_ID,
-  CLOUD_ONLY_MIN_EVICT_BYTES,
   CLOUD_ONLY_RELEASE_ICON_ID,
   CLOUD_ONLY_RELEASE_ICON_SVG,
   cloudOnlyDownloadSizeTier,
   evaluateCloudOnlyEvictionV1,
+  isCloudOnlyDocumentPath,
   resolveCloudOnlyReleaseIconId,
   type CloudOnlyEvictFactsV1,
 } from "../src/sync/cloud-only-eviction";
@@ -53,22 +53,26 @@ describe("cloud-only eviction eligibility", () => {
     }))).toEqual({ ok: false, reason: "out-of-scope" });
   });
 
-  it("refuses markdown notes and reserved locations", () => {
-    expect(evaluateCloudOnlyEvictionV1(facts({ path: "notes/a.md" })))
-      .toEqual({ ok: false, reason: "markdown-note" });
+  it("refuses document types the host can rebuild and reserved locations", () => {
+    // The host can create a new file at the released path (unresolved links,
+    // canvas and base editors). That would let a stub overwrite the cloud copy.
+    for (const path of ["notes/a.md", "boards/a.canvas", "tables/a.base"]) {
+      expect(evaluateCloudOnlyEvictionV1(facts({ path })))
+        .toEqual({ ok: false, reason: "document-file" });
+      expect(isCloudOnlyDocumentPath(path)).toBe(true);
+    }
+    expect(isCloudOnlyDocumentPath("attachments/a.pdf")).toBe(false);
+    expect(isCloudOnlyDocumentPath("notes/a.MD")).toBe(true);
     expect(evaluateCloudOnlyEvictionV1(
       facts({ path: ".obsidian/plugins/x/state/a.bin" }),
     )).toEqual({ ok: false, reason: "path-not-eligible" });
   });
 
-  it("refuses files below the minimum size", () => {
+  it("allows a tiny settled attachment", () => {
+    // The 1 MiB floor is gone (2026-12-13): the folder mark absorbs the status
+    // noise that the floor used to avoid, and the alignment gates still hold.
     expect(evaluateCloudOnlyEvictionV1(
-      facts({ size: CLOUD_ONLY_MIN_EVICT_BYTES - 1 }),
-    )).toEqual({ ok: false, reason: "below-min-size" });
-    expect(evaluateCloudOnlyEvictionV1(
-      // Both sides must agree, otherwise the "local differs from base" rule
-      // refuses first and this case would prove nothing about the threshold.
-      facts({ size: CLOUD_ONLY_MIN_EVICT_BYTES, baseSize: CLOUD_ONLY_MIN_EVICT_BYTES }),
+      facts({ size: 512, baseSize: 512 }),
     )).toEqual({ ok: true });
   });
 

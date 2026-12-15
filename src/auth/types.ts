@@ -10,13 +10,19 @@ export interface TokenResponse {
   expires_in: number;
   refresh_token?: string;
   scope: string;
+  /** Identity token. Microsoft only returns it when the login consented to the
+   *  `openid` scope; sessions that predate that consent never carry it. */
+  id_token?: string;
 }
 
 /** Stored token state (refresh token in SecretStorage, rest in plugin data) */
 export interface AuthState {
   /** When the access token expires (epoch ms) */
   accessTokenExpiry: number;
-  /** Account identifier from id_token or user info */
+  /** Microsoft account id: from Graph /me, from the refresh response's own
+   *  identity token when it matches the recorded pairing
+   *  (`AccountCredentialBindingV1.tokenIdentity`), or — only while /me is
+   *  transiently unavailable — from the recorded credential binding. */
   accountId: string;
   /** Display name for the logged-in user */
   displayName: string;
@@ -161,8 +167,11 @@ export const MS_AUTH_CONFIG = {
   /** Redirect URI registered in Entra */
   redirectUri: "obsidian://easy-sync-auth",
   /** OAuth scopes. Files.ReadWrite.AppFolder gives sandboxed access to the
-   *  app's dedicated folder. Files.Read covers the /content download endpoint. */
-  scopes: ["User.Read", "offline_access", "Files.ReadWrite.AppFolder", "Files.Read"],
+   *  app's dedicated folder. Files.Read covers the /content download endpoint.
+   *  `openid` + `profile` make the token response carry an `id_token` with
+   *  the account's `oid`, which lets a paired cold start skip Graph /me
+   *  (`DECISIONS` 2026-12-13.04). */
+  scopes: ["User.Read", "offline_access", "Files.ReadWrite.AppFolder", "Files.Read", "openid", "profile"],
 } as const;
 
 /** SecretStorage slot name for the OneDrive refresh token */
@@ -180,6 +189,15 @@ export interface AccountCredentialBindingV1 {
   credentialId: string;
   /** Epoch ms of the last successful /me that wrote this binding. */
   verifiedAt: number;
+  /** Account identity carried by the access token's own `id_token`, written
+   *  only by a live /me that returned the same account. A refresh whose
+   *  identity token matches it establishes the account without a Graph request
+   *  (`DECISIONS` 2026-12-13.04). Absent on bindings written before the login
+   *  consented to the identity scopes; those keep the live /me path. */
+  tokenIdentity?: { oid: string; tid: string };
+  /** Graph `userType` from the same live /me, restored on that path so the
+   *  diagnostic account type survives a cold start without /me. */
+  userType?: string;
 }
 
 /** Shape check for the persisted binding; unknown/malformed values fail closed

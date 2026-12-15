@@ -1202,7 +1202,11 @@ export function makeHarness(input?: {
     ) => {
       const byPath = new Map<string, DriveItem | null>();
       for (const path of paths) {
-        byPath.set(path, findRemoteItemByPath(remoteItemState, path) ?? null);
+        // Fidelity with the real client: a path only answers with a live file
+        // item. A delete tombstone (no `file` facet) is an absence, exactly like
+        // the single-path `getFileMetadata` above.
+        const item = findRemoteItemByPath(remoteItemState, path);
+        byPath.set(path, item?.file ? item : null);
       }
       return byPath;
     }),

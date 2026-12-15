@@ -156,6 +156,22 @@ describe("StateManager cloud-only records", () => {
     ).toHaveLength(1);
   });
 
+  it("persists a folder batch in one family generation", async () => {
+    const state = new StateManager(harness.plugin);
+    await state.load();
+
+    await state.recordCloudOnlyFiles([
+      entry("attachments/a.png"),
+      entry("attachments/b.png"),
+    ]);
+
+    expect(state.cloudOnlyPaths).toEqual([
+      "attachments/a.png",
+      "attachments/b.png",
+    ]);
+    expect(state.cloudOnlyRecords?.revision).toBe(1);
+  });
+
   it("refuses to record while the session is corrupt", async () => {
     // A corrupt family cannot be extended safely: the write would replace an
     // unreadable file with a family that silently omits its lost entries.
@@ -359,6 +375,27 @@ describe("StateManager cloud-only reconciliation", () => {
     expect(changed).toBe(true);
     expect(state.cloudOnlyPaths).toEqual([]);
     expect(JSON.parse(harness.files.get(sidecarFile)!).entries).toEqual([]);
+  });
+
+  it("keeps an in-flight folder-release record although the file is still here", async () => {
+    // The batch writes every record before deleting. A round that finishes in
+    // that window must not read "file still here" as "release abandoned": the
+    // delete is about to land, and dropping the record would leave an
+    // unexplained absence (the shape that deletes the cloud copy).
+    const state = new StateManager(harness.plugin);
+    await state.load();
+    await state.recordCloudOnlyFile(entry("attachments/batch.png"));
+    const releasing = new Set(["attachments/batch.png"]);
+
+    expect(await state.reconcileCloudOnlyRecords(
+      () => true,
+      (path) => releasing.has(path),
+    )).toBe(false);
+    expect(state.cloudOnlyPaths).toEqual(["attachments/batch.png"]);
+
+    releasing.clear();
+    expect(await state.reconcileCloudOnlyRecords(() => true)).toBe(true);
+    expect(state.cloudOnlyPaths).toEqual([]);
   });
 
   it("never drops a record whose cloud copy is merely absent", async () => {

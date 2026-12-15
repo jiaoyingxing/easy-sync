@@ -24,6 +24,10 @@ import { releasePageUrl } from "../update-notes";
 import type EasySyncPlugin from "../main";
 import type { CommunityPluginAdoptionRow } from "../main";
 import { SyncActionType } from "../sync/types";
+import {
+  cloudOnlyDeviceRowTitleKey,
+  isCloudOnlyDeviceRowCode,
+} from "../sync/cloud-only-records";
 import type {
   ManualMutationResolutionChoiceV1,
   ManualMutationResolutionSnapshotV1,
@@ -62,7 +66,7 @@ import {
   type PendingIssueExitKind,
 } from "../sync/sync-item-termination";
 import {
-  formatTransferRate,
+  formatTransferRate, TRANSFER_RATE_LIVE_SAMPLE_MS,
   transferRateLevel,
   type TransferSignalLevel,
 } from "../sync/transfer-rate";
@@ -92,6 +96,7 @@ import {
   mutationRecoveryBodyPresentation,
   mutationRecoveryPrimaryActionKey,
   mutationRecoveryTopStatusLabel,
+  resolvePausedStatusTimestamp,
   shouldAutoSettleIdenticalRecovery,
   type MutationRecoveryDisplayState,
 } from "./mutation-recovery-presentation";
@@ -1754,7 +1759,7 @@ export function groupBundleConflictReviews(
 
 export const SYNC_VIEW_TYPE = "easy-sync-detail";
 
-/** Whether the sidebar's 1 Hz live sampler has anything to observe right now.
+/** Whether the sidebar's live sampler has anything to observe right now.
  *  A running round/side action, a cloud reading inside its freshness window,
  *  or a LAN transfer actually moving bytes needs the cadence; an idle view or
  *  a connected-but-silent LAN session does not (phase changes refresh it
@@ -2059,7 +2064,7 @@ export class EasySyncSyncView extends ItemView {
   private statusCounterEl: HTMLElement | null = null;
   /** One-shot deadline for the current stage's reveal. */
   private statusRevealTimer: number | null = null;
-  /** Demand-driven 1 Hz sampler. Armed only while a round/LAN session or a
+  /** Demand-driven fast sampler. Armed only while a round/LAN session or a
    *  fresh transfer reading exists; an idle open sidebar arms no timer. */
   private liveTicker: number | null = null;
   /** Keeps the last stable stage visible through a short next stage; null only
@@ -2303,7 +2308,7 @@ export class EasySyncSyncView extends ItemView {
     this.syncLiveTicker();
   }
 
-  /** LAN phase changes are rare and no longer have a 1 Hz fallback ticker to
+  /** LAN phase changes are rare and no longer have a fallback ticker to
    *  pick them up: refresh the chip now and arm the demand-driven ticker if
    *  the session (or its fresh reading) needs it. */
   refreshTransferIndicator(): void {
@@ -2313,7 +2318,7 @@ export class EasySyncSyncView extends ItemView {
     this.refreshRunningPresentation();
   }
 
-  /** Arm the 1 Hz live sampler only while it can observe something new: a
+  /** Arm the live sampler only while it can observe something new: a
    *  running round/side action, a LAN session, or a transfer reading that is
    *  still inside its freshness window. The last tick disarms it, so an idle
    *  open sidebar arms no recurring timer at all. */
@@ -2324,7 +2329,7 @@ export class EasySyncSyncView extends ItemView {
     }
     if (this.liveTicker !== null) return;
     if (!this.shouldRunLiveTicker()) return;
-    this.liveTicker = window.setInterval(() => this.runLiveTick(), 1000);
+    this.liveTicker = window.setInterval(() => this.runLiveTick(), TRANSFER_RATE_LIVE_SAMPLE_MS);
   }
 
   private shouldRunLiveTicker(): boolean {
@@ -2336,13 +2341,15 @@ export class EasySyncSyncView extends ItemView {
     );
   }
 
-  /** A LAN session that is merely connected has nothing to sample each
-   *  second; its phase changes call `refreshTransferIndicator` directly.
+  /** A LAN session that is merely connected has nothing to sample on each
+   *  tick; its phase changes call `refreshTransferIndicator` directly.
    *  Only `transferring` (and the cloud reading, which is already
    *  freshness-bounded by `getTransferRateReading`) needs the cadence. */
   private hasLiveTransferSignal(): boolean {
     const lan = this.plugin.getLanTransferIndicator?.();
-    if (lan) return lan.phase === "transferring";
+    if (lan && lan.phase === "transferring") return true;
+    // 2026-12-13: a connected-but-idle LAN session no longer hides the cloud
+    // reading, so the cloud number must keep the live cadence in that case.
     return this.plugin.getTransferRateReading() !== null;
   }
 
@@ -3492,11 +3499,8 @@ export class EasySyncSyncView extends ItemView {
     }
   }
 
-  /**
-   * 失败／部分完成且正文空白时，用户再点顶部「立即同步」——先把同步历史打开，
-   * 最近那条失败轮按现役默认规则自动展开；同步随后照常发起。历史已打开时
-   * 不干预，用户已经知道入口与展开方式。
-   */
+  /** 失败／部分完成且正文空白时点「立即同步」：先打开历史（最新失败轮自动展开），
+   *  再照常发起同步；历史已打开不干预。 */
   private revealHistoryForRetry(): void {
     const latest = this.plugin.state?.syncHistory[0];
     if (!shouldRevealHistoryOnRetry({
@@ -3504,15 +3508,13 @@ export class EasySyncSyncView extends ItemView {
       bodyMode: this.renderedBodyMode,
       autoSyncPaused: this.plugin.autoSyncPaused,
       latestHistoryStatus: latest?.status,
-    }) || !latest) {
-      return;
-    }
+    }) || !latest) return;
     this.historyExpanded = true;
     this.historyRevealEntryId = latest.id;
-    // 这次是新的显式求助：即使该轮此前被用户收起过，也重新展开。
-    this.historyRevealCollapsedIds.delete(latest.id);
+    this.historyRevealCollapsedIds.delete(latest.id); // 新的显式求助：收起过也重新展开
     this.render();
   }
+
 
   private renderToolbar(container: HTMLElement): void {
     const t = this.plugin.i18n.t.bind(this.plugin.i18n);
@@ -3633,6 +3635,14 @@ export class EasySyncSyncView extends ItemView {
    * icon (`house-wifi` pairing / `wifi` connected / `wifi-sync` transferring)
    * and reuses the same value slot for the measured rate. null = nothing to
    * show, so the carrier keeps its pre-existing "no reading, no chip" layout.
+   *
+   * Only a LAN session that has an actual measured value may take the chip
+   * from a cloud reading (2026-12-13, revised 2026-12-15). The manager reports
+   * `transferring` on the first byte, but the LAN activity's first quotable
+   * sample needs 500 ms; an empty `wifi-sync` value slot during that window
+   * hid a moving cloud transfer. Pairing, connected, transferring-without-a-
+   * value and expired LAN values are phase facts, not speed readings: cloud
+   * first, phase icon only when no cloud reading exists.
    */
   private resolveTransferChip(): {
     icon: string;
@@ -3640,23 +3650,31 @@ export class EasySyncSyncView extends ItemView {
     level: TransferSignalLevel | null;
   } | null {
     const lan = this.plugin.getLanTransferIndicator?.();
-    if (lan) {
-      const kbps = lan.phase === "transferring" ? lan.kbps : null;
+    const reading = this.plugin.getTransferRateReading();
+    if (lan && lan.phase === "transferring" && lan.kbps !== null) {
       return {
         icon: lanTransferPhaseIcon(lan.phase),
-        value: kbps !== null ? formatTransferRate(kbps) : null,
-        level: kbps !== null ? transferRateLevel(kbps) : null,
+        value: lan.kbps !== null ? formatTransferRate(lan.kbps) : null,
+        level: lan.kbps !== null ? transferRateLevel(lan.kbps) : null,
       };
     }
-    const reading = this.plugin.getTransferRateReading();
-    if (!reading) return null;
-    return {
-      // Lucide ladder: full bars read as "excellent"; signal-zero means the
-      // link moved no bytes at all during attempted transfers.
-      icon: reading.level === "high" ? "signal" : `signal-${reading.level}`,
-      value: reading.kbps !== null ? formatTransferRate(reading.kbps) : null,
-      level: reading.level,
-    };
+    if (reading) {
+      return {
+        // Lucide ladder: full bars read as "excellent"; signal-zero means the
+        // link moved no bytes at all during attempted transfers.
+        icon: reading.level === "high" ? "signal" : `signal-${reading.level}`,
+        value: reading.kbps !== null ? formatTransferRate(reading.kbps) : null,
+        level: reading.level,
+      };
+    }
+    if (lan) {
+      return {
+        icon: lanTransferPhaseIcon(lan.phase),
+        value: null,
+        level: null,
+      };
+    }
+    return null;
   }
 
   private fillTransferRateIndicator(
@@ -3723,7 +3741,7 @@ export class EasySyncSyncView extends ItemView {
     }, delay + 16);
   }
 
-  /** Per-second cadence and settled-run paths update the existing indicator
+  /** Live cadence and settled-run paths update the existing indicator
    *  in place — a remove-and-rerender would flash the mobile chip and force
    *  a pointless re-anchor. Renders only when no indicator exists yet.
    *  Both sources (LAN session, cloud reading) go through `resolveTransferChip`,
@@ -3989,6 +4007,9 @@ export class EasySyncSyncView extends ItemView {
           .setDisabled(state.isInitializing)
           .onClick(() => {
             if (actionKey === "syncView.recovery.reviewDetails") {
+              // 恢复区正文不列文件：打开历史即可，最新那轮按默认规则自然展开（F54）。
+              this.historyExpanded = true;
+              this.render();
               void this.openMutationRecoveryResolution();
               return;
             }
@@ -4124,9 +4145,7 @@ export class EasySyncSyncView extends ItemView {
       this.currentByteProgressEl = null;
       this.statusDetailMode = "timestamp";
     }
-    const timestamp = state.autoSyncPaused && state.latestHistory
-      ? state.latestHistory.endedAt
-      : state.lastSyncTime;
+    const timestamp = resolvePausedStatusTimestamp(state);
     const timestampText = timestamp > 0
       ? formatUserDateTime(timestamp, this.plugin.i18n.language)
       : "";
@@ -5286,16 +5305,13 @@ export class EasySyncSyncView extends ItemView {
     // 设备级记录异常行没有路径，不能套用普通文件行的空路径＋文件夹图标＋
     // 「未同步」；标题、图标与状态 chip 仍借用同一组槽位，不新增载体
     // （2026-12-03 用户过目：旧形态看不懂「仅云端文件记录」是什么）。
-    const cloudOnlyRecordIssue =
-      issue.issueCode === "cloud-only-records-unreadable";
+    const cloudOnlyRecordIssue = isCloudOnlyDeviceRowCode(issue.issueCode);
     const action = resolveSyncActionPresentation(issue.actionType);
     const actionIcon = summary.createSpan("easy-sync-tree-status-icon");
     setIcon(actionIcon, cloudOnlyRecordIssue ? "alert-triangle" : action.icon);
     if (cloudOnlyRecordIssue) {
-      // The only device-level case left is a record family that belongs to
-      // another cloud; every other shape is rebuilt and shown as file rows.
       summary.createSpan("easy-sync-tree-label").setText(
-        t("syncView.cloudOnly.recordScopeMismatchTitle"),
+        t(cloudOnlyDeviceRowTitleKey(issue.issueCode)),
       );
     } else {
       const pathEl = summary.createSpan("easy-sync-tree-path");

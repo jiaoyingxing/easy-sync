@@ -1335,9 +1335,48 @@ describe("sync view status copy and scrolling layout", () => {
     expect(pairing.children[0].children).toHaveLength(1);
     const transferring = render({ phase: "transferring", kbps: 512 }, null);
     expect(transferring.children[0].children).toHaveLength(2);
-    // LAN wins over a simultaneous cloud reading: one chip, not two.
-    const both = render({ phase: "connected", kbps: null }, { level: "medium", kbps: 512 });
-    expect(both.children).toHaveLength(1);
+    // 2026-12-13: a connected (idle) LAN session is a capability, not a
+    // reading. It must not hide the cloud rate that is actually moving bytes —
+    // the field report was "the byte slot never appears".
+    const connectedWithCloud = render(
+      { phase: "connected", kbps: null },
+      { level: "medium", kbps: 512 },
+    );
+    expect(connectedWithCloud.children).toHaveLength(1);
+    expect(connectedWithCloud.children[0].children).toHaveLength(2);
+    expect(connectedWithCloud.children[0].children[1].textContent).toBe("512 KB/s");
+    // A handshake with no LAN bytes yet also leaves the cloud number visible.
+    const pairingWithCloud = render(
+      { phase: "pairing", kbps: null },
+      { level: "high", kbps: 2048 },
+    );
+    expect(pairingWithCloud.children[0].children[1].textContent).toBe("2.0 MB/s");
+    // The automatic manager reports `transferring` on the first byte, but the
+    // LAN activity has no quotable rate until its first 500 ms sample. That
+    // empty byte slot must not take the chip away from a cloud reading.
+    const transferringNoRateWithCloud = render(
+      { phase: "transferring", kbps: null },
+      { level: "medium", kbps: 512 },
+    );
+    expect(transferringNoRateWithCloud.children).toHaveLength(1);
+    expect(transferringNoRateWithCloud.children[0].children).toHaveLength(2);
+    expect(transferringNoRateWithCloud.children[0].children[1].textContent)
+      .toBe("512 KB/s");
+    // With no cloud reading behind it, the phase icon remains the honest
+    // fallback and still shows no invented number.
+    const transferringNoRate = render(
+      { phase: "transferring", kbps: null },
+      null,
+    );
+    expect(transferringNoRate.children[0].children).toHaveLength(1);
+    // A LAN transfer with a fresh rate owns the slot even while a cloud
+    // reading is still inside its freshness window: one chip, moving source.
+    const lanWithCloud = render(
+      { phase: "transferring", kbps: 4096 },
+      { level: "low", kbps: 128 },
+    );
+    expect(lanWithCloud.children[0].children).toHaveLength(2);
+    expect(lanWithCloud.children[0].children[1].textContent).toBe("4.0 MB/s");
     // Session gone: the pre-existing cloud behaviour is untouched.
     const cloudOnly = render(null, { level: "medium", kbps: 512 });
     expect(cloudOnly.children).toHaveLength(1);
@@ -5059,6 +5098,15 @@ describe("buildSyncViewContentKey", () => {
       'await this.plugin.resolveMutationRecovery(snapshot, "keep-local")',
     );
     expect(openMethod).toContain("this.plugin.updateStatusBar()");
+    // 「核对内容」的正文刻意不列文件：点按钮只把同步历史**区域**打开（判例 F54）——
+    // 最新那一轮本来就在最上面，按现役默认规则自然展开，所以不再钉条目、也不
+    // 覆盖用户已经收起的选择。
+    const reviewHandler = viewSource.slice(
+      viewSource.indexOf('if (actionKey === "syncView.recovery.reviewDetails") {'),
+      viewSource.indexOf("void this.openMutationRecoveryResolution();"),
+    );
+    expect(reviewHandler).toContain("this.historyExpanded = true;");
+    expect(reviewHandler).not.toContain("historyRevealEntryId");
     expect(openMethod.match(/new MutationRecoveryResolutionModal\(/g)).toHaveLength(1);
     expect(openMethod).toContain(".awaitChoice()");
     expect(openMethod).toContain("confirmMutationResolutionDeletion(snapshot, choice)");
@@ -7910,6 +7958,12 @@ describe("conflict batch row (2026-10-23)", () => {
 });
 
 describe("sync view live ticker", () => {
+  it("refreshes a live transfer chip on a sub-second cadence", () => {
+    const source = readSourceFile("src/ui/sync-view.ts");
+    const sync = functionBody(source, "private syncLiveTicker(");
+    expect(sync).toContain("TRANSFER_RATE_LIVE_SAMPLE_MS");
+  });
+
   const IDLE_PROGRESS: SyncProgressState = {
     phase: "idle",
     current: 0,
@@ -7985,6 +8039,12 @@ describe("sync view live transfer signal", () => {
     // not by a 1 Hz timer.
     expect(view.hasLiveTransferSignal()).toBe(false);
 
+    // 2026-12-13: a connected LAN session no longer occupies the chip, so a
+    // live cloud reading behind it still needs the per-second sample.
+    view.plugin.getTransferRateReading = () => ({ kbps: 1, level: "high" });
+    expect(view.hasLiveTransferSignal()).toBe(true);
+    view.plugin.getTransferRateReading = () => null;
+
     view.plugin.getLanTransferIndicator = () => ({
       phase: "transferring",
       kbps: null,
@@ -8003,15 +8063,16 @@ describe("设备级仅云端记录异常行", () => {
     const rowStart = source.indexOf("  private renderPendingIssue(");
     expect(rowStart).toBeGreaterThanOrEqual(0);
     const row = source.slice(rowStart, rowStart + 6000);
-    // The row is device-level: no empty path, no folder icon.
-    expect(row).toContain(
-      'issue.issueCode === "cloud-only-records-unreadable"',
-    );
+    // The row is device-level: no empty path, no folder icon. Both device-level
+    // codes share the same slot and title selector.
+    expect(row).toContain("isCloudOnlyDeviceRowCode(issue.issueCode)");
     expect(row).toContain('"alert-triangle"');
-    // Lost/unreadable records are rebuilt as ordinary file rows; the only
-    // device-level title left is the family that belongs to another cloud.
-    expect(row).toContain("syncView.cloudOnly.recordScopeMismatchTitle");
+    expect(row).toContain("t(cloudOnlyDeviceRowTitleKey(issue.issueCode))");
     expect(row).not.toContain("syncView.cloudOnly.recordIssueTitle");
+    // The two device-level titles live in the shared record module.
+    const records = readSourceFile("src/sync/cloud-only-records.ts");
+    expect(records).toContain("syncView.cloudOnly.recoveryBlockedTitle");
+    expect(records).toContain("syncView.cloudOnly.recordScopeMismatchTitle");
     // The chip reuses the existing deferred-row label; no new vocabulary and
     // no second explanatory paragraph.
     expect(row).toContain('t("syncView.fileStatus.notSynced")');

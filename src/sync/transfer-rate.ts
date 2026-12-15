@@ -67,20 +67,16 @@ const TRANSFER_ZERO_MS = 5_000;
  *  time between samples, a new sample roughly two-thirds replaces the figure.
  *  Short of it, samples blend; long after it, fresh measurements dominate. */
 const TRANSFER_RATE_SMOOTHING_TAU_MS = 4_000;
+/** 侧栏速度胶囊的采样/刷新节拍（显示专用）。 */
+export const TRANSFER_RATE_LIVE_SAMPLE_MS = 250;
+/** 活跃标志的暂停兜底：隐藏视图恢复后旧标志不能长期挡住最近一次新读数。 */
+const TRANSFER_RATE_MOVING_GRACE_MS = 2_000;
 /** Samples with less transfer time than this are noisy speed estimates and
  *  get proportionally less weight in the fold — relative to the wall window
- *  the sample sits in, capped here: a per-second tick of a sustained
+ *  the sample sits in, capped here: a live tick of a sustained
  *  transfer covers its whole (short) window and keeps full weight, while a
  *  brief burst inside a long quiet gap does not. */
 const TRANSFER_RATE_SAMPLE_CONFIDENCE_MS = 2_000;
-/** A direction whose newest sample is within this window is actively
- *  transferring: while one exists, the reading quotes those directions
- *  alone — an idle direction's older (but still fresh) rate must not cap
- *  the live one, and once nothing moves the reading falls back to the most
- *  recently measured direction. Sync rounds alternate upload/download
- *  phases, so the previous phase's speed would otherwise be shown for
- *  minutes into the next one. */
-const TRANSFER_RATE_ACTIVE_MS = 5_000;
 /** A direction's smoothed rate only counts while it is within this window:
  *  past it the direction drops out of the reading entirely, and the reading
  *  itself disappears once nothing is fresh — a stale figure presented as
@@ -233,7 +229,7 @@ export interface TransferRateReading {
 interface TransferRateSamplerDirectionState {
   smoothedKbps: number | null;
   /** Wall time of the last quotable event — an accepted sample or a fresh zero
-   *  signal. Freshness and the "actively transferring" check read it;
+   *  signal. Freshness reads it;
    *  sub-gate contributions deliberately do not refresh it, so a trickle of
    *  18 B notes cannot keep an earlier link figure alive. */
   lastReadingAt: number;
@@ -250,6 +246,10 @@ interface TransferRateSamplerDirectionState {
    *  落地字节变多才折样本，空 tick 不刷新新鲜度。新一轮累计从零重来，
    *  倒退按新窗口处理。 */
   wholeBodyBytes: number;
+  /** 最近一个采样间隔内移动过字节：判定活跃方向只认这个事实。 */
+  moving: boolean;
+  /** 最近一次采样调用的时间（尚未成样时 lastReadingAt 仍为 0）。 */
+  lastSampledAt: number;
 }
 
 function createSamplerDirectionState(): TransferRateSamplerDirectionState {
@@ -263,10 +263,13 @@ function createSamplerDirectionState(): TransferRateSamplerDirectionState {
     pendingBytes: 0,
     pendingMs: 0,
     wholeBodyBytes: 0,
+    moving: false,
+    lastSampledAt: 0,
   };
 }
 
 export class TransferRateSampler {
+  private runStartedAt = 0;
   private directions: Record<
     TransferRateDirection,
     TransferRateSamplerDirectionState
@@ -275,16 +278,26 @@ export class TransferRateSampler {
     download: createSamplerDirectionState(),
   };
 
-  /** A new run started: run ticks measure deltas from zero again, and payload
-   *  still accumulating towards a sample belongs to the finished run. */
+  /** A new run started: run ticks measure deltas from zero again, payload
+   *  still accumulating towards a sample belongs to the finished run, and the
+   *  finished run's reading must not appear during the new run's planning. */
   beginRun(): void {
-    for (const state of Object.values(this.directions)) {
-      state.baselineBytes = 0;
-      state.baselineMs = 0;
-      state.pendingBytes = 0;
-      state.pendingMs = 0;
-      state.wholeBodyBytes = 0;
+    this.directions = {
+      upload: createSamplerDirectionState(),
+      download: createSamplerDirectionState(),
+    };
+  }
+
+  /** 0 表示当前没有整轮运行；任一正 startedAt 首次出现就是新一轮，即使
+   *  侧栏在上一轮结束期间没有轮询到 `isRunning=false`。 */
+  noteRunState(runStartedAt: number): void {
+    if (runStartedAt <= 0) {
+      this.runStartedAt = 0;
+      return;
     }
+    if (runStartedAt === this.runStartedAt) return;
+    this.runStartedAt = runStartedAt;
+    this.beginRun();
   }
 
   sampleRunTick(snapshot: TransferRateTickSnapshot, at: number): void {
@@ -294,6 +307,8 @@ export class TransferRateSampler {
       const ms = Math.max(0, snapshot[direction].ms - state.baselineMs);
       state.baselineBytes = snapshot[direction].bytes;
       state.baselineMs = snapshot[direction].ms;
+      state.lastSampledAt = at;
+      state.moving = bytes > 0;
       this.foldSample(direction, bytes, ms, at);
     }
   }
@@ -301,6 +316,9 @@ export class TransferRateSampler {
   addRoundFacts(facts: TransferRateFactsV1): void {
     const at = facts.measuredAt;
     for (const direction of ["upload", "download"] as const) {
+      const state = this.directions[direction];
+      state.lastSampledAt = at;
+      state.moving = false;
       this.foldSample(
         direction,
         facts[`${direction}Bytes`] ?? 0,
@@ -330,6 +348,8 @@ export class TransferRateSampler {
       const state = this.directions[direction];
       const bytes = Math.max(0, snapshot[direction].bytes);
       const ms = Math.max(0, snapshot[direction].ms);
+      state.lastSampledAt = at;
+      state.moving = false;
       if (bytes < state.wholeBodyBytes) {
         // 累计倒退＝新一轮窗口（侧动作换账本、或漏掉一次起跑边沿）：
         // 接受新基准，本 tick 不折样本。
@@ -342,6 +362,7 @@ export class TransferRateSampler {
       // 同一道「低于 25.6 KB/s 是逐请求成本」的门：慢到填不满新鲜窗的
       // 链路保持隐藏，不以延迟冒充速度。
       if (bytes / ms < TRANSFER_RATE_MIN_SAMPLE_BYTES_PER_MS) continue;
+      state.moving = true;
       // 累计口径已经带平滑（含此前全部忙碌时段），再叠 EWMA 只会滞后。
       state.smoothedKbps = bytes / 1024 / (ms / 1000);
       state.lastFoldAt = at;
@@ -365,6 +386,8 @@ export class TransferRateSampler {
       if (ms >= TRANSFER_ZERO_MS) {
         state.zeroSignal = true;
         state.lastReadingAt = at;
+        state.smoothedKbps = null;
+        state.moving = true;
       }
       return;
     }
@@ -392,7 +415,7 @@ export class TransferRateSampler {
     // weight rises with the wall time since the last fold (fresh readings
     // dominate stale ones) and with how much of that wall window the sample
     // actually transferred, capped at the confidence span (short bursts are
-    // noisy speed estimates; a sustained transfer's per-second ticks cover
+    // noisy speed estimates; a sustained transfer's live ticks cover
     // their whole window and keep the designed τ cadence).
     const confidence = Math.min(
       1,
@@ -404,6 +427,7 @@ export class TransferRateSampler {
     state.smoothedKbps = state.smoothedKbps === null
       ? instantKbps
       : state.smoothedKbps + alpha * (instantKbps - state.smoothedKbps);
+    state.moving = true;
   }
 
   /** KB/s for one direction of the live reading, or null while that
@@ -421,28 +445,31 @@ export class TransferRateSampler {
       : Math.round(state.smoothedKbps);
   }
 
-  /** The reading quotes the directions that are moving bytes right now
-   *  (sampled within the last few seconds), combined as the worse one when
-   *  both transfer simultaneously — the bottleneck of a genuinely
-   *  concurrent pair. With nothing actively sampling it quotes the most
-   *  recently measured direction within the freshness window, and the
-   *  reading disappears once nothing is fresh: a stale figure presented as
-   *  the current speed would be wrong, and the user prefers it hidden
-   *  (用户拍板 2026-09-13: 宁愿不要显示，不能显示个错的). Only samples that
-   *  passed the payload gate move the figure, so a small-file sync keeps the
-   *  whole reading hidden (用户拍板 2026-10-27: 不准确就不显示). A fresh
-   *  zero signal (transfer attempted, no byte came through) is real current
-   *  data and reads as zero. */
+  /** 最近一个采样间隔内移动过字节的方向拥有读数；两向同时移动才取较差
+   *  方向（真并发的瓶颈）。没有任何方向移动时，按新鲜窗回退到最近一次
+   *  实测方向，保持传输刚结束的读数不骤然跳走。读到旧方向的速率只因为
+   *  它自己还没产生新样本，或它刚结束且没有新方向在动——不再因为「上次
+   *  成样还不到 5 秒」就把已经停下的方向混进当前阶段。 */
   getReading(now: number = Date.now()): TransferRateReading | null {
     const states = [this.directions.upload, this.directions.download];
     const fresh = states.filter((state) => this.isFresh(state, now));
-    if (fresh.length === 0) return null;
-    const active = fresh.filter(
-      (state) => now - state.lastReadingAt <= TRANSFER_RATE_ACTIVE_MS,
+    const active = states.filter(
+      (state) =>
+        state.moving
+        && now - state.lastSampledAt <= TRANSFER_RATE_MOVING_GRACE_MS,
     );
-    const pool = active.length > 0
-      ? active
-      : [fresh.reduce((a, b) => (b.lastReadingAt > a.lastReadingAt ? b : a))];
+    if (active.length > 0) {
+      const activeRates = active
+        .filter((state) => this.isFresh(state, now))
+        .map((state) => state.smoothedKbps)
+        .filter((value): value is number => value !== null);
+      if (activeRates.length > 0) return this.readRate(Math.min(...activeRates));
+      return active.some((state) => state.zeroSignal && this.isFresh(state, now))
+        ? { level: "zero", kbps: null }
+        : null;
+    }
+    if (fresh.length === 0) return null;
+    const pool = [fresh.reduce((a, b) => (b.lastReadingAt > a.lastReadingAt ? b : a))];
     const rates = pool
       .map((state) => state.smoothedKbps)
       .filter((value): value is number => value !== null);

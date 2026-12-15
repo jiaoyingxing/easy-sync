@@ -263,9 +263,9 @@ export class StatusRibbonController {
     }
 
     // Session restored but the account is not verified yet (transient restore
-    // or refresh failure). Sync authorization is fail-closed until Graph /me
-    // binds the account, so do not claim the vault is ready or in sync — reuse
-    // the same "connecting" presentation as the initializing state.
+    // or refresh failure). Sync authorization is fail-closed until the account
+    // is bound, so do not claim the vault is ready or in sync — reuse the same
+    // "connecting" presentation as the initializing state.
     if (readiness.sessionPending) {
       this.renderStatusBarItem(
         this.statusBarEl,

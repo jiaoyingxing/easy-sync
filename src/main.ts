@@ -834,7 +834,6 @@ export default class EasySyncPlugin extends Plugin {
   // entries (2026-10-24: the separate persisted window was retired — its
   // reload seed could never pass the 10s freshness window).
   private transferRateSampler = new TransferRateSampler();
-  private transferRateRunWasActive = false;
 
   // M14: single serialized write queue for PluginData — prevents
   // StateManager.save() / saveSyncSettings() / auth profile writes
@@ -2009,63 +2008,25 @@ export default class EasySyncPlugin extends Plugin {
       },
     });
     this.registerEvent(this.app.workspace.on("file-menu", (menu, file) => {
-      if (!(file instanceof TFile)) return;
+      if (!(file instanceof TFile) && !(file instanceof TFolder)) return;
       // 专属分组（不用官方 action 组）＝与系统动作分开、不混入宿主功能
       // （2026-10-20 用户拍板独立分组）。宿主文件菜单按分组名单渲染，名单外
       // 的分组名（只 setSection）会被追加到名单末尾沉底；addSections 把给定
       // 名单插进宿主名单中默认组（""）的位置——紧邻 danger 组（重命名/删除
       // 所在组）之前＝专属落到重命名/删除之上。
       this.declareSection("easy-sync", menu);
-      menu.addItem((item) => {
-        item
-          .setTitle(this.i18n.t("recovery.menuItem"))
-          .setIcon("history")
-          .setSection("easy-sync")
-          .onClick(() => this.openRecoveryEntry(file.path));
-      });
-      // 「释放本地空间」只在真的能用时出现：稳定身份的云端（OneDrive）、
-      // 够大的附件、且本机与云端已对齐。任一条不满足就不显示——菜单里放一个
-      // 点了必然失败的按钮，比不显示更糟。
-      // The entry is ALWAYS offered for a normal attachment — never silently
-      // withheld. Hiding it made the feature look broken ("空间释放选项挂得
-      // 不够稳，经常不显示", 2026-12-01 field feedback): the user cannot tell a
-      // withheld item from a missing feature. Unsuitable files get a disabled
-      // item whose title states the reason instead.
-      const evictState = this.state;
-      if (evictState && !this.isWebDavSyncActive() && !file.path.endsWith(".md")) {
-        const eligibility = this.cloudOnlyController.evaluateEvictionFor(file, evictState);
+      if (file instanceof TFile) {
         menu.addItem((item) => {
-          const title = eligibility.ok
-            ? this.i18n.t("cloudOnly.menu.release")
-            : this.i18n.t("cloudOnly.menu.releaseBlocked", {
-                reason: this.cloudOnlyController.evictionBlockedReason(eligibility.reason),
-              });
           item
-            .setTitle(title)
-            .setIcon(releaseIconId)
-            .setSection("easy-sync");
-          if (!eligibility.ok) {
-            // Visible but inert: the row explains why, and clicking does
-            // nothing. `setDisabled` keeps the native look.
-            item.setDisabled(true);
-            return;
-          }
-          item.onClick(() => {
-            void this.cloudOnlyController.releaseLocalFileToCloud(file, evictState).catch(
-              (error) => {
-                this.diag.warn(
-                  "execute",
-                  "release local file failed",
-                  describeError(error),
-                );
-                this.cloudOnlyController.showCloudOnlyNotice(
-                  this.i18n.t("cloudOnly.notice.releaseFailed"),
-                );
-              },
-            );
-          });
+            .setTitle(this.i18n.t("recovery.menuItem"))
+            .setIcon("history")
+            .setSection("easy-sync")
+            .onClick(() => this.openRecoveryEntry(file.path));
         });
       }
+      // 释放入口的文件／文件夹两种形态共用同一套策略，落在控制器里：
+      // 永远显示、不合格置灰写明原因，WebDAV 不提供（`2026-12-13` 拍板）。
+      this.cloudOnlyController.addReleaseMenu(menu, file, this.state, releaseIconId);
     }));
   }
 
@@ -4508,9 +4469,9 @@ export default class EasySyncPlugin extends Plugin {
     if (!this.hasUnresolvedMutationRecovery()) {
       return this.checkAccountBinding();
     }
-    // A restored session reports logged-in before Graph /me binds the
-    // account. That pending window is not evidence of a different account:
-    // refuse the round without turning it into an account-changed block.
+    // A restored session reports logged-in before its account is bound (/me
+    // or the paired identity token). That pending window is not evidence of a
+    // different account: refuse the round without an account-changed block.
     if (!this.auth?.authState.accountId) return false;
     const matches = await this.checkAccountBinding({
       suppressNotice: true,
@@ -6449,12 +6410,12 @@ export default class EasySyncPlugin extends Plugin {
               endedAt,
             );
       try {
+        // 首轮 endedAt 冻结（F54）：最近一次观察由 recovery.updatedAt 承载。
         await state.addSyncHistory({
           ...activeRecoveryEntry,
           status: priorRecovery.state === "recovered"
             ? "success"
             : "partial",
-          endedAt,
           errors: priorRecovery.state === "blocked"
             ? Math.max(1, activeRecoveryEntry.errors)
             : priorRecovery.state === "recovered"
@@ -6748,7 +6709,6 @@ export default class EasySyncPlugin extends Plugin {
         status: recovery.state === "recovered"
           ? "success"
           : "partial",
-        endedAt: recovery.updatedAt,
         errors: recovery.state === "blocked"
           ? Math.max(1, entry.errors)
           : recovery.state === "recovered"
@@ -6771,10 +6731,10 @@ export default class EasySyncPlugin extends Plugin {
     const state = this.state;
     if (!state) return;
     const now = Date.now();
-    const eventStartedAt = (state.mutationLedger ?? []).reduce(
-      (oldest, record) => Math.min(oldest, record.intent.createdAt),
-      startedAtHint && startedAtHint > 0 ? startedAtHint : now,
-    );
+    // A recovery event may predate this row (history cleared, upgrade, or a
+    // scheduler-created first row). Its displayed duration is this round's
+    // real span, not the age of the oldest unresolved intent.
+    const eventStartedAt = startedAtHint && startedAtHint > 0 ? startedAtHint : now;
     try {
       await state.addSyncHistory({
         id: `mutation-recovery-${eventStartedAt}`,
@@ -6918,8 +6878,8 @@ export default class EasySyncPlugin extends Plugin {
   }
 
   /**
-   * Release an account-changed recovery block once Graph /me has bound the
-   * account again. Two cases land here:
+   * Release an account-changed recovery block once the account is bound
+   * again (/me or the paired identity token). Two cases land here:
    *
    * - the bound identity is back (the user switched back, as the panel copy
    *   promises);
@@ -7382,6 +7342,16 @@ export default class EasySyncPlugin extends Plugin {
     // here only produced an extra automatic round after every deletion batch
     // (2026-10-28 iOS mixed-batch report).
     if (this.consumeSelfLocalPath(file.path)) return;
+    // A folder whose whole file subtree is released has no bytes of its own;
+    // the host still offers Delete for it and would remove the container the
+    // virtual rows live in. Put the shell back before any delete bookkeeping
+    // runs, so a local-only gesture can never become cloud work.
+    if (
+      file instanceof TFolder
+      && this.cloudOnlyController.keepReleasedFolderOnDelete(file.path)
+    ) {
+      return;
+    }
     if (!(file instanceof TFolder)) {
       this.markLocalDirtyHint(file.path);
       this.scheduleCommunityPluginInventoryRevisionForPaths(
@@ -9818,50 +9788,63 @@ export default class EasySyncPlugin extends Plugin {
       ),
     );
     assertOperationCurrent();
-    this.publishSyncPathSettings(candidate);
-    const expandedFolderPaths = v2RemoteFolderPaths.filter(
-      (path) =>
-        !previousIncludedFolderPaths.has(path)
-        && this.scanner!.shouldSyncFolderPath(path),
-    );
-    const includedFolderPaths = v2RemoteFolderPaths.filter(
-      (path) => this.scanner!.shouldSyncFolderPath(path),
-    );
-    const filesPolicy =
-      this.getEffectiveCommunityPluginSyncPolicy(candidate).files;
-    assertOperationCurrent();
-    await state.commitSyncPathSettingsChange(
-      (path) => this.scanner!.shouldSyncPath(path),
-      (data) => {
-        assertOperationCurrent();
-        this.writeSyncPathSettingsData(data, candidate);
-      },
-      filesPolicy.mode === "all"
-        ? undefined
-        : filesPolicy.mode === "selected"
-          ? filesPolicy.pluginIds.filter(
-              (pluginId) => isPluginSelected(filesPolicy, pluginId),
-            )
-          : [],
-      {
-        previousSettingsFingerprint,
-        targetSettingsFingerprint,
-        expandedFolderPaths,
-        includedFolderPaths,
-        folderScopeTransition: {
-          previous: previousFolderScope,
-          target: targetFolderScope,
+    // The scanner answers for the NEW scope as soon as settings are published,
+    // while the committed index still describes the previous one: no absence
+    // read in this window may be repainted as "cloud deleted".
+    this.cloudOnlyController.beginScopeTransition();
+    try {
+      this.publishSyncPathSettings(candidate);
+      // Deletes made while a folder was excluded become cloud-only rows, never
+      // cloud deletes; run before the change commits (scanner = new scope).
+      await this.cloudOnlyController.adoptOutOfScopeDeletes(previous.excludedFolders);
+      const expandedFolderPaths = v2RemoteFolderPaths.filter(
+        (path) =>
+          !previousIncludedFolderPaths.has(path)
+          && this.scanner!.shouldSyncFolderPath(path),
+      );
+      const includedFolderPaths = v2RemoteFolderPaths.filter(
+        (path) => this.scanner!.shouldSyncFolderPath(path),
+      );
+      const filesPolicy =
+        this.getEffectiveCommunityPluginSyncPolicy(candidate).files;
+      assertOperationCurrent();
+      await state.commitSyncPathSettingsChange(
+        (path) => this.scanner!.shouldSyncPath(path),
+        (data) => {
+          assertOperationCurrent();
+          this.writeSyncPathSettingsData(data, candidate);
         },
-        requiresCompleteRemoteIdentitySnapshot,
-        retireLocalFolderMoveHintRemoteIds:
-          options.retireLocalFolderMoveHintRemoteIds,
-      },
-    );
+        filesPolicy.mode === "all"
+          ? undefined
+          : filesPolicy.mode === "selected"
+            ? filesPolicy.pluginIds.filter(
+                (pluginId) => isPluginSelected(filesPolicy, pluginId),
+              )
+            : [],
+        {
+          previousSettingsFingerprint,
+          targetSettingsFingerprint,
+          expandedFolderPaths,
+          includedFolderPaths,
+          folderScopeTransition: {
+            previous: previousFolderScope,
+            target: targetFolderScope,
+          },
+          requiresCompleteRemoteIdentitySnapshot,
+          retireLocalFolderMoveHintRemoteIds:
+            options.retireLocalFolderMoveHintRemoteIds,
+        },
+      );
+    } finally {
+      this.cloudOnlyController.endScopeTransition();
+    }
     assertOperationCurrent();
     this.advanceCommunityPluginInventoryRevision();
     this.updateStatusBar();
     this.syncView?.render();
     this.settingsTab?.refreshSyncState();
+    // Marker committed: re-project the rows decorated inside that window.
+    this.cloudOnlyController.refreshExplorer();
   }
 
   async updateExcludedFolders(excludedFolders: readonly string[]): Promise<void> {
@@ -10548,16 +10531,15 @@ export default class EasySyncPlugin extends Plugin {
     this.startCommunityPluginJoinNow();
   }
 
-  /** Fixed-cadence sample of the run in flight; the sidebar calls this once
-   *  a second while open. beginRun rides the run's rising edge so tick
-   *  deltas measure the new run's cumulative counters from zero. */
+  /** Fast-cadence sample while the sidebar is open. The sampler resets when
+   *  a new round's startedAt arrives, even if the view stayed closed across
+   *  the boundary and never polled `isRunning=false`. */
   pollTransferRateTick(): void {
     const executor = this.syncExecutor;
     const running = executor?.isRunning ?? false;
-    if (running && !this.transferRateRunWasActive) {
-      this.transferRateSampler.beginRun();
-    }
-    this.transferRateRunWasActive = running;
+    this.transferRateSampler.noteRunState(
+      running ? this.progressStore.state.startedAt : 0,
+    );
     if (!running || !executor) return;
     // 整包提供方（WebDAV）只在传输落地时报字节：逐 tick 差分会把整包算进
     // 结算后的那一秒（2026-11-29 真机「同步时没有速度」的根因反面）。改读

@@ -9,6 +9,7 @@ import {
   mutationRecoveryStatusDetail,
   mutationRecoveryStatusLabel,
   resolveOrdinaryResolutionActions,
+  resolvePausedStatusTimestamp,
   mutationRecoveryTopStatusLabel,
   mutationRecoveryPrimaryActionKey,
   shouldAutoSettleIdenticalRecovery,
@@ -143,7 +144,7 @@ describe("mutation recovery presentation", () => {
       manualResolutionAvailable: false,
     }, t, () => "")).toMatchObject({
       actionKey: null,
-      nextStep: "如果再次同步后仍未完成，请前往「设置 → 维护」生成诊断报告发给作者，或重置同步状态。",
+      nextStep: "如果再次同步后仍未完成，请到设置 → 维护页生成诊断报告发给作者；或在该页点“重置”。",
       showFileList: true,
     });
 
@@ -285,7 +286,7 @@ describe("mutation recovery presentation", () => {
       summary: "上次同步意外中断，有文件未能完成同步。",
       paths: ["notes/a.md", "notes/b.md"],
       showFileList: true,
-      nextStep: "如果再次同步后仍未完成，请前往「设置 → 维护」生成诊断报告发给作者，或重置同步状态。",
+      nextStep: "如果再次同步后仍未完成，请到设置 → 维护页生成诊断报告发给作者；或在该页点“重置”。",
     });
 
     expect(mutationRecoveryBodyPresentation({
@@ -309,7 +310,7 @@ describe("mutation recovery presentation", () => {
     }, t, () => "")).toMatchObject({
       summary: "系统不再自动重试，有文件未能完成同步。",
       showFileList: false,
-      nextStep: "如果再次同步后仍未完成，请前往「设置 → 维护」生成诊断报告发给作者，或重置同步状态。",
+      nextStep: "如果再次同步后仍未完成，请到设置 → 维护页生成诊断报告发给作者；或在该页点“重置”。",
     });
     expect(mutationRecoveryTopStatusLabel({
       ...base,
@@ -767,10 +768,10 @@ describe("resolveOrdinaryResolutionActions (2026-10-25 empty-side naming)", () =
     expect(zh.t("syncView.mutationResolution.deleteConfirm")).toBe("删除");
     expect(zh.t("syncView.mutationResolution.deleteConfirmTitleRemote", {
       path: "a.mp4",
-    })).toBe("删除「a.mp4」？");
+    })).toBe("删除“a.mp4”？");
     expect(zh.t("syncView.mutationResolution.deleteConfirmTitleLocal", {
       path: "a.mp4",
-    })).toBe("删除「a.mp4」？");
+    })).toBe("删除“a.mp4”？");
     expect(zh.t("syncView.mutationResolution.noAvailableActionsMoveDiverged"))
       .toContain("请不要删除任何一侧");
     expect(zh.t("syncView.mutationResolution.noAvailableActionsMoveMismatch", {
@@ -792,5 +793,33 @@ describe("resolveOrdinaryResolutionActions (2026-10-25 empty-side naming)", () =
     );
     expect(modal).not.toContain('"syncView.mutationResolution.description", {');
     expect(modal).not.toContain("noAvailableActionsKeepLocal");
+  });
+});
+
+describe("暂停态状态行时间戳（F54：恢复行冻结首轮 endedAt）", () => {
+  it("names the newest observation of a continuing recovery event", () => {
+    // 「暂停于」必须说这条恢复事件最后一次被核对是什么时候；首轮 endedAt
+    // 冻结后它不再前移，所以时间只能来自 recovery.updatedAt。
+    expect(resolvePausedStatusTimestamp({
+      autoSyncPaused: true,
+      latestHistory: { endedAt: 7_000, recovery: { updatedAt: 90_000 } },
+      lastSyncTime: 1_234,
+    })).toBe(90_000);
+  });
+
+  it("falls back to the row's own end when the row carries no recovery evidence", () => {
+    expect(resolvePausedStatusTimestamp({
+      autoSyncPaused: true,
+      latestHistory: { endedAt: 7_000 },
+      lastSyncTime: 1_234,
+    })).toBe(7_000);
+  });
+
+  it("keeps the last sync time while automatic sync is running", () => {
+    expect(resolvePausedStatusTimestamp({
+      autoSyncPaused: false,
+      latestHistory: { endedAt: 7_000, recovery: { updatedAt: 90_000 } },
+      lastSyncTime: 1_234,
+    })).toBe(1_234);
   });
 });

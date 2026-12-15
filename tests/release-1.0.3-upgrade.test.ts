@@ -124,11 +124,18 @@ describe("release 1.0.3 in-place upgrade", () => {
       isDesktopOnly: false,
     });
     expect(SS_REFRESH_TOKEN).toBe("easy-sync-onedrive-refresh-token");
+    // A 1.0.3 session was granted these four scopes. The request list may
+    // grow (it later added the identity scopes) but must keep covering them.
     expect(MS_AUTH_CONFIG).toMatchObject({
       clientId: "7d9ac248-9c51-422f-8cba-49e0a6a1ed67",
       redirectUri: "obsidian://easy-sync-auth",
-      scopes: ["User.Read", "offline_access", "Files.ReadWrite.AppFolder", "Files.Read"],
     });
+    expect(MS_AUTH_CONFIG.scopes).toEqual(expect.arrayContaining([
+      "User.Read",
+      "offline_access",
+      "Files.ReadWrite.AppFolder",
+      "Files.Read",
+    ]));
   });
 
   it.each([true, false])(

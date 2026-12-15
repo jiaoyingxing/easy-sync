@@ -235,6 +235,32 @@ describe("release-record degradation is visible to the user", () => {
     expect(filed[0]?.path).toBe("");
   });
 
+  it("files a device-level row when out-of-scope absences block the rebuild", async () => {
+    const { executor, state } = makeRoundExecutor({
+      entries: [],
+      scan: { entries: [] },
+      stateOverrides: {
+        cloudOnlyRecordsCorrupt: true,
+        cloudOnlyRecordsNeverSeen: false,
+        cloudOnlyRecords: null,
+        cloudOnlyRecordsScopeMismatch: false,
+        cloudOnlyRecoveryBlockedByScope: true,
+      },
+    });
+    const reconcile = vi.fn(async () => undefined);
+    (state as unknown as { reconcilePendingIssues: unknown })
+      .reconcilePendingIssues = reconcile;
+
+    await executor.run("manual", {});
+
+    const filed = reconcile.mock.calls
+      .map((call) => call[0] as Array<{ issueCode?: string; path: string }>)
+      .flat()
+      .filter((issue) => issue.issueCode === "cloud-only-records-blocked-by-scope");
+    expect(filed).toHaveLength(1);
+    expect(filed[0]?.path).toBe("");
+  });
+
   it("files no device-level row when the records can be rebuilt", async () => {
     const { executor, state } = makeRoundExecutor({
       entries: [],

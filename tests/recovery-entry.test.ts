@@ -37,6 +37,7 @@ interface MenuItemRecord {
   title?: string;
   icon?: string;
   section?: string;
+  disabled?: boolean;
   click?: () => void;
 }
 
@@ -44,6 +45,7 @@ interface FakeMenuItem {
   setTitle(title: string): FakeMenuItem;
   setIcon(icon: string): FakeMenuItem;
   setSection(section: string): FakeMenuItem;
+  setDisabled(disabled: boolean): FakeMenuItem;
   onClick(handler: () => void): FakeMenuItem;
 }
 
@@ -69,6 +71,10 @@ function makeFakeMenu(items: MenuItemRecord[]) {
         },
         setSection(section: string) {
           record.section = section;
+          return item;
+        },
+        setDisabled(disabled: boolean) {
+          record.disabled = disabled;
           return item;
         },
         onClick(handler: () => void) {
@@ -116,6 +122,7 @@ function makePlugin() {
         if (event === "file-menu") fileMenuHandlers.push(handler);
         return { event };
       },
+      iterateAllLeaves: () => undefined,
     },
   } as never;
   plugin.state = state as never;
@@ -150,28 +157,41 @@ describe("recovery entry registration", () => {
     expect("path" in modalCalls[0].options).toBe(false);
   });
 
-  it("adds a file menu item for files only", () => {
+  it("adds the recovery item for files and leaves folders to the release entry", () => {
     const { plugin, fileMenuHandlers } = makePlugin();
     registerRecoveryUi(plugin);
     expect(fileMenuHandlers).toHaveLength(1);
     const items: MenuItemRecord[] = [];
 
     const menu = makeFakeMenu(items);
+    items.length = 0;
     fileMenuHandlers[0](menu, new TFolder("notes"));
-    expect(items).toHaveLength(0);
-    expect(menu.sectionsDeclared).toEqual([]);
-
-    fileMenuHandlers[0](menu, new TFile("notes/a.md"));
+    // 2026-12-13: folders now carry the "free up this folder" entry, so the
+    // section is declared and one disabled item appears; the recovery item
+    // itself stays file-only.
     expect(items).toHaveLength(1);
-    expect(items[0]).toMatchObject({
+    expect(items[0]!.title).toContain("释放文件");
+    expect(items[0]!.disabled).toBe(true);
+    expect(menu.sectionsDeclared).toEqual([["easy-sync"]]);
+
+    items.length = 0;
+    const fileMenu = makeFakeMenu(items);
+    fileMenuHandlers[0](fileMenu, new TFile("notes/a.md"));
+    const recovery = items.find((item) =>
+      item.title === plugin.i18n.t("recovery.menuItem"));
+    expect(recovery).toMatchObject({
       title: plugin.i18n.t("recovery.menuItem"),
       icon: "history",
       // 专属分组：不进官方 action 组，与系统动作分开（2026-10-20 用户拍板）。
       section: "easy-sync",
     });
+    // The release entry is always offered; a note gets it disabled with the
+    // document reason instead of being silently hidden (2026-12-13).
+    const release = items.find((item) => item.title?.includes("释放本地空间"));
+    expect(release?.disabled).toBe(true);
     // 专属分组要在宿主名单里预声明，才会渲染到重命名/删除（danger 组）之上；
     // 只 setSection 会被宿主追加到名单末尾沉底（2026-10-20 宿主取证）。
-    expect(menu.sectionsDeclared).toEqual([["easy-sync"]]);
+    expect(fileMenu.sectionsDeclared).toEqual([["easy-sync"]]);
   });
 
   it("opens the modal preselected with the clicked file's path", () => {
@@ -180,7 +200,7 @@ describe("recovery entry registration", () => {
     const items: MenuItemRecord[] = [];
     fileMenuHandlers[0](makeFakeMenu(items), new TFile("notes/a.md"));
 
-    items[0].click?.();
+    items.find((item) => item.title === plugin.i18n.t("recovery.menuItem"))?.click?.();
     expect(modalCalls).toHaveLength(1);
     expect(modalCalls[0].opened).toBe(true);
     expect(modalCalls[0].options.path).toBe("notes/a.md");

@@ -16,6 +16,7 @@ import {
   getEasySyncPaths,
   getEasySyncLegacyPaths,
   isEasySyncSelfSyncFilePath,
+  isPathOverSizeLimit,
   isRecord,
   normalizeVaultPathKey,
 } from "../obsidian-compat";
@@ -866,13 +867,13 @@ export class LocalScanner {
    *  silently cut the only channel that delivers plugin fixes. Called only
    *  after the size comparison fails, so an ordinary round pays nothing extra. */
   private exceedsMaxFileSize(path: string, size: number): boolean {
-    return size > this.config.maxFileSize
-      && !isEasySyncSelfSyncFilePath(
-        path,
-        this.configDir,
-        this.pluginId,
-        this.ownPluginDir,
-      );
+    return isPathOverSizeLimit(
+      path,
+      size,
+      this.config.maxFileSize,
+      this.configDir,
+      this.ownPluginDir,
+    );
   }
 
   shouldSyncPath(path: string): boolean {
@@ -950,6 +951,13 @@ export class LocalScanner {
    *  Read-only; the release action re-evaluates before deleting anything. */
   isPathOutsideSyncScope(path: string, size: number): boolean {
     return !this.shouldSyncPath(path) || this.exceedsMaxFileSize(path, size);
+  }
+
+  /** Size-only fact for the released-row hint (2026-12-14). Unlike
+   *  `isPathOutsideSyncScope` this does not include folder/default exclusions,
+   *  so the row can name the size reason and let the folder reason win first. */
+  isPathOverMaxFileSize(path: string, size: number): boolean {
+    return this.exceedsMaxFileSize(path, size);
   }
 
   /** Exclusion facts are a pure function of the current config object; build

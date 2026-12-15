@@ -146,6 +146,10 @@ describe("P1 远端第三方内容取代未回执 upload", () => {
   });
 
   it("本地在 intent 之后又变过 → 维持未结算/隔离，不替用户选边", async () => {
+    // 这里挡住的理由是**身份**：路径下已是另一个对象（remote-b-id ≠ 意图记录的
+    // old-remote-id），不是「本机也变过」本身——同一对象上的第三方版本由 R1
+    // （2026-12-13，判例 F54）按「未发生」退休，见
+    // `sync-safety-delta-upload-readback.test.ts` 的同名族用例。
     const { executor, state, uploadFile, local } = await makeScenario({ localChanged: true });
 
     const result = await executor.run("manual", {});

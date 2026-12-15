@@ -469,6 +469,7 @@ export interface LocaleStrings {
   "syncView.folderSubtree.releasedDeleteTitle": string;
   "syncView.folderLocation.resolve": string;
   "syncView.cloudOnly.recordScopeMismatchTitle": string;
+  "syncView.cloudOnly.recoveryBlockedTitle": string;
   "syncView.folderLocation.title": string;
   "syncView.folderLocation.description": string;
   "syncView.folderLocation.localTitle": string;
@@ -777,9 +778,20 @@ export interface LocaleStrings {
   "reason.identityReplacement.verificationPending": string;
   "reason.oneWay.folderRetained": string;
   "reason.cloudOnly.recordsOtherCloud": string;
+  "reason.cloudOnly.recoveryBlockedByScope": string;
   "reason.cloudOnly.folderHasReleasedFiles": string;
   "cloudOnly.menu.release": string;
+  "cloudOnly.menu.releaseFolder": string;
+  "cloudOnly.menu.releaseFolderBlocked": string;
+  "cloudOnly.menu.releaseFolderAll": string;
+  "cloudOnly.menu.downloadFolder": string;
   "cloudOnly.notice.released": string;
+  "cloudOnly.notice.releasedFolder": string;
+  "cloudOnly.notice.releasedFolderPartial": string;
+  "cloudOnly.notice.releaseFolderNothing": string;
+  "cloudOnly.notice.releaseLimit": string;
+  "cloudOnly.notice.folderKept": string;
+  "cloudOnly.notice.adoptedOutOfScopeDeletes": string;
   "cloudOnly.notice.releaseFailed": string;
   "cloudOnly.notice.notEligible": string;
   "cloudOnly.notice.downloadConfirm": string;
@@ -803,6 +815,7 @@ export interface LocaleStrings {
   "cloudOnly.status.released": string;
   /** 释放行所在文件夹已被排除时的状态气泡。 */
   "cloudOnly.status.releasedScopeExcluded": string;
+  "cloudOnly.status.releasedSizeExcluded": string;
   "cloudOnly.status.downloading": string;
   "cloudOnly.status.missing": string;
   "cloudOnly.detail.title": string;
@@ -817,6 +830,7 @@ export interface LocaleStrings {
   "cloudOnly.detail.missingHint": string;
   /** 详情卡里「所在文件夹已排除」的提示句。 */
   "cloudOnly.detail.scopeExcludedHint": string;
+  "cloudOnly.detail.sizeExcludedHint": string;
   "cloudOnly.detail.removeRecord": string;
   "cloudOnly.detail.provider": string;
   "cloudOnly.detail.download": string;
@@ -831,6 +845,10 @@ export interface LocaleStrings {
   "cloudOnly.confirm.release.message": string;
   "cloudOnly.confirm.release.confirm": string;
   "cloudOnly.confirm.release.referenced": string;
+  "cloudOnly.confirm.releaseFolder.title": string;
+  "cloudOnly.confirm.releaseFolder.message": string;
+  "cloudOnly.confirm.releaseFolder.kept": string;
+  "cloudOnly.confirm.releaseFolder.skipped": string;
   "cloudOnly.confirm.delete.title": string;
   "cloudOnly.confirm.delete.message": string;
   "cloudOnly.confirm.delete.confirm": string;
@@ -839,8 +857,8 @@ export interface LocaleStrings {
   "cloudOnly.confirm.removeRecord.message": string;
   "cloudOnly.confirm.removeRecord.confirm": string;
   "cloudOnly.menu.releaseBlocked": string;
-  "cloudOnly.blocked.tooSmall": string;
-  "cloudOnly.blocked.note": string;
+  "cloudOnly.blocked.document": string;
+  "cloudOnly.blocked.unreadableLocal": string;
   "cloudOnly.blocked.reserved": string;
   "cloudOnly.blocked.noBaseline": string;
   "cloudOnly.blocked.localChanged": string;
@@ -853,6 +871,9 @@ export interface LocaleStrings {
   "cloudOnly.blocked.recordsUnreadable": string;
   "cloudOnly.blocked.webdav": string;
   "cloudOnly.blocked.generic": string;
+  "cloudOnly.folderRelease.empty": string;
+  "cloudOnly.folderRelease.skipItem": string;
+  "cloudOnly.folderMark.label": string;
 
   // ---- Auth Errors ----
   "auth.error.clientNotConfigured": string;

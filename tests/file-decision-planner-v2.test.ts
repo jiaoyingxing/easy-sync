@@ -603,7 +603,7 @@ describe("V2 planner download-side large-file gate", () => {
     ]);
   });
 
-  it("gates the remote-update download branch but leaves deletion and conflict decisions untouched", () => {
+  it("keeps every decision for an over-ceiling path out of the plan", () => {
     const oversizedRemote = { size: 300 * MB, eTag: "etag-new", cTag: "ctag-new" };
 
     // Remote changed while a smaller local copy exists: previously a download.
@@ -619,8 +619,8 @@ describe("V2 planner download-side large-file gate", () => {
       { type: SyncActionType.SkipLargeFile, path: "doc.mp4", reason: "reason.fileExceedsSizeLimit" },
     ]);
 
-    // Local deletion of a previously synced oversized file must still propagate
-    // as a remote deletion — the download gate must never freeze deletions.
+    // A local deletion of a previously synced oversized file must NOT propagate
+    // as a remote deletion: the path is out of scope, so its cloud copy stays.
     const deletePlan = generateFileDecisionPlanV2({
       localEntries: [],
       remoteEntries: [remote("doc.mp4", { size: 300 * MB })],
@@ -630,10 +630,11 @@ describe("V2 planner download-side large-file gate", () => {
       maxFileSizeBytes: 200 * MB,
     });
     expect(deletePlan.items).toEqual([
-      expect.objectContaining({ type: SyncActionType.DeleteRemote, path: "doc.mp4" }),
+      { type: SyncActionType.SkipLargeFile, path: "doc.mp4", reason: "reason.fileExceedsSizeLimit" },
     ]);
 
-    // Remote changed after local deletion stays a conflict (explicit user call).
+    // Remote changed after local deletion is not a conflict either: the device
+    // does not own this path while it is out of scope.
     const conflictPlan = generateFileDecisionPlanV2({
       localEntries: [],
       remoteEntries: [remote("doc.mp4", oversizedRemote)],
@@ -643,7 +644,7 @@ describe("V2 planner download-side large-file gate", () => {
       maxFileSizeBytes: 200 * MB,
     });
     expect(conflictPlan.items).toEqual([
-      expect.objectContaining({ type: SyncActionType.Conflict, path: "doc.mp4" }),
+      { type: SyncActionType.SkipLargeFile, path: "doc.mp4", reason: "reason.fileExceedsSizeLimit" },
     ]);
   });
 });

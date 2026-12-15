@@ -13,25 +13,28 @@
  * - 版本找回（`registerRecoveryUi`／`RecoveryModal`）不属于本主题，留在装配根。
  */
 
-import type { App, Plugin } from "obsidian";
-import { Menu, Notice, TFile } from "obsidian";
+import type { App, Plugin, TAbstractFile, TFolder } from "obsidian";
+import { addIcon, getIconIds, Menu, Notice, TFile } from "obsidian";
 import type { I18n } from "../i18n";
 import { describeError } from "../obsidian-compat";
 import type { DiagnosticLogger } from "../sync/diagnostic-logger";
 import {
+  CLOUD_ONLY_MAX_ENTRIES,
   emptyCloudOnlyRecordsV1,
   isCloudOnlyEligiblePath,
   upsertCloudOnlyEntryV1,
+  type CloudOnlyEntryV1,
 } from "../sync/cloud-only-records";
 import {
   cloudOnlyDownloadSizeTier,
   evaluateCloudOnlyEvictionV1,
+  resolveCloudOnlyReleaseIconId,
 } from "../sync/cloud-only-eviction";
 import { countReferencesToMissingPath } from "../sync/cloud-only-references";
-import type { LocalScanner } from "../sync/local-scanner";
+import { isPathExcludedByFolders, type LocalScanner } from "../sync/local-scanner";
 import type { StateManager } from "../sync/state-manager";
 import type { SyncExecutor } from "../sync/sync-executor";
-import type { LocalScopeMark } from "../sync/types";
+import type { LocalScopeMark, RemoteFileEntry } from "../sync/types";
 import { ConfirmModal } from "./confirm-modal";
 import { cloudDeleteDestinationLine } from "./delete-destination";
 import { formatUserDateTime } from "./user-time-format";
@@ -64,6 +67,7 @@ interface CloudOnlyControllerPorts {
     | "shouldSyncPath"
     | "isPathInUserExcludedFolder"
     | "isPathOutsideSyncScope"
+    | "isPathOverMaxFileSize"
   > | null;
   getDiag(): Pick<DiagnosticLogger, "log" | "warn">;
   getI18n(): Pick<I18n, "t" | "language">;
@@ -77,6 +81,8 @@ interface CloudOnlyControllerPorts {
 
 /** 结果 Notice 的精确文案去重窗口。 */
 const CLOUD_ONLY_NOTICE_DEDUPE_MS = 5_000;
+/** Folder marks are derived; rebuild at most once per window per refresh. */
+const FOLDER_MARK_TTL_MS = 500;
 
 /**
  * The single "the cloud copy is really gone" rule.
@@ -90,15 +96,120 @@ const CLOUD_ONLY_NOTICE_DEDUPE_MS = 5_000;
 export function cloudOnlyRemoteIsMissing(input: Readonly<{
   hydrating: boolean;
   scopeExpansionPending: boolean;
+  /**
+   * A sync-path settings transaction has already published the new scope but
+   * has not committed its expansion marker yet. The committed index still
+   * describes the previous scope, so it proves nothing about the new one.
+   */
+  scopeTransitionPending: boolean;
   hasCompleteRemoteFileIndex: boolean;
   inScope: boolean;
   remotePresent: boolean;
 }>): boolean {
   return !input.hydrating
     && !input.scopeExpansionPending
+    && !input.scopeTransitionPending
     && input.hasCompleteRemoteFileIndex
     && input.inScope
     && !input.remotePresent;
+}
+
+/** Ancestor folder paths of one vault path, outermost first. */
+function folderAncestors(path: string): string[] {
+  const parts = path.split("/");
+  const ancestors: string[] = [];
+  for (let index = 1; index < parts.length; index += 1) {
+    ancestors.push(parts.slice(0, index).join("/"));
+  }
+  return ancestors;
+}
+
+/** Last segment of a folder path, for confirmation copy. */
+function folderDisplayName(path: string): string {
+  const trimmed = path.replace(/\/+$/, "");
+  return trimmed.slice(trimmed.lastIndexOf("/") + 1) || trimmed;
+}
+
+/** Total size of a batch, in the same units the detail card uses. */
+function formatReleaseBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes} B`;
+}
+
+interface CloudOnlyFolderMarksInput {
+  /** Released paths (one record each). */
+  recordPaths: readonly string[];
+  /** Cloud paths in the committed remote index for the current scope. */
+  remotePaths: readonly string[];
+  /** Files that really exist on disk right now. */
+  localPaths: readonly string[];
+  /** The remote index is complete for the current scope. */
+  completeRemoteIndex: boolean;
+  /** A scope expansion is pending, so the remote index is stale by design. */
+  scopeExpansionPending: boolean;
+}
+
+/**
+ * Per-pass lookups shared by every release decision.
+ *
+ * A folder can hold thousands of files; asking the state manager and the
+ * workspace once per file would turn a menu pre-check into O(n²).
+ */
+interface CloudOnlyEvictionContext {
+  remoteByPath: Map<string, RemoteFileEntry>;
+  released: Set<string>;
+  open: Set<string>;
+  pending: Set<string>;
+}
+
+/**
+ * Folders whose whole file subtree is released, derived from the same
+ * per-file records the rows use.
+ *
+ * A folder is marked only when the proof is complete: it has at least one
+ * cloud file, no file exists under it on disk, every cloud path under it has a
+ * record (so every row is the healthy "released" state), and no record under
+ * it points outside the cloud index (a cloud-missing row keeps the folder
+ * unmarked rather than summarising it as healthy). Nothing is stored: the mark
+ * disappears the moment a file lands or a record retires.
+ *
+ * Returns folder path → released file count.
+ */
+export function cloudOnlyFolderMarks(
+  input: CloudOnlyFolderMarksInput,
+): Map<string, number> {
+  const marks = new Map<string, number>();
+  if (!input.completeRemoteIndex || input.scopeExpansionPending) return marks;
+  const remote = new Set(input.remotePaths);
+  const remoteCount = new Map<string, number>();
+  const blueCount = new Map<string, number>();
+  const recordCount = new Map<string, number>();
+  const localCount = new Map<string, number>();
+  const bump = (map: Map<string, number>, folder: string): void => {
+    map.set(folder, (map.get(folder) ?? 0) + 1);
+  };
+  for (const path of input.remotePaths) {
+    for (const folder of folderAncestors(path)) bump(remoteCount, folder);
+  }
+  for (const path of input.recordPaths) {
+    for (const folder of folderAncestors(path)) bump(recordCount, folder);
+    if (!remote.has(path)) continue;
+    for (const folder of folderAncestors(path)) bump(blueCount, folder);
+  }
+  for (const path of input.localPaths) {
+    for (const folder of folderAncestors(path)) bump(localCount, folder);
+  }
+  for (const [folder, count] of remoteCount) {
+    if (count === 0) continue;
+    if ((localCount.get(folder) ?? 0) !== 0) continue;
+    if ((blueCount.get(folder) ?? 0) !== count) continue;
+    if ((recordCount.get(folder) ?? 0) !== count) continue;
+    marks.set(folder, count);
+  }
+  return marks;
 }
 
 /**
@@ -115,8 +226,40 @@ export class CloudOnlyController {
   /** Texts of cloud-only result notices shown inside the dedupe window.
    *  Exact-match only: distinct results keep their own notices. */
   private readonly recentCloudOnlyNotices = new Map<string, number>();
+  /** Derived folder marks, rebuilt at most every {@link FOLDER_MARK_TTL_MS}. */
+  private folderMarkCache: { at: number; marks: Map<string, number> } | null = null;
+  /**
+   * A sync-path settings transaction has published the new scope (the scanner
+   * already answers for it) but has not committed the scope-expansion marker
+   * yet. Until the marker lands, the committed remote index still describes the
+   * previous scope, so none of its absences may be read as "cloud deleted".
+   */
+  private scopeTransitionPending = false;
+  /**
+   * Paths a folder release is deleting right now. The batch writes every
+   * record before deleting, so reconcile must not read "file still here" as
+   * "release abandoned" inside that window: it would drop the record and the
+   * following delete would leave an unexplained absence — the shape that
+   * deletes the cloud copy.
+   */
+  private readonly cloudOnlyReleasingPaths = new Set<string>();
 
   constructor(private readonly ports: CloudOnlyControllerPorts) {}
+
+  /**
+   * Open/close the settings-transaction window in which the scope the scanner
+   * answers for is ahead of the committed index (see
+   * {@link scopeTransitionPending}). Both calls are idempotent; `main` pairs
+   * them around the whole commit so a thrown transaction cannot leave the gate
+   * closed.
+   */
+  beginScopeTransition(): void {
+    this.scopeTransitionPending = true;
+  }
+
+  endScopeTransition(): void {
+    this.scopeTransitionPending = false;
+  }
 
   private get app(): App { return this.ports.getApp(); }
   private get state(): StateManager | null { return this.ports.getState(); }
@@ -131,6 +274,7 @@ export class CloudOnlyController {
     | "shouldSyncPath"
     | "isPathInUserExcludedFolder"
     | "isPathOutsideSyncScope"
+    | "isPathOverMaxFileSize"
   > | null {
     return this.ports.getScanner();
   }
@@ -157,6 +301,7 @@ export class CloudOnlyController {
 
   /** 重投当前文件列表投影；没有安装时是空操作。 */
   refreshExplorer(): void {
+    this.folderMarkCache = null;
     this.cloudOnlyExplorer?.refresh();
   }
 
@@ -263,8 +408,10 @@ export class CloudOnlyController {
                 entry.path,
                 scopeExpansionPending,
               );
-              const scopeExcluded =
-                this.scanner?.isPathInUserExcludedFolder?.(entry.path) === true;
+              const scopeExclusion = this.cloudOnlyScopeExclusion(
+                entry.path,
+                entry.size,
+              );
               return {
                 path: entry.path,
                 size: entry.size,
@@ -284,7 +431,7 @@ export class CloudOnlyController {
                   : missing
                     ? "missing" as const
                     : "released" as const,
-                ...(scopeExcluded ? { scopeExcluded: true } : {}),
+                ...(scopeExclusion ? { scopeExclusion } : {}),
               };
             });
           },
@@ -305,18 +452,25 @@ export class CloudOnlyController {
           onContextMenu: (path, event) => {
             this.openCloudOnlyContextMenu(path, event);
           },
-          getStatusLabel: (rowState, scopeExcluded) => {
+          getStatusLabel: (rowState, scopeExclusion) => {
             const key = rowState === "downloading"
               ? "cloudOnly.status.downloading"
               : rowState === "missing"
                 ? "cloudOnly.status.missing"
-                : scopeExcluded
+                : scopeExclusion === "folder"
                   ? "cloudOnly.status.releasedScopeExcluded"
-                  : "cloudOnly.status.released";
+                  : scopeExclusion === "size"
+                    ? "cloudOnly.status.releasedSizeExcluded"
+                    : "cloudOnly.status.released";
             return this.i18n.t(key);
           },
           getScopeMark: (input) => this.scopeMarkFor(input),
           getScopeMarkLabel: (mark) => this.scopeMarkLabel(mark),
+          getFolderReleaseMark: (path) => this.folderReleaseMark(path),
+          getReleasedFolders: () => this.folderReleaseMarks(),
+          onFolderContextMenu: (path, event) => {
+            this.openReleasedFolderMenu(path, event);
+          },
           onError: (stage, error) => {
             this.diag.warn("lifecycle", "cloud-only file-list projection", {
               stage,
@@ -376,6 +530,10 @@ export class CloudOnlyController {
     const remote = state?.remoteSnapshot?.find(
       (entry) => entry.path === record.path,
     );
+    const scopeExclusion = this.cloudOnlyScopeExclusion(
+      record.path,
+      record.size,
+    );
     try {
       const { CloudOnlyDetailModal } = await import(
         "./cloud-only-detail-modal"
@@ -398,9 +556,7 @@ export class CloudOnlyController {
           ...this.countCloudOnlyReferences(path),
           providerLabel: this.isWebDavSyncActive() ? "WebDAV" : "OneDrive",
           missing: this.cloudOnlyRecordLooksMissing(path),
-          ...(this.scanner?.isPathInUserExcludedFolder?.(path) === true
-            ? { scopeExcluded: true }
-            : {}),
+          ...(scopeExclusion ? { scopeExclusion } : {}),
         },
         (key, params) => this.i18n.t(key, params),
       ).awaitChoice();
@@ -455,7 +611,7 @@ export class CloudOnlyController {
       return;
     }
     await state.removeCloudOnlyFiles([path]);
-    this.cloudOnlyExplorer?.refresh();
+    this.refreshExplorer();
     this.showCloudOnlyNotice(
       this.i18n.t("cloudOnly.notice.recordRemoved", { name: path }),
     );
@@ -476,8 +632,10 @@ export class CloudOnlyController {
     try {
       const changed = await state.reconcileCloudOnlyRecords(
         (path) => this.app.vault.getAbstractFileByPath(path) !== null,
+        (path) => this.cloudOnlyReleasingPaths.has(path),
       );
       if (!changed) return;
+      this.folderMarkCache = null;
       this.cloudOnlyExplorer?.refresh();
       this.diag.log("state", `cloud-only records reconciled — ${reason}`);
     } catch (error) {
@@ -593,6 +751,21 @@ export class CloudOnlyController {
     menu.showAtMouseEvent(event);
   }
 
+  /** Why a released row is outside the scope now: folder exclusion wins over
+   *  the size ceiling; default filename exclusions name no user-facing reason. */
+  private cloudOnlyScopeExclusion(
+    path: string,
+    size: number,
+  ): "folder" | "size" | undefined {
+    if (this.scanner?.isPathInUserExcludedFolder?.(path) === true) {
+      return "folder";
+    }
+    if (this.scanner?.isPathOverMaxFileSize?.(path, size) === true) {
+      return "size";
+    }
+    return undefined;
+  }
+
   /** `missing` as the list shows it: a complete index for the current scope,
    *  no pending scope expansion, and the path itself inside that scope. */
   private cloudOnlyRecordLooksMissing(
@@ -601,11 +774,22 @@ export class CloudOnlyController {
   ): boolean {
     const state = this.state;
     if (!state) return false;
+    // The released size is the only size this row has: the path is outside the
+    // scope when its folder is excluded OR when the device ceiling was lowered
+    // below the released size. Both answers must match the release menu, so
+    // the scanner's size-aware predicate is used instead of path scope alone.
+    const record = state.cloudOnlyRecords?.entries.find(
+      (entry) => entry.path === path,
+    );
+    const outsideSyncScope = record
+      ? this.scanner?.isPathOutsideSyncScope?.(path, record.size) === true
+      : this.scanner?.shouldSyncPath?.(path) !== true;
     return cloudOnlyRemoteIsMissing({
       hydrating: state.isCloudOnlyHydrating(path),
       scopeExpansionPending,
+      scopeTransitionPending: this.scopeTransitionPending,
       hasCompleteRemoteFileIndex: state.hasCompleteRemoteFileIndex === true,
-      inScope: this.scanner?.shouldSyncPath?.(path) === true,
+      inScope: !outsideSyncScope,
       remotePresent: (state.remoteSnapshot ?? []).some(
         (entry) => entry.path === path,
       ),
@@ -719,7 +903,7 @@ export class CloudOnlyController {
     ).awaitConfirm();
     if (!confirmed) return;
     const result = await executor.deleteReleasedCloudCopy(path);
-    this.cloudOnlyExplorer?.refresh();
+    this.refreshExplorer();
     switch (result.status) {
       case "deleted":
         this.showCloudOnlyNotice(
@@ -788,7 +972,7 @@ export class CloudOnlyController {
     // transfer or the round ends: the row's state is part of the answer to
     // "did my tap do anything". The panel owns the detail; this is the coarse
     // stage only.
-    this.cloudOnlyExplorer?.refresh();
+    this.refreshExplorer();
     let ok = false;
     try {
       const result = await executor.fetchReleasedFile(path);
@@ -822,7 +1006,7 @@ export class CloudOnlyController {
       }
     } finally {
       await state.finishCloudOnlyHydration(path, ok);
-      this.cloudOnlyExplorer?.refresh();
+      this.refreshExplorer();
     }
   }
 
@@ -859,6 +1043,32 @@ export class CloudOnlyController {
   }
 
   /**
+   * Base paths whose absence cannot be explained because the path is outside
+   * the current scope.
+   *
+   * Recovery may rebuild only what it can prove. An out-of-scope path is
+   * invisible to the scope-filtered remote index, so treating it as "nothing
+   * to explain" and clearing the brake would let an ordinary round delete its
+   * cloud copy once the path returns to scope. The safe direction is to keep
+   * the brake and leave the family unreadable until the path is back in scope
+   * (2026-12-14 / 2026-12-10).
+   */
+  private cloudOnlyRecoveryBlockedByScope(): string[] {
+    const state = this.state;
+    const scanner = this.scanner;
+    if (!state || !scanner?.isPathOutsideSyncScope) return [];
+    const blocked: string[] = [];
+    for (const base of state.baseSnapshot) {
+      if (!isCloudOnlyEligiblePath(base.path)) continue;
+      if (this.app.vault.getAbstractFileByPath(base.path) !== null) continue;
+      if (scanner.isPathOutsideSyncScope(base.path, base.size)) {
+        blocked.push(base.path);
+      }
+    }
+    return blocked;
+  }
+
+  /**
    * Rebuild a lost/unreadable release family from the committed base and a
    * complete remote index.
    *
@@ -877,9 +1087,28 @@ export class CloudOnlyController {
   public async autoRecoverCloudOnlyRecords(): Promise<void> {
     const state = this.state;
     if (!state || this.cloudOnlyAutoRecoveryRunning) return;
-    if (!state.cloudOnlyRecordsCorrupt) return;
-    if (state.cloudOnlyRecordsScopeMismatch) return;
-    if (state.hasCompleteRemoteFileIndex !== true) return;
+    if (!state.cloudOnlyRecordsCorrupt) {
+      state.cloudOnlyRecoveryBlockedByScope = false;
+      return;
+    }
+    if (state.cloudOnlyRecordsScopeMismatch) {
+      state.cloudOnlyRecoveryBlockedByScope = false;
+      return;
+    }
+    if (state.hasCompleteRemoteFileIndex !== true) {
+      state.cloudOnlyRecoveryBlockedByScope = false;
+      return;
+    }
+    const blockedByScope = this.cloudOnlyRecoveryBlockedByScope();
+    state.cloudOnlyRecoveryBlockedByScope = blockedByScope.length > 0;
+    if (blockedByScope.length > 0) {
+      this.diag.warn(
+        "state",
+        "cloud-only recovery refused: out-of-scope absences cannot be proven",
+        { count: blockedByScope.length, first: blockedByScope[0] },
+      );
+      return;
+    }
     this.cloudOnlyAutoRecoveryRunning = true;
     try {
       const paths = this.cloudOnlyRecoveryCandidatePaths();
@@ -889,7 +1118,7 @@ export class CloudOnlyController {
       // that the rows themselves explain every remaining absence.
       await state.reconcilePendingIssues([], [""]);
       this.syncView?.render();
-      this.cloudOnlyExplorer?.refresh();
+      this.refreshExplorer();
       if (paths.length === 0) return;
       this.showCloudOnlyNotice(
         this.i18n.t("cloudOnly.notice.recordsRebuilt", {
@@ -902,7 +1131,7 @@ export class CloudOnlyController {
       });
     } finally {
       this.cloudOnlyAutoRecoveryRunning = false;
-      this.cloudOnlyExplorer?.refresh();
+      this.refreshExplorer();
     }
   }
 
@@ -919,50 +1148,67 @@ export class CloudOnlyController {
    * copy is gone keeps its record (and its row).
    */
   public async downloadAllReleasedFiles(): Promise<void> {
+    await this.downloadReleasedPaths(this.cloudOnlyRecoveryCandidatePaths());
+  }
+
+  /** Fetch every released file at or below one folder (the folder menu entry). */
+  public async downloadReleasedFilesUnder(folderPath: string): Promise<void> {
+    const prefix = this.folderPrefix(folderPath);
+    if (!prefix) return;
+    await this.downloadReleasedPaths(
+      this.cloudOnlyRecoveryCandidatePaths().filter((path) =>
+        path.startsWith(prefix)),
+    );
+  }
+
+  private async downloadReleasedPaths(paths: readonly string[]): Promise<void> {
     const state = this.state;
     const executor = this.syncExecutor;
     if (!state || !executor) return;
+    // A second gesture while a path is already queued/running must not claim
+    // that hydration again: its duplicate executor call is a no-op, and the
+    // late "failure" would clear the first download's in-flight marker.
+    const requested = paths.filter((path) => !state.isCloudOnlyHydrating(path));
+    if (requested.length === 0) return;
     const corrupt = state.cloudOnlyRecordsCorrupt;
-    const paths = this.cloudOnlyRecoveryCandidatePaths();
-    if (paths.length === 0) return;
-    for (const path of paths) state.beginCloudOnlyHydration(path);
+    for (const path of requested) state.beginCloudOnlyHydration(path);
     // Same rule as the single fetch: every requested row shows the downloading
     // stage while it waits in the queue, not only once its bytes start moving.
-    this.cloudOnlyExplorer?.refresh();
+    this.refreshExplorer();
     try {
       const outcomes = await Promise.all(
-        paths.map((path) => executor.fetchReleasedFile(path)),
+        requested.map((path) => executor.fetchReleasedFile(path)),
       );
       let landed = 0;
       let cancelled = 0;
-      for (let index = 0; index < paths.length; index += 1) {
+      for (let index = 0; index < requested.length; index += 1) {
         const outcome = outcomes[index] ?? { status: "failed" as const };
         const ok =
           outcome.status === "downloaded" || outcome.status === "already-local";
         if (ok) landed += 1;
         if (outcome.status === "cancelled") cancelled += 1;
-        await state.finishCloudOnlyHydration(paths[index], ok);
+        await state.finishCloudOnlyHydration(requested[index], ok);
       }
       // Every unlanded path needs a record of its own: either bytes came back,
       // or the path keeps an explicit "not on this device" entry. A failed
       // download that leaves no record would look like a local deletion to the
       // next round (`DECISIONS` 2026-12-03.04).
-      if (corrupt) await this.rebuildCloudOnlyRecoveryRecords(paths);
+      if (corrupt) await this.rebuildCloudOnlyRecoveryRecords(requested);
       this.showCloudOnlyNotice(
         this.i18n.t(
-          landed === paths.length
+          landed === requested.length
             ? "cloudOnly.notice.downloadedAll"
             : cancelled > 0
               // The user stopped the batch; completed files stay on disk and
               // every unlanded file keeps its release record.
               ? "cloudOnly.notice.downloadCancelled"
               : "cloudOnly.notice.downloadFailed",
-          { count: paths.length },
+          { count: requested.length },
         ),
       );
-      if (landed < paths.length) {
+      if (landed < requested.length) {
         this.diag.warn("execute", "some cloud-only downloads did not land", {
-          requested: paths.length,
+          requested: requested.length,
           landed,
           cancelled,
         });
@@ -970,12 +1216,12 @@ export class CloudOnlyController {
     } finally {
       // Any path left over was already settled above; this only runs on a
       // thrown error, where nothing landed.
-      for (const path of paths) {
+      for (const path of requested) {
         if (state.isCloudOnlyHydrating(path)) {
           await state.finishCloudOnlyHydration(path, false);
         }
       }
-      this.cloudOnlyExplorer?.refresh();
+      this.refreshExplorer();
     }
   }
 
@@ -1062,11 +1308,13 @@ export class CloudOnlyController {
    * `localHash` is optional because reading and hashing the file costs I/O.
    * The menu passes `undefined` and skips the byte comparison (it only needs a
    * "maybe usable" answer); the action hashes the real bytes before deleting.
+   * `context` lets a folder batch reuse one set of lookups for every file.
    */
   public evaluateEvictionFor(
     file: TFile,
     state: StateManager,
     localHash?: string,
+    context?: CloudOnlyEvictionContext,
   ): { ok: true } | { ok: false; reason: string } {
     // A partially loaded state (auth not settled, V2 not active, narrow test
     // double) cannot answer "is this pair settled". Refusing keeps the menu
@@ -1074,10 +1322,9 @@ export class CloudOnlyController {
     if (typeof state.getBaseEntry !== "function") {
       return { ok: false, reason: "no-committed-base" };
     }
+    const facts = context ?? this.evictionContext(state);
     const base = state.getBaseEntry(file.path);
-    const remote = state.remoteSnapshot?.find(
-      (entry) => entry.path === file.path,
-    );
+    const remote = facts.remoteByPath.get(file.path);
     return evaluateCloudOnlyEvictionV1({
       path: file.path,
       size: file.stat.size,
@@ -1095,10 +1342,10 @@ export class CloudOnlyController {
       // version token is enough: a changed eTag/cTag means the pair is not
       // settled, whatever the bytes say.
       remoteMatchesBase: Boolean(base && remote && remote.eTag === base.eTag),
-      alreadyReleased: state.cloudOnlyPaths.includes(file.path),
+      alreadyReleased: facts.released.has(file.path),
       recordsUnreadable: state.cloudOnlyRecordsCorrupt,
-      openInLeaf: this.isFileOpenInAnyLeaf(file),
-      pendingWorkOnPath: this.hasPendingWorkOnPath(file.path, state),
+      openInLeaf: facts.open.has(file.path),
+      pendingWorkOnPath: facts.pending.has(file.path),
     });
   }
 
@@ -1108,10 +1355,10 @@ export class CloudOnlyController {
    */
   public evictionBlockedReason(reason: string): string {
     switch (reason) {
-      case "below-min-size":
-        return this.i18n.t("cloudOnly.blocked.tooSmall");
-      case "markdown-note":
-        return this.i18n.t("cloudOnly.blocked.note");
+      case "document-file":
+        return this.i18n.t("cloudOnly.blocked.document");
+      case "unreadable-local":
+        return this.i18n.t("cloudOnly.blocked.unreadableLocal");
       case "out-of-scope":
         return this.i18n.t("cloudOnly.blocked.outOfScope");
       case "path-not-eligible":
@@ -1137,21 +1384,661 @@ export class CloudOnlyController {
     }
   }
 
-  /** A file the host is currently displaying must not vanish under its leaf. */
-  private isFileOpenInAnyLeaf(file: TFile): boolean {
-    let open = false;
+  /**
+   * One lookup pass for every release decision in this gesture.
+   *
+   * `open` mirrors "the host is displaying this file" (a file must not vanish
+   * under its leaf); `pending` covers conflicts, pending deletes and unsettled
+   * mutations. Both are read once so a folder pre-check stays O(n).
+   */
+  private evictionContext(state: StateManager): CloudOnlyEvictionContext {
+    const remoteByPath = new Map(
+      (state.remoteSnapshot ?? []).map((entry) => [entry.path, entry]),
+    );
+    const released = new Set(state.cloudOnlyPaths ?? []);
+    const open = new Set<string>();
     this.app.workspace.iterateAllLeaves((leaf) => {
-      if (open) return;
       const view = leaf.view as { file?: { path?: string } | null };
-      if (view.file?.path === file.path) open = true;
+      if (view.file?.path) open.add(view.file.path);
     });
-    return open;
+    const pending = new Set<string>([
+      ...(state.pendingIssues ?? []).map((issue) => issue.path),
+      ...(state.pendingConflicts ?? []).map((item) => item.path),
+    ]);
+    return { remoteByPath, released, open, pending };
   }
 
-  /** Conflicts, pending deletes and unsettled mutations all mean "not settled". */
-  private hasPendingWorkOnPath(path: string, state: StateManager): boolean {
-    return state.pendingIssues.some((issue) => issue.path === path)
-      || state.pendingConflicts.some((item) => item.path === path);
+  /**
+   * Add the release entry for a file or a folder to the host file menu.
+   *
+   * Policy lives here rather than in the assembly root so the file and folder
+   * entries stay one rule: WebDAV gets no entry, an eligible target gets the
+   * action, and an ineligible one stays visible but disabled with the reason
+   * (hiding it made the feature read as broken — 2026-12-01 field feedback).
+   */
+  public addReleaseMenu(
+    menu: Menu,
+    target: TAbstractFile | { path: string },
+    state: StateManager | null,
+    iconId: string,
+  ): void {
+    if (!state || this.isWebDavSyncActive()) return;
+    if (target instanceof TFile) {
+      const eligibility = this.evaluateEvictionFor(target, state);
+      menu.addItem((item) => {
+        const title = eligibility.ok
+          ? this.i18n.t("cloudOnly.menu.release")
+          : this.i18n.t("cloudOnly.menu.releaseBlocked", {
+              reason: this.evictionBlockedReason(eligibility.reason),
+            });
+        item.setTitle(title).setIcon(iconId).setSection("easy-sync");
+        if (!eligibility.ok) {
+          item.setDisabled(true);
+          return;
+        }
+        item.onClick(() => {
+          void this.releaseLocalFileToCloud(target, state).catch((error) => {
+            this.diag.warn("execute", "release local file failed", {
+              path: target.path,
+              error: describeError(error),
+            });
+            this.showCloudOnlyNotice(this.i18n.t("cloudOnly.notice.releaseFailed"));
+          });
+        });
+      });
+      return;
+    }
+    const plan = this.planFolderRelease(target, state);
+    const releasedHere = this.releasedPathsUnder(target.path).length;
+    const fullyReleased = plan.candidates.length === 0
+      && releasedHere > 0
+      && this.computeFolderReleaseMarks().has(target.path);
+    menu.addItem((item) => {
+      const eligible = plan.candidates.length > 0;
+      const title = eligible
+        ? this.i18n.t("cloudOnly.menu.releaseFolder", {
+            count: plan.candidates.length,
+          })
+        : fullyReleased
+          ? this.i18n.t("cloudOnly.menu.releaseFolderAll")
+          : this.i18n.t("cloudOnly.menu.releaseFolderBlocked", {
+              reason: this.folderReleaseBlockedReason(plan, target.path),
+            });
+      item.setTitle(title).setIcon(iconId).setSection("easy-sync");
+      if (!eligible) {
+        item.setDisabled(true);
+        return;
+      }
+      item.onClick(() => {
+        void this.releaseFolderToCloud(target, state);
+      });
+    });
+    if (releasedHere > 0) {
+      menu.addItem((item) => {
+        item
+          .setTitle(this.i18n.t("cloudOnly.menu.downloadFolder", {
+            count: releasedHere,
+          }))
+          .setIcon("cloud-download")
+          .setSection("easy-sync")
+          .onClick(() => {
+            void this.downloadReleasedFilesUnder(target.path);
+          });
+      });
+    }
+  }
+
+  /** Context menu for a projected folder row (the host has no row of its own). */
+  public openReleasedFolderMenu(path: string, event: MouseEvent): void {
+    const state = this.state;
+    if (!state) return;
+    const menu = new Menu();
+    this.addReleaseMenu(
+      menu,
+      { path },
+      state,
+      resolveCloudOnlyReleaseIconId({ getIconIds, addIcon }),
+    );
+    menu.showAtMouseEvent(event);
+  }
+
+  /** Why a folder has no releasable file; one clause, for the disabled title. */
+  private folderReleaseBlockedReason(
+    plan: { skipped: Map<string, number> },
+    path: string,
+  ): string {
+    if (this.scanner?.isPathInUserExcludedFolder?.(path) === true) {
+      return this.i18n.t("cloudOnly.blocked.outOfScope");
+    }
+    const skipped = [...plan.skipped.entries()].filter(([, count]) => count > 0);
+    if (skipped.length > 0
+      && skipped.every(([reason]) => reason === "out-of-scope")) {
+      return this.i18n.t("cloudOnly.blocked.outOfScope");
+    }
+    if (skipped.some(([reason]) => reason === "records-unreadable")) {
+      return this.i18n.t("cloudOnly.blocked.recordsUnreadable");
+    }
+    return this.i18n.t("cloudOnly.folderRelease.empty");
+  }
+
+  /** Released paths strictly below one folder. */
+  private releasedPathsUnder(path: string): string[] {
+    const prefix = this.folderPrefix(path);
+    if (!prefix) return [];
+    return (this.state?.cloudOnlyPaths ?? []).filter((released) =>
+      released.startsWith(prefix));
+  }
+
+  /**
+   * Cheap pre-check for a folder: which files pass every rule that does not
+   * need the local bytes, plus why the rest were skipped.
+   */
+  public planFolderRelease(
+    folder: Pick<TFolder, "path">,
+    state: StateManager,
+  ): {
+    candidates: TFile[];
+    skipped: Map<string, number>;
+    totalBytes: number;
+  } {
+    const prefix = this.folderPrefix(folder.path);
+    const candidates: TFile[] = [];
+    const skipped = new Map<string, number>();
+    let totalBytes = 0;
+    if (!prefix) return { candidates, skipped, totalBytes };
+    const context = this.evictionContext(state);
+    for (const file of this.app.vault.getFiles()) {
+      if (!file.path.startsWith(prefix)) continue;
+      const eligibility = this.evaluateEvictionFor(
+        file,
+        state,
+        undefined,
+        context,
+      );
+      if (!eligibility.ok) {
+        skipped.set(
+          eligibility.reason,
+          (skipped.get(eligibility.reason) ?? 0) + 1,
+        );
+        continue;
+      }
+      candidates.push(file);
+      totalBytes += file.stat.size;
+    }
+    return { candidates, skipped, totalBytes };
+  }
+
+  /**
+   * Release every eligible file under one folder.
+   *
+   * Same safety order as the single-file action — hash the real bytes, write
+   * every record in one family generation, then delete — with three additions:
+   * a batch that cannot fit the record ceiling is refused before anything is
+   * touched; `beginCloudOnlyRelease` keeps reconcile from clearing records
+   * while the batch is still deleting; and files whose delete failed get their
+   * record removed again immediately, so a half-finished batch cannot leave a
+   * released-looking row for bytes that are still here.
+   */
+  public async releaseFolderToCloud(
+    folder: Pick<TFolder, "path">,
+    state: StateManager,
+  ): Promise<void> {
+    const plan = this.planFolderRelease(folder, state);
+    if (plan.candidates.length === 0) {
+      this.showCloudOnlyNotice(
+        this.i18n.t("cloudOnly.notice.releaseFolderNothing"),
+      );
+      return;
+    }
+    const currentCount = state.cloudOnlyRecords?.entries.length ?? 0;
+    if (currentCount + plan.candidates.length > CLOUD_ONLY_MAX_ENTRIES) {
+      this.showCloudOnlyNotice(this.i18n.t("cloudOnly.notice.releaseLimit"));
+      return;
+    }
+    const context = this.evictionContext(state);
+    const ready: Array<{ file: TFile; entry: CloudOnlyEntryV1 }> = [];
+    const skipped = new Map(plan.skipped);
+    for (const file of plan.candidates) {
+      const inspection = this.scanner
+        ? await this.scanner.inspectFile(file.path)
+        : null;
+      if (!inspection || inspection.status !== "present" || !inspection.entry) {
+        skipped.set(
+          "unreadable-local",
+          (skipped.get("unreadable-local") ?? 0) + 1,
+        );
+        continue;
+      }
+      const eligibility = this.evaluateEvictionFor(
+        file,
+        state,
+        inspection.entry.hash,
+        context,
+      );
+      if (!eligibility.ok) {
+        skipped.set(
+          eligibility.reason,
+          (skipped.get(eligibility.reason) ?? 0) + 1,
+        );
+        continue;
+      }
+      const remote = context.remoteByPath.get(file.path);
+      if (!remote) continue;
+      ready.push({ file, entry: this.buildReleaseEntry(file, remote) });
+    }
+    if (ready.length === 0) {
+      this.showCloudOnlyNotice(
+        this.i18n.t("cloudOnly.notice.releaseFolderNothing"),
+      );
+      return;
+    }
+    const totalBytes = ready.reduce((sum, item) => sum + item.entry.size, 0);
+    const skips = this.describeFolderReleaseSkips(skipped);
+    const confirmed = await new ConfirmModal(
+      this.app,
+      this.i18n.t("cloudOnly.confirm.releaseFolder.title"),
+      this.i18n.t("cloudOnly.confirm.release.confirm"),
+      this.i18n.t("cloudOnly.detail.cancel"),
+      (key, params) => this.i18n.t(key, params),
+      {
+        message: this.i18n.t("cloudOnly.confirm.releaseFolder.message", {
+          name: folderDisplayName(folder.path),
+          count: ready.length,
+          size: formatReleaseBytes(totalBytes),
+        }),
+        lines: [
+          this.i18n.t("cloudOnly.confirm.releaseFolder.kept"),
+          ...(skips
+            ? [
+                this.i18n.t("cloudOnly.confirm.releaseFolder.skipped", {
+                  count: skips.count,
+                  reasons: skips.text,
+                }),
+              ]
+            : []),
+        ],
+        danger: "destroy",
+      },
+    ).awaitConfirm();
+    if (!confirmed) return;
+
+    const paths = ready.map((item) => item.file.path);
+    const failed: string[] = [];
+    let released = 0;
+    this.beginCloudOnlyRelease(paths);
+    try {
+      await state.recordCloudOnlyFiles(ready.map((item) => item.entry));
+    } catch (error) {
+      this.endCloudOnlyRelease(paths);
+      this.diag.warn("state", "folder release record write failed", {
+        folder: folder.path,
+        error: describeError(error),
+      });
+      this.showCloudOnlyNotice(this.i18n.t("cloudOnly.notice.releaseFailed"));
+      return;
+    }
+    try {
+      for (const item of ready) {
+        try {
+          // Same deliberate trash-preference exception as the single-file
+          // release below: releasing exists to free space, so the bytes must
+          // leave this device rather than move into the in-vault trash.
+          await this.app.vault.delete(item.file);
+          this.noteSelfLocalPath(item.file.path);
+          released += 1;
+        } catch (error) {
+          failed.push(item.file.path);
+          this.diag.warn("execute", "folder release delete failed", {
+            path: item.file.path,
+            error: describeError(error),
+          });
+        }
+      }
+      if (failed.length > 0) {
+        // Only drop the record for a path whose bytes are provably still
+        // here. A rejected delete may still have removed the file; dropping
+        // its record then would leave an unexplained absence — the shape that
+        // deletes the cloud copy. A record for a present file is harmless:
+        // the next reconcile clears it.
+        const stillPresent: string[] = [];
+        for (const path of failed) {
+          let present = true;
+          try {
+            present = this.app.vault.getAbstractFileByPath(path) !== null;
+          } catch {
+            present = true;
+          }
+          if (present) stillPresent.push(path);
+        }
+        if (stillPresent.length > 0) {
+          try {
+            await state.removeCloudOnlyFiles(stillPresent);
+          } catch (error) {
+            this.diag.warn("state", "folder release record rollback failed", {
+              error: describeError(error),
+            });
+          }
+        }
+      }
+    } finally {
+      this.endCloudOnlyRelease(paths);
+      this.folderMarkCache = null;
+      this.cloudOnlyExplorer?.refresh();
+    }
+    this.showCloudOnlyNotice(
+      released === ready.length
+        ? this.i18n.t("cloudOnly.notice.releasedFolder", { count: released })
+        : this.i18n.t("cloudOnly.notice.releasedFolderPartial", {
+            count: released,
+            failed: ready.length - released,
+          }),
+    );
+    this.diag.log("execute", "released folder to cloud-only", {
+      folder: folder.path,
+      requested: ready.length,
+      released,
+      failed: failed.length,
+    });
+  }
+
+  /**
+   * The folder mark shown on the host's own folder row.
+   *
+   * Derived, never stored: see {@link cloudOnlyFolderMarks}. Returns `null`
+   * when the proof is incomplete, so the row simply looks ordinary.
+   */
+  public folderReleaseMark(path: string): { label: string } | null {
+    if (this.isWebDavSyncActive()) return null;
+    const count = this.folderReleaseMarks().get(path);
+    if (count === undefined) return null;
+    return {
+      label: this.i18n.t("cloudOnly.folderMark.label", { count }),
+    };
+  }
+
+  /**
+   * Keep a folder shell when the host deletes a folder that still holds
+   * released files.
+   *
+   * A released **file** has no vault object, so the host offers no Delete for
+   * it: its virtual row owns the destructive entry. A folder with the same
+   * content is a real `TFolder`, so the host's Delete removes it like any
+   * other folder, taking away the container the virtual rows live in. The same
+   * happens to a **mixed** folder (some files released, some still local): the
+   * rows inside belong to the released files, and the user's delete is about
+   * the local tree, not about those cloud copies.
+   *
+   * Rebuild the shell (and the folders those rows need) and explain the two
+   * valid gestures instead of letting a local-only gesture turn into cloud
+   * work. The membership test below is deliberately read from the records, not
+   * from the derived folder marks: marks need a complete remote index and are
+   * empty during a scope transition, which is exactly when this protection
+   * must not lapse.
+   *
+   * Returns `true` when this deletion was such a folder and the shell was
+   * restored; the caller must then skip its ordinary delete bookkeeping.
+   */
+  public keepReleasedFolderOnDelete(path: string): boolean {
+    const folder = path.replace(/\/+$/, "");
+    if (!folder || folder === "/") return false;
+    if (this.isWebDavSyncActive()) return false;
+    const family = this.state?.cloudOnlyRecords;
+    if (!family || this.state?.cloudOnlyRecordsCorrupt) return false;
+    const prefix = `${folder}/`;
+    if (!family.entries.some((entry) => entry.path.startsWith(prefix))) {
+      return false;
+    }
+    // The decision must be synchronous: the delete event's bookkeeping runs
+    // immediately after this call, and an await here would reorder it.
+    void this.restoreReleasedFolderShell(folder);
+    return true;
+  }
+
+  /** Rebuild the empty (hidden) shell of one fully released folder. */
+  public async restoreReleasedFolderShell(folder: string): Promise<void> {
+    const entries = this.state?.cloudOnlyRecords?.entries ?? [];
+    const prefix = `${folder}/`;
+    const directories = new Set<string>([folder]);
+    for (const entry of entries) {
+      if (!entry.path.startsWith(prefix)) continue;
+      const parts = entry.path.split("/");
+      for (let index = 1; index < parts.length; index += 1) {
+        directories.add(parts.slice(0, index).join("/"));
+      }
+    }
+    const ordered = [...directories].sort((left, right) => {
+      const depth = left.split("/").length - right.split("/").length;
+      return depth !== 0 ? depth : left.localeCompare(right);
+    });
+    for (const directory of ordered) {
+      try {
+        if (this.app.vault.getAbstractFileByPath(directory) !== null) continue;
+        await this.app.vault.createFolder(directory);
+      } catch (error) {
+        // Keep going: the cloud must not be touched because one shell could
+        // not be rebuilt. The warning names the folder for a later repair.
+        this.diag.warn("lifecycle", "released folder shell could not be restored", {
+          path: directory,
+          error: describeError(error),
+        });
+      }
+    }
+    this.folderMarkCache = null;
+    this.cloudOnlyExplorer?.refresh();
+    this.showCloudOnlyNotice(this.i18n.t("cloudOnly.notice.folderKept"));
+    this.diag.log("lifecycle", "kept released folder shell after host delete", {
+      path: folder,
+      directories: ordered.length,
+    });
+  }
+
+  /**
+   * Adopt "deleted while its folder was excluded" files as cloud-only rows.
+   *
+   * `main` calls this inside the sync-path settings transaction, right after
+   * the candidate scope is published (so the scanner answers for it) and
+   * before the change commits. A path that was under a folder exclusion, is in
+   * scope now, still has a committed anchor and a cloud copy, but has no local
+   * file, was deleted by the user while sync was not looking. The user's rule
+   * (2026-12-14) is that such a delete must leave the cloud alone: record it as
+   * `never-downloaded`, so the planner suppresses every action for it, the file
+   * list shows a cloud-only row, and nothing is fetched automatically.
+   *
+   * Returns the number of adopted paths. Throws when the record write is
+   * rejected: the settings transaction then aborts instead of un-excluding
+   * paths whose cloud copies would suddenly become deletable.
+   */
+  public async adoptOutOfScopeDeletes(
+    previousExcludedFolders: readonly string[],
+  ): Promise<number> {
+    if (previousExcludedFolders.length === 0) return 0;
+    if (this.isWebDavSyncActive()) return 0;
+    const state = this.state;
+    if (!state || state.cloudOnlyRecordsCorrupt) return 0;
+    const envelope = state.peekCommittedV2Envelope();
+    if (!envelope) return 0;
+    const existing = new Set(state.cloudOnlyPaths ?? []);
+    const remoteByPath = new Map(
+      (state.remoteSnapshot ?? []).map((entry) => [entry.path, entry]),
+    );
+    const now = Date.now();
+    const entries: CloudOnlyEntryV1[] = [];
+    for (const anchor of Object.values(envelope.anchors?.byAnchorId ?? {})) {
+      const path = anchor.lastPath;
+      const remoteId = anchor.remoteId;
+      if (!path || !remoteId || existing.has(path)) continue;
+      // Only a path that was outside a folder exclusion can have been deleted
+      // while sync was not responsible for it.
+      if (!isPathExcludedByFolders(path, previousExcludedFolders)) continue;
+      if (this.scanner?.shouldSyncPath?.(path) !== true) continue;
+      if (this.app.vault.getAbstractFileByPath(path) !== null) continue;
+      const remote = remoteByPath.get(path);
+      const eTag = remote?.eTag ?? anchor.remoteETag;
+      if (!eTag) continue;
+      const cTag = remote?.cTag ?? anchor.remoteCTag;
+      entries.push({
+        version: 1,
+        remoteId,
+        path,
+        size: remote?.size ?? anchor.size,
+        eTag,
+        ...(cTag ? { cTag } : {}),
+        // The anchor's content hash is the strong (SHA-256) baseline; only a
+        // shape that actually is one may claim the record's hash field.
+        ...(anchor.contentHash && /^[0-9a-f]{64}$/i.test(anchor.contentHash)
+          ? { sha256Hash: anchor.contentHash.toLowerCase() }
+          : {}),
+        recordedAt: now,
+        lastRemoteSeenAt: now,
+        source: "never-downloaded",
+      });
+    }
+    if (entries.length === 0) return 0;
+    await state.recordCloudOnlyFiles(entries);
+    // A folder deleted while excluded has no local container for its rows.
+    // The cloud folder was never deleted, so recreating it locally restores
+    // exactly the shape the user expects: the folder plus "仅云端" rows.
+    await this.restoreMissingFoldersFor(entries.map((entry) => entry.path));
+    this.folderMarkCache = null;
+    this.cloudOnlyExplorer?.refresh();
+    this.showCloudOnlyNotice(
+      this.i18n.t("cloudOnly.notice.adoptedOutOfScopeDeletes", {
+        count: entries.length,
+      }),
+    );
+    this.diag.log("state", "adopted out-of-scope deletes as cloud-only rows", {
+      count: entries.length,
+      first: entries[0]?.path,
+    });
+    return entries.length;
+  }
+
+  /** Recreate the (in-scope) folders that hold the adopted rows. */
+  private async restoreMissingFoldersFor(
+    paths: readonly string[],
+  ): Promise<void> {
+    const directories = new Set<string>();
+    for (const path of paths) {
+      const parts = path.split("/");
+      for (let index = 1; index < parts.length; index += 1) {
+        directories.add(parts.slice(0, index).join("/"));
+      }
+    }
+    const ordered = [...directories]
+      .filter((directory) => {
+        try {
+          return this.app.vault.getAbstractFileByPath(directory) === null;
+        } catch {
+          return false;
+        }
+      })
+      .sort((left, right) => {
+        const depth = left.split("/").length - right.split("/").length;
+        return depth !== 0 ? depth : left.localeCompare(right);
+      });
+    for (const directory of ordered) {
+      try {
+        await this.app.vault.createFolder(directory);
+      } catch (error) {
+        // Keep going: one missing shell costs a row, not the protection.
+        this.diag.warn("lifecycle", "adopted delete folder shell failed", {
+          path: directory,
+          error: describeError(error),
+        });
+      }
+    }
+  }
+
+  private folderReleaseMarks(): Map<string, number> {
+    const now = Date.now();
+    if (
+      this.folderMarkCache
+      && now - this.folderMarkCache.at < FOLDER_MARK_TTL_MS
+    ) {
+      return this.folderMarkCache.marks;
+    }
+    const marks = this.computeFolderReleaseMarks();
+    this.folderMarkCache = { at: now, marks };
+    return marks;
+  }
+
+  private computeFolderReleaseMarks(): Map<string, number> {
+    const state = this.state;
+    const usable = state != null
+      && !state.cloudOnlyRecordsCorrupt
+      && state.hasCompleteRemoteFileIndex
+      && state.activeSyncScopeExpansion == null
+      && !this.scopeTransitionPending;
+    const marks = usable
+      ? cloudOnlyFolderMarks({
+          recordPaths: (state.cloudOnlyRecords?.entries ?? [])
+            .map((entry) => entry.path),
+          remotePaths: state.remoteSnapshot.map((entry) => entry.path),
+          localPaths: this.app.vault.getFiles().map((file) => file.path),
+          completeRemoteIndex: true,
+          scopeExpansionPending: false,
+        })
+      : new Map<string, number>();
+    return marks;
+  }
+
+  private folderPrefix(path: string): string {
+    const trimmed = path.replace(/\/+$/, "");
+    if (!trimmed) return "";
+    return `${trimmed}/`;
+  }
+
+  private beginCloudOnlyRelease(paths: readonly string[]): void {
+    for (const path of paths) this.cloudOnlyReleasingPaths.add(path);
+  }
+
+  private endCloudOnlyRelease(paths: readonly string[]): void {
+    for (const path of paths) this.cloudOnlyReleasingPaths.delete(path);
+  }
+
+  private buildReleaseEntry(
+    file: TFile,
+    remote: RemoteFileEntry,
+  ): CloudOnlyEntryV1 {
+    const now = Date.now();
+    // 释放前本机时间：列表按「修改时间／创建时间」排序时，虚拟行要靠它停在
+    // 原位；取回时也靠修改时间把同一份内容放回同一格（创建时间由宿主按建立
+    // 时刻重盖，取回后的创建时间排序仍会移动）。无效值不写，退回云端时间。
+    const localMtime = file.stat.mtime;
+    const localCtime = file.stat.ctime;
+    return {
+      version: 1,
+      remoteId: remote.driveId,
+      path: file.path,
+      size: remote.size,
+      eTag: remote.eTag,
+      ...(remote.cTag ? { cTag: remote.cTag } : {}),
+      ...(remote.sha256Hash ? { sha256Hash: remote.sha256Hash } : {}),
+      ...(Number.isFinite(localMtime) && localMtime > 0 ? { localMtime } : {}),
+      ...(Number.isFinite(localCtime) && localCtime > 0 ? { localCtime } : {}),
+      recordedAt: now,
+      lastRemoteSeenAt: now,
+      source: "evicted",
+    };
+  }
+
+  private describeFolderReleaseSkips(
+    skipped: Map<string, number>,
+  ): { count: number; text: string } | null {
+    const entries = [...skipped.entries()].filter(([, count]) => count > 0);
+    if (entries.length === 0) return null;
+    entries.sort((left, right) => right[1] - left[1]);
+    const separator = this.i18n.t("general.listSeparator");
+    return {
+      count: entries.reduce((sum, [, count]) => sum + count, 0),
+      text: entries
+        .map(([reason, count]) =>
+          this.i18n.t("cloudOnly.folderRelease.skipItem", {
+            reason: this.evictionBlockedReason(reason),
+            count,
+          }))
+        .join(separator),
+    };
   }
 
   /**
@@ -1202,7 +2089,6 @@ export class CloudOnlyController {
       );
       return;
     }
-    const base = state.getBaseEntry(file.path);
     // Confirmation before anything irreversible (2026-12-01 user decision:
     // two sentences, nothing else). The first sentence states the scope — this
     // device's bytes are deleted, the cloud copy and other devices are not —
@@ -1236,48 +2122,36 @@ export class CloudOnlyController {
       },
     ).awaitConfirm();
     if (!confirmed) return;
-    const now = Date.now();
-    // 释放前本机时间：列表按「修改时间／创建时间」排序时，虚拟行要靠它停在
-    // 原位；取回时也靠修改时间把同一份内容放回同一格（创建时间由宿主按建立
-    // 时刻重盖，取回后的创建时间排序仍会移动）。无效值不写，退回云端时间。
-    const localMtime = file.stat.mtime;
-    const localCtime = file.stat.ctime;
-    await state.recordCloudOnlyFile({
-      version: 1,
-      remoteId: remote.driveId,
-      path: file.path,
-      size: remote.size,
-      eTag: remote.eTag,
-      ...(remote.cTag ? { cTag: remote.cTag } : {}),
-      ...(remote.sha256Hash ? { sha256Hash: remote.sha256Hash } : {}),
-      ...(Number.isFinite(localMtime) && localMtime > 0 ? { localMtime } : {}),
-      ...(Number.isFinite(localCtime) && localCtime > 0 ? { localCtime } : {}),
-      recordedAt: now,
-      lastRemoteSeenAt: now,
-      source: "evicted",
-    });
-    // Permanent delete, not `trashFile` — the one deliberate exception to this
-    // codebase's "never bypass the user's trash preference" rule (2026-12-01
-    // user decision). Releasing exists to free space; sending the bytes to
-    // `.trash/` inside the same vault, or to the OS bin on the same disk,
-    // would leave them where they were and make the feature a lie. The user
-    // confirmed the delete itself one step above ("将会直接删除") — the copy
-    // no longer spells out "not in the trash" since 2026-12-01; the tradeoff
-    // was accepted deliberately, see `D2026-12-01`.
-    //
-    // `vault.delete` (not `adapter.remove`) so the host index, the metadata
-    // cache and the delete event all stay in step.
-    //
-    // This is the only place in the plugin that intentionally ignores the
-    // `obsidianmd/prefer-file-manager-trash-file` guideline, and the exception
-    // is the feature itself: "release space" and "move to trash" are
-    // contradictory. The rule still reports a warning here on purpose — it is
-    // the reviewer's reminder that this call is deliberate, not an oversight.
-    await this.app.vault.delete(file);
-    this.noteSelfLocalPath(file.path);
+    // The in-flight mark keeps reconcile from clearing this record in the
+    // (small) window between the write and the delete.
+    this.beginCloudOnlyRelease([file.path]);
+    try {
+      await state.recordCloudOnlyFile(this.buildReleaseEntry(file, remote));
+      // Permanent delete, not `trashFile` — the one deliberate exception to this
+      // codebase's "never bypass the user's trash preference" rule (2026-12-01
+      // user decision). Releasing exists to free space; sending the bytes to
+      // `.trash/` inside the same vault, or to the OS bin on the same disk,
+      // would leave them where they were and make the feature a lie. The user
+      // confirmed the delete itself one step above ("将会直接删除") — the copy
+      // no longer spells out "not in the trash" since 2026-12-01; the tradeoff
+      // was accepted deliberately, see `D2026-12-01`.
+      //
+      // `vault.delete` (not `adapter.remove`) so the host index, the metadata
+      // cache and the delete event all stay in step.
+      //
+      // This is the only place in the plugin that intentionally ignores the
+      // `obsidianmd/prefer-file-manager-trash-file` guideline, and the exception
+      // is the feature itself: "release space" and "move to trash" are
+      // contradictory. The rule still reports a warning here on purpose — it is
+      // the reviewer's reminder that this call is deliberate, not an oversight.
+      await this.app.vault.delete(file);
+      this.noteSelfLocalPath(file.path);
+    } finally {
+      this.endCloudOnlyRelease([file.path]);
+    }
     // The base entry stays: it is what tells the next round that this path was
     // known and settled, and the release record is what explains its absence.
-    void base;
+    this.folderMarkCache = null;
     this.cloudOnlyExplorer?.refresh();
     this.showCloudOnlyNotice(
       this.i18n.t("cloudOnly.notice.released", { name: file.name }),

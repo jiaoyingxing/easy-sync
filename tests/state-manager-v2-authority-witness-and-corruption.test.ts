@@ -60,6 +60,9 @@ describe("StateManager V2 production controller", () => {
     });
     expect(state.v2StateLoadRecoveryBlock?.detail)
       .toContain("V2 authority witness is unreadable");
+    // 报告只有一句笼统原因时无法指认形态：带出正式槽字节数与暂存件判定。
+    expect(state.v2StateLoadRecoveryBlock?.detail).toContain("committedBytes=9");
+    expect(state.v2StateLoadRecoveryBlock?.detail).toContain("staged=none");
   });
 
   it("backfills durable V2 authority memory and blocks V1 after the manifest is later deleted", async () => {

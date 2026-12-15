@@ -28,15 +28,17 @@ import type {
   BaseFileEntry,
   FolderMutationActionV2,
   MutationAction,
+  MutationIntentV1,
   MutationLedgerEntryV1,
   SyncFileErrorFactV1,
   SyncPlanItem,
 } from "./types";
+import type { RemoteNodeV2 } from "./remote-index-v2";
+import { buildBlockedUploadRemoteFacts } from "./blocked-upload-version-history";
 
 const shortHash = (value?: string): string => value
   ? value.toLowerCase().slice(0, 12)
-  : "—";
-const shortOpaque = (value?: string): string => value
+  : "—";const shortOpaque = (value?: string): string => value
   ? value.slice(0, 12)
   : "—";
 
@@ -847,4 +849,55 @@ export function extractPreResetReportCore(
     joined = `${joined.slice(0, maxChars).replace(/\n[^\n]*$/, "")}\n\n*（超过嵌入上限，已截断）*`;
   }
   return joined;
+}
+
+interface BlockedUploadEvidenceInput {
+  intent: MutationIntentV1;
+  receipted: boolean;
+  /** 本轮已提交远端索引里该路径的节点（按路径取，形态不依赖 expectedRemote）。 */
+  node: RemoteNodeV2 | undefined;
+  remoteCurrentPath: string | undefined;
+  movedElsewhere: boolean;
+}
+
+/**
+ * 一条被阻塞的上传记录在阻塞那一刻的两侧事实。
+ *
+ * 现场判因只需要回答两个问题：①云端现在是不是我们想发的这一版（size／内容指纹
+ * 与 intent 的对比）；②它是不是上传前那一版（eTag 与版本差）。2026-12-12 的现场
+ * （判例 F54）报告里只有一行计数，缺的就是这份对照；而「上传前云端没有这个文件」
+ * 的形态连节点都没进旧取证入口——所以这里按**路径**取节点，两种形态共用同一份
+ * 输出，warn 级落盘（诊断报告默认收 warn，不需要用户先打开诊断日志）。
+ *
+ * 只做取证：不参与结算、不写任何一侧、不产生用户可见文案。
+ */
+export function buildBlockedUploadEvidence(
+  input: BlockedUploadEvidenceInput,
+): { headline: string; payload: Record<string, unknown>; digest: string } {
+  const { intent, node, remoteCurrentPath } = input;
+  return {
+    headline: `blocked upload evidence — ${intent.path}`,
+    payload: {
+      operationId: intent.operationId,
+      path: intent.path,
+      receipted: input.receipted,
+      intentCreatedAt: intent.createdAt,
+      intentExpectedRemoteExisted: intent.expectedRemote.exists,
+      remotePresent: node !== undefined,
+      remoteMtime: node?.mtime,
+      remoteMtimeOlderByMs: node?.mtime === undefined
+        ? undefined
+        : intent.createdAt - node.mtime,
+      remoteCurrentPath: input.movedElsewhere ? remoteCurrentPath ?? null : null,
+      ...buildBlockedUploadRemoteFacts(node, intent),
+      mutations: 0,
+    },
+    // 同一记录只在云端事实真的变了时再记一次，避免一条卡住的记录每轮刷屏。
+    digest: [
+      node?.eTag ?? "-",
+      node?.size ?? "-",
+      node?.contentHash ?? "-",
+      input.movedElsewhere ? "moved" : "at-path",
+    ].join("|"),
+  };
 }

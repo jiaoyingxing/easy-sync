@@ -1991,6 +1991,23 @@ describe("LocalScanner released-file inspection", () => {
       ),
     ).toBe(false);
   });
+
+  it("names the size-only reason without folding in folder exclusions", () => {
+    const { scanner } = makeScanner(false, false);
+    scanner.setConfig({ excludedFolders: ["Archive"], maxFileSize: 1000 });
+
+    expect(scanner.isPathOverMaxFileSize("Notes/big.bin", 1001)).toBe(true);
+    expect(scanner.isPathOverMaxFileSize("Notes/big.bin", 1000)).toBe(false);
+    // Folder exclusion is a different reason; this fact must not claim it.
+    expect(scanner.isPathOverMaxFileSize("Archive/note.md", 10)).toBe(false);
+    // The self bundle keeps its size exemption here too.
+    expect(
+      scanner.isPathOverMaxFileSize(
+        ".obsidian/plugins/easy-sync/main.js",
+        5000,
+      ),
+    ).toBe(false);
+  });
 });
 
 describe("local scan host yielding", () => {
