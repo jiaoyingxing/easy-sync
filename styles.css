@@ -555,6 +555,7 @@ body:not(.is-mobile) .easy-sync-plugin-search {
 
 .easy-sync-disclosure li {
   margin: 2px 0;
+  overflow-wrap: anywhere;
 }
 
 body.is-mobile .easy-sync-empty-folder-modal .setting-item {
@@ -685,6 +686,7 @@ body.is-mobile .easy-sync-empty-folder-modal .setting-item-control button {
   font-size: 0.9em;
   color: var(--text-muted);
   margin-bottom: 12px;
+  overflow-wrap: anywhere;
 }
 
 .easy-sync-comparison-evidence {
@@ -719,6 +721,13 @@ body.is-mobile .easy-sync-empty-folder-modal .setting-item-control button {
   text-align: center;
 }
 
+/* Phones: keep CJK period words and date/time tokens together. Path and
+   bundle tables retain their own overflow-wrap fallback below. */
+body.is-mobile .easy-sync-metadata-table th,
+body.is-mobile .easy-sync-metadata-table td {
+  word-break: keep-all;
+}
+
 .easy-sync-comparison-path-table {
   table-layout: fixed;
 }
@@ -742,6 +751,14 @@ body.is-mobile .easy-sync-empty-folder-modal .setting-item-control button {
   width: 44%;
 }
 
+/* Phone: the 44% path column leaves the two fact columns only 28% each.
+   Reclaim a little inline padding so full timestamps stay whole instead of
+   breaking inside a date; path/fact wrapping still applies when needed. */
+body.is-phone .easy-sync-comparison-path-table th,
+body.is-phone .easy-sync-comparison-path-table td {
+  padding-inline: var(--size-4-1);
+}
+
 .easy-sync-metadata-table th {
   background: var(--background-secondary);
   font-weight: 600;
@@ -753,10 +770,12 @@ body.is-mobile .easy-sync-empty-folder-modal .setting-item-control button {
   background: var(--background-secondary);
 }
 
-/* Phone: keep the row label on one line; the two fact columns share the
-   remaining width and may wrap their timestamps instead. */
-body.is-phone .easy-sync-metadata-table th:first-child,
-body.is-phone .easy-sync-metadata-table td:first-child {
+/* Phone: keep a short row label on one line; the two fact columns share the
+   remaining width and may wrap their timestamps instead. Path and bundle
+   overview tables carry long file names in their first column, so exclude
+   both from this short-label rule (field screenshots 2026-12-15). */
+body.is-phone .easy-sync-metadata-table:not(.easy-sync-comparison-path-table):not(.easy-sync-bundle-overview) th:first-child,
+body.is-phone .easy-sync-metadata-table:not(.easy-sync-comparison-path-table):not(.easy-sync-bundle-overview) td:first-child {
   width: 1%;
   white-space: nowrap;
 }
@@ -785,17 +804,42 @@ body.is-mobile .easy-sync-bundle-overview {
   table-layout: fixed;
   width: 100%;
 }
+body.is-mobile .easy-sync-bundle-overview th,
+body.is-mobile .easy-sync-bundle-overview td {
+  padding-inline: var(--size-4-1);
+  overflow-wrap: anywhere;
+}
+/* Equal quarters leave the date columns too narrow for a full YYYY/MM/DD
+   token. Give the two timestamps 28% each, keep the file name readable at
+   24%, and leave room for the diff button in the last 20%. */
+body.is-mobile .easy-sync-bundle-overview th:nth-child(1),
+body.is-mobile .easy-sync-bundle-overview td:nth-child(1) {
+  width: 24%;
+}
+body.is-mobile .easy-sync-bundle-overview th:nth-child(2),
+body.is-mobile .easy-sync-bundle-overview td:nth-child(2),
+body.is-mobile .easy-sync-bundle-overview th:nth-child(3),
+body.is-mobile .easy-sync-bundle-overview td:nth-child(3) {
+  width: 28%;
+}
+body.is-mobile .easy-sync-bundle-overview th:nth-child(4),
+body.is-mobile .easy-sync-bundle-overview td:nth-child(4) {
+  width: 20%;
+}
 body.is-mobile .easy-sync-bundle-overview th:first-child,
 body.is-mobile .easy-sync-bundle-overview td:first-child {
   white-space: normal;
   overflow-wrap: anywhere;
 }
+/* The dot break helpers are only for narrow tables; desktop keeps its
+   original single-line member names. */
+body:not(.is-mobile) .easy-sync-bundle-overview wbr {
+  display: none;
+}
 
-/* The action column is ~25% of the phone dialog; a "查看差异" button with
-   the desktop 20px horizontal padding would overflow its fixed-layout cell
-   (button min-width > column width) and push the table past the screen.
-   Tighten the padding so the label fits on one line; on very narrow phones
-   (<360px) the label may wrap instead of overflowing. */
+/* The action column is 20–21% of the phone dialog; a "查看差异" button with
+   the desktop horizontal padding would squeeze or overflow its fixed-layout
+   cell. Tighten the padding here (and once more below 360px). */
 body.is-mobile .easy-sync-bundle-overview .easy-sync-bundle-diff-link {
   padding: 2px 4px;
   white-space: normal;
@@ -820,6 +864,38 @@ body.is-mobile .easy-sync-bundle-overview .easy-sync-bundle-diff-link {
 .easy-sync-bundle-identical {
   color: var(--text-muted);
   font-size: 0.85em;
+}
+
+/* Responsive phone widths. The base 24/28/28/20 split was only measured at
+   392px; common 320–400px screens left the two 28% date columns too narrow
+   for a whole YYYY/MM/DD token at the default type. At <=400px give dates
+   the same 28% at a slightly smaller type and recover width from file/action.
+   At <=360px use the compact type and split, plus tighter cell and action
+   padding, so dates, file names and "查看差异" stay whole down to 320px. */
+@media (max-width: 400px) {
+  body.is-phone .easy-sync-comparison-path-table,
+  body.is-mobile .easy-sync-bundle-overview { font-size: 0.8em; }
+  body.is-mobile .easy-sync-bundle-overview th:nth-child(1),
+  body.is-mobile .easy-sync-bundle-overview td:nth-child(1) { width: 23%; }
+  body.is-mobile .easy-sync-bundle-overview th:nth-child(4),
+  body.is-mobile .easy-sync-bundle-overview td:nth-child(4) { width: 21%; }
+}
+@media (max-width: 360px) {
+  body.is-phone .easy-sync-comparison-path-table,
+  body.is-mobile .easy-sync-bundle-overview { font-size: 0.75em; }
+  body.is-mobile .easy-sync-bundle-overview th:nth-child(1),
+  body.is-mobile .easy-sync-bundle-overview td:nth-child(1) { width: 22%; }
+  body.is-mobile .easy-sync-bundle-overview th:nth-child(2),
+  body.is-mobile .easy-sync-bundle-overview td:nth-child(2),
+  body.is-mobile .easy-sync-bundle-overview th:nth-child(3),
+  body.is-mobile .easy-sync-bundle-overview td:nth-child(3) { width: 29%; }
+  body.is-mobile .easy-sync-bundle-overview th:nth-child(4),
+  body.is-mobile .easy-sync-bundle-overview td:nth-child(4) { width: 20%; }
+  body.is-mobile .easy-sync-bundle-overview .easy-sync-bundle-diff-link { padding-inline: 3px; }
+  body.is-phone .easy-sync-comparison-path-table th,
+  body.is-phone .easy-sync-comparison-path-table td,
+  body.is-mobile .easy-sync-bundle-overview th,
+  body.is-mobile .easy-sync-bundle-overview td { padding-inline: 2px; }
 }
 
 /* Headers stay neutral; only metadata values carry source colors. */
@@ -2217,11 +2293,15 @@ body.easy-sync-android .modal.easy-sync-prompt-modal button.mod-destructive:not(
 }
 
 /* 1.13+ 设置页「规则」行被「我知道了」收起后：宿主把组内行间分割线画在每行的
-   ::before 上，只对 DOM :first-child 豁免；收起的行以 display:none 隐藏但仍
-   占住 first-child，紧随其后那行的分割线会浮在组顶（2026-10-12 真机复测）。
-   规则行恒为组内首行，收起标记类挂在自己的 settingEl 上，用后继选择器同步
-   关掉后继行的分割线；「content: none」与宿主对 first-child 的豁免写法同款，
-   前缀 .setting-group 使 specificity（0,3,1）压过宿主分割线规则（0,3,0）。 */
+   ::before 上，只对 DOM :first-child 豁免；收起的行仍占住 first-child，紧随其
+   后那行的分割线会浮在组顶（2026-10-12 真机复测）。规则行恒为组内首行，收起
+   标记类挂在自己的 settingEl 上：display:none 隐藏整行，后继选择器同步关掉
+   后继行的分割线（「content: none」与宿主对 first-child 的豁免写法同款）。
+   两个选择器都以前缀 .setting-group 压过宿主规则的 specificity。 */
+.setting-group .easy-sync-setting-rule-acknowledged {
+  display: none;
+}
+
 .setting-group .easy-sync-setting-rule-acknowledged + .setting-item::before {
   content: none;
 }
@@ -2698,6 +2778,12 @@ body.is-mobile .easy-sync-transfer-rate.is-mobile-footer {
    可见，笔记打开时宿主会往里塞原生项（反向链接／字数统计／视图切换等），
    随强显露出会挤占右下角——真机反馈 2026-10-12。标记类仅在 EasySync 强显
    激活时挂上，不影响宿主默认与其他插件自己的强显行为。 */
+.is-mobile
+  .app-container
+  .status-bar.easy-sync-mobile-status-bar-shown {
+  display: flex;
+}
+
 .is-mobile
   .app-container
   .status-bar.easy-sync-mobile-status-bar-shown

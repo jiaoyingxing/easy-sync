@@ -1106,7 +1106,10 @@ export interface PendingIssue {
        *  backstop (the review guard could not read the cloud manifest). */
     | "plugin-manifest-invalid"
     | "plugin-identity-collision"
-    | "plugin-identity-drift";
+    | "plugin-identity-drift"
+    | "vault-name-following"
+    | "vault-name-occupied"
+    | "vault-name-external";
   reason?: string;
   updatedAt: number;
   fileSize?: number;
@@ -1143,6 +1146,8 @@ export interface PendingIssue {
    *  on rows written before the field existed; never read by the breaker,
    *  the pause gate or planning (see `SyncFileErrorFactV1`). */
   error?: SyncFileErrorFactV1;
+  /** Structured names for the vault-name following/occupied rows. */
+  vaultRename?: { targetName: string; originalName?: string };
 }
 
 /** Top-level plugin data structure */
@@ -16443,6 +16448,7 @@ function samePendingIssues(left: PendingIssue[], right: PendingIssue[]): boolean
         && current.actionType === issue.actionType
         && current.issueCode === issue.issueCode
         && current.reason === issue.reason
-        && current.updatedAt === issue.updatedAt;
+        && current.updatedAt === issue.updatedAt
+        && JSON.stringify(current.vaultRename ?? null) === JSON.stringify(issue.vaultRename ?? null);
     });
 }

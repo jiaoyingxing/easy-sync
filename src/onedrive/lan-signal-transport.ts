@@ -97,10 +97,11 @@ export function createOneDriveLanSignalTransport(
         "write",
         path,
         async () => {
+          const confirmedName = await confirmedVaultName(client, vaultName);
           const relativePath = toControlRelativePath(path);
-          await ensureParentFolder(client, vaultName, relativePath, folderState);
+          await ensureParentFolder(client, confirmedName, relativePath, folderState);
           const written = await client.writePluginControlText(
-            vaultName,
+            confirmedName,
             relativePath,
             text,
             options,
@@ -116,8 +117,8 @@ export function createOneDriveLanSignalTransport(
         observer,
         "delete",
         path,
-        () => client.deletePluginControlItem(
-          vaultName,
+        async () => client.deletePluginControlItem(
+          await confirmedVaultName(client, vaultName),
           toControlRelativePath(path),
           options?.ifMatch,
         ),
@@ -145,6 +146,21 @@ export function createOneDriveLanSignalTransport(
       );
     },
   };
+}
+
+/** A LAN control access may only address the cloud directory bound to this
+ *  client and still carrying the name that binding last proved. Missing scope
+ *  or a live rename blocks the access instead of falling back to the local
+ *  vault name, which would lazily create a stray vault directory. */
+async function confirmedVaultName(
+  client: OneDriveClient,
+  vaultName: string,
+): Promise<string> {
+  const confirmed = await client.getConfirmedStorageVaultName(vaultName);
+  if (confirmed === null) {
+    throw new Error("LAN signaling paused: the bound cloud vault name is not confirmed");
+  }
+  return confirmed;
 }
 
 function assertLanSignalObjectPath(path: string): void {

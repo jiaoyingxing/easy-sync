@@ -410,6 +410,9 @@ describe("F1 分账键清单的完整性", () => {
     "easy-sync-profile-cache",
     "easy-sync-account-credential-binding-v1",
     "easy-sync-upload-downgrade-notice-v1",
+    // 本机上次确认的云端仓库名/修订与一次性通知记忆：属于这台设备对改名
+    // 的确认，切换云端账本时不继承另一朵云的确认。
+    "easy-sync-vault-name-following-v1",
     "last-reset-facts",
     // 「仅云端」释放记录：只描述这台设备上哪些文件的字节被释放了，跟设备走。
     // 进账本会让别的设备继承一份它根本没释放过的清单，从而掩盖它自己的真实

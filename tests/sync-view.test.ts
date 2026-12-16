@@ -58,6 +58,7 @@ import en from "../src/i18n/en";
 import zhCN from "../src/i18n/zh-cn";
 import { SyncActionType } from "../src/sync/types";
 import type { SyncProgressState } from "../src/sync/sync-progress";
+import type { SyncHistoryEntry } from "../src/sync/state-manager";
 import type { SyncPlanItem } from "../src/sync/types";
 import { ConfirmModal } from "../src/ui/confirm-modal";
 import { formatFileSize } from "../src/ui/file-comparison-modal";
@@ -773,6 +774,16 @@ describe("shared sidebar detail controls", () => {
       .toBe(true);
     expect(isDecisionRowKey("issue:folderDeferred:identity-replacement-ambiguous:Notes/a.md"))
       .toBe(false);
+    expect(isDecisionRowKey("issue:retryLater:vault-name-following:__easy_sync_vault_name__"))
+      .toBe(true);
+    expect(isDecisionRowKey("issue:retryLater:vault-name-occupied:__easy_sync_vault_name__"))
+      .toBe(true);
+    expect(isDecisionRowKey("issue:retryLater:vault-name-external:__easy_sync_vault_name__"))
+      .toBe(true);
+    expect(resolveDecisionRowDefaultOpen(
+      "issue:retryLater:vault-name-following:__easy_sync_vault_name__",
+      {},
+    )).toBe(true);
     expect(isDecisionRowKey("issue:folderDeferred::Notes")).toBe(false);
     expect(resolveDecisionRowDefaultOpen(
       "issue:folderDeferred:target-occupied:Notes",
@@ -5127,6 +5138,7 @@ describe("buildSyncViewContentKey", () => {
     expect(modalSource).toContain("this.renderComparisonTable(");
     expect(modalSource).toContain('"easy-sync-comparison-path-table"');
     expect(modalSource).toContain("easy-sync-bundle-overview");
+    expect(modalSource).toContain('nameCell.createEl("wbr")');
     expect(modalSource).toContain("this.renderFileComparisonActions([");
     expect(modalSource).not.toContain("easy-sync-detail-actions-mobile-stacked");
     expect(conflictSource).not.toContain("easy-sync-detail-actions-mobile-stacked");
@@ -5169,6 +5181,56 @@ describe("buildSyncViewContentKey", () => {
     );
     expect(styles).toMatch(
       /\.easy-sync-comparison-path-table th,\s*\.easy-sync-comparison-path-table td\s*\{[^}]*overflow-wrap:\s*anywhere;/s,
+    );
+    // The phone metadata rule is for short row labels. A recovery row's first
+    // cell is a full file path, so letting that rule reach it reintroduces
+    // nowrap + 1% width and draws the path over the local/cloud cells.
+    const phoneMetadataRule = styles.match(
+      /body\.is-phone \.easy-sync-metadata-table[^{]*\{[^}]*white-space:\s*nowrap;[^}]*\}/s,
+    )?.[0] ?? "";
+    expect(phoneMetadataRule).toContain(":not(.easy-sync-comparison-path-table)");
+    expect(phoneMetadataRule).toContain(":not(.easy-sync-bundle-overview)");
+    expect(phoneMetadataRule).not.toMatch(
+      /body\.is-phone \.easy-sync-metadata-table\s+td:first-child/,
+    );
+    expect(styles).toMatch(
+      /body\.is-mobile \.easy-sync-bundle-overview\s*\{[^}]*table-layout:\s*fixed;[^}]*width:\s*100%;/s,
+    );
+    expect(styles).toMatch(
+      /body\.is-mobile \.easy-sync-bundle-overview th:first-child,\s*body\.is-mobile \.easy-sync-bundle-overview td:first-child\s*\{[^}]*white-space:\s*normal;[^}]*overflow-wrap:\s*anywhere;/s,
+    );
+    expect(styles).toMatch(
+      /body\.is-mobile \.easy-sync-bundle-overview th,\s*body\.is-mobile \.easy-sync-bundle-overview td\s*\{[^}]*padding-inline:\s*var\(--size-4-1\);[^}]*overflow-wrap:\s*anywhere;/s,
+    );
+    expect(styles).toMatch(
+      /body\.is-mobile \.easy-sync-bundle-overview th:nth-child\(1\),\s*body\.is-mobile \.easy-sync-bundle-overview td:nth-child\(1\)\s*\{[^}]*width:\s*24%;/s,
+    );
+    expect(styles).toMatch(
+      /body\.is-mobile \.easy-sync-bundle-overview th:nth-child\(2\),\s*body\.is-mobile \.easy-sync-bundle-overview td:nth-child\(2\),\s*body\.is-mobile \.easy-sync-bundle-overview th:nth-child\(3\),\s*body\.is-mobile \.easy-sync-bundle-overview td:nth-child\(3\)\s*\{[^}]*width:\s*28%;/s,
+    );
+    expect(styles).toMatch(
+      /body\.is-mobile \.easy-sync-bundle-overview th:nth-child\(4\),\s*body\.is-mobile \.easy-sync-bundle-overview td:nth-child\(4\)\s*\{[^}]*width:\s*20%;/s,
+    );
+    expect(styles).toMatch(
+      /body:not\(\.is-mobile\) \.easy-sync-bundle-overview wbr\s*\{[^}]*display:\s*none;/s,
+    );
+    expect(styles).toMatch(
+      /body\.is-mobile \.easy-sync-metadata-table th,\s*body\.is-mobile \.easy-sync-metadata-table td\s*\{[^}]*word-break:\s*keep-all;/s,
+    );
+    expect(styles).toMatch(
+      /@media \(max-width:\s*400px\)\s*\{[\s\S]*?font-size:\s*0\.8em;[\s\S]*?width:\s*23%;[\s\S]*?width:\s*21%;/s,
+    );
+    expect(styles).toMatch(
+      /@media \(max-width:\s*360px\)\s*\{[\s\S]*?font-size:\s*0\.75em;[\s\S]*?width:\s*22%;[\s\S]*?width:\s*29%;[\s\S]*?width:\s*20%;[\s\S]*?padding-inline:\s*3px;[\s\S]*?padding-inline:\s*2px;/s,
+    );
+    expect(styles).toMatch(
+      /\.easy-sync-detail-reason\s*\{[^}]*overflow-wrap:\s*anywhere;/s,
+    );
+    expect(styles).toMatch(
+      /\.easy-sync-disclosure li\s*\{[^}]*overflow-wrap:\s*anywhere;/s,
+    );
+    expect(styles).toMatch(
+      /body\.is-phone \.easy-sync-comparison-path-table th,\s*body\.is-phone \.easy-sync-comparison-path-table td\s*\{[^}]*padding-inline:\s*var\(--size-4-1\);/s,
     );
     expect(styles).not.toContain("easy-sync-detail-actions-mobile-stacked");
     expect(styles).not.toMatch(
@@ -6963,8 +7025,91 @@ describe("history section lazy entry bodies", () => {
   it("keeps the meta line on one sentence key instead of a code-side joiner", () => {
     // 2026-12-10：元信息由「模式 · 耗时」改成一句（`{mode}，耗时 N 秒`），
     // 标点归句子所有；旧的分隔符拼接与 duration 键都不得回流。
-    expect(source).toContain('t("syncView.history.meta"');
+    expect(source).toContain("formatSyncHistoryMeta(entry, t)");
     expect(source).not.toContain("syncView.history.duration");
+    const presentation = readSourceFile("src/ui/sync-result-presentation.ts");
+    expect(presentation).toContain('t("syncView.history.meta"');
+    expect(presentation).toContain('t("syncView.history.metaUnknown"');
+  });
+});
+
+describe("history duration display", () => {
+  const renderMeta = (
+    language: "zh-cn" | "en",
+    entry: SyncHistoryEntry,
+  ): string => {
+    const view = Object.create(EasySyncSyncView.prototype) as EasySyncSyncView;
+    Object.assign(view as object, {
+      plugin: { i18n: new I18n(language) },
+    });
+    const body = createFakeHistoryElement();
+    (view as unknown as {
+      renderHistoryEntryBody(body: HTMLElement, entry: SyncHistoryEntry): void;
+    }).renderHistoryEntryBody(body as unknown as HTMLElement, entry);
+    return body.children.find((child) =>
+      child.className.includes("easy-sync-history-meta"))?.text ?? "";
+  };
+
+  const historyEntry = (
+    overrides: Partial<SyncHistoryEntry> = {},
+  ): SyncHistoryEntry => ({
+    id: "run",
+    mode: "auto",
+    status: "partial",
+    startedAt: 1_797_292_616_871,
+    endedAt: 1_797_296_422_871,
+    uploaded: 0,
+    downloaded: 0,
+    deleted: 0,
+    conflicts: 0,
+    skipped: 0,
+    errors: 1,
+    message: "",
+    files: [],
+    ...overrides,
+  });
+
+  const blockedRecovery: SyncHistoryEntry["recovery"] = {
+    state: "blocked",
+    total: 3,
+    settled: 0,
+    remaining: 3,
+    updatedAt: 1_797_296_422_871,
+    blockReason: "facts-changed",
+  };
+
+  it("shows the executor's recorded duration instead of the event's wall-clock span", () => {
+    const entry = historyEntry({
+      recovery: blockedRecovery,
+      runFacts: {
+        termination: "normal",
+        ordinaryPlanning: "not-entered",
+        userFileChanges: "none",
+        timing: { startedAt: 1_797_296_417_401, durationMs: 5_470 },
+      },
+    });
+
+    expect(renderMeta("zh-cn", entry)).toBe("自动，耗时 5 秒");
+    expect(renderMeta("en", entry)).toBe("Auto, 5s");
+  });
+
+  it("does not show a legacy recovery event's lifetime as one round's duration", () => {
+    const entry = historyEntry({ recovery: blockedRecovery });
+
+    expect(renderMeta("zh-cn", entry)).toBe("自动，耗时未记录");
+    expect(renderMeta("en", entry)).toBe("Auto, duration not recorded");
+  });
+
+  it("does not infer a duration for a legacy ordinary row without measured timing", () => {
+    const entry = historyEntry({
+      startedAt: 1_000,
+      endedAt: 7_000,
+      status: "success",
+      errors: 0,
+    });
+
+    expect(renderMeta("zh-cn", entry)).toBe("自动，耗时未记录");
+    expect(renderMeta("en", entry)).toBe("Auto, duration not recorded");
   });
 });
 

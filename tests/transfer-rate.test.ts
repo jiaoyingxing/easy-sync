@@ -1,11 +1,16 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import EasySyncPlugin from "../src/main";
+import {
+  createFileTransferMetrics,
+  type ExecutionMetrics,
+} from "../src/sync/executor-metrics";
 import {
   deriveTransferRateFacts,
   formatTransferRate,
   transferDirectionKBps,
   TransferRateSampler,
+  TransferMetricsTracker,
   WholeBodyRateWindow,
   type TransferRateFactsV1,
   type TransferRateTickSnapshot,
@@ -620,5 +625,141 @@ describe("整包传输（WebDAV）的活体读数", () => {
       BASE,
     );
     expect(sampler.getReading(BASE)).toBeNull();
+  });
+});
+
+describe("载荷请求窗口（重试/建目录等待不进忙碌分母）", () => {
+  const sleep = (ms: number): Promise<void> =>
+    new Promise((resolve) => setTimeout(resolve, ms));
+
+  function makeTracker(byteSignal: "incremental" | "whole-body" = "incremental") {
+    const metrics = {
+      fileTransfers: {
+        upload: createFileTransferMetrics(),
+        download: createFileTransferMetrics(),
+      },
+    } as unknown as ExecutionMetrics;
+    return {
+      metrics,
+      tracker: new TransferMetricsTracker(
+        () => metrics,
+        () => ({ profile: { byteSignal } }),
+      ),
+    };
+  }
+
+  it("把退避/目录等待排除在 busyMs 之外，同时保留真实 PUT 窗口与整包字节", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(1_000_000);
+      const { metrics, tracker } = makeTracker("whole-body");
+      const bytes = 5 * MIB;
+      const pending = tracker.trackTransfer("upload", undefined, async (report) => {
+        report(0, bytes);
+        report.setPayloadActive?.(false); // MKCOL / session setup
+        await sleep(1_000);
+        report.setPayloadActive?.(true); // real PUT
+        await sleep(400);
+        report.setPayloadActive?.(false); // response/readback/retry wait
+        await sleep(600);
+        report(bytes, bytes);
+        return "ok";
+      });
+      // The long wait is in flight but moves no payload: it contributes no ms.
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(tracker.getActiveTransferMetrics()?.upload.ms).toBe(0);
+      await vi.advanceTimersByTimeAsync(400);
+      const payloadMs = tracker.getActiveTransferMetrics()?.upload.ms ?? 0;
+      expect(payloadMs).toBeGreaterThanOrEqual(399);
+      expect(payloadMs).toBeLessThan(500);
+      await vi.advanceTimersByTimeAsync(600);
+      await expect(pending).resolves.toBe("ok");
+
+      expect(metrics.fileTransfers.upload.busyMs).toBe(400);
+      const whole = tracker.getWholeBodyTransferFacts();
+      expect(whole.upload.bytes).toBe(bytes);
+      expect(whole.upload.ms).toBe(400);
+      // 5 MiB / 0.4 s ≈ 12.5 MiB/s — the retry wait must not dilute it.
+      expect(whole.upload.bytes / 1024 / (whole.upload.ms / 1000)).toBeGreaterThan(
+        10_000,
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("并发中暂停一包不清空仍在飞的另一包，并集不重复计时", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(2_000_000);
+      const { metrics, tracker } = makeTracker("whole-body");
+      const bytes = 2 * MIB;
+      const runA = tracker.trackTransfer("upload", undefined, async (report) => {
+        report(0, bytes);
+        report.setPayloadActive?.(false);
+        await sleep(100);
+        report.setPayloadActive?.(true);
+        await sleep(400);
+        report.setPayloadActive?.(false);
+        report(bytes, bytes);
+        return "a";
+      });
+      const runB = tracker.trackTransfer("upload", undefined, async (report) => {
+        report(0, bytes);
+        report.setPayloadActive?.(false);
+        await sleep(300);
+        report.setPayloadActive?.(true);
+        await sleep(300);
+        report.setPayloadActive?.(false);
+        report(bytes, bytes);
+        return "b";
+      });
+      await vi.advanceTimersByTimeAsync(100);
+      await vi.advanceTimersByTimeAsync(200);
+      await vi.advanceTimersByTimeAsync(200);
+      // A paused at t=500 but B is still active: the union stays open.
+      expect(tracker.getActiveTransferMetrics()?.upload.ms ?? 0).toBeGreaterThanOrEqual(400);
+      await vi.advanceTimersByTimeAsync(100);
+      await expect(Promise.all([runA, runB])).resolves.toEqual(["a", "b"]);
+
+      // A active 100..500, B active 300..600: union = 500 ms, not 400+300.
+      expect(metrics.fileTransfers.upload.busyMs).toBe(500);
+      expect(tracker.getWholeBodyTransferFacts().upload.ms).toBe(500);
+      expect(tracker.getWholeBodyTransferFacts().upload.bytes).toBe(4 * MIB);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("旧回调（无 setPayloadActive）保持首个进度到结算的行为；无进度回调不记忙碌", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(3_000_000);
+      const legacy = makeTracker();
+      const pending = legacy.tracker.trackTransfer("upload", undefined, async (report) => {
+        report(0, MIB);
+        await sleep(300);
+        report(MIB, MIB);
+        return "legacy";
+      });
+      await vi.advanceTimersByTimeAsync(300);
+      await expect(pending).resolves.toBe("legacy");
+      expect(legacy.metrics.fileTransfers.upload.busyMs).toBe(300);
+
+      const silent = makeTracker();
+      const noProgress = silent.tracker.trackTransfer("upload", undefined, async () => {
+        await sleep(500);
+        return "silent";
+      });
+      await vi.advanceTimersByTimeAsync(500);
+      await expect(noProgress).resolves.toBe("silent");
+      expect(silent.metrics.fileTransfers.upload.busyMs).toBe(0);
+      expect(silent.tracker.getWholeBodyTransferFacts().upload).toEqual({
+        bytes: 0,
+        ms: 0,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -1,0 +1,824 @@
+import { describe, expect, it } from "vitest";
+import { RemoteError, RemoteErrorType } from "../src/remote/errors";
+import type { DriveItem } from "../src/sync/provider-types";
+import type { SyncProviderV2 } from "../src/sync/sync-provider";
+import type { SyncScope } from "../src/sync/types";
+import {
+  VaultNameFollowingController,
+  cloneVaultNameRegistry,
+  createVaultNameEntry,
+  createVaultNameRegistry,
+  parseVaultNameRegistry,
+  serializeVaultNameRegistry,
+  type VaultNameLocalStateStore,
+  type VaultNameLocalStateV1,
+  type VaultNameRegistryV1,
+} from "../src/sync/vault-name-following";
+
+const SCOPE_A: SyncScope = {
+  accountId: "account",
+  driveId: "drive",
+  vaultFolderId: "vault-a",
+  filesRootId: "files-a",
+};
+
+class FakeNaming {
+  registry: { id: string; eTag: string; content: string } | null = null;
+  readonly folders = new Map<string, { name: string; eTag: string }>();
+  revisions = 0;
+  readCalls = 0;
+  updateCalls = 0;
+  renameCalls = 0;
+
+  seedRegistry(registry: VaultNameRegistryV1): void {
+    this.registry = {
+      id: "registry-id",
+      eTag: `reg-${++this.revisions}`,
+      content: serializeVaultNameRegistry(registry),
+    };
+  }
+
+  seedFolder(id: string, name: string): void {
+    this.folders.set(id, { name, eTag: `folder-${id}-1` });
+  }
+
+  async readVaultNameRegistry() {
+    this.readCalls += 1;
+    return this.registry ? { ...this.registry } : null;
+  }
+
+  async createVaultNameRegistry(content: string) {
+    if (this.registry) {
+      throw new RemoteError(RemoteErrorType.Conflict, "already exists", 409);
+    }
+    this.registry = {
+      id: "registry-id",
+      eTag: `reg-${++this.revisions}`,
+      content,
+    };
+    return { id: this.registry.id, eTag: this.registry.eTag };
+  }
+
+  async updateVaultNameRegistry(id: string, eTag: string, content: string) {
+    if (!this.registry || this.registry.id !== id) {
+      throw new RemoteError(RemoteErrorType.NotFound, "missing", 404);
+    }
+    if (this.registry.eTag !== eTag) {
+      throw new RemoteError(
+        RemoteErrorType.PreconditionFailed,
+        "stale eTag",
+        412,
+      );
+    }
+    this.updateCalls += 1;
+    this.registry = {
+      id,
+      eTag: `reg-${++this.revisions}`,
+      content,
+    };
+    return { id, eTag: this.registry.eTag };
+  }
+
+  async listVaultDirectories(): Promise<DriveItem[]> {
+    return [...this.folders.entries()].map(([id, folder]) => ({
+      id,
+      name: folder.name,
+      folder: {},
+      eTag: folder.eTag,
+    }));
+  }
+
+  async readFolder(id: string): Promise<DriveItem | null> {
+    const folder = this.folders.get(id);
+    if (!folder) return null;
+    return { id, name: folder.name, folder: {}, eTag: folder.eTag };
+  }
+
+  async renameItem(
+    _vaultName: string,
+    _oldPath: string,
+    newPath: string,
+    id: string,
+    eTag: string,
+  ): Promise<DriveItem> {
+    const folder = this.folders.get(id);
+    if (!folder || folder.eTag !== eTag) {
+      throw new RemoteError(
+        RemoteErrorType.PreconditionFailed,
+        "stale folder eTag",
+        412,
+      );
+    }
+    this.renameCalls += 1;
+    folder.name = newPath.split("/").pop() ?? newPath;
+    folder.eTag = `folder-${id}-${++this.revisions}`;
+    return { id, name: folder.name, folder: {}, eTag: folder.eTag };
+  }
+
+  decoded(): VaultNameRegistryV1 {
+    if (!this.registry) throw new Error("No registry seeded");
+    return parseVaultNameRegistry(this.registry.content);
+  }
+}
+
+function fakeProvider(naming: FakeNaming): SyncProviderV2 {
+  return {
+    vaultNaming: {
+      readVaultNameRegistry: () => naming.readVaultNameRegistry(),
+      createVaultNameRegistry: (content) => naming.createVaultNameRegistry(content),
+      updateVaultNameRegistry: (id, eTag, content) =>
+        naming.updateVaultNameRegistry(id, eTag, content),
+      listVaultDirectories: () => naming.listVaultDirectories(),
+    },
+    getDriveItemMetadataById: (id: string) => naming.readFolder(id),
+    renameItem: (
+      vaultName: string,
+      oldPath: string,
+      newPath: string,
+      id: string,
+      eTag: string,
+    ) => naming.renameItem(vaultName, oldPath, newPath, id, eTag),
+  } as unknown as SyncProviderV2;
+}
+
+function localState(
+  overrides: Partial<VaultNameLocalStateV1> = {},
+): VaultNameLocalStateV1 {
+  return {
+    version: 1,
+    deviceId: "device-a",
+    scopeKey: `${SCOPE_A.accountId}|${SCOPE_A.driveId}|${SCOPE_A.vaultFolderId}|${SCOPE_A.filesRootId}`,
+    confirmedName: "old",
+    confirmedRevision: 1,
+    waitNoticeActive: false,
+    occupiedNoticeFor: null,
+    initiatedTarget: null,
+    externalNoticeFor: null,
+    ...overrides,
+  };
+}
+
+function makeStore(initial: VaultNameLocalStateV1 | null) {
+  let state: unknown = initial ? structuredClone(initial) : null;
+  const writes: VaultNameLocalStateV1[] = [];
+  const store: VaultNameLocalStateStore = {
+    read: async () => state === null ? null : structuredClone(state),
+    write: async (next) => {
+      state = structuredClone(next);
+      writes.push(structuredClone(next));
+    },
+  };
+  return { store, writes, get state() { return state as VaultNameLocalStateV1 | null; } };
+}
+
+function entry(
+  name: string,
+  devices: Record<string, number>,
+  overrides: Partial<ReturnType<typeof createVaultNameEntry>> = {},
+) {
+  return {
+    ...createVaultNameEntry(name),
+    devices,
+    ...overrides,
+  };
+}
+
+describe("vault name following", () => {
+  it("creates a baseline record for the first stable-identity vault", async () => {
+    const naming = new FakeNaming();
+    naming.seedFolder(SCOPE_A.vaultFolderId, "old");
+    const local = makeStore(null);
+    let localName = "old";
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => localName,
+      local.store,
+    );
+
+    const outcome = await controller.evaluate(SCOPE_A);
+
+    expect(outcome).toEqual({ kind: "proceed" });
+    const registry = naming.decoded();
+    const saved = registry.vaults[SCOPE_A.vaultFolderId];
+    expect(saved.canonicalName).toBe("old");
+    expect(saved.revision).toBe(1);
+    expect(saved.retainedNames).toEqual([]);
+    expect(Object.values(saved.devices)).toEqual([1]);
+    expect(local.state?.confirmedName).toBe("old");
+    expect(local.state?.confirmedRevision).toBe(1);
+  });
+
+  it("propagates a local rename to the cloud and retains the old name while another device is behind", async () => {
+    const naming = new FakeNaming();
+    const registry = createVaultNameRegistry();
+    registry.vaults[SCOPE_A.vaultFolderId] = entry("old", {
+      "device-a": 1,
+      "device-b": 1,
+    });
+    naming.seedRegistry(registry);
+    naming.seedFolder(SCOPE_A.vaultFolderId, "old");
+    const local = makeStore(localState());
+    let localName = "new";
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => localName,
+      local.store,
+    );
+
+    const outcome = await controller.evaluate(SCOPE_A);
+
+    expect(outcome).toEqual({ kind: "proceed", successNoticeName: "new" });
+    const saved = naming.decoded().vaults[SCOPE_A.vaultFolderId];
+    expect(saved.canonicalName).toBe("new");
+    expect(saved.revision).toBe(2);
+    expect(saved.previousName).toBe("old");
+    expect(saved.retainedNames).toEqual(["old"]);
+    expect(saved.devices).toEqual({ "device-a": 2, "device-b": 1 });
+    expect(naming.folders.get(SCOPE_A.vaultFolderId)?.name).toBe("new");
+    expect(naming.renameCalls).toBe(1);
+    expect(local.state).toMatchObject({
+      confirmedName: "new",
+      confirmedRevision: 2,
+      initiatedTarget: null,
+    });
+  });
+
+  it("makes a follower wait without mutating files or the folder, notifies once, and follows the latest name", async () => {
+    const naming = new FakeNaming();
+    const registry = createVaultNameRegistry();
+    registry.vaults[SCOPE_A.vaultFolderId] = entry("new", {
+      "device-a": 2,
+      "device-b": 1,
+    }, {
+      revision: 2,
+      previousName: "old",
+      retainedNames: ["old"],
+    });
+    naming.seedRegistry(registry);
+    naming.seedFolder(SCOPE_A.vaultFolderId, "new");
+    const local = makeStore(localState({ deviceId: "device-b" }));
+    let localName = "old";
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => localName,
+      local.store,
+    );
+
+    expect(await controller.evaluate(SCOPE_A)).toEqual({
+      kind: "wait-local-rename",
+      targetName: "new",
+      shouldNotify: true,
+    });
+    expect(await controller.evaluate(SCOPE_A)).toEqual({
+      kind: "wait-local-rename",
+      targetName: "new",
+      shouldNotify: false,
+    });
+    expect(naming.renameCalls).toBe(0);
+    expect(naming.updateCalls).toBe(0);
+    expect(naming.folders.get(SCOPE_A.vaultFolderId)?.name).toBe("new");
+
+    // A third device changes the cloud name again while B is still waiting.
+    const otherLocal = makeStore(localState({
+      deviceId: "device-a",
+      confirmedName: "new",
+      confirmedRevision: 2,
+    }));
+    let otherName = "later";
+    const other = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => otherName,
+      otherLocal.store,
+    );
+    expect(await other.evaluate(SCOPE_A)).toEqual({
+      kind: "proceed",
+      successNoticeName: "later",
+    });
+    expect(await controller.evaluate(SCOPE_A)).toEqual({
+      kind: "wait-local-rename",
+      targetName: "later",
+      shouldNotify: false,
+    });
+
+    localName = "later";
+    expect(await controller.evaluate(SCOPE_A)).toEqual({ kind: "proceed" });
+    expect(naming.decoded().vaults[SCOPE_A.vaultFolderId].devices).toEqual({
+      "device-a": 3,
+      "device-b": 3,
+    });
+  });
+
+  it("treats a target name as occupied by case-insensitive active and retained names", async () => {
+    const naming = new FakeNaming();
+    const registry = createVaultNameRegistry();
+    registry.vaults[SCOPE_A.vaultFolderId] = entry("old", {
+      "device-a": 1,
+    });
+    registry.vaults["vault-b"] = entry("Taken", {
+      "device-x": 1,
+    });
+    naming.seedRegistry(registry);
+    naming.seedFolder(SCOPE_A.vaultFolderId, "old");
+    naming.seedFolder("vault-b", "Taken");
+    const local = makeStore(localState());
+    const names = ["taken", "TAKEN"];
+    let index = 0;
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => names[index],
+      local.store,
+    );
+
+    expect(await controller.evaluate(SCOPE_A)).toEqual({
+      kind: "rename-occupied",
+      targetName: "taken",
+      originalName: "old",
+      shouldNotify: true,
+    });
+    expect(await controller.evaluate(SCOPE_A)).toEqual({
+      kind: "rename-occupied",
+      targetName: "taken",
+      originalName: "old",
+      shouldNotify: false,
+    });
+    index = 1;
+    expect(await controller.evaluate(SCOPE_A)).toEqual({
+      kind: "rename-occupied",
+      targetName: "TAKEN",
+      originalName: "old",
+      shouldNotify: true,
+    });
+    expect(naming.decoded().vaults[SCOPE_A.vaultFolderId].canonicalName).toBe("old");
+    expect(naming.folders.get(SCOPE_A.vaultFolderId)?.name).toBe("old");
+    expect(naming.renameCalls).toBe(0);
+  });
+
+  it("lets the same vault rename back to its retained previous name as an undo without a new Notice", async () => {
+    const naming = new FakeNaming();
+    const registry = createVaultNameRegistry();
+    registry.vaults[SCOPE_A.vaultFolderId] = entry("new", {
+      "device-a": 2,
+      "device-b": 2,
+    }, {
+      revision: 2,
+      previousName: "old",
+      retainedNames: ["old"],
+    });
+    naming.seedRegistry(registry);
+    naming.seedFolder(SCOPE_A.vaultFolderId, "new");
+    const localA = makeStore(localState({
+      deviceId: "device-a",
+      confirmedName: "new",
+      confirmedRevision: 2,
+    }));
+    let localNameA = "old";
+    const controllerA = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => localNameA,
+      localA.store,
+    );
+
+    const undoOutcome = await controllerA.evaluate(SCOPE_A);
+
+    expect(undoOutcome).toEqual({ kind: "proceed" });
+    const afterUndo = naming.decoded().vaults[SCOPE_A.vaultFolderId];
+    expect(afterUndo.canonicalName).toBe("old");
+    expect(afterUndo.revision).toBe(3);
+    expect(afterUndo.previousName).toBe("new");
+    expect(afterUndo.retainedNames).toEqual(["new"]);
+    expect(afterUndo.devices).toEqual({ "device-a": 3, "device-b": 2 });
+    expect(afterUndo.lastChangeWasUndo).toBe(true);
+
+    // B already followed "new"; the undo puts it back into the waiting row
+    // with the previous target, but without a brand-new first-discovery Notice.
+    const localB = makeStore(localState({
+      deviceId: "device-b",
+      confirmedName: "new",
+      confirmedRevision: 2,
+    }));
+    let localNameB = "new";
+    const controllerB = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => localNameB,
+      localB.store,
+    );
+    expect(await controllerB.evaluate(SCOPE_A)).toEqual({
+      kind: "wait-local-rename",
+      targetName: "old",
+      shouldNotify: false,
+    });
+    localNameB = "old";
+    expect(await controllerB.evaluate(SCOPE_A)).toEqual({ kind: "proceed" });
+    expect(naming.decoded().vaults[SCOPE_A.vaultFolderId].retainedNames).toEqual([]);
+  });
+
+  it("handles a case-only rename of the same vault without treating its own folder as occupied", async () => {
+    const naming = new FakeNaming();
+    const registry = createVaultNameRegistry();
+    registry.vaults[SCOPE_A.vaultFolderId] = entry("case", { "device-a": 1 });
+    naming.seedRegistry(registry);
+    naming.seedFolder(SCOPE_A.vaultFolderId, "case");
+    const local = makeStore(localState({ confirmedName: "case", confirmedRevision: 1 }));
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => "CASE",
+      local.store,
+    );
+
+    expect(await controller.evaluate(SCOPE_A)).toEqual({
+      kind: "proceed",
+      successNoticeName: "CASE",
+    });
+    expect(naming.decoded().vaults[SCOPE_A.vaultFolderId].canonicalName).toBe("CASE");
+    expect(naming.folders.get(SCOPE_A.vaultFolderId)?.name).toBe("CASE");
+  });
+
+  it("finishes an interrupted intent when the folder was already renamed", async () => {
+    const naming = new FakeNaming();
+    const registry = createVaultNameRegistry();
+    registry.vaults[SCOPE_A.vaultFolderId] = entry("old", {
+      "device-a": 1,
+      "device-b": 1,
+    }, {
+      intent: {
+        revision: 2,
+        fromName: "old",
+        toName: "new",
+        undo: false,
+        initiatedBy: "device-a",
+      },
+    });
+    naming.seedRegistry(registry);
+    naming.seedFolder(SCOPE_A.vaultFolderId, "new");
+    const local = makeStore(localState({ deviceId: "device-b" }));
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => "old",
+      local.store,
+    );
+
+    expect(await controller.evaluate(SCOPE_A)).toEqual({
+      kind: "wait-local-rename",
+      targetName: "new",
+      shouldNotify: true,
+    });
+    expect(naming.decoded().vaults[SCOPE_A.vaultFolderId].intent).toBeNull();
+    expect(naming.renameCalls).toBe(0);
+  });
+
+  it("stops for a manual cloud rename without mutating and announces it once", async () => {
+    const naming = new FakeNaming();
+    const registry = createVaultNameRegistry();
+    registry.vaults[SCOPE_A.vaultFolderId] = entry("recorded", { "device-a": 1 });
+    naming.seedRegistry(registry);
+    naming.seedFolder(SCOPE_A.vaultFolderId, "manual-name");
+    const local = makeStore(localState({ confirmedName: "recorded", confirmedRevision: 1 }));
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => "recorded",
+      local.store,
+    );
+    const before = naming.registry?.eTag;
+
+    expect(await controller.evaluate(SCOPE_A)).toEqual({
+      kind: "external-cloud-rename",
+      canonicalName: "recorded",
+      liveName: "manual-name",
+      shouldNotify: true,
+    });
+    expect(await controller.evaluate(SCOPE_A)).toEqual({
+      kind: "external-cloud-rename",
+      canonicalName: "recorded",
+      liveName: "manual-name",
+      shouldNotify: false,
+    });
+    expect(naming.renameCalls).toBe(0);
+    expect(naming.registry?.eTag).toBe(before);
+    expect(naming.folders.get(SCOPE_A.vaultFolderId)?.name).toBe("manual-name");
+  });
+
+  it("does not let a device with no local confirmation force the cloud name", async () => {
+    const naming = new FakeNaming();
+    const registry = createVaultNameRegistry();
+    registry.vaults[SCOPE_A.vaultFolderId] = entry("cloud-name", {
+      "device-a": 1,
+    });
+    naming.seedRegistry(registry);
+    naming.seedFolder(SCOPE_A.vaultFolderId, "cloud-name");
+    const local = makeStore(null);
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => "local-name",
+      local.store,
+    );
+
+    expect(await controller.evaluate(SCOPE_A)).toEqual({
+      kind: "wait-local-rename",
+      targetName: "cloud-name",
+      shouldNotify: true,
+    });
+    expect(naming.folders.get(SCOPE_A.vaultFolderId)?.name).toBe("cloud-name");
+    expect(naming.renameCalls).toBe(0);
+  });
+
+  it("rejects a malformed registry instead of proceeding on guessed identity", () => {
+    const registry = cloneVaultNameRegistry(createVaultNameRegistry());
+    registry.vaults[SCOPE_A.vaultFolderId] = entry("same", { d: 1 });
+    registry.vaults["vault-b"] = entry("SAME", { e: 1 });
+    expect(() => parseVaultNameRegistry(serializeVaultNameRegistry(registry)))
+      .toThrow("duplicate name claim");
+    expect(() => parseVaultNameRegistry("not json")).toThrow();
+  });
+
+  it("restores an externally renamed cloud folder by stable identity and keeps the record", async () => {
+    const naming = new FakeNaming();
+    const registry = createVaultNameRegistry();
+    registry.vaults[SCOPE_A.vaultFolderId] = entry("recorded", { "device-a": 1 });
+    naming.seedRegistry(registry);
+    naming.seedFolder(SCOPE_A.vaultFolderId, "manual-name");
+    const local = makeStore(localState({ confirmedName: "recorded", confirmedRevision: 1 }));
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => "recorded",
+      local.store,
+    );
+    await controller.evaluate(SCOPE_A);
+    const before = naming.registry?.eTag;
+
+    await expect(controller.resolveExternalCloudRename(SCOPE_A, "restore"))
+      .resolves.toBe("resolved");
+
+    expect(naming.folders.get(SCOPE_A.vaultFolderId)?.name).toBe("recorded");
+    expect(naming.registry?.eTag).toBe(before);
+    expect(naming.decoded().vaults[SCOPE_A.vaultFolderId].canonicalName).toBe("recorded");
+    expect(await controller.evaluate(SCOPE_A)).toEqual({ kind: "proceed" });
+    expect(local.state?.externalNoticeFor).toBeNull();
+  });
+
+  it("adopts an externally renamed folder through a normal intent and makes this device follow locally", async () => {
+    const naming = new FakeNaming();
+    const registry = createVaultNameRegistry();
+    registry.vaults[SCOPE_A.vaultFolderId] = entry("recorded", { "device-a": 1 });
+    naming.seedRegistry(registry);
+    naming.seedFolder(SCOPE_A.vaultFolderId, "manual-name");
+    const local = makeStore(localState({ confirmedName: "recorded", confirmedRevision: 1 }));
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => "recorded",
+      local.store,
+    );
+    await controller.evaluate(SCOPE_A);
+
+    await expect(controller.resolveExternalCloudRename(SCOPE_A, "adopt"))
+      .resolves.toBe("resolved");
+    const intent = naming.decoded().vaults[SCOPE_A.vaultFolderId].intent;
+    expect(intent).toMatchObject({
+      revision: 2,
+      fromName: "recorded",
+      toName: "manual-name",
+      confirmInitiator: false,
+    });
+    expect(intent?.expectedFolderETag).toBeTruthy();
+
+    expect(await controller.evaluate(SCOPE_A)).toEqual({
+      kind: "wait-local-rename",
+      targetName: "manual-name",
+      shouldNotify: true,
+    });
+    const saved = naming.decoded().vaults[SCOPE_A.vaultFolderId];
+    expect(saved).toMatchObject({
+      canonicalName: "manual-name",
+      revision: 2,
+      previousName: "recorded",
+      retainedNames: ["recorded"],
+      devices: { "device-a": 1 },
+    });
+    // Adoption did not pretend this device already had the new local name.
+    expect(saved.devices["device-a"]).toBe(1);
+  });
+
+  it("refuses adopting a reserved name and refuses restoring into an occupied name", async () => {
+    const naming = new FakeNaming();
+    const registry = createVaultNameRegistry();
+    registry.vaults[SCOPE_A.vaultFolderId] = entry("recorded", { "device-a": 1 });
+    registry.vaults["vault-b"] = entry("other", { "device-b": 1 }, {
+      retainedNames: ["taken"],
+    });
+    naming.seedRegistry(registry);
+    naming.seedFolder(SCOPE_A.vaultFolderId, "taken");
+    naming.seedFolder("vault-b", "other");
+    const local = makeStore(localState({ confirmedName: "recorded", confirmedRevision: 1 }));
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => "recorded",
+      local.store,
+    );
+    const before = naming.registry?.eTag;
+
+    await expect(controller.resolveExternalCloudRename(SCOPE_A, "adopt"))
+      .resolves.toBe("adopt-occupied");
+    expect(naming.registry?.eTag).toBe(before);
+    expect(naming.folders.get(SCOPE_A.vaultFolderId)?.name).toBe("taken");
+
+    // Another unregistered live directory already holds this vault's canonical name.
+    naming.seedFolder(SCOPE_A.vaultFolderId, "manual-2");
+    naming.seedFolder("rogue-vault", "recorded");
+    await expect(controller.resolveExternalCloudRename(SCOPE_A, "restore"))
+      .resolves.toBe("restore-occupied");
+    expect(naming.folders.get(SCOPE_A.vaultFolderId)?.name).toBe("manual-2");
+  });
+
+  it("cancels a stale intent when the folder version proves another choice already happened", async () => {
+    const naming = new FakeNaming();
+    const registry = createVaultNameRegistry();
+    registry.vaults[SCOPE_A.vaultFolderId] = entry("recorded", { "device-a": 1 }, {
+      intent: {
+        revision: 2,
+        fromName: "recorded",
+        toName: "adopted",
+        undo: false,
+        initiatedBy: "device-b",
+        expectedFolderETag: "folder-vault-a-1",
+        confirmInitiator: false,
+      },
+    });
+    naming.seedRegistry(registry);
+    naming.seedFolder(SCOPE_A.vaultFolderId, "recorded");
+    naming.folders.get(SCOPE_A.vaultFolderId)!.eTag = "folder-vault-a-restored";
+    const local = makeStore(localState({ confirmedName: "recorded", confirmedRevision: 1 }));
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => "recorded",
+      local.store,
+    );
+
+    expect(await controller.evaluate(SCOPE_A)).toEqual({ kind: "proceed" });
+    const saved = naming.decoded().vaults[SCOPE_A.vaultFolderId];
+    expect(saved.intent).toBeNull();
+    expect(saved.canonicalName).toBe("recorded");
+    expect(naming.folders.get(SCOPE_A.vaultFolderId)?.name).toBe("recorded");
+  });
+
+  it("rejects fresh vault names claimed by canonical, retained, intent or live directory names", async () => {
+    const naming = new FakeNaming();
+    const registry = createVaultNameRegistry();
+    registry.vaults["vault-a"] = entry("Alpha", { d: 1 }, {
+      retainedNames: ["Old Beta"],
+      intent: {
+        revision: 2,
+        fromName: "Alpha",
+        toName: "Adopting",
+        undo: false,
+        initiatedBy: "d",
+        confirmInitiator: false,
+      },
+    });
+    naming.seedRegistry(registry);
+    naming.seedFolder("vault-a", "Alpha");
+    naming.seedFolder("unregistered", "Physical");
+    const local = makeStore(null);
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => "Fresh",
+      local.store,
+    );
+
+    await expect(controller.isNewVaultNameAvailable("fresh")).resolves.toBe(true);
+    for (const blocked of ["alpha", "old beta", "ADOPTING", "physical"]) {
+      await expect(controller.isNewVaultNameAvailable(blocked)).resolves.toBe(false);
+    }
+    await expect(controller.allowsFirstRemoteScope("alpha")).resolves.toBe(true);
+    await expect(controller.allowsFirstRemoteScope("Physical")).resolves.toBe(true);
+    await expect(controller.allowsFirstRemoteScope("old beta")).resolves.toBe(false);
+  });
+
+  it("removes a reset device from the waiting set and releases confirmed old names", async () => {
+    const naming = new FakeNaming();
+    const registry = createVaultNameRegistry();
+    registry.vaults[SCOPE_A.vaultFolderId] = entry("new", {
+      "device-a": 2,
+      "device-b": 1,
+    }, {
+      revision: 2,
+      previousName: "old",
+      retainedNames: ["old"],
+    });
+    naming.seedRegistry(registry);
+    naming.seedFolder(SCOPE_A.vaultFolderId, "new");
+    const local = makeStore(localState({ deviceId: "device-b" }));
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => "old",
+      local.store,
+    );
+
+    await controller.unregisterCurrentDevice();
+
+    const saved = naming.decoded().vaults[SCOPE_A.vaultFolderId];
+    expect(saved.devices).toEqual({ "device-a": 2 });
+    expect(saved.retainedNames).toEqual([]);
+    expect(local.state?.scopeKey).toBe("");
+    expect(local.state?.deviceId).toBe("device-b");
+  });
+});
+
+describe("vault name following — confirmation and undo guards", () => {
+  it("reuses the optimistic registry snapshot after its own writes", async () => {
+    const naming = new FakeNaming();
+    naming.seedFolder(SCOPE_A.vaultFolderId, "old");
+    const local = makeStore(null);
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => "old",
+      local.store,
+    );
+
+    await expect(controller.evaluate(SCOPE_A)).resolves.toEqual({ kind: "proceed" });
+
+    expect(naming.readCalls).toBe(1);
+    expect(naming.updateCalls).toBe(1);
+    expect(Object.values(naming.decoded().vaults[SCOPE_A.vaultFolderId].devices))
+      .toEqual([1]);
+  });
+
+  it("treats a third case variant as a normal rename, not an undo", async () => {
+    const naming = new FakeNaming();
+    const registry = createVaultNameRegistry();
+    registry.vaults[SCOPE_A.vaultFolderId] = entry("vault", { "device-a": 2 }, {
+      revision: 2,
+      previousName: "Vault",
+    });
+    naming.seedRegistry(registry);
+    naming.seedFolder(SCOPE_A.vaultFolderId, "vault");
+    const local = makeStore(localState({
+      confirmedName: "vault",
+      confirmedRevision: 2,
+    }));
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => "VAULT",
+      local.store,
+    );
+
+    const outcome = await controller.evaluate(SCOPE_A);
+
+    expect(outcome).toEqual({ kind: "proceed", successNoticeName: "VAULT" });
+    const saved = naming.decoded().vaults[SCOPE_A.vaultFolderId];
+    expect(saved.canonicalName).toBe("VAULT");
+    expect(saved.lastChangeWasUndo).toBe(false);
+  });
+
+  it("clamps a stale local confirmed revision when the shared registry is rebuilt", async () => {
+    const naming = new FakeNaming();
+    naming.seedFolder(SCOPE_A.vaultFolderId, "same");
+    const local = makeStore(localState({
+      confirmedName: "same",
+      confirmedRevision: 3,
+    }));
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => "same",
+      local.store,
+    );
+
+    await expect(controller.evaluate(SCOPE_A)).resolves.toEqual({ kind: "proceed" });
+
+    const saved = naming.decoded().vaults[SCOPE_A.vaultFolderId];
+    expect(saved.revision).toBe(1);
+    expect(saved.devices).toEqual({ "device-a": 1 });
+    expect(local.state?.confirmedRevision).toBe(1);
+  });
+
+  it("does not re-add an initiator that reset or unregistered while its intent was in flight", async () => {
+    const naming = new FakeNaming();
+    const registry = createVaultNameRegistry();
+    registry.vaults[SCOPE_A.vaultFolderId] = entry("old", { "device-b": 1 }, {
+      intent: {
+        revision: 2,
+        fromName: "old",
+        toName: "new",
+        undo: false,
+        initiatedBy: "device-a",
+        expectedFolderETag: "folder-vault-a-1",
+        confirmInitiator: true,
+      },
+    });
+    naming.seedRegistry(registry);
+    naming.seedFolder(SCOPE_A.vaultFolderId, "new");
+    const local = makeStore(localState({ deviceId: "device-b" }));
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => "old",
+      local.store,
+    );
+
+    await expect(controller.evaluate(SCOPE_A)).resolves.toMatchObject({
+      kind: "wait-local-rename",
+    });
+
+    const saved = naming.decoded().vaults[SCOPE_A.vaultFolderId];
+    expect(saved.canonicalName).toBe("new");
+    expect(saved.devices).not.toHaveProperty("device-a");
+    expect(saved.retainedNames).toEqual(["old"]);
+  });
+});

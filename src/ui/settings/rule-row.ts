@@ -44,10 +44,9 @@ export function buildSettingRuleRow(
         .setName(t("settings.rules.name"))
         .setDesc(buildIntroTextWithInlineIcons(t(contentKey)));
       const acknowledged = plugin.isSettingRuleAcknowledged(ruleId);
-      // 行级显隐走行内 style（`setCssProps`，官方动态样式口子）：宿主对 visible 谓词
+      // 行级显隐走收起标记类（styles.css 钉 display:none）：宿主对 visible 谓词
       // 只收走行内容，行壳的分隔线会留下一条横线（2026-10-12 真机反馈）；
-      // update() 重跑本回调即幂等重估。
-      setting.settingEl.setCssProps({ display: acknowledged ? "none" : "" });
+      // update() 重跑本回调即幂等重估。静态行内样式会被官方 lint 拦下。
       // 组内行间分割线由后继行的 ::before 画出，宿主只对 DOM :first-child 豁免；
       // display:none 的行仍占住 first-child，收行壳压不住后继行的线（2026-10-12
       // 真机复测：上一刀 display:none 后横线仍在）。规则行恒为组内首行（置顶
@@ -72,7 +71,6 @@ export function buildSettingRuleRow(
                 new Notice(t("notice.settingsSaveFailed"));
                 return;
               }
-              setting.settingEl.setCssProps({ display: "none" });
               setting.settingEl.toggleClass(
                 "easy-sync-setting-rule-acknowledged",
                 true,

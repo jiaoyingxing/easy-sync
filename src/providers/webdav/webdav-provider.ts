@@ -47,6 +47,7 @@ import type {
   RemoteItemVersion,
   RemoteMetadataReason,
   RemoteVaultScope,
+  TransferProgressCallback,
   UploadResult,
 } from "../../sync/provider-types";
 import type {
@@ -889,7 +890,7 @@ export class WebDavProvider implements SyncProvider {
     _vaultName: string,
     filePath: string,
     content: ArrayBuffer,
-    onProgress?: (uploadedBytes: number, totalBytes: number) => void,
+    onProgress?: TransferProgressCallback,
     eTag?: string,
     driveItemId?: string,
   ): Promise<UploadResult> {
@@ -966,11 +967,18 @@ export class WebDavProvider implements SyncProvider {
     bytes: Uint8Array,
     totalBytes: number,
     eTag: string | undefined,
-    onProgress: ((uploadedBytes: number, totalBytes: number) => void) | undefined,
+    onProgress: TransferProgressCallback | undefined,
   ): Promise<UploadResult> {
     // Each attempt re-sends the whole file, so the progress bar restarts from
     // zero instead of inheriting the failed attempt's partial position.
     onProgress?.(0, totalBytes);
+    // The pre-dispatch progress only parks the UI at 0/size. MKCOL chains and
+    // retry backoff move no payload bytes, so the busy clock stays paused until
+    // the real PUT request (and the client turns it on around each dispatch).
+    onProgress?.setPayloadActive?.(false);
+    const payloadActivity = (active: boolean): void => {
+      onProgress?.setPayloadActive?.(active);
+    };
     if (parentId !== WEBDAV_ROOT_ID) {
       // W2b-4：远端集合必须真实存在，且服务器不会替我们递归——MKCOL 只建
       // 最后一级，父级缺失返回 409（坚果云 L2 已核证）。多级新目录里首批
@@ -980,8 +988,8 @@ export class WebDavProvider implements SyncProvider {
     let result: Awaited<ReturnType<WebDavClient["createFile"]>>;
     try {
       result = eTag
-        ? await this.client.updateFile(this.clientPath(targetId), bytes, eTag)
-        : await this.client.createFile(this.clientPath(targetId), bytes);
+        ? await this.client.updateFile(this.clientPath(targetId), bytes, eTag, { payloadActivity })
+        : await this.client.createFile(this.clientPath(targetId), bytes, { payloadActivity });
     } catch (error) {
       // Only a missing parent proves the ensured-chain cache stale. Clearing
       // it on every failed write (2026-11-28 retry fix) made the retry re-run
@@ -1035,7 +1043,7 @@ export class WebDavProvider implements SyncProvider {
     _downloadUrl?: string,
     _driveItemId?: string,
     _fileSize?: number,
-    onProgress?: (downloaded: number, total: number) => void,
+    onProgress?: TransferProgressCallback,
   ): Promise<ArrayBuffer> {
     const id = relativeId(filePath);
     // 派发前报到：GET 整包返回时才拿得到字节，调用方要知道「文件大小已知、
@@ -1045,7 +1053,10 @@ export class WebDavProvider implements SyncProvider {
       ? _fileSize
       : null;
     if (declaredSize !== null) onProgress?.(0, declaredSize);
-    const { bytes, stat } = await this.client.readFile(this.clientPath(id));
+    onProgress?.setPayloadActive?.(false);
+    const { bytes, stat } = await this.client.readFile(this.clientPath(id), {
+      payloadActivity: (active) => onProgress?.setPayloadActive?.(active),
+    });
     const buffer = toArrayBuffer(bytes);
     const total = stat.size ?? buffer.byteLength;
     if (declaredSize === null) onProgress?.(0, total);
@@ -1062,14 +1073,17 @@ export class WebDavProvider implements SyncProvider {
     _driveItemId?: string,
     _fileSize?: number,
     expectedSha256?: string,
-    onProgress?: (downloaded: number, total: number) => void,
+    onProgress?: TransferProgressCallback,
   ): Promise<{ size: number; hash: string }> {
     const id = relativeId(filePath);
     const declaredSize = _fileSize !== undefined && _fileSize > 0
       ? _fileSize
       : null;
     if (declaredSize !== null) onProgress?.(0, declaredSize);
-    const { bytes, stat } = await this.client.readFile(this.clientPath(id));
+    onProgress?.setPayloadActive?.(false);
+    const { bytes, stat } = await this.client.readFile(this.clientPath(id), {
+      payloadActivity: (active) => onProgress?.setPayloadActive?.(active),
+    });
     const buffer = toArrayBuffer(bytes);
     const total = stat.size ?? buffer.byteLength;
     if (declaredSize === null) onProgress?.(0, total);
@@ -1109,7 +1123,7 @@ export class WebDavProvider implements SyncProvider {
     _driveItemId?: string,
     fileSize?: number,
     expectedSha256?: string,
-    onProgress?: (downloaded: number, total: number) => void,
+    onProgress?: TransferProgressCallback,
     shouldContinue?: () => boolean,
   ): Promise<{ size: number; hash: string }> {
     const id = relativeId(filePath);
@@ -1165,6 +1179,7 @@ export class WebDavProvider implements SyncProvider {
         throw new WebDavResumableDownloadCancelledError(id, received, total);
       }
       onProgress?.(received, total);
+      onProgress?.setPayloadActive?.(false);
       const chunkEnd = Math.min(
         total,
         received + DESKTOP_RESUMABLE_DOWNLOAD_CHUNK_BYTES,
@@ -1173,7 +1188,10 @@ export class WebDavProvider implements SyncProvider {
         const chunk = await this.client.readFileRange(
           clientPath,
           { start: received, end: chunkEnd, ifRangeETag: strongETag },
-          { stat },
+          {
+            stat,
+            payloadActivity: (active) => onProgress?.setPayloadActive?.(active),
+          },
         );
         if (chunk.status === 200) {
           // 服务器忽略 Range 或 If-Range 不匹配：body 是整包，旧前缀作废。
@@ -1292,11 +1310,15 @@ export class WebDavProvider implements SyncProvider {
     stat: WebDavResourceStat,
     declaredSize: number | null,
     expectedSha256: string | undefined,
-    onProgress?: (downloaded: number, total: number) => void,
+    onProgress?: TransferProgressCallback,
     expectedETag: string | null = null,
   ): Promise<{ size: number; hash: string }> {
     if (declaredSize !== null) onProgress?.(0, declaredSize);
-    const read = await this.client.readFile(this.clientPath(id), { stat });
+    onProgress?.setPayloadActive?.(false);
+    const read = await this.client.readFile(this.clientPath(id), {
+      stat,
+      payloadActivity: (active) => onProgress?.setPayloadActive?.(active),
+    });
     const buffer = toArrayBuffer(read.bytes);
     const total = read.stat.size ?? buffer.byteLength;
     if (declaredSize === null) onProgress?.(0, total);
@@ -1465,7 +1487,7 @@ export class WebDavProvider implements SyncProvider {
     downloadUrl: string | undefined,
     driveItemId: string | undefined,
     fileSize: number,
-    onProgress: ((downloaded: number, total: number) => void) | undefined,
+    onProgress: TransferProgressCallback | undefined,
     lanHint: LanContentHint,
   ): Promise<ArrayBuffer> {
     const skipReason = this.lanSkipReason(lanHint);
@@ -1559,7 +1581,7 @@ export class WebDavProvider implements SyncProvider {
     driveItemId: string | undefined,
     fileSize: number,
     expectedSha256: string | undefined,
-    onProgress: ((downloaded: number, total: number) => void) | undefined,
+    onProgress: TransferProgressCallback | undefined,
     lanHint: LanContentHint,
   ): Promise<{ size: number; hash: string }> {
     const skipReason = this.lanSkipReason(lanHint);

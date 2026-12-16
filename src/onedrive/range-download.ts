@@ -112,7 +112,6 @@ export function loadNodeHttps(
 ): RangeHttpsModule | null {
   if (cachedHttps !== undefined) return cachedHttps;
   try {
-    // eslint-disable-next-line no-undef -- desktop-only lazy require; require is undeclared where Node types are absent
     const nodeRequire = require as ((mod: string) => unknown) | undefined;
     const loaded =
       platform.isDesktop && typeof nodeRequire === "function"

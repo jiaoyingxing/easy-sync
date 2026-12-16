@@ -210,6 +210,8 @@ describe("Cancellation checkpoint semantics", () => {
     expect(result.message).toBe("result.cancelled");
     expect(result.errors).toBe(0);
     expect(result.runFacts?.termination).toBe("cancelled");
+    expect(result.runFacts?.timing?.startedAt).toBeGreaterThan(0);
+    expect(result.runFacts?.timing?.durationMs).toBeGreaterThanOrEqual(0);
     // A partial walk never reaches remote preparation.
     expect(getDelta).not.toHaveBeenCalled();
     // The scanner actually received the round's cancel signal.

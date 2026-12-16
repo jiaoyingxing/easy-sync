@@ -3,8 +3,8 @@ import {
   type SyncResult,
 } from "../sync/sync-executor";
 import type { FileProgress } from "../sync/sync-progress";
-import type { SyncHistoryStatus } from "../sync/state-manager";
-import { SyncActionType } from "../sync/types";
+import type { SyncHistoryEntry, SyncHistoryStatus } from "../sync/state-manager";
+import { SyncActionType, type SyncRunFacts } from "../sync/types";
 import type { LocaleStrings } from "../i18n/types";
 
 interface SyncPendingAttentionCounts {
@@ -131,4 +131,70 @@ export function resolveSyncHistoryStatus(
   }
   if (!result.success) return "failed";
   return isSyncResultFullyComplete(result) ? "success" : "partial";
+}
+
+type SyncHistoryTimingEntry = Pick<SyncHistoryEntry, "runFacts">;
+
+function resolveSyncRunTiming(
+  runFacts: Pick<SyncRunFacts, "timing"> | undefined,
+): { startedAt: number; durationMs: number } | null {
+  const timing = runFacts?.timing;
+  if (!timing
+    || !Number.isFinite(timing.startedAt) || timing.startedAt <= 0
+    || !Number.isFinite(timing.durationMs) || timing.durationMs < 0) {
+    return null;
+  }
+  return timing;
+}
+
+/** Prefer the executor's measured span over timestamps taken outside the run. */
+export function resolveSyncHistoryRecordSpan(
+  runFacts: Pick<SyncRunFacts, "timing"> | undefined,
+  fallbackStartedAt: number,
+  fallbackEndedAt: number,
+): { startedAt: number; endedAt: number } {
+  const timing = resolveSyncRunTiming(runFacts);
+  if (!timing) return { startedAt: fallbackStartedAt, endedAt: fallbackEndedAt };
+  return {
+    startedAt: timing.startedAt,
+    endedAt: timing.startedAt + timing.durationMs,
+  };
+}
+
+/** Only the executor-measured span may be shown as a round's duration. */
+export function resolveSyncHistoryDurationMs(
+  entry: SyncHistoryTimingEntry,
+): number | null {
+  const measured = resolveSyncRunTiming(entry.runFacts);
+  return measured ? measured.durationMs : null;
+}
+
+/** One row time everywhere: the finish time used by the sidebar history. */
+export function resolveSyncHistoryDisplayTimeMs(
+  entry: Pick<SyncHistoryEntry, "startedAt" | "endedAt">,
+): number {
+  return Number.isFinite(entry.endedAt) && entry.endedAt > 0
+    ? entry.endedAt
+    : entry.startedAt;
+}
+
+export function formatSyncHistoryDurationSeconds(
+  entry: SyncHistoryTimingEntry,
+): string {
+  const durationMs = resolveSyncHistoryDurationMs(entry);
+  return durationMs === null ? "—" : `${Math.round(durationMs / 1000)}s`;
+}
+
+export function formatSyncHistoryMeta(
+  entry: Pick<SyncHistoryEntry, "mode" | "runFacts">,
+  t: (key: string, params?: Record<string, string | number>) => string,
+): string {
+  const mode = t(`syncView.history.mode.${entry.mode}`);
+  const durationMs = resolveSyncHistoryDurationMs(entry);
+  return durationMs === null
+    ? t("syncView.history.metaUnknown", { mode })
+    : t("syncView.history.meta", {
+        mode,
+        seconds: Math.max(0, Math.round(durationMs / 1000)),
+      });
 }

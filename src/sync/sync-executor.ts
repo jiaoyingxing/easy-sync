@@ -41,7 +41,7 @@ import {
   roundSpecToLegacyOptions,
   type SyncRoundSpec,
 } from "./sync-round-spec";
-import { SyncRoundContext } from "./sync-round-context";
+import { SyncRoundContext, stampSyncRunTiming } from "./sync-round-context";
 import {
   EASY_SYNC_RECOVERY_SUFFIX,
   LocalReplacementTruncatedError,
@@ -279,6 +279,8 @@ import {
 } from "./sync-progress";
 import { OperationLifecycle } from "./operation-lifecycle";
 import { EasySyncNoticeCenter, NOTICE_PRIORITY } from "../ui/notice-center";
+import type { VaultNameFollowingController } from "./vault-name-following";
+import { runVaultNameFollowingGate } from "./vault-name-gate";
 import { TransferMetricsTracker, type TransferRateTickSnapshot } from "./transfer-rate";
 import { LocalRecoveryJournal } from "./local-recovery-journal";
 import {
@@ -677,6 +679,8 @@ export interface SyncResult {
    *  the next round does not require an app restart. Read-only hint: it grants
    *  no mutation authority and must not change the run's visible outcome. */
   stateReloadRequired?: boolean;
+  /** Stopped before planning for a vault-name wait; Main keeps the row/Notice. */
+  vaultNameFollowingPending?: boolean;
   metrics?: ExecutionMetrics;
 }
 
@@ -2135,6 +2139,8 @@ export class SyncExecutor {
   private automaticHandlingPolicy: AutomaticHandlingPolicy = {
     ...DEFAULT_AUTOMATIC_HANDLING_POLICY,
   };
+  /** Cloud repository-name gate installed by Main. */
+  private vaultNameFollowing: VaultNameFollowingController | null = null;
   /** Committed sync direction; one-way drops cloud-bound user-content actions
    *  in the canonical plan and forces the remote delete follow. */
   private syncDirection: SyncDirection = DEFAULT_SYNC_DIRECTION;
@@ -2968,14 +2974,10 @@ export class SyncExecutor {
     preferredOperationId?: string,
   ): Promise<ManualMutationResolutionSnapshotV1 | null> {
     if (this.manualResolutionEntryReason() !== "ready") return null;
-    const remoteScope = await this.provider.initVaultScope(this.vaultName);
-    const scope: SyncScope = {
-      accountId: this.state.boundAccountId,
-      ...remoteScope,
-    };
-    if (!this.state.remoteScope || !sameSyncScope(this.state.remoteScope, scope)) {
-      return null;
-    }
+    const remoteScope = await this.provider.initVaultScope(this.vaultName, { createMissing: false }).catch(() => null);
+    if (!remoteScope) return null;
+    const scope: SyncScope = { accountId: this.state.boundAccountId, ...remoteScope };
+    if (!this.state.remoteScope || !sameSyncScope(this.state.remoteScope, scope)) return null;
     const records = this.state.mutationLedger;
     const persisted = preferredOperationId
       ? records.find((entry) => entry.intent.operationId === preferredOperationId)
@@ -3051,14 +3053,10 @@ export class SyncExecutor {
   private async performBundleReviewSnapshotBuild(
     pluginId: string,
   ): Promise<{ snapshot: ManualMutationResolutionSnapshotV1 } | null> {
-    const remoteScope = await this.provider.initVaultScope(this.vaultName);
-    const scope: SyncScope = {
-      accountId: this.state.boundAccountId,
-      ...remoteScope,
-    };
-    if (!this.state.remoteScope || !sameSyncScope(this.state.remoteScope, scope)) {
-      return null;
-    }
+    const remoteScope = await this.provider.initVaultScope(this.vaultName, { createMissing: false }).catch(() => null);
+    if (!remoteScope) return null;
+    const scope: SyncScope = { accountId: this.state.boundAccountId, ...remoteScope };
+    if (!this.state.remoteScope || !sameSyncScope(this.state.remoteScope, scope)) return null;
     const configDir = getConfigDir(this.scanner.vault);
     const matchingRecords = this.state.mutationLedger.filter((candidate) =>
       !isFolderMutationIntent(candidate.intent)
@@ -15358,7 +15356,16 @@ export class SyncExecutor {
         }
       : options.readOnlyPreview || recoveryOnly
         ? await this.provider.initVaultScope(this.vaultName, { createMissing: false })
-        : await this.provider.initVaultScope(this.vaultName);
+        : await (async () => {
+            if (
+              this.vaultNameFollowing
+              && this.provider.vaultNaming
+              && !await this.vaultNameFollowing.allowsFirstRemoteScope(this.vaultName)
+            ) {
+              throw new Error("Cloud repository name is unavailable");
+            }
+            return await this.provider.initVaultScope(this.vaultName);
+          })();
     // W2b2b2：首同步还没有已提交 envelope 时，调用方可提供本次连接的
     // provider scope。只有四元相同才合并 provider 字段；不按 provider 类型
     // 猜字段。已有已提交 envelope 时不应用，避免把旧的四元 envelope 静默
@@ -17321,6 +17328,22 @@ export class SyncExecutor {
     return null;
   }
 
+  /** Run the cloud repository-name gate through the standalone theme module. */
+  private async runVaultNameFollowingGate(
+    result: SyncResult,
+    scopeOverride?: SyncScope,
+    failClosedOnFallback = false,
+  ): Promise<{ terminated: SyncResult } | { terminated: null }> {
+    return runVaultNameFollowingGate({
+      controller: this.provider.vaultNaming ? this.vaultNameFollowing : null,
+      state: this.state, t: this.t.bind(this),
+      showNotice: (notice) => this.noticeCenter.show(notice),
+      warn: (message, data) => this.diag?.warn("state", message, data),
+      log: (message, data) => this.diag?.log("state", message, data),
+      ...(scopeOverride ? { scopeOverride, failClosedOnFallback } : {}),
+    }, result);
+  }
+
   /** 轮次结果骨架；字段与旧 `run()` 内联初始化逐项相同。 */
   private createRoundResult(): SyncResult {
     return {
@@ -17927,7 +17950,7 @@ export class SyncExecutor {
     this.round = null;
     this.sideActionScope = null;
     try {
-        round.finishActivePhase();
+        round.finishActivePhase(); const roundDurationMs = stampSyncRunTiming(result, runStartedAt);
         const networkMetrics = collectNetworkMetrics
           ? this.provider.finishRunMetrics()
           : null;
@@ -17981,7 +18004,7 @@ export class SyncExecutor {
           scan: lastScanMetrics ?? null,
           queues: queueWaitObservation.snapshot(),
           ...(webdavRoundDiagnostics ? { webdav: webdavRoundDiagnostics } : {}),
-          totalMs: Math.max(0, Date.now() - runStartedAt),
+          totalMs: roundDurationMs,
         }, { urgent: true });
         this.syncRoundObservation.recordSyncIdleObservation(result);
         this.syncRoundObservation.recordSyncItemTermination(result);
@@ -18066,11 +18089,16 @@ export class SyncExecutor {
       const waitForReview = round.waitForReview.bind(round);
       const operationEpoch = round.runtime.operationEpoch;
       const automaticHandlingPolicy = round.runtime.automaticHandlingPolicy;
+      const hadCommittedScopeBeforeRound = this.state.remoteScope !== null;
       const v2PlanState = this.state as StateManager & {
         getCommittedV2Envelope?: StateManager["getCommittedV2Envelope"];
       };
       mainTryEntered = true;
       try {
+        const vaultNameGate = options.readOnlyPreview === true
+          ? { terminated: null }
+          : await this.runVaultNameFollowingGate(result);
+        if (vaultNameGate.terminated) return vaultNameGate.terminated;
         // Step 0: finish rollback from any interrupted local replacement before
         // scanning. This journal is independent of sync/base/remote state.
         const localJournalStop = await this.stepRecoverLocalJournal({
@@ -18112,6 +18140,17 @@ options, prepareV2MigrationCandidate: round.facts.prepareV2MigrationCandidate, r
 enterPhase,
         });
         if (step1_5.terminated) return step1_5.terminated;
+        if (
+          !hadCommittedScopeBeforeRound
+          && round.scope.syncScope
+          && options.readOnlyPreview !== true
+          && options.recoveryOnly !== true
+        ) {
+          const nameRegistration = await this.runVaultNameFollowingGate(
+            result, round.scope.syncScope, true,
+          );
+          if (nameRegistration.terminated) return nameRegistration.terminated;
+        }
         const step1_6 = await this.runStep03ClassifyFreshV2Activation({
 round, prepareV2MigrationCandidate: round.facts.prepareV2MigrationCandidate, pendingFirstSyncProtocolBinding: round.facts.pendingFirstSyncProtocolBinding,
 rsAdoptionPending: options.rsAdoptionPending === true,
@@ -22139,6 +22178,8 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
   setAutomaticHandlingPolicy(policy: Readonly<AutomaticHandlingPolicy>): void {
     this.automaticHandlingPolicy = { ...policy };
   }
+
+  setVaultNameFollowing(controller: VaultNameFollowingController | null): void { this.vaultNameFollowing = controller; }
 
   setSyncDirection(direction: SyncDirection): void {
     this.syncDirection = readSyncDirection(direction);
@@ -35919,7 +35960,10 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
           await this.recoverLocalJournal();
           if (!this.canContinue(operationEpoch)) return;
           preparationPhase = "remotePrepare";
-          const remoteScope = await this.provider.initVaultScope(this.vaultName);
+          const remoteScope = await this.provider.initVaultScope(
+            this.vaultName,
+            { createMissing: false },
+          );
           // 路径身份云端（WebDAV）的已提交 envelope 带 provider 字段
           // （providerKind/endpointId/rootPath/credentialBindingId），而
           // `initVaultScope` 只回四元。不合并就会拿四元与完整 scope 比较，

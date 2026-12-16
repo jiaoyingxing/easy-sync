@@ -129,6 +129,14 @@ export const APP_FOLDER_PATHS = {
   /** Vault directory: /vaults/<vault-name>/ */
   vaultDir: (vaultName: string) =>
     `/me/drive/special/approot:/vaults/${encodeUrlPath(vaultName)}`,
+  /** All vault directories live here; the shared name registry is the only
+   *  non-vault child (inside `.easy-sync`). */
+  vaultsDir: "/me/drive/special/approot:/vaults",
+  /** Cross-vault canonical-name registry. Kept outside every vault control
+   *  namespace so allocating or reserving a name is one conditional write. */
+  vaultNameRegistryDir: "/me/drive/special/approot:/vaults/.easy-sync",
+  vaultNameRegistry:
+    "/me/drive/special/approot:/vaults/.easy-sync/vault-names-v1.json",
   /** Files directory: /vaults/<vault-name>/files/ */
   filesDir: (vaultName: string) =>
     `/me/drive/special/approot:/vaults/${encodeUrlPath(vaultName)}/files`,

@@ -35,6 +35,7 @@
  */
 
 import type { DiagnosticLogger } from "./diagnostic-logger";
+import { isVaultNameBlockingIssueCode } from "./vault-name-following";
 import {
   buildSyncRoundFingerprint,
   canonicalize,
@@ -163,7 +164,9 @@ export type PendingIssueExitKind =
   | "folder-location"
   | "scope-crossing"
   /** 本机删掉的文件夹里只剩「仅云端」文件：出口是「删云端／取回」二选一。 */
-  | "released-files-folder";
+  | "released-files-folder"
+  /** 仓库改名等待行：出口是宿主仓库管理里的用户改名动作。 */
+  | "vault-rename";
 
 const STALE_IDENTITY_ISSUE_CODES: ReadonlySet<string> = new Set([
   "identity-replacement-ambiguous",
@@ -186,6 +189,9 @@ export function pendingIssueExitKind(
   issueCode: PendingIssue["issueCode"],
   scopeCrossingExitKind: "folder" | "file" | null,
 ): PendingIssueExitKind | null {
+  if (isVaultNameBlockingIssueCode(issueCode)) {
+    return "vault-rename";
+  }
   if (issueCode === "scope-crossing") {
     return scopeCrossingExitKind === null ? null : "scope-crossing";
   }
@@ -262,6 +268,11 @@ export function resolvePendingIssueDisposition(input: {
     input.issueCode === "cloud-only-records-unreadable"
     || input.issueCode === "cloud-only-records-blocked-by-scope"
   ) {
+    return "retryable-external";
+  }
+  // Vault rename waiting rows are cleared by the user's host-side rename and
+  // reopen, not by a defect in this build; never stamp them as unfinishable.
+  if (isVaultNameBlockingIssueCode(input.issueCode)) {
     return "retryable-external";
   }
   if (

@@ -809,7 +809,10 @@ export class WebDavClient {
    */
   async readFile(
     relativePath: string,
-    options: { readonly stat?: WebDavResourceStat } = {},
+    options: {
+      readonly stat?: WebDavResourceStat;
+      readonly payloadActivity?: (active: boolean) => void;
+    } = {},
   ): Promise<{ bytes: Uint8Array; stat: WebDavResourceStat }> {
     const absolute = this.resolve(relativePath);
     const stat = options.stat ?? await this.stat(relativePath);
@@ -821,6 +824,7 @@ export class WebDavClient {
     }
     const response = await this.send("GET", absolute, {
       deadlineMs: this.transferDeadlineMs(stat.size ?? 0),
+      payloadActivity: options.payloadActivity,
     });
     if (response.status === 404) {
       throw webDavRemoteError({ status: 404, headers: response.headers, now: this.now() });
@@ -977,7 +981,10 @@ export class WebDavClient {
   async readFileRange(
     relativePath: string,
     range: WebDavByteRange,
-    options: { readonly stat?: WebDavResourceStat } = {},
+    options: {
+      readonly stat?: WebDavResourceStat;
+      readonly payloadActivity?: (active: boolean) => void;
+    } = {},
   ): Promise<WebDavRangeReadResult> {
     const absolute = this.resolve(relativePath);
     const stat = options.stat ?? await this.stat(relativePath);
@@ -1014,6 +1021,7 @@ export class WebDavClient {
     const response = await this.send("GET", absolute, {
       headers,
       deadlineMs: this.transferDeadlineMs(expectedLength ?? 0),
+      payloadActivity: options.payloadActivity,
     });
     if (response.status === 404) {
       throw webDavRemoteError({ status: 404, headers: response.headers, now: this.now() });
@@ -1092,7 +1100,10 @@ export class WebDavClient {
   async createFile(
     relativePath: string,
     bytes: Uint8Array,
-    options: { readonly contentType?: string } = {},
+    options: {
+      readonly contentType?: string;
+      readonly payloadActivity?: (active: boolean) => void;
+    } = {},
   ): Promise<WebDavWriteResult> {
     const absolute = this.resolve(relativePath);
     let capabilities = await this.requireCapabilities();
@@ -1126,6 +1137,7 @@ export class WebDavClient {
           },
           body: toBuffer(bytes),
           deadlineMs: this.transferDeadlineMs(bytes.byteLength),
+          payloadActivity: options.payloadActivity,
         });
         if (response.status === 412 || response.status === 409) {
           throw new WebDavTargetExistsError(absolute);
@@ -1160,7 +1172,10 @@ export class WebDavClient {
     relativePath: string,
     bytes: Uint8Array,
     ifMatch: string,
-    options: { readonly contentType?: string } = {},
+    options: {
+      readonly contentType?: string;
+      readonly payloadActivity?: (active: boolean) => void;
+    } = {},
   ): Promise<WebDavWriteResult> {
     let capabilities = await this.requireCapabilities();
     if (!capabilities.conditionalUpdate && this.capabilityIsUncertain("conditionalUpdate")) {
@@ -1188,6 +1203,7 @@ export class WebDavClient {
         },
         body: toBuffer(bytes),
         deadlineMs: this.transferDeadlineMs(bytes.byteLength),
+        payloadActivity: options.payloadActivity,
       });
       if (response.status === 412 || response.status === 409) {
         throw new WebDavPreconditionFailedError(absolute);
@@ -1496,7 +1512,10 @@ export class WebDavClient {
   private async createViaMove(
     absolute: string,
     bytes: Uint8Array,
-    options: { readonly contentType?: string },
+    options: {
+      readonly contentType?: string;
+      readonly payloadActivity?: (active: boolean) => void;
+    },
     slot: WebDavWriteSlot,
   ): Promise<WebDavResourceStat> {
     await this.ensureStagedMoveDirectories();
@@ -1505,6 +1524,7 @@ export class WebDavClient {
       headers: { "Content-Type": options.contentType ?? "application/octet-stream" },
       body: toBuffer(bytes),
       deadlineMs: this.transferDeadlineMs(bytes.byteLength),
+      payloadActivity: options.payloadActivity,
     });
     let put = await putTemp();
     if (put.status === 404 || put.status === 409) {
@@ -1816,6 +1836,7 @@ export class WebDavClient {
       readonly headers?: Readonly<Record<string, string>>;
       readonly body?: ArrayBuffer;
       readonly deadlineMs?: number;
+      readonly payloadActivity?: (active: boolean) => void;
     } = {},
   ): Promise<WebDavHttpResponse> {
     return await this.sendUrl(method, buildWebDavUrl(this.baseUrl, absolutePath), options);
@@ -1828,11 +1849,21 @@ export class WebDavClient {
       readonly headers?: Readonly<Record<string, string>>;
       readonly body?: ArrayBuffer;
       readonly deadlineMs?: number;
+      readonly payloadActivity?: (active: boolean) => void;
     } = {},
   ): Promise<WebDavHttpResponse> {
     const attempts = webDavRequestAttempts(method);
     for (let attempt = 0; ; attempt++) {
-      const response = await this.sendUrlOnce(method, url, options);
+      // The payload window covers only the real GET/PUT dispatch. Backoff
+      // between transient attempts (and the caller's MKCOL/session/readback
+      // waits) stays outside the busy clock.
+      let response: WebDavHttpResponse;
+      options.payloadActivity?.(true);
+      try {
+        response = await this.sendUrlOnce(method, url, options);
+      } finally {
+        options.payloadActivity?.(false);
+      }
       if (attempt + 1 >= attempts) {
         this.noteRoundStatus(response);
         return response;

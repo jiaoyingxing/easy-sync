@@ -427,14 +427,10 @@ describe("buildSettingDefinitions", () => {
     let clickHandler: (() => void | Promise<void>) | null = null;
     let acknowledgeButton: { cta: boolean } | null = null;
     const rowEl = {
-      style: {} as Record<string, string>,
       classes: new Set<string>(),
       toggleClass(token: string, on?: boolean) {
         if (on ?? true) this.classes.add(token);
         else this.classes.delete(token);
-      },
-      setCssProps(props: Record<string, string>) {
-        Object.assign(this.style, props);
       },
     };
     const setting = {
@@ -468,17 +464,14 @@ describe("buildSettingDefinitions", () => {
     await clickHandler!();
     expect(plugin.acknowledgeSettingRule).toHaveBeenCalledWith("scopeExclusionMark");
     await vi.waitFor(() => expect(ruleRow.visible?.()).toBe(false));
-    // 行级显隐走行内样式（宿主隐藏会留下行壳的分隔线）。
-    expect(rowEl.style.display).toBe("none");
-    // 收起标记类：宿主的行间分割线画在后继行 ::before 上、只豁免 DOM
-    // :first-child，display:none 仍占住 first-child——须由 styles.css 的
-    // 后继选择器同步关掉后继行的分割线（styles.css 侧断言见下）。
+    // 收起标记类同时承担行级 display:none 与后继行分割线抑制；宿主的行间
+    // 分割线画在后继行 ::before 上、只豁免 DOM :first-child，display:none 仍
+    // 占住 first-child——两个规则都在 styles.css，断言见下。
     expect(rowEl.classes.has("easy-sync-setting-rule-acknowledged")).toBe(true);
     // 恢复路径（重置同步状态清空记忆）：update() 重跑渲染回调须摘除标记类，
     // 分割线随组内首行语义回归。
     plugin.acknowledgedRules.length = 0;
     ruleRow.render!(setting as never);
-    expect(rowEl.style.display).toBe("");
     expect(rowEl.classes.has("easy-sync-setting-rule-acknowledged")).toBe(false);
   });
 
@@ -488,6 +481,9 @@ describe("buildSettingDefinitions", () => {
   it("ships the acknowledged-rule follower divider suppression in styles.css", () => {
     const css = readFileSync("styles.css", "utf8");
     expect(css).toContain("content: none");
+    expect(css).toMatch(
+      /\.setting-group\s+\.easy-sync-setting-rule-acknowledged\s*\{[^}]*display:\s*none/,
+    );
     expect(css).toContain(
       ".setting-group .easy-sync-setting-rule-acknowledged + .setting-item::before",
     );

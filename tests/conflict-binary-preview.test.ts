@@ -75,7 +75,7 @@ describe("conflict binary preview", () => {
       "body.is-phone .easy-sync-conflict-detail .easy-sync-modal-footer",
     );
     expect(styles).toMatch(
-      /body\.is-phone \.easy-sync-metadata-table td:first-child\s*\{[^}]*white-space:\s*nowrap;/s,
+      /body\.is-phone \.easy-sync-metadata-table:not\(\.easy-sync-comparison-path-table\):not\(\.easy-sync-bundle-overview\) td:first-child\s*\{[^}]*white-space:\s*nowrap;/s,
     );
     expect(zh).toContain('"conflictDetail.time": "时间"');
     expect(zh).toContain('"conflictDetail.size": "大小"');

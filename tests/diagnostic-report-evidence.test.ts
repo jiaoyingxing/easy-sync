@@ -434,6 +434,8 @@ describe("diagnostic report evidence", () => {
     expect(source).toContain("formatMutationRecoveryHistory(");
     expect(source).toContain("云端删除待确认");
     expect(source).toContain("resolveSyncPendingAttentionCounts(");
+    expect(source).toContain("formatSyncHistoryDurationSeconds(h)");
+    expect(source.match(/fmt\(resolveSyncHistoryDisplayTimeMs\(h\)\)/g)).toHaveLength(2);
     // A2 (2026-10-26): the history table must pass the executor's direct split
     // so capped success rows cannot change the displayed numbers.
     expect(source).toContain("h.remoteDeletePending,");

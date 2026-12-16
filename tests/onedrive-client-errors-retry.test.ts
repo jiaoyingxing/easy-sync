@@ -9,6 +9,11 @@ import {
   OneDriveError,
   OneDriveErrorType,
 } from "../src/onedrive/types";
+import {
+  createFileTransferMetrics,
+  type ExecutionMetrics,
+} from "../src/sync/executor-metrics";
+import { TransferMetricsTracker } from "../src/sync/transfer-rate";
 
 describe("OneDriveClient slow-link evidence wiring (2026-09-15 乙路)", () => {
   it("feeds one per-round evidence object into both gate construction sites", () => {
@@ -461,5 +466,70 @@ describe("OneDriveClient Graph error visibility", () => {
       ),
       undefined,
     );
+  });
+});
+
+describe("OneDrive upload busy window", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("excludes a Retry-After sleep from busyMs while keeping the real PUT window", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(4_000_000);
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    const requestSpy = vi.spyOn(obsidian, "requestUrl")
+      .mockRejectedValueOnce({
+        status: 429,
+        headers: { "retry-after": "2" },
+        json: { error: { code: "tooManyRequests", message: "slow down" } },
+      })
+      .mockImplementationOnce(() => new Promise((resolve) => {
+        setTimeout(() => resolve({
+          status: 200,
+          headers: {},
+          json: { id: "uploaded", name: "note.md", size: 4, eTag: "etag" },
+        } as never), 300);
+      }));
+    const client = new OneDriveClient(async () => "token");
+    const metrics = {
+      fileTransfers: {
+        upload: createFileTransferMetrics(),
+        download: createFileTransferMetrics(),
+      },
+    } as unknown as ExecutionMetrics;
+    const tracker = new TransferMetricsTracker(
+      () => metrics,
+      () => ({ profile: { byteSignal: "incremental" } }),
+    );
+    const progress: number[] = [];
+    const pending = tracker.trackTransfer(
+      "upload",
+      (moved) => progress.push(moved),
+      (report) => client.uploadFile(
+        "testVault",
+        "note.md",
+        new ArrayBuffer(4),
+        report,
+      ),
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    // First attempt answered 429; the Retry-After wait now holds no payload.
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(requestSpy).toHaveBeenCalledTimes(1);
+    expect(tracker.getActiveTransferMetrics()?.upload.ms).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(requestSpy).toHaveBeenCalledTimes(2);
+    // The retry's real PUT is in flight: that window must count.
+    await vi.advanceTimersByTimeAsync(299);
+    const liveMs = tracker.getActiveTransferMetrics()?.upload.ms ?? 0;
+    expect(liveMs).toBeGreaterThanOrEqual(298);
+    expect(liveMs).toBeLessThan(350);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(pending).resolves.toMatchObject({ id: "uploaded" });
+    expect(progress).toEqual([0, 4]);
+    expect(metrics.fileTransfers.upload.busyMs).toBeGreaterThanOrEqual(298);
+    expect(metrics.fileTransfers.upload.busyMs).toBeLessThan(350);
   });
 });

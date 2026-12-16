@@ -1,5 +1,5 @@
 /*!
- * core-js-pure 3.49.0 (structuredClone ponyfill)
+ * core-js-pure 3.51.0 (structuredClone ponyfill)
  * Copyright (c) 2013–2025 Denis Pushkarev (zloirock.ru)
  * Copyright (c) 2025–2026 CoreJS Company (core-js.io)
  *

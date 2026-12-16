@@ -855,6 +855,8 @@ export interface SyncRunFacts {
   termination: "normal" | "cancelled";
   ordinaryPlanning: "not-entered" | "entered";
   userFileChanges: "none" | "performed" | "unknown";
+  /** Executor-measured span for this round; absent on legacy history rows. */
+  timing?: { startedAt: number; durationMs: number };
   /** True when this run paused with a durable plan held for review.
    * Structured replacement for localised-message sniffing
    * (review 2026-09-02, C9/C13 cross-cluster finding 6). */

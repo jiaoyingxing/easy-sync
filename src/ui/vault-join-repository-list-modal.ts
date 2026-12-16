@@ -9,11 +9,18 @@
  * The guide is two steps instead of one sentence (2026-12-01): the old single
  * paragraph packed rename, case-sensitivity, no-re-upload and copy into one
  * breath, and users could not tell what to do first. Mechanism explanations
- * were dropped — the copy icon already shows how to copy.
+ * were dropped — the copy icon already shows how to copy. The shared footer's
+ * primary action opens the host vault manager, reusing the rename-follow row's
+ * “前往更名” wording and command so the user can leave for the rename directly.
  */
 import { setIcon, type App } from "obsidian";
-import { EasySyncModal } from "./easy-sync-modal";
+import {
+  addEasySyncFooterButton,
+  createEasySyncModalFooter,
+  EasySyncModal,
+} from "./easy-sync-modal";
 import { NOTICE_PRIORITY, type EasySyncNoticeCenter } from "./notice-center";
+import { openHostVaultManager } from "./vault-rename-row";
 
 interface VaultJoinRepositoryListViews {
   title: string;
@@ -23,15 +30,17 @@ interface VaultJoinRepositoryListViews {
   rows: string[];
   copiedNotice: string;
   copyUnavailableNotice: string;
+  /** 「前往更名」：与仓库改名跟随共用同一文案与宿主仓库管理命令。 */
+  openVaultManagerLabel: string;
 }
 
 export class VaultJoinRepositoryListModal extends EasySyncModal {
   constructor(
-    app: App,
+    private readonly hostApp: App,
     private views: VaultJoinRepositoryListViews,
     private noticeCenter: EasySyncNoticeCenter,
   ) {
-    super(app);
+    super(hostApp);
   }
 
   awaitAction(): Promise<void> {
@@ -72,6 +81,14 @@ export class VaultJoinRepositoryListModal extends EasySyncModal {
         void this.copyName(name);
       });
     }
+    const footer = createEasySyncModalFooter(contentEl, { divided: true });
+    addEasySyncFooterButton(footer, {
+      label: this.views.openVaultManagerLabel,
+      variant: "cta",
+      onClick: () => {
+        openHostVaultManager(this.hostApp);
+      },
+    });
   }
 
   override onClose(): void {

@@ -1,7 +1,9 @@
 /**
  * VaultJoinRepositoryListModal — the R1 second step: guide sentence, one
  * compact row per joinable repository, click-to-copy with the device-code
- * notice pattern (success / unavailable), empty state, close resolution.
+ * notice pattern (success / unavailable), a shared-footer primary action that
+ * opens the host vault manager (same label/command as vault rename), empty
+ * state, close resolution.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { I18n } from "../src/i18n";
@@ -87,13 +89,19 @@ function buildModal(
 ): {
   modal: VaultJoinRepositoryListModal;
   show: ReturnType<typeof vi.fn>;
+  executeCommandById: ReturnType<typeof vi.fn>;
 } {
-  const plugin = { app: {}, i18n: new I18n("zh-cn") } as unknown as EasySyncPlugin;
+  const executeCommandById = vi.fn();
+  const app = { commands: { executeCommandById } };
+  const plugin = {
+    app,
+    i18n: new I18n("zh-cn"),
+  } as unknown as EasySyncPlugin;
   const t = plugin.i18n.t.bind(plugin.i18n);
   const show = vi.fn();
   const noticeCenter = { show } as never;
   const modal = new VaultJoinRepositoryListModal(
-    plugin,
+    app as never,
     {
       title: t("vaultJoin.listTitle"),
       guideSteps: [
@@ -104,18 +112,19 @@ function buildModal(
       rows,
       copiedNotice: t("vaultJoin.nameCopied"),
       copyUnavailableNotice: t("vaultJoin.copyUnavailable"),
+      openVaultManagerLabel: t("syncView.vaultRename.goRename"),
     },
     noticeCenter,
   );
   instrument(modal.contentEl);
   modal.onOpen();
-  return { modal, show };
+  return { modal, show, executeCommandById };
 }
 
 function rowElements(modal: VaultJoinRepositoryListModal): RecordedEl[] {
   const children = modal.contentEl.children as unknown as RecordedEl[];
-  // children: [guide, list] on the normal path.
-  expect(children.length).toBe(2);
+  // children: [guide, list, footer] on the normal path.
+  expect(children.length).toBe(3);
   const list = children[1];
   expect(list.classList.contains("easy-sync-vault-join-list")).toBe(true);
   return list.children as unknown as RecordedEl[];
@@ -154,6 +163,26 @@ describe("VaultJoinRepositoryListModal", () => {
       .toBe("工作库");
     expect((rows[1].children as unknown as RecordedEl[])[0].textContent)
       .toBe("生活库");
+  });
+
+  it("renders one shared-footer primary action that opens the host vault manager", () => {
+    const { modal, executeCommandById } = buildModal(["工作库"]);
+    const children = modal.contentEl.children as unknown as RecordedEl[];
+
+    const footer = children[2];
+    expect(footer.classList.contains("modal-button-container")).toBe(true);
+    expect(footer.classList.contains("easy-sync-modal-footer")).toBe(true);
+    expect(footer.classList.contains("is-divided")).toBe(true);
+    const buttons = footer.children as unknown as RecordedEl[];
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0].textContent).toBe("前往更名");
+    expect(buttons[0].classList.contains("mod-cta")).toBe(true);
+
+    buttons[0].__click?.();
+
+    // 与仓库改名跟随的「前往更名」是同一条宿主命令。
+    expect(executeCommandById).toHaveBeenCalledWith("app:open-vault");
+    expect(executeCommandById).toHaveBeenCalledOnce();
   });
 
   it("copies the repository name on row click and shows the copied notice", async () => {
@@ -199,6 +228,9 @@ describe("VaultJoinRepositoryListModal", () => {
     expect(children[1].classList.contains("easy-sync-vault-join-list")).toBe(false);
     expect(children[1].textContent).toContain("作为新仓库同步");
     expect(children[1].classList.contains("easy-sync-vault-join-list")).toBe(false);
+    // 没有可加入的仓库名时，「前往更名」没有目标，不显示底栏动作。
+    expect(children.some((child) => child.classList.contains("easy-sync-modal-footer")))
+      .toBe(false);
   });
 
   it("resolves its awaitAction when the modal is closed", async () => {

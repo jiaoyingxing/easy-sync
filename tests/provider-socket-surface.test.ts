@@ -23,6 +23,7 @@ import type {
   ProviderTransferGroup,
   ProviderControlObjectsGroup,
   ProviderEnumerationGroup,
+  ProviderVaultNamingGroup,
   RemoteNamingIssue,
   RemoteNamingPolicy,
   SyncProvider,
@@ -181,6 +182,7 @@ type _OptionalGroupShape = Assert<Equal<
     readonly resumableDownload?: ProviderResumableDownloadGroup;
     readonly lanTransfer?: ProviderLanTransferGroup;
     readonly diagnostics?: ProviderDiagnosticsGroup;
+    readonly vaultNaming?: ProviderVaultNamingGroup;
   }
 >>;
 
@@ -188,6 +190,7 @@ type _V2Extras = Assert<Equal<
   Exclude<keyof SyncProviderV2, keyof SyncProvider>,
   | "profile" | "bootstrap" | "protocolWrites" | "fastPath" | "identityLedger"
   | "batchMetadata" | "resumableDownload" | "lanTransfer" | "diagnostics"
+  | "vaultNaming"
   | "getRemoteItemMetadata" | "listRemoteItemVersionsById"
   | "restoreDeletedRemoteItemById"
 >>;

@@ -526,7 +526,14 @@ export class MutationRecoveryResolutionModal extends FileComparisonModal<ManualM
     const row = tbody.createEl("tr");
     const fileName = path.slice(path.lastIndexOf("/") + 1);
     const nameCell = row.createEl("td");
-    nameCell.setText(fileName);
+    // Narrow tables: prefer breaking member names after their dots.
+    fileName.split(".").forEach((part, index) => {
+      if (index > 0) {
+        nameCell.appendText(".");
+        nameCell.createEl("wbr");
+      }
+      nameCell.appendText(part);
+    });
 
     const local = snapshot.local.find((fact) => fact.path === path);
     const remote = snapshot.remote.find((fact) => fact.path === path);

@@ -30,11 +30,18 @@ class FakeLanSignalClient {
   }> = [];
   readonly deletes: Array<{ vault: string; relativePath: string; ifMatch?: string }> = [];
   readonly lists: Array<{ vault: string; relativePath: string }> = [];
+  readonly confirmedNameReads: string[] = [];
   readonly ensuredFolders: string[] = [];
   files = new Map<string, string>();
   listedChildren: Array<{ name: string; file?: object; folder?: object }> = [];
   writeError: Error | null = null;
   deleteError: Error | null = null;
+  confirmedStorageVaultName: string | null = "TestVault";
+
+  async getConfirmedStorageVaultName(vault: string): Promise<string | null> {
+    this.confirmedNameReads.push(vault);
+    return this.confirmedStorageVaultName;
+  }
 
   async readPluginControlText(
     vault: string,
@@ -169,6 +176,37 @@ describe("OneDrive LAN signal transport wrapper", () => {
       text: "request",
     });
     expect(await transport.delete(LAN_PRESENCE_REQUEST_PATH)).toBe(true);
+  });
+
+  it("writes and deletes through the confirmed cloud directory name, not the stale local name", async () => {
+    const client = new FakeLanSignalClient();
+    client.confirmedStorageVaultName = "云端仓库名";
+    const transport = transportFor(client);
+
+    await transport.writeText(LAN_PRESENCE_REQUEST_PATH, "request");
+    await transport.readText(LAN_PAIRING_PATH);
+    await transport.listPaths(`${LAN_SIGNAL_ROOT}/`);
+    await transport.delete(LAN_PAIRING_PATH);
+
+    expect(client.confirmedNameReads).toEqual(["TestVault", "TestVault"]);
+    expect(client.writes[0]).toMatchObject({ vault: "云端仓库名" });
+    expect(client.deletes[0]).toMatchObject({ vault: "云端仓库名" });
+    expect(client.ensuredFolders).toContain("云端仓库名:lan-presence");
+  });
+
+  it("blocks LAN control writes when no current cloud name is confirmed", async () => {
+    const client = new FakeLanSignalClient();
+    client.confirmedStorageVaultName = null;
+    const transport = transportFor(client);
+    const message = "the bound cloud vault name is not confirmed";
+
+    await expect(transport.writeText(OFFER_PATH, "offer")).rejects.toThrow(message);
+    await expect(transport.delete(OFFER_PATH)).rejects.toThrow(message);
+
+    expect(client.confirmedNameReads).toEqual(["TestVault", "TestVault"]);
+    expect(client.writes).toEqual([]);
+    expect(client.deletes).toEqual([]);
+    expect(client.ensuredFolders).toEqual([]);
   });
 
   it("creates the session folders lazily and passes create-only/If-Match preconditions", async () => {
@@ -462,5 +500,43 @@ describe("OneDrive client LAN signal control methods", () => {
     });
     expect(summary?.endpoints).toEqual({});
     expect(summary?.tokenAcquisition.attempts).toBe(0);
+  });
+
+  it("confirms the LAN path by stable vault folder id before exposing its cloud name", async () => {
+    const requestSpy = vi.spyOn(obsidian, "requestUrl")
+      .mockResolvedValueOnce({
+        status: 200,
+        headers: {},
+        json: { id: "vault-id", name: "云端仓库名", folder: {} },
+      } as never)
+      .mockResolvedValueOnce({
+        status: 200,
+        headers: {},
+        json: { id: "vault-id", name: "另一个名字", folder: {} },
+      } as never);
+    const client = new OneDriveClient(async () => "token");
+    const internals = client as unknown as {
+      vaultScopes: Map<string, { driveId: string; vaultFolderId: string; filesRootId: string }>;
+      storageVaultNames: Map<string, string>;
+    };
+    internals.vaultScopes.set("TestVault", {
+      driveId: "drive-id",
+      vaultFolderId: "vault-id",
+      filesRootId: "files-id",
+    });
+    internals.storageVaultNames.set("TestVault", "云端仓库名");
+    client.beginRunMetrics();
+
+    expect(await client.getConfirmedStorageVaultName("TestVault")).toBe("云端仓库名");
+    expect(await client.getConfirmedStorageVaultName("TestVault")).toBeNull();
+    expect(await client.getConfirmedStorageVaultName("尚未绑定")).toBeNull();
+    const summary = client.finishRunMetrics();
+
+    expect(requestSpy).toHaveBeenCalledTimes(2);
+    expect(requestSpy.mock.calls[0][0]).toMatchObject({
+      method: "GET",
+      url: expect.stringContaining("/me/drive/items/vault-id"),
+    });
+    expect(summary?.endpoints.metadata.attempts).toBe(2);
   });
 });

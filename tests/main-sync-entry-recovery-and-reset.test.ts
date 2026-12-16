@@ -629,6 +629,133 @@ describe("main sync entry guards", () => {
     expect(written.recovery?.updatedAt).toBe(originalEndedAt + 60_000);
   });
 
+  it("records the measured executor span when creating a recovery row after a pre-run wait", async () => {
+    vi.useFakeTimers();
+    try {
+      const dispatchStartedAt = 1_797_292_616_871;
+      const runStartedAt = dispatchStartedAt + 3_806_000;
+      const durationMs = 5_470;
+      const finishedAt = runStartedAt + durationMs;
+      vi.setSystemTime(dispatchStartedAt);
+      const plugin = makePlugin();
+      plugin.progressStore.markStarted("fullSync");
+      vi.setSystemTime(finishedAt);
+      const addSyncHistory = vi.fn().mockResolvedValue(undefined);
+      plugin.state = {
+        isV2StateActive: true,
+        syncHistory: [],
+        mutationLedger: [],
+        mutationRecoveryQuarantine: [],
+        hasMutationLedgerCorruption: false,
+        hasMutationRecoveryQuarantineCorruption: false,
+        addSyncHistory,
+      } as never;
+
+      await (plugin as never as {
+        recordSyncHistory: (
+          result: SyncResult,
+          mode: "auto",
+          recoveryOnly: boolean,
+          context: {
+            priorTotal: number;
+            priorRemaining: number;
+            newRemaining: number;
+          },
+        ) => Promise<void>;
+      }).recordSyncHistory({
+        ...okResult(),
+        success: false,
+        errors: 1,
+        mutationRecovery: {
+          state: "blocked",
+          total: 1,
+          settled: 0,
+          remaining: 1,
+          retryAfterSeconds: null,
+          blockReason: "facts-changed",
+          blockedOperationId: "op-1",
+        },
+        runFacts: {
+          termination: "normal",
+          ordinaryPlanning: "not-entered",
+          userFileChanges: "none",
+          timing: { startedAt: runStartedAt, durationMs },
+        },
+      }, "auto", false, {
+        priorTotal: 1,
+        priorRemaining: 1,
+        newRemaining: 0,
+      });
+
+      expect(addSyncHistory).toHaveBeenCalledOnce();
+      const written = addSyncHistory.mock.calls[0]?.[0] as SyncHistoryEntry;
+      expect(written.id).toBe(`mutation-recovery-${runStartedAt}`);
+      expect(written.startedAt).toBe(runStartedAt);
+      expect(written.endedAt).toBe(finishedAt);
+      expect(written.runFacts?.timing).toEqual({
+        startedAt: runStartedAt,
+        durationMs,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("records a normal round with the executor's measured span, not the pre-run wait", async () => {
+    vi.useFakeTimers();
+    try {
+      const dispatchStartedAt = 1_797_292_616_871;
+      const runStartedAt = dispatchStartedAt + 3_806_000;
+      const durationMs = 5_470;
+      const finishedAt = runStartedAt + durationMs;
+      vi.setSystemTime(dispatchStartedAt);
+      const plugin = makePlugin();
+      plugin.progressStore.markStarted("fullSync");
+      vi.setSystemTime(finishedAt);
+      const addSyncHistory = vi.fn().mockResolvedValue(undefined);
+      plugin.state = {
+        isV2StateActive: true,
+        syncHistory: [],
+        addSyncHistory,
+      } as never;
+      plugin.i18n = { t: (key: string) => key } as never;
+
+      await (plugin as never as {
+        recordSyncHistory: (
+          result: SyncResult,
+          mode: "manual",
+          recoveryOnly: boolean,
+          context: {
+            priorTotal: number;
+            priorRemaining: number;
+            newRemaining: number;
+          },
+        ) => Promise<void>;
+      }).recordSyncHistory({
+        ...okResult(),
+        runFacts: {
+          termination: "normal",
+          ordinaryPlanning: "entered",
+          userFileChanges: "none",
+          timing: { startedAt: runStartedAt, durationMs },
+        },
+      }, "manual", false, {
+        priorTotal: 0,
+        priorRemaining: 0,
+        newRemaining: 0,
+      });
+
+      expect(addSyncHistory).toHaveBeenCalledOnce();
+      const written = addSyncHistory.mock.calls[0]?.[0] as SyncHistoryEntry;
+      expect(written.id).toBe(`${runStartedAt}-${finishedAt}`);
+      expect(written.startedAt).toBe(runStartedAt);
+      expect(written.endedAt).toBe(finishedAt);
+      expect(written.runFacts?.timing?.durationMs).toBe(durationMs);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("creates a recovery history row from the current observation, not an old intent timestamp", async () => {
     const plugin = makePlugin();
     const now = 2_000_000_000_000;
@@ -1445,6 +1572,35 @@ describe("main sync entry guards", () => {
     expect(stopAutoSync).not.toHaveBeenCalled();
     expect(saveSyncSettings).not.toHaveBeenCalled();
     expect(startAutoSync).not.toHaveBeenCalled();
+  });
+
+  it("keeps a vault-name wait out of the persistent automatic-sync pause", async () => {
+    const plugin = new EasySyncPlugin();
+    plugin.autoSyncPaused = false;
+    plugin.state = { planReviewActive: false } as never;
+    plugin.i18n = { t: (key: string) => key } as never;
+    vi.spyOn(plugin as never, "finishSyncNotice").mockImplementation(() => undefined);
+    const recordSyncHistory = vi.spyOn(plugin as never, "recordSyncHistory")
+      .mockResolvedValue(undefined);
+    const saveSyncSettings = vi.spyOn(plugin, "saveSyncSettings").mockResolvedValue(undefined);
+    const stopAutoSync = vi.spyOn(plugin, "stopAutoSync").mockImplementation(() => undefined);
+    vi.spyOn(plugin as never, "clearRibbonSuccess").mockImplementation(() => undefined);
+    vi.spyOn(plugin as never, "updateStatusBar").mockImplementation(() => undefined);
+
+    await (plugin as never as {
+      handleSyncResult: (result: SyncResult, mode: "auto") => Promise<void>;
+    }).handleSyncResult({
+      ...okResult(),
+      success: false,
+      errors: 0,
+      vaultNameFollowingPending: true,
+      message: "result.vaultRenamePending",
+    }, "auto");
+
+    expect(plugin.autoSyncPaused).toBe(false);
+    expect(stopAutoSync).toHaveBeenCalledOnce();
+    expect(saveSyncSettings).not.toHaveBeenCalled();
+    expect(recordSyncHistory).not.toHaveBeenCalled();
   });
 
   it("keeps pausing auto sync when identity blocks are mixed with ordinary failures", async () => {

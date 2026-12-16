@@ -38,6 +38,14 @@ describe("resolveSyncNoticeOutcome", () => {
     });
   });
 
+  it("does not show the generic failure Notice for a vault-rename waiting round", () => {
+    expect(resolveSyncNoticeOutcome(result({
+      success: false,
+      vaultNameFollowingPending: true,
+      message: "Rename the vault before syncing can continue.",
+    }))).toBeNull();
+  });
+
   it("also shows completion when files changed", () => {
     expect(resolveSyncNoticeOutcome(result({ uploaded: 1 }))).toEqual({
       kind: "completed",

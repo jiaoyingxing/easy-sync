@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
 import { Platform } from "obsidian";
 import EasySyncPlugin from "../src/main";
 
@@ -6,7 +7,6 @@ interface FakeStatusBar {
   element: HTMLElement;
   addClass: ReturnType<typeof vi.fn>;
   removeClass: ReturnType<typeof vi.fn>;
-  setCssProps: ReturnType<typeof vi.fn>;
   removeProperty: ReturnType<typeof vi.fn>;
   setProperty: ReturnType<typeof vi.fn>;
 }
@@ -19,16 +19,14 @@ function createFakeStatusBar(): FakeStatusBar {
   const removeClass = vi.fn((...tokens: string[]) => {
     for (const token of tokens) classes.delete(token);
   });
-  const setCssProps = vi.fn((_props: Record<string, string>) => undefined);
   const removeProperty = vi.fn((_name: string) => undefined);
   const setProperty = vi.fn((_name: string, _value: string) => undefined);
   const element = {
     addClass,
     removeClass,
-    setCssProps,
     style: { removeProperty, setProperty },
   } as unknown as HTMLElement;
-  return { element, addClass, removeClass, setCssProps, removeProperty, setProperty };
+  return { element, addClass, removeClass, removeProperty, setProperty };
 }
 
 interface PluginHarness {
@@ -124,7 +122,6 @@ describe("mobile status bar", () => {
     expect(statusBar.addClass).toHaveBeenCalledWith(
       "easy-sync-mobile-status-bar-shown",
     );
-    expect(statusBar.setCssProps).toHaveBeenCalledWith({ display: "flex" });
     expect(isRetryArmed(plugin)).toBe(false);
     expect(workspaceOn).toHaveBeenCalledWith(
       "layout-change",
@@ -142,7 +139,6 @@ describe("mobile status bar", () => {
     expect(statusBar.removeClass).toHaveBeenCalledWith(
       "easy-sync-mobile-status-bar-shown",
     );
-    expect(statusBar.setCssProps).toHaveBeenCalledWith({ display: "" });
     expect(statusBar.removeProperty).toHaveBeenCalledWith("margin-bottom");
     expect(isRetryArmed(plugin)).toBe(false);
     expect(workspaceOffref).toHaveBeenCalledOnce();
@@ -161,6 +157,13 @@ describe("mobile status bar", () => {
     expect(workspaceOn).not.toHaveBeenCalled();
     expect(layoutReadyCallbacks).toHaveLength(0);
     expect(statusBar.addClass).not.toHaveBeenCalled();
+  });
+
+  it("ships display:flex on the shown status-bar class in styles.css", () => {
+    const css = readFileSync("styles.css", "utf8");
+    expect(css).toMatch(
+      /\.status-bar\.easy-sync-mobile-status-bar-shown\s*\{[^}]*display:\s*flex/,
+    );
   });
 
   it("does not reserve navbar space when the tablet navbar is display:none", () => {

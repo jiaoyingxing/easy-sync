@@ -92,6 +92,12 @@ import {
   type SyncRunOptions,
   type ReviewedContentEqualityProof,
 } from "./sync/sync-executor";
+import { vaultNameSideActionBlockedNotice, VaultNameFollowingController } from "./sync/vault-name-following";
+import { createVaultNameLocalStateStore } from "./sync/vault-name-local-store";
+import {
+  presentVaultNameUnavailableModal,
+  runVaultNameExternalChoice,
+} from "./ui/vault-rename-row";
 import { SyncPathSettingsUpdateError } from "./sync/sync-path-settings-error";
 import type {
   EmptyFolderResolutionSnapshotV1,
@@ -210,9 +216,11 @@ import {
 } from "./ui/sync-notice";
 import { SyncPanelController } from "./ui/sync-panel-controller";
 import {
+  formatSyncHistoryDurationSeconds,
   formatSyncResultMessage,
   isSyncResultFullyComplete,
   resolveSyncPendingAttentionCounts,
+  resolveSyncHistoryDisplayTimeMs, resolveSyncHistoryRecordSpan,
   resolveSyncHistoryStatus,
 } from "./ui/sync-result-presentation";
 import {
@@ -816,6 +824,8 @@ export default class EasySyncPlugin extends Plugin {
   scanner: LocalScanner | null = null;
   state: StateManager | null = null;
   syncExecutor: SyncExecutor | null = null;
+  /** Cross-device cloud repository-name gate set once the OneDrive client exists. */
+  private vaultNameFollowing: VaultNameFollowingController | null = null;
   progressStore: SyncProgressStore = new SyncProgressStore();
   noticeCenter: EasySyncNoticeCenter = new EasySyncNoticeCenter();
   i18n: I18n = new I18n("en");
@@ -1645,6 +1655,10 @@ export default class EasySyncPlugin extends Plugin {
       this.manifest.id,
       this.platformFacts,
     );
+    this.vaultNameFollowing = new VaultNameFollowingController(
+      this.onedrive, () => this.app.vault.getName(),
+      createVaultNameLocalStateStore(() => this.readPluginDataSnapshot(),
+        (mutator) => this.updatePluginData(mutator)));
     // S4: the diagnostics recorder and the (default-off) runtime gate are
     // installed before any sync can start; the settings read re-applies them.
     this.onedrive.setLanDiagnostics?.(this.lanDiagnostics);
@@ -1677,6 +1691,7 @@ export default class EasySyncPlugin extends Plugin {
     this.syncExecutor.setCommunityPluginSyncPolicy(
       this.getEffectiveCommunityPluginSyncPolicy(),
     );
+    this.syncExecutor.setVaultNameFollowing(this.vaultNameFollowing);
     this.startupPerformance.markStage("onload:core-ready");
 
     // ════ ④ Register UI (Obsidian is usable from here on) ════
@@ -2467,6 +2482,7 @@ export default class EasySyncPlugin extends Plugin {
     // Sever the UI gateway immediately. The invalidated executor object stays
     // alive only for already-captured async work to drain safely.
     this.syncExecutor = null;
+    this.vaultNameFollowing = null;
     this.communityPluginInventoryRevisionListeners.clear();
     this.pendingCommunityPluginReconciliationIds.clear();
     this.communityPluginReconciliationRetryOnLockRelease = false;
@@ -2666,6 +2682,8 @@ export default class EasySyncPlugin extends Plugin {
         });
         return false;
       }
+      const blockedNotice = vaultNameSideActionBlockedNotice(this.i18n.t.bind(this.i18n), state.pendingIssues);
+      if (blockedNotice) { this.noticeCenter.show(blockedNotice); return false; }
       if (!await this.checkAccountBinding()) return false;
       if (rejectBusy()) return false;
       const hadPendingDecision =
@@ -4805,9 +4823,18 @@ export default class EasySyncPlugin extends Plugin {
         "EasySync repository detection failed; the plain first sync proceeds",
         describeError(error),
       );
+      if (!await this.vaultNameAvailableForFreshCreation(vaultName)) return "abort";
       return "continue";
     }
-    if (detection.kind !== "others") return "continue";
+    if (detection.kind !== "others") {
+      if (
+        detection.kind === "none"
+        && !await this.vaultNameAvailableForFreshCreation(vaultName)
+      ) {
+        return "abort";
+      }
+      return "continue";
+    }
     const repositories = detection.repositories;
     if (repositories.some((name) => name === vaultName)) return "continue";
     this.diag.log(
@@ -4830,6 +4857,7 @@ export default class EasySyncPlugin extends Plugin {
         },
       }).awaitAction();
       if (offer.action === "fresh-sync") {
+        if (!await this.vaultNameAvailableForFreshCreation(vaultName)) return "abort";
         // 新建仓库会把用户带到一条与云端既有仓库互不相通的新线上，且这个
         // 选择后面很难纠正（改名不清同步状态，首同步询问不会再出现），所以
         // 要一次逐字手输确认（2026-12-01 拍板）。取消＝回到本选择页。
@@ -4847,9 +4875,39 @@ export default class EasySyncPlugin extends Plugin {
         empty: this.i18n.t("vaultJoin.listEmpty"),
         rows: repositories,
         copiedNotice: this.i18n.t("vaultJoin.nameCopied"),
-        copyUnavailableNotice: this.i18n.t("vaultJoin.copyUnavailable"),
+        copyUnavailableNotice: this.i18n.t("vaultJoin.copyUnavailable"), openVaultManagerLabel: this.i18n.t("syncView.vaultRename.goRename"),
       }, this.noticeCenter).awaitAction();
     }
+  }
+
+  private async vaultNameAvailableForFreshCreation(name: string): Promise<boolean> {
+    if (!this.vaultNameFollowing || await this.vaultNameFollowing.isNewVaultNameAvailable(name)) {
+      return true;
+    }
+    presentVaultNameUnavailableModal(this.app, this.t, name);
+    return false;
+  }
+
+  /** User chose restore/adopt for a cloud folder renamed outside EasySync. */
+  async resolveVaultNameExternalChoice(choice: "restore" | "adopt"): Promise<void> {
+    const controller = this.vaultNameFollowing;
+    const scope = this.state?.remoteScope ?? null;
+    if (!controller || !scope) return;
+    await runVaultNameExternalChoice(choice, {
+      controller,
+      scope,
+      acquireSyncLock: () => this.acquireOpLock("sync") !== null,
+      releaseSyncLock: () => this.releaseOpLock(),
+      showBusy: () => this.showSyncBusyHint(),
+      ensureStateLoaded: () => this.ensureStateLoaded(),
+      state: this.state,
+      t: this.t,
+      showNotice: (request) => this.noticeCenter.show(request),
+      diagWarn: (error) => {
+        this.diag.warn("state", "external vault-name choice failed", describeError(error));
+      },
+      startManualSync: () => this.startManualSync(),
+    });
   }
 
   /** Whether this session already answered the first-sync entry questions for
@@ -5033,7 +5091,9 @@ export default class EasySyncPlugin extends Plugin {
     // 改名之后先判一次：能不能直接沿用已提交的云端目录（2026-12-01）。
     // 改名不清同步状态，`hasCompletedSyncState()` 仍为真，所以首同步询问与
     // 登录提示都不会再出现；不同步这一步，用户就永远没有"加入"的入口。
-    if (!await this.resolveRenamedVaultBeforeSync()) return;
+    // V2 stable-identity vaults decide names inside the round gate before scan/plan.
+    if (!(this.vaultNameFollowing !== null && this.state?.isV2StateActive === true)
+      && !await this.resolveRenamedVaultBeforeSync()) return;
 
     // If a plan review is pending, execute it directly — but keep the
     // reviewed bundle in state until SyncExecutor re-validates its digest.
@@ -5685,6 +5745,10 @@ export default class EasySyncPlugin extends Plugin {
         });
         return;
       }
+      // Reset leaves the follow set; network failure must not block the recovery exit.
+      await this.vaultNameFollowing?.unregisterCurrentDevice().catch((error) => {
+        this.diag.warn("state", "reset continued after vault-name deregistration failed", describeError(error));
+      });
       // The provider may still hold the pre-reset folder identities: reset
       // clears the local baseline but the client caches resolved scopes for
       // the session. Reset is the user's exit from a dead cloud scope, so drop
@@ -5930,6 +5994,9 @@ export default class EasySyncPlugin extends Plugin {
       return;
     }
     try {
+      await this.vaultNameFollowing?.unregisterCurrentDevice().catch((error) => {
+        this.diag.warn("state", "logout continued after vault-name deregistration failed", describeError(error));
+      });
       await this.auth?.logout();
     } finally {
       this.firstSyncEntryAnswered = null;
@@ -6135,6 +6202,15 @@ export default class EasySyncPlugin extends Plugin {
     const retryingDescendantFileReconstruction =
       result.continueAfterConfirmedDescendantFileReconstruction === true
       && result.descendantFileReconstructionRetryableFailure === true;
+    if (result.vaultNameFollowingPending === true) {
+      // Gate owns this wait; leave auto sync eligible to re-enter it after a host rename.
+      this.finishSyncNotice(result);
+      this.stopAutoSync();
+      this.clearRibbonSuccess();
+      this.updateStatusBar();
+      this.syncView?.render();
+      return;
+    }
     // Errors that must not pause the whole auto-sync round stay visible in
     // `errors` (history and failure details stay honest); each exempt family
     // has its own decision:
@@ -6249,6 +6325,7 @@ export default class EasySyncPlugin extends Plugin {
       return;
     }
     const endedAt = Date.now();
+    const recordSpan = resolveSyncHistoryRecordSpan(result.runFacts, progress.startedAt, endedAt);
     const planReviewPaused = this.isPlanReviewPaused(result);
     // A plan-review pause is not an ordinary history row, but the recovery
     // evidence observed by this round must still be written. Skipping it left
@@ -6273,10 +6350,7 @@ export default class EasySyncPlugin extends Plugin {
       );
     if (recoveryOnly || stoppedInsidePriorRecovery) {
       if (priorRecoveryWithoutEntry) {
-        await this.createMutationRecoveryHistoryEntry(
-          priorRecoveryWithoutEntry,
-          progress.startedAt,
-        );
+        await this.createMutationRecoveryHistoryEntry(priorRecoveryWithoutEntry, progress.startedAt, result.runFacts);
       }
       return;
     }
@@ -6314,11 +6388,11 @@ export default class EasySyncPlugin extends Plugin {
     }
     try {
       await this.state.addSyncHistory({
-        id: `${progress.startedAt}-${endedAt}`,
+        id: `${recordSpan.startedAt}-${recordSpan.endedAt}`,
         mode,
         status,
-        startedAt: progress.startedAt,
-        endedAt,
+        startedAt: recordSpan.startedAt,
+        endedAt: recordSpan.endedAt,
         uploaded: result.uploaded,
         downloaded: result.downloaded,
         foldersCreated: result.foldersCreated,
@@ -6724,24 +6798,21 @@ export default class EasySyncPlugin extends Plugin {
     }
   }
 
-  private async createMutationRecoveryHistoryEntry(
-    recovery: MutationRecoveryHistory,
-    startedAtHint?: number,
-  ): Promise<void> {
+  private async createMutationRecoveryHistoryEntry(recovery: MutationRecoveryHistory, startedAtHint?: number, runFacts?: SyncResult["runFacts"]): Promise<void> {
     const state = this.state;
     if (!state) return;
     const now = Date.now();
     // A recovery event may predate this row (history cleared, upgrade, or a
     // scheduler-created first row). Its displayed duration is this round's
     // real span, not the age of the oldest unresolved intent.
-    const eventStartedAt = startedAtHint && startedAtHint > 0 ? startedAtHint : now;
+    const span = resolveSyncHistoryRecordSpan(runFacts, startedAtHint && startedAtHint > 0 ? startedAtHint : now, now);
     try {
       await state.addSyncHistory({
-        id: `mutation-recovery-${eventStartedAt}`,
+        id: `mutation-recovery-${span.startedAt}`,
         mode: "auto",
         status: recovery.state === "recovered" ? "success" : "partial",
-        startedAt: eventStartedAt,
-        endedAt: now,
+        startedAt: span.startedAt,
+        endedAt: span.endedAt,
         uploaded: 0,
         downloaded: 0,
         foldersCreated: 0,
@@ -6767,6 +6838,7 @@ export default class EasySyncPlugin extends Plugin {
             : undefined,
         ),
         files: [],
+        ...(runFacts ? { runFacts: structuredClone(runFacts) } : {}),
         recovery,
       });
     } catch (error) {
@@ -11920,7 +11992,13 @@ export default class EasySyncPlugin extends Plugin {
   private async switchActiveCloud(
     provider: "onedrive" | "webdav",
   ): Promise<boolean> {
-    return await this.cloudActivationController.switchActiveCloud(provider);
+    const switched = await this.cloudActivationController.switchActiveCloud(provider);
+    if (switched && provider === "webdav") {
+      await this.vaultNameFollowing?.unregisterCurrentDevice().catch((error) => {
+        this.diag.warn("state", "cloud switch continued after vault-name deregistration failed", describeError(error));
+      });
+    }
+    return switched;
   }
 
   /** 换账本后从新账重读状态；失败不抛给调用方（切换本身已落盘）。 */
@@ -12252,7 +12330,7 @@ export default class EasySyncPlugin extends Plugin {
         const mode = h.mode === "manual" ? "手动" : h.mode === "auto" ? "自动" : "首次";
         const statusMap: Record<string, string> = { success: "已完成", partial: "部分完成", cancelled: "已取消", authExpired: "登录过期", failed: "失败", "retry-pending": "稍后重试" };
         const status = statusMap[h.status] ?? h.status;
-        const duration = h.endedAt > 0 && h.startedAt > 0 ? `${Math.round((h.endedAt - h.startedAt) / 1000)}s` : "—";
+        const duration = formatSyncHistoryDurationSeconds(h);
         const skipLarge = h.skippedLarge ?? 0;
         const skipIgnored = h.skippedIgnored ?? 0;
         const actions = projectSyncHistoryActionCounts(h);
@@ -12270,7 +12348,7 @@ export default class EasySyncPlugin extends Plugin {
               reportI18n.t.bind(reportI18n),
             )
           : "—";
-        lines.push(`| ${fmt(h.startedAt)} | ${mode} | ${status} | ${recovery} | ${duration} | ${actions.uploaded} | ${actions.downloaded} | ${actions.filesMoved} | ${actions.foldersCreated} | ${actions.foldersMoved} | ${actions.foldersDeleted} | ${actions.filesDeleted} | ${pending.conflicts} | ${pending.remoteDeletes} | ${h.deferred ?? 0} | ${skipLarge}/${skipIgnored} | ${h.errors} |`);
+        lines.push(`| ${fmt(resolveSyncHistoryDisplayTimeMs(h))} | ${mode} | ${status} | ${recovery} | ${duration} | ${actions.uploaded} | ${actions.downloaded} | ${actions.filesMoved} | ${actions.foldersCreated} | ${actions.foldersMoved} | ${actions.foldersDeleted} | ${actions.filesDeleted} | ${pending.conflicts} | ${pending.remoteDeletes} | ${h.deferred ?? 0} | ${skipLarge}/${skipIgnored} | ${h.errors} |`);
       }
     }
     lines.push("");
@@ -12341,7 +12419,7 @@ export default class EasySyncPlugin extends Plugin {
         const rates = h.transferRates!;
         const uploadKBps = transferDirectionKBps(rates, "upload");
         const downloadKBps = transferDirectionKBps(rates, "download");
-        lines.push(`| ${fmt(h.startedAt)} | ${uploadKBps !== null ? formatTransferRate(uploadKBps) : "—"} | ${downloadKBps !== null ? formatTransferRate(downloadKBps) : "—"} |`);
+        lines.push(`| ${fmt(resolveSyncHistoryDisplayTimeMs(h))} | ${uploadKBps !== null ? formatTransferRate(uploadKBps) : "—"} | ${downloadKBps !== null ? formatTransferRate(downloadKBps) : "—"} |`);
       }
       lines.push("");
       lines.push("档位：低 <64 KB/s · 中 64 KB/s–1 MB/s · 高 ≥1 MB/s（阈值按真实慢链样本校准，可调）");
@@ -12807,10 +12885,9 @@ export default class EasySyncPlugin extends Plugin {
       });
       return;
     }
-    statusBar.setCssProps({ display: "flex" });
-    // 标记类配合 styles.css 抑制规则：强显时只保留 EasySync 现役状态项，
-    // 隐藏宿主随笔记打开塞入的原生项（反向链接／字数统计／视图切换等，
-    // 真机反馈 2026-10-12）。
+    // 标记类配合 styles.css：既让状态栏 display:flex 强显，也抑制宿主随笔记
+    // 打开塞入的原生项（反向链接／字数统计／视图切换等，真机反馈 2026-10-12）。
+    // 显隐走样式类而不是静态行内样式（官方 lint no-static-styles-assignment）。
     statusBar.addClass("easy-sync-mobile-status-bar-shown");
     this.refreshMobileStatusBarOffset();
     if (!this.mobileStatusBarObserver) {
@@ -12870,7 +12947,6 @@ export default class EasySyncPlugin extends Plugin {
       ".is-mobile .app-container .status-bar",
     );
     statusBar?.removeClass("easy-sync-mobile-status-bar-shown");
-    statusBar?.setCssProps({ display: "" });
     // `margin-bottom` 是多词属性，键必须带引号；带引号的具体属性名会被官方 lint
     // 规则（`no-static-styles-assignment`）拦下，故走 DOM 原生的 removeProperty。
     statusBar?.style.removeProperty("margin-bottom");

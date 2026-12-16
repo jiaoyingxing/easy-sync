@@ -1,0 +1,1006 @@
+/**
+ * Cloud repository-name following for stable-identity vaults (OneDrive).
+ *
+ * The registry is the single place that answers "who currently owns which
+ * cloud vault name". A vault's canonical name is only changed after:
+ *  1. a conditional registry write records the rename intent and reserves the
+ *     target name against every other active vault;
+ *  2. the vault folder is renamed by its stable driveItem id and read back;
+ *  3. a second conditional registry write publishes the new canonical name.
+ *
+ * Other devices whose local vault root still has the old name wait before any
+ * scan, plan or file mutation. The plugin never renames the active vault root
+ * itself; the user does that in the host vault manager and reopens the vault.
+ * Devices that already have the canonical name confirm the new revision and
+ * release retained old names only after every registered device has followed.
+ */
+
+import {
+  RemoteError,
+  RemoteErrorType,
+} from "../remote/errors";
+import type { LocaleStrings } from "../i18n/types";
+import type { DriveItem } from "./provider-types";
+import type { SyncProviderV2 } from "./sync-provider";
+import type { SyncScope } from "./types";
+
+const VAULT_NAME_REGISTRY_VERSION = 1 as const;
+const MAX_FOLLOWING_STEPS = 16;
+/** Unique row key for the durable vault-name notice row. Never a file path. */
+export const VAULT_NAME_PENDING_ISSUE_PATH = "__easy_sync_vault_name__";
+
+/** Durable rows that mean a name gate result still owns the vault. */
+export function isVaultNameBlockingIssueCode(
+  code: string | undefined,
+): boolean {
+  return code === "vault-name-following"
+    || code === "vault-name-occupied"
+    || code === "vault-name-external";
+}
+
+/** Reuse the existing wait-row wording; side actions must not mutate files
+ *  before the host-side rename lets the gate pass. */
+export function vaultNameSideActionBlockedNotice(
+  t: (key: keyof LocaleStrings) => string,
+  pendingIssues: readonly { issueCode?: string }[] | undefined,
+): { key: string; message: string; priority: number; category: "safety" } | null {
+  if (!pendingIssues?.some((issue) => isVaultNameBlockingIssueCode(issue.issueCode))) {
+    return null;
+  }
+  return {
+    key: "side-action-gateway:vault-rename-pending",
+    message: t("result.vaultRenamePending"),
+    priority: 40,
+    category: "safety",
+  };
+}
+
+interface VaultNameRenameIntentV1 {
+  /** The revision the canonical name will have after this intent commits. */
+  revision: number;
+  fromName: string;
+  toName: string;
+  /** True only when returning to the immediately previous canonical name. */
+  undo: boolean;
+  initiatedBy: string;
+  /** Folder version the intent observed. If the folder changes to neither side
+   *  of the intent before this version, another device resolved it first;
+   *  cancel the stale intent instead of overriding that result. */
+  expectedFolderETag?: string;
+  /** Local-initiator renames already have the target local name. External
+   *  adoption does not, so it must not count its device as confirmed. */
+  confirmInitiator: boolean;
+}
+
+interface VaultNameEntryV1 {
+  canonicalName: string;
+  revision: number;
+  /** Canonical name immediately before the current revision (undo target). */
+  previousName: string | null;
+  /** Old names reserved against use by other vaults until every device follows. */
+  retainedNames: string[];
+  /** deviceId → highest canonical revision this device confirmed locally. */
+  devices: Record<string, number>;
+  /** In-flight rename; while non-null the canonicalName is still the old one. */
+  intent: VaultNameRenameIntentV1 | null;
+  /** Whether the last committed canonical-name change was an undo. Devices
+   *  that followed the undone name keep the durable row without a new Notice. */
+  lastChangeWasUndo: boolean;
+}
+
+export interface VaultNameRegistryV1 {
+  version: typeof VAULT_NAME_REGISTRY_VERSION;
+  vaults: Record<string, VaultNameEntryV1>;
+}
+
+export interface VaultNameLocalStateV1 {
+  version: 1;
+  /** Stable per-device id stored with this vault's local plugin data. */
+  deviceId: string;
+  /** accountId|driveId|vaultFolderId|filesRootId this confirmation belongs to. */
+  scopeKey: string;
+  confirmedName: string;
+  confirmedRevision: number;
+  /** First-discovery waiting Notice was already shown in this wait episode. */
+  waitNoticeActive: boolean;
+  /** Occupied target already announced for this local attempt. */
+  occupiedNoticeFor: string | null;
+  /** Target this device initiated; cleared after the success Notice is due. */
+  initiatedTarget: string | null;
+  /** External cloud folder name already announced; distinct from waitNoticeActive. */
+  externalNoticeFor: string | null;
+}
+
+export interface VaultNameLocalStateStore {
+  read(): Promise<unknown>;
+  write(state: VaultNameLocalStateV1): Promise<void>;
+}
+
+type VaultNameFallbackReason =
+  | "vault-folder-unavailable"
+  | "baseline-name-occupied"
+  | "external-cloud-rename"
+  | "invalid-intent"
+  | "registry-did-not-converge";
+
+type VaultNameGateOutcome =
+  | { kind: "proceed"; successNoticeName?: string }
+  | {
+      kind: "wait-local-rename";
+      targetName: string;
+      shouldNotify: boolean;
+    }
+  | {
+      kind: "rename-occupied";
+      targetName: string;
+      originalName: string;
+      shouldNotify: boolean;
+    }
+  | {
+      kind: "external-cloud-rename";
+      canonicalName: string;
+      liveName: string;
+      shouldNotify: boolean;
+    }
+  | { kind: "fallback-existing-recovery"; reason: VaultNameFallbackReason };
+
+interface RegistrySnapshot {
+  id: string;
+  eTag: string;
+  registry: VaultNameRegistryV1;
+}
+
+type NamingProvider = NonNullable<SyncProviderV2["vaultNaming"]>;
+
+/** One repository-name identity key: only ASCII/Unicode case is folded. No
+ *  NFC/NFD, width or lookalike folding is applied. */
+function vaultNameKey(name: string): string {
+  return name.toLowerCase();
+}
+
+export function createVaultNameRegistry(): VaultNameRegistryV1 {
+  return { version: VAULT_NAME_REGISTRY_VERSION, vaults: {} };
+}
+
+export function createVaultNameEntry(name: string): VaultNameEntryV1 {
+  return {
+    canonicalName: name,
+    revision: 1,
+    previousName: null,
+    retainedNames: [],
+    devices: {},
+    intent: null,
+    lastChangeWasUndo: false,
+  };
+}
+
+export function cloneVaultNameRegistry(
+  registry: VaultNameRegistryV1,
+): VaultNameRegistryV1 {
+  return JSON.parse(JSON.stringify(registry)) as VaultNameRegistryV1;
+}
+
+/** Stable serialization so only real state changes produce a new eTag. */
+export function serializeVaultNameRegistry(
+  registry: VaultNameRegistryV1,
+): string {
+  const vaults: Record<string, VaultNameEntryV1> = {};
+  for (const vaultId of Object.keys(registry.vaults).sort()) {
+    const entry = registry.vaults[vaultId];
+    const devices: Record<string, number> = {};
+    for (const deviceId of Object.keys(entry.devices).sort()) {
+      devices[deviceId] = entry.devices[deviceId];
+    }
+    vaults[vaultId] = {
+      canonicalName: entry.canonicalName,
+      revision: entry.revision,
+      previousName: entry.previousName,
+      retainedNames: [...entry.retainedNames],
+      devices,
+      intent: entry.intent
+        ? {
+            revision: entry.intent.revision,
+            fromName: entry.intent.fromName,
+            toName: entry.intent.toName,
+            undo: entry.intent.undo,
+            initiatedBy: entry.intent.initiatedBy,
+            ...(entry.intent.expectedFolderETag !== undefined
+              ? { expectedFolderETag: entry.intent.expectedFolderETag }
+              : {}),
+            confirmInitiator: entry.intent.confirmInitiator,
+          }
+        : null,
+      lastChangeWasUndo: entry.lastChangeWasUndo,
+    };
+  }
+  return JSON.stringify({ version: VAULT_NAME_REGISTRY_VERSION, vaults }, null, 2);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function parseVaultNameRegistry(content: string): VaultNameRegistryV1 {
+  const parsed: unknown = JSON.parse(content);
+  if (
+    !isRecord(parsed)
+    || parsed.version !== VAULT_NAME_REGISTRY_VERSION
+    || !isRecord(parsed.vaults)
+  ) {
+    throw new Error("Vault name registry has an unsupported shape");
+  }
+  const vaults: Record<string, VaultNameEntryV1> = {};
+  for (const [vaultId, raw] of Object.entries(parsed.vaults)) {
+    if (!vaultId || !isRecord(raw)) {
+      throw new Error("Vault name registry entry is invalid");
+    }
+    const canonicalName = raw.canonicalName;
+    const revision = raw.revision;
+    const previousName = raw.previousName;
+    const retainedNames = raw.retainedNames;
+    const devices = raw.devices;
+    const intent = raw.intent;
+    const lastChangeWasUndo = raw.lastChangeWasUndo;
+    if (
+      typeof canonicalName !== "string"
+      || canonicalName.length === 0
+      || typeof revision !== "number"
+      || !Number.isSafeInteger(revision)
+      || revision < 1
+      || !(typeof previousName === "string" || previousName === null)
+      || !Array.isArray(retainedNames)
+      || !retainedNames.every((name) => typeof name === "string" && name.length > 0)
+      || !isRecord(devices)
+      || !Object.values(devices).every(
+        (value) => typeof value === "number"
+          && Number.isSafeInteger(value)
+          && value >= 0,
+      )
+      || typeof lastChangeWasUndo !== "boolean"
+    ) {
+      throw new Error("Vault name registry entry is invalid");
+    }
+    let parsedIntent: VaultNameRenameIntentV1 | null = null;
+    if (intent !== null) {
+      const expectedFolderETag = isRecord(intent)
+        ? intent.expectedFolderETag
+        : undefined;
+      const confirmInitiator = isRecord(intent) && intent.confirmInitiator !== undefined
+        ? intent.confirmInitiator
+        : true;
+      if (
+        !isRecord(intent)
+        || intent.revision !== revision + 1
+        || intent.fromName !== canonicalName
+        || typeof intent.toName !== "string"
+        || intent.toName.length === 0
+        || typeof intent.undo !== "boolean"
+        || typeof intent.initiatedBy !== "string"
+        || intent.initiatedBy.length === 0
+        || !(expectedFolderETag === undefined || typeof expectedFolderETag === "string")
+        || typeof confirmInitiator !== "boolean"
+      ) {
+        throw new Error("Vault name rename intent is invalid");
+      }
+      parsedIntent = {
+        revision: intent.revision,
+        fromName: intent.fromName,
+        toName: intent.toName,
+        undo: intent.undo,
+        initiatedBy: intent.initiatedBy,
+        ...(expectedFolderETag !== undefined
+          ? { expectedFolderETag }
+          : {}),
+        confirmInitiator,
+      };
+    }
+    const normalizedDevices: Record<string, number> = {};
+    for (const [deviceId, value] of Object.entries(devices)) {
+      if (!deviceId) throw new Error("Vault name registry device is invalid");
+      normalizedDevices[deviceId] = value as number;
+    }
+    const normalizedRetainedNames: string[] = [];
+    for (const retained of retainedNames) {
+      if (typeof retained !== "string" || retained.length === 0) {
+        throw new Error("Vault name registry retained name is invalid");
+      }
+      normalizedRetainedNames.push(retained);
+    }
+    vaults[vaultId] = {
+      canonicalName,
+      revision,
+      previousName,
+      retainedNames: normalizedRetainedNames,
+      devices: normalizedDevices,
+      intent: parsedIntent,
+      lastChangeWasUndo,
+    };
+  }
+  const registry: VaultNameRegistryV1 = {
+    version: VAULT_NAME_REGISTRY_VERSION,
+    vaults,
+  };
+  assertNoCrossVaultNameCollisions(registry);
+  return registry;
+}
+
+function assertNoCrossVaultNameCollisions(registry: VaultNameRegistryV1): void {
+  const claimed = new Map<string, string>();
+  const claim = (name: string, vaultId: string) => {
+    const key = vaultNameKey(name);
+    const owner = claimed.get(key);
+    if (owner !== undefined && owner !== vaultId) {
+      throw new Error("Vault name registry contains a duplicate name claim");
+    }
+    claimed.set(key, vaultId);
+  };
+  for (const [vaultId, entry] of Object.entries(registry.vaults)) {
+    claim(entry.canonicalName, vaultId);
+    for (const retained of entry.retainedNames) claim(retained, vaultId);
+    if (entry.intent) claim(entry.intent.toName, vaultId);
+  }
+}
+
+/**
+ * True when another live vault currently owns the name or has reserved it.
+ * `liveDirectories` catches legacy/unregistered vault folders that already
+ * exist in `vaults/`; the same vault's own folder is never an occupant.
+ */
+function isVaultNameOccupied(
+  registry: VaultNameRegistryV1,
+  selfVaultId: string,
+  targetName: string,
+  liveDirectories: readonly Pick<DriveItem, "id" | "name">[] = [],
+): boolean {
+  const targetKey = vaultNameKey(targetName);
+  for (const [vaultId, entry] of Object.entries(registry.vaults)) {
+    if (vaultId === selfVaultId) continue;
+    if (vaultNameKey(entry.canonicalName) === targetKey) return true;
+    if (entry.retainedNames.some((name) => vaultNameKey(name) === targetKey)) {
+      return true;
+    }
+    if (entry.intent && vaultNameKey(entry.intent.toName) === targetKey) {
+      return true;
+    }
+  }
+  for (const directory of liveDirectories) {
+    if (directory.id === selfVaultId) continue;
+    if (typeof directory.name === "string" && vaultNameKey(directory.name) === targetKey) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function registryClaimsVaultName(
+  registry: VaultNameRegistryV1,
+  key: string,
+): boolean {
+  return Object.values(registry.vaults).some((entry) =>
+    vaultNameKey(entry.canonicalName) === key
+    || entry.retainedNames.some((name) => vaultNameKey(name) === key)
+    || (entry.intent !== null && vaultNameKey(entry.intent.toName) === key)
+  );
+}
+
+function allRegisteredDevicesConfirmed(entry: VaultNameEntryV1): boolean {
+  return Object.values(entry.devices).every(
+    (revision) => revision >= entry.revision,
+  );
+}
+
+/** Release every retained historical name together once all devices are on
+ *  the current canonical revision. No timeout or manual release exists. */
+function releaseConfirmedVaultNames(entry: VaultNameEntryV1): boolean {
+  if (entry.retainedNames.length === 0) return false;
+  if (!allRegisteredDevicesConfirmed(entry)) return false;
+  entry.retainedNames = [];
+  return true;
+}
+
+function defaultLocalState(deviceId: string): VaultNameLocalStateV1 {
+  return {
+    version: 1,
+    deviceId,
+    scopeKey: "",
+    confirmedName: "",
+    confirmedRevision: 0,
+    waitNoticeActive: false,
+    occupiedNoticeFor: null,
+    initiatedTarget: null,
+    externalNoticeFor: null,
+  };
+}
+
+function normalizeLocalState(
+  raw: unknown,
+  scopeKey: string,
+): VaultNameLocalStateV1 {
+  const candidate = isRecord(raw) ? raw : null;
+  const rawDeviceId = typeof candidate?.deviceId === "string"
+    && candidate.deviceId.length > 0
+    ? candidate.deviceId
+    : "";
+  const deviceId = rawDeviceId || createVaultNameDeviceId();
+  const externalNoticeFor = isRecord(raw)
+    && (typeof raw.externalNoticeFor === "string" || raw.externalNoticeFor === null)
+    ? raw.externalNoticeFor
+    : null;
+  if (
+    !candidate
+    || candidate.version !== 1
+    || rawDeviceId === ""
+    || candidate.scopeKey !== scopeKey
+    || typeof candidate.confirmedName !== "string"
+    || typeof candidate.confirmedRevision !== "number"
+    || !Number.isSafeInteger(candidate.confirmedRevision)
+    || candidate.confirmedRevision < 0
+    || typeof candidate.waitNoticeActive !== "boolean"
+    || !(typeof candidate.occupiedNoticeFor === "string"
+      || candidate.occupiedNoticeFor === null)
+    || !(typeof candidate.initiatedTarget === "string"
+      || candidate.initiatedTarget === null)
+  ) {
+    return { ...defaultLocalState(deviceId), scopeKey };
+  }
+  return {
+    version: 1,
+    deviceId,
+    scopeKey,
+    confirmedName: candidate.confirmedName,
+    confirmedRevision: candidate.confirmedRevision,
+    waitNoticeActive: candidate.waitNoticeActive,
+    occupiedNoticeFor: candidate.occupiedNoticeFor,
+    initiatedTarget: candidate.initiatedTarget,
+    externalNoticeFor,
+  };
+}
+
+function sameLocalState(
+  left: VaultNameLocalStateV1,
+  right: VaultNameLocalStateV1,
+): boolean {
+  return left.version === right.version
+    && left.deviceId === right.deviceId
+    && left.scopeKey === right.scopeKey
+    && left.confirmedName === right.confirmedName
+    && left.confirmedRevision === right.confirmedRevision
+    && left.waitNoticeActive === right.waitNoticeActive
+    && left.occupiedNoticeFor === right.occupiedNoticeFor
+    && left.initiatedTarget === right.initiatedTarget
+    && left.externalNoticeFor === right.externalNoticeFor;
+}
+
+function createVaultNameDeviceId(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return [...bytes].map((value) => value.toString(16).padStart(2, "0")).join("");
+}
+
+function vaultScopeKey(scope: SyncScope): string {
+  return [
+    scope.accountId,
+    scope.driveId,
+    scope.vaultFolderId,
+    scope.filesRootId,
+  ].join("|");
+}
+
+function isCasConflict(error: unknown): boolean {
+  return error instanceof RemoteError && (
+    error.type === RemoteErrorType.Conflict
+    || error.type === RemoteErrorType.PreconditionFailed
+    || error.statusCode === 409
+    || error.statusCode === 412
+  );
+}
+
+/**
+ * Evaluates and persists the cloud-name gate before a sync round scans or
+ * plans anything. The first outcome that needs user action is durable in the
+ * shared registry and the local confirmation store before it is returned.
+ */
+export class VaultNameFollowingController {
+  constructor(
+    private readonly provider: SyncProviderV2,
+    private readonly getLocalName: () => string,
+    private readonly localStore: VaultNameLocalStateStore,
+  ) {}
+
+  async evaluate(scope: SyncScope): Promise<VaultNameGateOutcome> {
+    if ((scope.providerKind ?? "onedrive") !== "onedrive") {
+      return { kind: "proceed" };
+    }
+    const naming = this.provider.vaultNaming;
+    if (!naming) return { kind: "proceed" };
+    const vaultId = scope.vaultFolderId;
+    const scopeKey = vaultScopeKey(scope);
+    let local = normalizeLocalState(await this.localStore.read(), scopeKey);
+    let cachedSnapshot: RegistrySnapshot | null = null;
+    const currentCachedSnapshot = (): RegistrySnapshot | null => cachedSnapshot;
+
+    for (let step = 0; step < MAX_FOLLOWING_STEPS; step += 1) {
+      // The live folder is re-read every iteration. The registry snapshot is
+      // reused after our own successful writes and reloaded on a CAS conflict.
+      const liveFolder = await this.provider.getDriveItemMetadataById(vaultId);
+      if (!liveFolder || liveFolder.id !== vaultId || !liveFolder.folder || !liveFolder.name) {
+        return { kind: "fallback-existing-recovery", reason: "vault-folder-unavailable" };
+      }
+      // Our own successful writes already carry the new eTag/registry; only a
+      // CAS conflict discards that snapshot and forces a remote re-read.
+      const reusableSnapshot = currentCachedSnapshot();
+      const snapshot: RegistrySnapshot | null = reusableSnapshot?.eTag
+        ? reusableSnapshot
+        : await this.readRegistrySnapshot(naming);
+      cachedSnapshot = snapshot;
+      if (!snapshot) {
+        const registry = createVaultNameRegistry();
+        registry.vaults[vaultId] = createVaultNameEntry(liveFolder.name);
+        const content = serializeVaultNameRegistry(registry);
+        let created: { id: string; eTag: string };
+        try {
+          created = await naming.createVaultNameRegistry(content);
+        } catch (error) {
+          if (isCasConflict(error)) continue;
+          throw error;
+        }
+        cachedSnapshot = { ...created, registry };
+        continue;
+      }
+
+      const registry = snapshot.registry;
+      const entry = registry.vaults[vaultId];
+      if (!entry) {
+        const liveDirs = await naming.listVaultDirectories();
+        if (isVaultNameOccupied(registry, vaultId, liveFolder.name, liveDirs)) {
+          return { kind: "fallback-existing-recovery", reason: "baseline-name-occupied" };
+        }
+        const next = cloneVaultNameRegistry(registry);
+        next.vaults[vaultId] = createVaultNameEntry(liveFolder.name);
+        const write = await this.writeRegistry(naming, snapshot, next);
+        if (write === "conflict") continue;
+        continue;
+      }
+
+      if (entry.intent) {
+        const intent = entry.intent;
+        if (liveFolder.name === intent.toName) {
+          const next = cloneVaultNameRegistry(registry);
+          const nextEntry = next.vaults[vaultId];
+          nextEntry.canonicalName = intent.toName;
+          nextEntry.revision = intent.revision;
+          nextEntry.previousName = intent.fromName;
+          nextEntry.retainedNames = [
+            ...nextEntry.retainedNames.filter(
+              (name) => vaultNameKey(name) !== vaultNameKey(intent.toName),
+            ),
+            ...(vaultNameKey(intent.fromName) === vaultNameKey(intent.toName)
+              ? []
+              : [intent.fromName]),
+          ];
+          if (
+            intent.confirmInitiator !== false
+            && intent.initiatedBy in nextEntry.devices
+          ) {
+            nextEntry.devices[intent.initiatedBy] = Math.max(
+              nextEntry.devices[intent.initiatedBy] ?? 0,
+              intent.revision,
+            );
+          }
+          nextEntry.intent = null;
+          nextEntry.lastChangeWasUndo = intent.undo;
+          releaseConfirmedVaultNames(nextEntry);
+          const write = await this.writeRegistry(naming, snapshot, next);
+          if (write === "conflict") continue;
+          continue;
+        }
+        if (
+          intent.expectedFolderETag !== undefined
+          && liveFolder.eTag !== intent.expectedFolderETag
+        ) {
+          // The folder moved outside this intent (for example another device
+          // restored it). Drop only the stale intent and re-read live facts.
+          const next = cloneVaultNameRegistry(registry);
+          next.vaults[vaultId].intent = null;
+          const write = await this.writeRegistry(naming, snapshot, next);
+          if (write === "conflict") continue;
+          continue;
+        }
+        if (liveFolder.name === intent.fromName) {
+          const liveDirs = await naming.listVaultDirectories();
+          if (isVaultNameOccupied(registry, vaultId, intent.toName, liveDirs)) {
+            const next = cloneVaultNameRegistry(registry);
+            next.vaults[vaultId].intent = null;
+            const write = await this.writeRegistry(naming, snapshot, next);
+            if (write === "conflict") continue;
+            continue;
+          }
+          try {
+            await this.provider.renameItem(
+              this.getLocalName(),
+              "",
+              intent.toName,
+              vaultId,
+              liveFolder.eTag ?? "",
+            );
+          } catch (error) {
+            if (isCasConflict(error)) continue;
+            throw error;
+          }
+          continue;
+        }
+        return { kind: "fallback-existing-recovery", reason: "external-cloud-rename" };
+      }
+
+      if (liveFolder.name !== entry.canonicalName) {
+        const shouldNotify = local.externalNoticeFor !== liveFolder.name;
+        const nextLocal: VaultNameLocalStateV1 = {
+          ...local,
+          waitNoticeActive: false,
+          occupiedNoticeFor: null,
+          initiatedTarget: null,
+          externalNoticeFor: liveFolder.name,
+        };
+        if (!sameLocalState(local, nextLocal)) {
+          await this.localStore.write(nextLocal);
+          local = nextLocal;
+        }
+        return {
+          kind: "external-cloud-rename",
+          canonicalName: entry.canonicalName,
+          liveName: liveFolder.name,
+          shouldNotify,
+        };
+      }
+      const canonical = entry.canonicalName;
+      const localName = this.getLocalName();
+
+      if (!(local.deviceId in entry.devices)) {
+        const next = cloneVaultNameRegistry(registry);
+        next.vaults[vaultId].devices[local.deviceId] =
+          localName === canonical
+            ? entry.revision
+            : local.confirmedRevision > 0 && local.confirmedName === canonical
+              ? Math.min(local.confirmedRevision, entry.revision)
+              : 0;
+        const write = await this.writeRegistry(naming, snapshot, next);
+        if (write === "conflict") continue;
+        continue;
+      }
+
+      if (localName === canonical) {
+        const successNoticeDue = local.initiatedTarget === canonical
+          && local.confirmedRevision < entry.revision;
+        const nextLocal: VaultNameLocalStateV1 = {
+          ...local,
+          confirmedName: canonical,
+          confirmedRevision: entry.revision,
+          waitNoticeActive: false,
+          occupiedNoticeFor: null,
+          initiatedTarget: null,
+          externalNoticeFor: null,
+        };
+        if (!sameLocalState(local, nextLocal)) {
+          await this.localStore.write(nextLocal);
+          local = nextLocal;
+        }
+        const needsConfirmation = (entry.devices[local.deviceId] ?? 0) < entry.revision;
+        if (needsConfirmation) {
+          const next = cloneVaultNameRegistry(registry);
+          const nextEntry = next.vaults[vaultId];
+          nextEntry.devices[local.deviceId] = Math.max(
+            nextEntry.devices[local.deviceId] ?? 0,
+            entry.revision,
+          );
+          releaseConfirmedVaultNames(nextEntry);
+          const write = await this.writeRegistry(naming, snapshot, next);
+          if (write === "conflict") continue;
+        } else if (releaseConfirmedVaultNames(entry)) {
+          const next = cloneVaultNameRegistry(registry);
+          const nextEntry = next.vaults[vaultId];
+          nextEntry.retainedNames = [];
+          const write = await this.writeRegistry(naming, snapshot, next);
+          if (write === "conflict") continue;
+        }
+        return {
+          kind: "proceed",
+          ...(successNoticeDue ? { successNoticeName: canonical } : {}),
+        };
+      }
+
+      const isInitiator = local.confirmedRevision > 0
+        && local.confirmedName === canonical
+        && !local.waitNoticeActive;
+      if (isInitiator) {
+        const liveDirs = await naming.listVaultDirectories();
+        if (isVaultNameOccupied(registry, vaultId, localName, liveDirs)) {
+          const shouldNotify = local.occupiedNoticeFor !== localName;
+          const nextLocal: VaultNameLocalStateV1 = {
+            ...local,
+            occupiedNoticeFor: localName,
+            waitNoticeActive: false,
+            initiatedTarget: null,
+            externalNoticeFor: null,
+          };
+          if (!sameLocalState(local, nextLocal)) {
+            await this.localStore.write(nextLocal);
+            local = nextLocal;
+          }
+          return {
+            kind: "rename-occupied",
+            targetName: localName,
+            originalName: canonical,
+            shouldNotify,
+          };
+        }
+        const isUndo = entry.previousName === localName;
+        const nextLocal: VaultNameLocalStateV1 = {
+          ...local,
+          occupiedNoticeFor: null,
+          waitNoticeActive: false,
+          initiatedTarget: isUndo ? null : localName,
+          externalNoticeFor: null,
+        };
+        if (!sameLocalState(local, nextLocal)) {
+          await this.localStore.write(nextLocal);
+          local = nextLocal;
+        }
+        const next = cloneVaultNameRegistry(registry);
+        const nextEntry = next.vaults[vaultId];
+        if (isVaultNameOccupied(next, vaultId, localName)) {
+          // A registry writer won a concurrent reservation after the live
+          // directory probe; do not write an intent against an occupied name.
+          continue;
+        }
+        nextEntry.intent = {
+          revision: nextEntry.revision + 1,
+          fromName: nextEntry.canonicalName,
+          toName: localName,
+          undo: isUndo,
+          initiatedBy: local.deviceId,
+          ...(liveFolder.eTag !== undefined
+            ? { expectedFolderETag: liveFolder.eTag }
+            : {}),
+          confirmInitiator: true,
+        };
+        const write = await this.writeRegistry(naming, snapshot, next);
+        if (write === "conflict") continue;
+        continue;
+      }
+
+      const shouldNotify = !local.waitNoticeActive;
+      const suppressUndoNotice = entry.lastChangeWasUndo
+        && local.confirmedRevision >= entry.revision - 1;
+      const freshDevice = local.confirmedRevision === 0;
+      const nextLocal: VaultNameLocalStateV1 = {
+        ...local,
+        ...(freshDevice ? { confirmedName: localName } : {}),
+        waitNoticeActive: true,
+        occupiedNoticeFor: null,
+        initiatedTarget: null,
+        externalNoticeFor: null,
+      };
+      if (!sameLocalState(local, nextLocal)) {
+        await this.localStore.write(nextLocal);
+        local = nextLocal;
+      }
+      return {
+        kind: "wait-local-rename",
+        targetName: canonical,
+        shouldNotify: shouldNotify && !suppressUndoNotice,
+      };
+    }
+    return { kind: "fallback-existing-recovery", reason: "registry-did-not-converge" };
+  }
+
+  /** Fresh vault creation admission: no live directory, canonical name,
+   *  reserved old name or in-flight target may already occupy the name. */
+  async isNewVaultNameAvailable(name: string): Promise<boolean> {
+    const naming = this.provider.vaultNaming;
+    if (!naming) return true;
+    const key = vaultNameKey(name);
+    const liveDirs = await naming.listVaultDirectories();
+    if (liveDirs.some(
+      (directory) => typeof directory.name === "string"
+        && vaultNameKey(directory.name) === key,
+    )) {
+      return false;
+    }
+    const snapshot = await this.readRegistrySnapshot(naming);
+    if (!snapshot) return true;
+    return !registryClaimsVaultName(snapshot.registry, key);
+  }
+
+  /** First sync has no committed scope yet: a live directory with the local
+   *  name may be the folder it is about to join/adopt, but a name that has no
+   *  live folder and is only reserved in the registry must not be created. */
+  async allowsFirstRemoteScope(name: string): Promise<boolean> {
+    const naming = this.provider.vaultNaming;
+    if (!naming) return true;
+    const key = vaultNameKey(name);
+    const liveDirs = await naming.listVaultDirectories();
+    if (liveDirs.some(
+      (directory) => typeof directory.name === "string"
+        && vaultNameKey(directory.name) === key,
+    )) {
+      return true;
+    }
+    const snapshot = await this.readRegistrySnapshot(naming);
+    if (!snapshot) return true;
+    return !registryClaimsVaultName(snapshot.registry, key);
+  }
+
+  /**
+   * User's choice for an externally renamed cloud folder. Both choices
+   * re-read live facts first; restore renames by stable id + If-Match, adopt
+   * writes an intent against the live folder version and lets the normal gate
+   * publish it. A stale intent is cancelled by the expected folder eTag when
+   * the other device's choice already changed the folder.
+   */
+  async resolveExternalCloudRename(
+    scope: SyncScope,
+    choice: "restore" | "adopt",
+  ): Promise<"resolved" | "adopt-occupied" | "restore-occupied" | "changed"> {
+    const naming = this.provider.vaultNaming;
+    if (!naming) return "changed";
+    const vaultId = scope.vaultFolderId;
+    const scopeKey = vaultScopeKey(scope);
+    let local = normalizeLocalState(await this.localStore.read(), scopeKey);
+    for (let step = 0; step < MAX_FOLLOWING_STEPS; step += 1) {
+      const liveFolder = await this.provider.getDriveItemMetadataById(vaultId);
+      if (!liveFolder || liveFolder.id !== vaultId || !liveFolder.folder || !liveFolder.name) {
+        return "changed";
+      }
+      const snapshot = await this.readRegistrySnapshot(naming);
+      if (!snapshot) return "changed";
+      const registry = snapshot.registry;
+      const entry = registry.vaults[vaultId];
+      if (!entry) return "changed";
+      if (liveFolder.name === entry.canonicalName) return "resolved";
+      if (entry.intent) {
+        if (entry.intent.toName === liveFolder.name) return "resolved";
+        if (entry.intent.fromName === liveFolder.name) return "changed";
+      }
+      if (choice === "restore") {
+        const liveDirs = await naming.listVaultDirectories();
+        if (isVaultNameOccupied(registry, vaultId, entry.canonicalName, liveDirs)) {
+          return "restore-occupied";
+        }
+        try {
+          await this.provider.renameItem(
+            this.getLocalName(),
+            "",
+            entry.canonicalName,
+            vaultId,
+            liveFolder.eTag ?? "",
+          );
+        } catch (error) {
+          if (isCasConflict(error)) continue;
+          throw error;
+        }
+        continue;
+      }
+      const targetName = liveFolder.name;
+      const liveDirs = await naming.listVaultDirectories();
+      if (isVaultNameOccupied(registry, vaultId, targetName, liveDirs)) {
+        return "adopt-occupied";
+      }
+      const next = cloneVaultNameRegistry(registry);
+      const nextEntry = next.vaults[vaultId];
+      nextEntry.intent = {
+        revision: nextEntry.revision + 1,
+        fromName: nextEntry.canonicalName,
+        toName: targetName,
+        undo: false,
+        initiatedBy: local.deviceId,
+        ...(liveFolder.eTag !== undefined
+          ? { expectedFolderETag: liveFolder.eTag }
+          : {}),
+        confirmInitiator: false,
+      };
+      const write = await this.writeRegistry(naming, snapshot, next);
+      if (write === "conflict") continue;
+      const nextLocal: VaultNameLocalStateV1 = {
+        ...local,
+        waitNoticeActive: false,
+        occupiedNoticeFor: null,
+        initiatedTarget: null,
+        externalNoticeFor: null,
+      };
+      if (!sameLocalState(local, nextLocal)) {
+        await this.localStore.write(nextLocal);
+        local = nextLocal;
+      }
+      return "resolved";
+    }
+    return "changed";
+  }
+
+  /**
+   * Reset / stop-sync deregistration: remove this device from the active
+   * waiting set so it no longer blocks old-name release, then forget the
+   * local confirmation. Best effort on the network — if the registry write
+   * fails, clearing the local confirmation still lets the next sync
+   * re-register this same device id and confirm the current revision.
+   */
+  async unregisterCurrentDevice(): Promise<void> {
+    const raw = await this.localStore.read();
+    const candidate = isRecord(raw) ? raw : null;
+    const deviceId = typeof candidate?.deviceId === "string"
+      ? candidate.deviceId
+      : "";
+    const rawScopeKey = typeof candidate?.scopeKey === "string"
+      ? candidate.scopeKey
+      : "";
+    const vaultId = rawScopeKey.split("|")[2] ?? "";
+    if (!deviceId) return;
+    let failure: unknown = null;
+    try {
+      const naming = this.provider.vaultNaming;
+      if (!naming || !vaultId) return;
+      for (let step = 0; step < MAX_FOLLOWING_STEPS; step += 1) {
+        const snapshot = await this.readRegistrySnapshot(naming);
+        if (!snapshot) break;
+        const entry = snapshot.registry.vaults[vaultId];
+        if (!entry || !(deviceId in entry.devices)) break;
+        const next = cloneVaultNameRegistry(snapshot.registry);
+        const nextEntry = next.vaults[vaultId];
+        delete nextEntry.devices[deviceId];
+        releaseConfirmedVaultNames(nextEntry);
+        const write = await this.writeRegistry(naming, snapshot, next);
+        if (write === "conflict") continue;
+        break;
+      }
+    } catch (error) {
+      failure = error;
+    } finally {
+      await this.localStore.write({
+        ...defaultLocalState(deviceId),
+        scopeKey: "",
+      });
+    }
+    if (failure) {
+      throw failure instanceof Error
+        ? failure
+        : new Error("Vault name deregistration failed");
+    }
+  }
+
+  private async readRegistrySnapshot(
+    naming: NamingProvider,
+  ): Promise<RegistrySnapshot | null> {
+    const raw = await naming.readVaultNameRegistry();
+    if (!raw) return null;
+    return {
+      id: raw.id,
+      eTag: raw.eTag,
+      registry: parseVaultNameRegistry(raw.content),
+    };
+  }
+
+  private async writeRegistry(
+    naming: NamingProvider,
+    snapshot: RegistrySnapshot,
+    next: VaultNameRegistryV1,
+  ): Promise<"written" | "conflict"> {
+    const content = serializeVaultNameRegistry(next);
+    try {
+      const result = await naming.updateVaultNameRegistry(
+        snapshot.id,
+        snapshot.eTag,
+        content,
+      );
+      snapshot.eTag = result.eTag;
+      snapshot.registry = next;
+      return "written";
+    } catch (error) {
+      if (isCasConflict(error)) {
+        // Force the next loop iteration to reload instead of reusing the
+        // stale optimistic snapshot.
+        snapshot.eTag = "";
+        return "conflict";
+      }
+      throw error;
+    }
+  }
+}

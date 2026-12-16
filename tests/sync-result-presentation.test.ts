@@ -2,10 +2,15 @@ import { describe, expect, it } from "vitest";
 import { I18n } from "../src/i18n";
 import type { SyncResult } from "../src/sync/sync-executor";
 import type { FileProgress } from "../src/sync/sync-progress";
+import type { SyncHistoryEntry } from "../src/sync/state-manager";
 import { SyncActionType } from "../src/sync/types";
 import {
+  formatSyncHistoryDurationSeconds,
   formatSyncResultMessage,
   isSyncResultFullyComplete,
+  resolveSyncHistoryDisplayTimeMs,
+  resolveSyncHistoryDurationMs,
+  resolveSyncHistoryRecordSpan,
   resolveSyncPendingAttentionCounts,
   resolveSyncHistoryStatus,
 } from "../src/ui/sync-result-presentation";
@@ -332,5 +337,100 @@ describe("sync result presentation", () => {
         component: "ordinary-remote",
       },
     }))).toBe("partial");
+  });
+});
+
+describe("sync history duration presentation", () => {
+  const historyEntry = (
+    overrides: Partial<SyncHistoryEntry> = {},
+  ): SyncHistoryEntry => ({
+    id: "run",
+    mode: "auto",
+    status: "partial",
+    startedAt: 1_797_292_616_871,
+    endedAt: 1_797_296_422_871,
+    uploaded: 0,
+    downloaded: 0,
+    deleted: 0,
+    conflicts: 0,
+    skipped: 0,
+    errors: 1,
+    message: "",
+    files: [],
+    ...overrides,
+  });
+
+  it("only shows the executor-measured duration and does not infer it from old timestamps", () => {
+    const measured = historyEntry({
+      recovery: {
+        state: "blocked",
+        total: 3,
+        settled: 0,
+        remaining: 3,
+        updatedAt: 1_797_296_422_871,
+        blockReason: "facts-changed",
+      },
+      runFacts: {
+        termination: "normal",
+        ordinaryPlanning: "not-entered",
+        userFileChanges: "none",
+        timing: { startedAt: 1_797_296_417_401, durationMs: 5_470 },
+      },
+    });
+    expect(resolveSyncHistoryDurationMs(measured)).toBe(5_470);
+    expect(formatSyncHistoryDurationSeconds(measured)).toBe("5s");
+    const legacy = historyEntry({
+      startedAt: 1_000,
+      endedAt: 7_000,
+    });
+    expect(resolveSyncHistoryDurationMs(legacy)).toBeNull();
+    expect(formatSyncHistoryDurationSeconds(legacy)).toBe("—");
+  });
+
+  it("does not treat a legacy recovery event's lifetime as a sync duration", () => {
+    const legacy = historyEntry({
+      recovery: {
+        state: "blocked",
+        total: 3,
+        settled: 0,
+        remaining: 3,
+        updatedAt: 1_797_296_422_871,
+        blockReason: "facts-changed",
+      },
+    });
+    expect(resolveSyncHistoryDurationMs(legacy)).toBeNull();
+    expect(formatSyncHistoryDurationSeconds(legacy)).toBe("—");
+  });
+
+  it("records the executor span instead of a pre-run dispatch wait", () => {
+    expect(resolveSyncHistoryRecordSpan(
+      {
+        timing: { startedAt: 1_797_296_422_871, durationMs: 5_470 },
+      },
+      1_797_292_616_871,
+      1_797_296_422_871,
+    )).toEqual({
+      startedAt: 1_797_296_422_871,
+      endedAt: 1_797_296_428_341,
+    });
+    expect(resolveSyncHistoryRecordSpan(
+      undefined,
+      1_797_292_616_871,
+      1_797_296_422_871,
+    )).toEqual({
+      startedAt: 1_797_292_616_871,
+      endedAt: 1_797_296_422_871,
+    });
+  });
+
+  it("uses the completed time as the one history display time", () => {
+    expect(resolveSyncHistoryDisplayTimeMs(historyEntry({
+      startedAt: 1_000,
+      endedAt: 7_000,
+    }))).toBe(7_000);
+    expect(resolveSyncHistoryDisplayTimeMs(historyEntry({
+      startedAt: 1_000,
+      endedAt: 0,
+    }))).toBe(1_000);
   });
 });

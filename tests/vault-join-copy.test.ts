@@ -11,6 +11,10 @@ import { I18n } from "../src/i18n";
  * ④列表顶部说明拆成两步行进（改名 → 重新同步），不再把所有机制塞进一句；
  * ⑤新增「新建仓库」逐字门槛的文案。
  *
+ * 2026-12-16 用户把两个选项说明改为作用解释：加入＝接入云端已有资料并和
+ * 其他设备合并；新建＝新建云端空间、只有同名仓库可以加入。列表底部同时新增
+ * 「前往更名」主按钮（复用改名跟随的文案与宿主仓库管理命令）。
+ *
  * 改名之后那屏（「要加入这个仓库吗？」）在 review 时被撤下：真正的"接管另一条
  * 同步线"需要换掉已提交 envelope 并退役全部锚点，是独立的高风险改动；当时那个
  * 按钮点击后什么都不做，属假出口，连同它的文案一并删除。
@@ -47,16 +51,16 @@ describe("vault join offer copy", () => {
     expect(zh.t("vaultJoin.offerBody")).not.toContain("{count}");
   });
 
-  it("keeps each option description to the single thing it does", () => {
+  it("explains what each option does instead of restating its title", () => {
     const zh = new I18n("zh-cn");
 
     expect(zh.t("vaultJoin.offerJoinTitle")).toBe("加入云端仓库");
     expect(zh.t("vaultJoin.offerJoinDesc")).toBe(
-      "从云端已有的仓库里选一个加入。",
+      "接入云端已有资料，和其他设备合并。",
     );
     expect(zh.t("vaultJoin.offerFreshTitle")).toBe("作为新仓库同步");
     expect(zh.t("vaultJoin.offerFreshDesc")).toBe(
-      "忽略云端已有仓库，作为新仓库同步。",
+      "新建云端空间，只有同名仓库可以加入。",
     );
     // 「可复制仓库名称」已删：复制由列表行内图标直接表达。
     expect(zh.t("vaultJoin.offerJoinDesc")).not.toContain("复制");
@@ -136,7 +140,10 @@ describe("vault join offer copy", () => {
       "A sync is only established between repositories with the same name.",
     );
     expect(en.t("vaultJoin.offerJoinDesc")).toBe(
-      "Pick one of the existing cloud repositories to join.",
+      "Connect to the content already in the cloud and merge with your other devices.",
+    );
+    expect(en.t("vaultJoin.offerFreshDesc")).toBe(
+      "Create a new cloud space; only a repository with the same name can join it.",
     );
     expect(en.t("vaultJoin.listGuideStepRename")).toBe(
       "Rename this vault to any name below.",

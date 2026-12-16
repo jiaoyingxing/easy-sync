@@ -104,6 +104,20 @@ export type DeltaPageCallback = (
   page: DeltaPageSnapshot,
 ) => void | Promise<void>;
 
+/**
+ * 传输进度回调：字节位置给界面；可选的 `setPayloadActive` 是同一传输的
+ * 载荷窗口开关。提供方在真正发/收文件字节的请求开始前调用 `true`，该请求
+ * 结算（成功或失败）后调用 `false`；重试退避、建父目录、会话创建、回读等
+ * 不移动载荷的等待留在 `false` 段。没有该方法的旧回调保持原语义：首个
+ * 进度回调开表，调用结算时闭表。
+ */
+export type TransferProgressCallback = ((
+  downloaded: number,
+  total: number,
+) => void) & {
+  setPayloadActive?: (active: boolean) => void;
+};
+
 /** Stable Graph identities that define the remote side of one vault. */
 export interface RemoteVaultScope {
   driveId: string;

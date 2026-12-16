@@ -23,6 +23,11 @@ import { RemoteError, RemoteErrorType } from "../src/remote/errors";
 import type { DriveItem, RemoteVaultScope } from "../src/onedrive/types";
 import type { FakeWebDavProfile } from "./helpers/fake-webdav";
 import {
+  createFileTransferMetrics,
+  type ExecutionMetrics,
+} from "../src/sync/executor-metrics";
+import { TransferMetricsTracker } from "../src/sync/transfer-rate";
+import {
   installWebDavProbeFixture,
   WEBDAV_TEST_ENDPOINT,
   WEBDAV_TEST_PASSWORD,
@@ -677,6 +682,59 @@ describe("WebDAV provider 上传", () => {
     );
     expect(mkcolIndex).toBeGreaterThanOrEqual(0);
     expect(putIndex).toBeGreaterThan(mkcolIndex);
+  });
+
+  it("上传忙碌窗口只计真实 PUT，不含建父目录等待（整包累计口径）", async () => {
+    fixture.fake.setProfiles(["strict"]);
+    const delay = (ms: number): Promise<void> =>
+      new Promise((resolve) => setTimeout(resolve, ms));
+    let measurePayload = false;
+    const timedTransport: WebDavTransport = async (request) => {
+      if (measurePayload && request.method === "MKCOL") await delay(600);
+      if (measurePayload && request.method === "PUT") await delay(300);
+      return fixture.transport(request);
+    };
+    const client = new WebDavClient({
+      endpoint,
+      credentials,
+      transport: timedTransport,
+    });
+    await client.initialize();
+    measurePayload = true;
+    const provider = new WebDavProvider({ client, now: () => FIXED_NOW });
+    expect(provider.profile.byteSignal).toBe("whole-body");
+    const metrics = {
+      fileTransfers: {
+        upload: createFileTransferMetrics(),
+        download: createFileTransferMetrics(),
+      },
+    } as unknown as ExecutionMetrics;
+    const tracker = new TransferMetricsTracker(
+      () => metrics,
+      () => provider,
+    );
+    const bytes = new ArrayBuffer(512 * 1024);
+    const startedAt = Date.now();
+    const uploaded = await tracker.trackTransfer(
+      "upload",
+      undefined,
+      (report) => provider.uploadFile(
+        "vault",
+        "fresh/window.bin",
+        bytes,
+        report,
+      ),
+    );
+    expect(uploaded.id).toBe("fresh/window.bin");
+    // MKCOL ~600 ms precedes the PUT; the old whole-call window would book
+    // the full call (≥900 ms) as busy. Only the PUT (~300 ms) is payload time.
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(850);
+    expect(metrics.fileTransfers.upload.busyMs).toBeGreaterThanOrEqual(250);
+    expect(metrics.fileTransfers.upload.busyMs).toBeLessThan(600);
+    const whole = tracker.getWholeBodyTransferFacts();
+    expect(whole.upload.bytes).toBe(512 * 1024);
+    expect(whole.upload.ms).toBeGreaterThanOrEqual(250);
+    expect(whole.upload.ms).toBeLessThan(600);
   });
 
   it("坚果云画像：条件创建不可用时走唯一临时名 + MOVE，目标已存在不覆盖", async () => {

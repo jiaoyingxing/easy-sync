@@ -27,6 +27,7 @@ import {
 } from "../src/sync/sync-protocol-v3";
 import { parseSharedSyncProtocolV2 } from "../src/sync/sync-protocol-v2";
 import { isSyncScope, sameSyncScope } from "../src/sync/types";
+import { VaultNameFollowingController } from "../src/sync/vault-name-following";
 import {
   buildWebDavScopeFields,
   webDavScopeFieldsToSyncScope,
@@ -158,6 +159,44 @@ describe("W2b2b2 B：确认轮", () => {
       expect(harness.fake.requests.some(
         (request) => request.decodedPath === `${harness.fake.rootPath}/note.md`,
       )).toBe(true);
+    } finally {
+      await harness.dispose();
+    }
+  });
+});
+
+describe("WebDAV never enters the OneDrive vault-name gate", () => {
+  it("does not consult the bound OneDrive naming controller on first sync or later rounds", async () => {
+    const harness = await createWebDavColdStartHarness({
+      profiles: NUTSTORE_PROFILES,
+    });
+    try {
+      const listVaultDirectories = vi.fn(async () => {
+        throw new Error("OneDrive vault listing was reached for WebDAV");
+      });
+      const getDriveItemMetadataById = vi.fn(async () => {
+        throw new Error("OneDrive folder metadata was reached for WebDAV");
+      });
+      harness.executor.setVaultNameFollowing(new VaultNameFollowingController(
+        {
+          vaultNaming: { listVaultDirectories },
+          getDriveItemMetadataById,
+        } as never,
+        () => harness.vaultName,
+        { read: async () => null, write: async () => undefined },
+      ));
+
+      expect((await harness.runRound("manual")).message)
+        .toBe("result.pausedForReview");
+      const confirmed = await harness.confirmRound(
+        harness.state.planReviewAuthorization!,
+      );
+      expect(confirmed).toMatchObject({ success: true, errors: 0 });
+
+      const steady = await harness.runRound("manual");
+      expect(steady).toMatchObject({ success: true, errors: 0 });
+      expect(listVaultDirectories).not.toHaveBeenCalled();
+      expect(getDriveItemMetadataById).not.toHaveBeenCalled();
     } finally {
       await harness.dispose();
     }

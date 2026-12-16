@@ -28,6 +28,7 @@ import type {
   ExecutionMetrics,
   InFlightTransfer,
 } from "./executor-metrics";
+import type { TransferProgressCallback } from "./provider-types";
 
 export interface TransferRateFactsV1 {
   uploadBytes?: number;
@@ -703,43 +704,88 @@ export class TransferMetricsTracker {
   async trackTransfer<T>(
     direction: "upload" | "download",
     onProgress: ((downloaded: number, total: number) => void) | undefined,
-    transfer: (report: (downloaded: number, total: number) => void) => Promise<T>,
+    transfer: (report: TransferProgressCallback) => Promise<T>,
   ): Promise<T> {
     const runMetrics = this.currentMetrics();
     const wholeBodyWindow = this.providerReportsWholeBodyTransfers()
       ? this.wholeBodyRateWindowFor(runMetrics)
       : null;
     let wholeBodyCounted = false;
+    let wholeBodySegmentOpen = false;
     let wholeBodySucceeded = false;
+    let declaredTotal = 0;
+    let payloadActive = false;
+    let busyOpened = false;
+    let explicitActivity = false;
     const handle: InFlightTransfer = {
       direction,
       bytesSoFar: 0,
       startedAt: 0,
     };
     this.inFlightTransfers.add(handle);
-    try {
-      const result = await transfer((downloaded, total) => {
-        // The busy span opens on the call's FIRST progress callback, including
-        // a pre-dispatch (0, size) signal — whole-body transports (simple PUT
-        // ≤4 MiB, the requestUrl whole-buffer fallback) move every byte before
-        // their only downloaded>0 report; opening on bytes alone books ~0 ms
-        // of busy time for the whole payload and the sampler folds MB-per-ms
-        // samples (真机 2026-10-28: 2694.5 MB/s on opening). A call that never
-        // fires a callback still owns no busy time.
-        if (handle.startedAt === 0) {
-          handle.startedAt = Date.now();
-          this.beginTransferBusy(direction, runMetrics);
-          if (wholeBodyWindow !== null) {
-            wholeBodyCounted = wholeBodyWindow.beginTransfer(
-              direction,
-              total,
-              handle.startedAt,
-            );
-          }
+    const report = ((
+      downloaded: number,
+      total: number,
+    ) => {
+      // Compatibility path (no setPayloadActive use): the busy span opens on
+      // the call's FIRST progress callback, including a pre-dispatch (0, size)
+      // signal — whole-body transports (simple PUT ≤4 MiB, the requestUrl
+      // whole-buffer fallback) move every byte before their only downloaded>0
+      // report; opening on bytes alone books ~0 ms of busy time for the whole
+      // payload and the sampler folds MB-per-ms samples (真机 2026-10-28:
+      // 2694.5 MB/s on opening). A call that never fires a callback still owns
+      // no busy time. Providers that know their real payload requests pause
+      // this provisional span right after their pre-dispatch progress and
+      // reopen it only around the request itself.
+      declaredTotal = total;
+      if (!explicitActivity && handle.startedAt === 0) {
+        handle.startedAt = Date.now();
+        payloadActive = true;
+        busyOpened = true;
+        this.beginTransferBusy(direction, runMetrics);
+        if (wholeBodyWindow !== null) {
+          wholeBodyCounted = wholeBodyWindow.beginTransfer(
+            direction,
+            total,
+            handle.startedAt,
+          );
+          wholeBodySegmentOpen = wholeBodyCounted;
         }
-        if (downloaded !== handle.bytesSoFar) handle.bytesSoFar = downloaded;
-        onProgress?.(downloaded, total);
-      });
+      }
+      if (downloaded !== handle.bytesSoFar) handle.bytesSoFar = downloaded;
+      onProgress?.(downloaded, total);
+    }) as TransferProgressCallback;
+    // Providers call this immediately before/after each real payload request.
+    // false closes this transfer's contribution to the direction's busy union;
+    // retry sleeps, directory checks and session setup happen while paused.
+    report.setPayloadActive = (active: boolean) => {
+      explicitActivity = true;
+      if (active === payloadActive) return;
+      const now = Date.now();
+      payloadActive = active;
+      if (active) {
+        if (handle.startedAt === 0) handle.startedAt = now;
+        busyOpened = true;
+        this.beginTransferBusy(direction, runMetrics);
+        if (wholeBodyWindow !== null && wholeBodyCounted && !wholeBodySegmentOpen) {
+          wholeBodyWindow.beginTransfer(direction, declaredTotal, now);
+          wholeBodySegmentOpen = true;
+        }
+      } else {
+        if (busyOpened) {
+          this.endTransferBusy(direction, runMetrics);
+          busyOpened = false;
+        }
+        if (wholeBodyWindow !== null && wholeBodySegmentOpen) {
+          // Close this payload segment without landing bytes: a retry may
+          // reopen it, and the successful call credits its bytes once below.
+          wholeBodyWindow.endTransfer(direction, true, 0, now);
+          wholeBodySegmentOpen = false;
+        }
+      }
+    };
+    try {
+      const result = await transfer(report);
       wholeBodySucceeded = true;
       return result;
     } catch (error) {
@@ -753,19 +799,40 @@ export class TransferMetricsTracker {
       throw error;
     } finally {
       this.inFlightTransfers.delete(handle);
-      // A call owns busy time once it has fired any progress callback (its
-      // span opened); a call that failed before signalling anything never
-      // opened one. A signalled call that still settles byte-less books its
-      // burn as byte-less busy time — the sampler's zero fact, not a rate.
-      if (handle.startedAt > 0) this.endTransferBusy(direction, runMetrics);
+      const settledAt = Date.now();
+      // A call owns busy time while its payload span is open (legacy
+      // callbacks open it on their first progress; providers with explicit
+      // request windows may have paused it between attempts). A signalled
+      // call that still settles byte-less books only those open spans — the
+      // sampler's zero fact, not a rate.
+      if (payloadActive) {
+        payloadActive = false;
+        if (busyOpened) {
+          this.endTransferBusy(direction, runMetrics);
+          busyOpened = false;
+        }
+        if (wholeBodyWindow !== null && wholeBodySegmentOpen) {
+          wholeBodyWindow.endTransfer(direction, true, 0, settledAt);
+          wholeBodySegmentOpen = false;
+        }
+      } else if (busyOpened) {
+        this.endTransferBusy(direction, runMetrics);
+        busyOpened = false;
+      }
       // 整包窗口必须收口（在飞快照不能永久挂着），但只有成功包把字节
       // 计入样本：失败包记 0 字节，免得把半包算成吞吐。
-      if (wholeBodyWindow !== null && wholeBodyCounted) {
+      if (
+        wholeBodyWindow !== null
+        && wholeBodyCounted
+        && wholeBodySucceeded
+        && handle.bytesSoFar > 0
+      ) {
+        wholeBodyWindow.beginTransfer(direction, declaredTotal, settledAt);
         wholeBodyWindow.endTransfer(
           direction,
           true,
-          wholeBodySucceeded ? handle.bytesSoFar : 0,
-          Date.now(),
+          handle.bytesSoFar,
+          settledAt,
         );
       }
     }
@@ -806,6 +873,22 @@ export class TransferMetricsTracker {
       this.wholeBodyRateWindows.set(metrics, window);
     }
     return window;
+  }
+}
+
+/**
+ * Run one real payload request with the progress callback's busy window open.
+ * A thrown, aborted or timed-out request still closes the window.
+ */
+export async function withPayloadActivity<T>(
+  setActive: ((active: boolean) => void) | undefined,
+  run: () => Promise<T>,
+): Promise<T> {
+  setActive?.(true);
+  try {
+    return await run();
+  } finally {
+    setActive?.(false);
   }
 }
 

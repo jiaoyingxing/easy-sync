@@ -20,6 +20,10 @@ import {
   type HostPlatformFacts,
 } from "../obsidian-compat";
 import { UpdateReminderModal } from "./update-reminder-modal";
+import {
+  copyVaultRenameName, isVaultRenameIssueCode, openHostVaultManager,
+  renderVaultRenamePendingIssue,
+} from "./vault-rename-row";
 import { releasePageUrl } from "../update-notes";
 import type EasySyncPlugin from "../main";
 import type { CommunityPluginAdoptionRow } from "../main";
@@ -100,7 +104,7 @@ import {
   shouldAutoSettleIdenticalRecovery,
   type MutationRecoveryDisplayState,
 } from "./mutation-recovery-presentation";
-import { resolveSyncPendingAttentionCounts } from "./sync-result-presentation";
+import { formatSyncHistoryMeta, resolveSyncHistoryDisplayTimeMs, resolveSyncPendingAttentionCounts } from "./sync-result-presentation";
 import type { LocalOnlyEntryRowV1 } from "../sync/local-only-copies";
 import { parseCommunityPluginBundlePath } from "../sync/community-plugin-bundle";
 import { collectLocalDeleteDecisionCoveredPaths } from "../sync/local-delete-decision";
@@ -1356,7 +1360,9 @@ export function isDecisionRowKey(key: string): boolean {
     // 更新提示行：唯一出口（「去更新」）只在展开区，默认展开（2026-10-28 拍板）。
     || key.startsWith("update:")
     // 文件夹决策行：原因与唯一出口在展开区，默认展开（2026-12-04 用户目测）。
-    || FOLDER_DECISION_ISSUE_CODES.has(issueCodeFromRowKey(key) ?? "");
+    || FOLDER_DECISION_ISSUE_CODES.has(issueCodeFromRowKey(key) ?? "")
+    // 仓库改名行同样把原因和宿主更名出口放在展开区，且没有可替代的顶部动作。
+    || isVaultRenameIssueCode(issueCodeFromRowKey(key));
 }
 
 /** 成批的待确认删除：同一区域会出现两条及以上逐条删除行——与界面给出批量
@@ -5302,6 +5308,17 @@ export class EasySyncSyncView extends ItemView {
     if (rowKey) details.dataset.easySyncPlanRow = rowKey;
     const summary = details.createEl("summary", "easy-sync-tree-row");
     this.addCollapseIcon(summary);
+    if (isVaultRenameIssueCode(issue.issueCode)) {
+      renderVaultRenamePendingIssue({ details, summary, issue, t,
+        isMobile: this.platformFacts.isMobile,
+        onOpenVaultManager: () => openHostVaultManager(this.plugin.app),
+        onCopyName: (name) => copyVaultRenameName(name, this.plugin.noticeCenter, t),
+        onResolveExternal: (actions, choice) => {
+          void this.runItemAction(actions, () =>
+            this.plugin.resolveVaultNameExternalChoice(choice));
+        } });
+      return;
+    }
     // 设备级记录异常行没有路径，不能套用普通文件行的空路径＋文件夹图标＋
     // 「未同步」；标题、图标与状态 chip 仍借用同一组槽位，不新增载体
     // （2026-12-03 用户过目：旧形态看不懂「仅云端文件记录」是什么）。
@@ -6156,7 +6173,7 @@ export class EasySyncSyncView extends ItemView {
       });
       const main = summary.createSpan("easy-sync-history-main");
       main.createSpan("easy-sync-history-time").setText(
-        formatUserDateTime(entry.endedAt, this.plugin.i18n.language),
+        formatUserDateTime(resolveSyncHistoryDisplayTimeMs(entry), this.plugin.i18n.language),
       );
       main.createSpan(`easy-sync-history-status is-${entry.status}`).setText(
         t(`syncView.history.status.${entry.status}`),
@@ -6187,10 +6204,7 @@ export class EasySyncSyncView extends ItemView {
   ): void {
     const t = this.plugin.i18n.t.bind(this.plugin.i18n);
     {
-      const seconds = Math.max(0, Math.round((entry.endedAt - entry.startedAt)/1000));
-      body.createDiv("easy-sync-history-meta").setText(
-        t("syncView.history.meta", { mode: t(`syncView.history.mode.${entry.mode}`), seconds }),
-      );
+      body.createDiv("easy-sync-history-meta").setText(formatSyncHistoryMeta(entry, t));
       const runMessage = (entry.message ?? "").trim();
       if (entry.status !== "success" && runMessage) {
         body.createDiv("easy-sync-history-result").setText(runMessage);

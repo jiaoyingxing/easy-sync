@@ -198,6 +198,7 @@ export function resolveSyncNoticeOutcome(
   if (result.authExpired) return { kind: "authExpired", count: 0 };
   if (context.pausedForReview) return { kind: "review", count: 0 };
   if (context.cancelled) return { kind: "cancelled", count: 0 };
+  if (result.vaultNameFollowingPending === true) return null;
   if (result.errors > 0 || !result.success) {
     return {
       kind: "failed",

@@ -354,3 +354,12 @@ export class SyncRoundContext<
     }
   }
 }
+
+/** Freeze the executor's measured span on the result before it reaches Main. */
+export function stampSyncRunTiming(result: SyncResult, startedAt: number): number {
+  const durationMs = Math.max(0, Date.now() - startedAt);
+  if (result.runFacts) {
+    result.runFacts.timing = { startedAt, durationMs };
+  }
+  return durationMs;
+}

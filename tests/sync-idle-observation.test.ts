@@ -173,8 +173,16 @@ function comparableResultDimensions(result: SyncResult) {
     networkFailureErrors: result.networkFailureErrors,
     authExpired: result.authExpired,
     disposition: result.disposition ?? null,
-    runFacts: result.runFacts ?? null,
+    runFacts: comparableRunFacts(result.runFacts),
   };
+}
+
+function comparableRunFacts(
+  facts: SyncResult["runFacts"],
+): SyncResult["runFacts"] | null {
+  if (!facts) return null;
+  const { timing: _timing, ...stableFacts } = facts;
+  return stableFacts;
 }
 type ComparableResult = ReturnType<typeof comparableResultDimensions>;
 

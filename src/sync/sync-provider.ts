@@ -52,6 +52,7 @@ import type {
   RemoteItemVersion,
   RemoteMetadataReason,
   RemoteVaultScope,
+  TransferProgressCallback,
   UploadResult,
 } from "./provider-types";
 import type {
@@ -71,11 +72,10 @@ import type {
 
 // ---- 逐字镜像块：client.ts 私有类型（未导出，无法 import，同形声明）----
 
-/** 镜像 client.ts 私有 `UploadProgressCallback`。 */
-type UploadProgressCallback = (
-  uploadedBytes: number,
-  totalBytes: number,
-) => void;
+/**
+ * 镜像 client.ts 私有 `UploadProgressCallback`；普通回调仍可赋值，可选的载荷窗口开关见下。
+ */
+type UploadProgressCallback = TransferProgressCallback;
 
 /** 镜像 client.ts 私有 `DownloadToPathResult`。 */
 interface DownloadToPathResult {
@@ -215,7 +215,7 @@ export interface ProviderTransferGroup {
     downloadUrl?: string,
     driveItemId?: string,
     fileSize?: number,
-    onProgress?: (downloaded: number, total: number) => void,
+    onProgress?: TransferProgressCallback,
   ): Promise<ArrayBuffer>;
   downloadFileToPath(
     vaultName: string,
@@ -226,7 +226,7 @@ export interface ProviderTransferGroup {
     driveItemId?: string,
     fileSize?: number,
     expectedSha256?: string,
-    onProgress?: (downloaded: number, total: number) => void,
+    onProgress?: TransferProgressCallback,
   ): Promise<DownloadToPathResult>;
   // ---- 下载策略（每轮提示） ----
   resetDownloadStrategy(): void;
@@ -391,7 +391,7 @@ export interface ProviderResumableDownloadGroup {
     driveItemId?: string,
     fileSize?: number,
     expectedSha256?: string,
-    onProgress?: (downloaded: number, total: number) => void,
+    onProgress?: TransferProgressCallback,
     shouldContinue?: () => boolean,
   ): Promise<DownloadToPathResult>;
 }
@@ -405,7 +405,7 @@ export interface ProviderLanTransferGroup {
     downloadUrl: string | undefined,
     driveItemId: string | undefined,
     fileSize: number,
-    onProgress: ((downloaded: number, total: number) => void) | undefined,
+    onProgress: TransferProgressCallback | undefined,
     lanHint: LanContentHint,
   ): Promise<ArrayBuffer>;
   downloadToPathWithLan(
@@ -417,7 +417,7 @@ export interface ProviderLanTransferGroup {
     driveItemId: string | undefined,
     fileSize: number,
     expectedSha256: string | undefined,
-    onProgress: ((downloaded: number, total: number) => void) | undefined,
+    onProgress: TransferProgressCallback | undefined,
     lanHint: LanContentHint,
   ): Promise<DownloadToPathResult>;
 }
@@ -438,6 +438,29 @@ export interface ProviderDiagnosticsGroup {
   readonly capabilities: ProviderCapabilities;
 }
 
+/**
+ * Vault-name registry optional group (only providers with stable vault
+ * identity support cloud repository-name following). The methods are the
+ * narrow primitive surface the rename coordinator needs; they do not decide
+ * when a name may change.
+ */
+export interface ProviderVaultNamingGroup {
+  /** Read the shared registry with its conditional-write version. */
+  readVaultNameRegistry(): Promise<
+    { id: string; eTag: string; content: string } | null
+  >;
+  /** Create the registry file after ensuring its two parent folders exist. */
+  createVaultNameRegistry(content: string): Promise<{ id: string; eTag: string }>;
+  /** Replace the registry only if its eTag still matches. */
+  updateVaultNameRegistry(
+    id: string,
+    eTag: string,
+    content: string,
+  ): Promise<{ id: string; eTag: string }>;
+  /** Enumerate vault folders (excludes the registry control folder). */
+  listVaultDirectories(): Promise<DriveItem[]>;
+}
+
 /** 可选能力组属性；v2 合同由 SyncProviderV2 以此并存。 */
 export interface ProviderOptionalGroups {
   readonly bootstrap?: ProviderBootstrapGroup;
@@ -448,6 +471,7 @@ export interface ProviderOptionalGroups {
   readonly resumableDownload?: ProviderResumableDownloadGroup;
   readonly lanTransfer?: ProviderLanTransferGroup;
   readonly diagnostics?: ProviderDiagnosticsGroup;
+  readonly vaultNaming?: ProviderVaultNamingGroup;
 }
 
 /**
@@ -496,7 +520,7 @@ export interface SyncProvider
     driveItemId?: string,
     fileSize?: number,
     expectedSha256?: string,
-    onProgress?: (downloaded: number, total: number) => void,
+    onProgress?: TransferProgressCallback,
     shouldContinue?: () => boolean,
   ): Promise<DownloadToPathResult>;
   /** S4: true only when the user switch, an installed source and the
@@ -513,7 +537,7 @@ export interface SyncProvider
     downloadUrl: string | undefined,
     driveItemId: string | undefined,
     fileSize: number,
-    onProgress: ((downloaded: number, total: number) => void) | undefined,
+    onProgress: TransferProgressCallback | undefined,
     lanHint: LanContentHint,
   ): Promise<ArrayBuffer>;
   downloadFileToPathWithLan?(
@@ -525,7 +549,7 @@ export interface SyncProvider
     driveItemId: string | undefined,
     fileSize: number,
     expectedSha256: string | undefined,
-    onProgress: ((downloaded: number, total: number) => void) | undefined,
+    onProgress: TransferProgressCallback | undefined,
     lanHint: LanContentHint,
   ): Promise<DownloadToPathResult>;
   // ---- WebDAV 远端快照 manifest（可选；OneDrive/S3 不实现） ----

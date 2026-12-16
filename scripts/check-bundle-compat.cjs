@@ -33,6 +33,14 @@ if (staticBlockMatches && staticBlockMatches.length > 0) {
   process.exit(1);
 }
 
+if (!/easy-sync-build:v1:\d{1,15}:[0-9A-Za-z.+-]+/.test(code)) {
+  console.error(
+    "[check-bundle-compat] FAIL: main.js has no plain-text build stamp. " +
+      "Self-sync ordering reads it from main.js text; keep it outside the compressed core payload.",
+  );
+  process.exit(1);
+}
+
 console.log(
   `[check-bundle-compat] OK: ${path.basename(bundlePath)} (${Buffer.byteLength(code, "utf8")} B on disk / ` +
     `${code.length} chars), no class static initialization block, ES2020 syntax floor enforced.`

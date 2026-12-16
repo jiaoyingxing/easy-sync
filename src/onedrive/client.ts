@@ -44,6 +44,7 @@ import {
   throwIfAborted,
   type HostPlatformFacts,
 } from "../obsidian-compat";
+import { confirmedStorageVaultName } from "./confirmed-storage-vault-name";
 import {
   type DriveItem,
   type DeltaResponse,
@@ -76,12 +77,14 @@ import {
   type UploadMissingRange,
 } from "./upload-session-policy";
 import { ONEDRIVE_CAPABILITIES, ONEDRIVE_PROVIDER_PROFILE } from "./capabilities";
+import { OneDriveVaultNameRegistry } from "./vault-name-registry";
 import type { ProviderCapabilities } from "../sync/provider-capabilities";
 import type {
   ProviderBatchMetadataGroup,
   ProviderBootstrapGroup,
   ProviderLanTransferGroup,
   ProviderProtocolWritesGroup,
+  ProviderVaultNamingGroup,
 } from "../sync/sync-provider";
 import {
   fingerprintCdnDownloadFailure,
@@ -124,7 +127,7 @@ import type { DiagnosticLogger } from "../sync/diagnostic-logger";
 
 /** Callback to get a fresh access token */
 type TokenProvider = () => Promise<string>;
-type UploadProgressCallback = (uploadedBytes: number, totalBytes: number) => void;
+type UploadProgressCallback = TransferProgressCallback;
 
 interface SharedSyncProtocolControlObject {
   id: string;
@@ -334,6 +337,8 @@ interface RequestOptions {
   /** Control-plane traffic (for example LAN signaling) must not appear in the
    *  file-transfer run metrics or token-acquisition counters. */
   suppressMetrics?: boolean;
+  /** Payload request window for the provider's rate denominator. */
+  payloadActivity?: (active: boolean) => void;
 }
 
 type OneDriveEndpointCategory =
@@ -367,7 +372,9 @@ import type {
   RemoteItem,
   RemoteItemVersion,
   RemoteMetadataReason,
+  TransferProgressCallback,
 } from "../sync/provider-types";
+import { withPayloadActivity } from "../sync/transfer-rate";
 export type { OneDriveMetadataReason };
 
 interface OneDriveMetadataReasonRunMetrics {
@@ -596,6 +603,16 @@ export class OneDriveClient {
       getDriveItemMetadataByIds: (driveItemIds, metadataReason, options) =>
         this.getDriveItemMetadataByIds(driveItemIds, metadataReason, options),
     };
+  }
+
+  /** Stable-identity providers also expose the shared vault-name registry. */
+  get vaultNaming(): ProviderVaultNamingGroup {
+    return new OneDriveVaultNameRegistry({
+      request: (method, apiPath, body, contentType, options, ifMatch) =>
+        this.request(method, apiPath, body, contentType, options, ifMatch),
+      createFolder: (path, suppressMetrics) =>
+        this.createFolder(path, suppressMetrics),
+    });
   }
 
   /** 刀 7.4a：LAN 优先传输可选组。 */
@@ -2372,10 +2389,8 @@ export class OneDriveClient {
     return false;
   }
 
-  private getStorageVaultName(vaultName: string): string {
-    return this.storageVaultNames.get(vaultName) ?? vaultName;
-  }
-
+  private getStorageVaultName(vaultName: string): string { return this.storageVaultNames.get(vaultName) ?? vaultName; }
+  async getConfirmedStorageVaultName(v: string): Promise<string | null> { return await confirmedStorageVaultName(this.vaultScopes.get(v), this.storageVaultNames.get(v), (id) => this.getDriveItemMetadataById(id)); }
   private async resolveStorageVaultName(vaultName: string): Promise<string> {
     const legacyName = encodeURIComponent(vaultName);
     if (legacyName === vaultName) return vaultName;
@@ -2529,6 +2544,7 @@ export class OneDriveClient {
   ): Promise<UploadResult> {
     throwIfAborted(this.abortSignal);
     onProgress?.(0, content.byteLength);
+    onProgress?.setPayloadActive?.(false);
     const targetPath = driveItemId
       ? `/me/drive/items/${encodeURIComponent(driveItemId)}`
       : APP_FOLDER_PATHS.filePath(this.getStorageVaultName(vaultName), filePath);
@@ -2561,6 +2577,7 @@ export class OneDriveClient {
         // network failures, so reuse the upload-session transfer budget (min
         // 30s, rate-scaled, capped 5min). Timeout outcome stays non-retryable.
         perRequestTimeoutMs: uploadSessionChunkTimeoutMs(content.byteLength, null),
+        payloadActivity: (active) => onProgress?.setPayloadActive?.(active),
       },
     );
     onProgress?.(content.byteLength, content.byteLength);
@@ -2642,13 +2659,9 @@ export class OneDriveClient {
       const startedAt = Date.now();
       let response: RequestUrlResponse;
       try {
-        response = await this.uploadChunk(
-          uploadUrl,
-          chunk,
-          range.start,
-          end,
-          content.byteLength,
-          timeoutMs,
+        response = await withPayloadActivity(
+          onProgress?.setPayloadActive,
+          () => this.uploadChunk(uploadUrl, chunk, range.start, end, content.byteLength, timeoutMs),
         );
       } catch (rawError) {
         if (isAbortError(rawError) && this.abortSignal?.aborted) throw rawError; // 宿主掐断按传输失败恢复
@@ -2932,7 +2945,7 @@ export class OneDriveClient {
     downloadUrl?: string;
     driveItemId?: string;
     fileSize: number;
-    onProgress?: (downloaded: number, total: number) => void;
+    onProgress?: TransferProgressCallback;
     loadDownloadUrl: (
       url: string,
       signal: AbortSignal,
@@ -3015,10 +3028,11 @@ export class OneDriveClient {
         const fetchStartedAt = this.beginMetricAttempt("downloadUrl");
         try {
           switchControl?.setTier("downloadUrl", true);
-          const result = await withAbortableTimeout(
-            (signal) => input.loadDownloadUrl(url, signal, slowGate),
-            channelRemaining(),
-            downloadSignal,
+          const result = await withPayloadActivity(
+            input.onProgress?.setPayloadActive,
+            () => withAbortableTimeout(
+              (signal) => input.loadDownloadUrl(url, signal, slowGate), channelRemaining(), downloadSignal,
+            ),
           );
           this.finishMetricAttempt(
             "downloadUrl",
@@ -3056,9 +3070,9 @@ export class OneDriveClient {
             const fallbackStartedAt = this.beginMetricAttempt("downloadUrl");
             try {
               throwIfAborted(downloadSignal);
-              const response = await withTimeout(
-                requestUrl({ url, method: "GET" }),
-                channelRemaining(),
+              const response = await withPayloadActivity(
+                input.onProgress?.setPayloadActive,
+                () => withTimeout(requestUrl({ url, method: "GET" }), channelRemaining()),
               );
               const result = await input.loadRequestUrlResponse(response);
               this.finishMetricAttempt(
@@ -3123,6 +3137,7 @@ export class OneDriveClient {
       `${input.operationName} "${input.filePath}" — size=${input.fileSize}, primaryMs=${budget.primaryMs}, reserveMs=${budget.reserveMs}, budgetMs=${budget.totalMs}, class=${budget.budgetClass}, channelCapMs=${channelCapMs ?? "none"}, hint=${this.downloadMethod ?? "none"}`,
     );
     input.onProgress?.(0, input.fileSize);
+    input.onProgress?.setPayloadActive?.(false);
 
     if (this.downloadMethod === "content" && input.driveItemId) {
       const tierStartMs = Date.now();
@@ -3332,7 +3347,7 @@ export class OneDriveClient {
     downloadUrl?: string,
     driveItemId?: string,
     fileSize = 0,
-    onProgress?: (downloaded: number, total: number) => void,
+    onProgress?: TransferProgressCallback,
   ): Promise<ArrayBuffer> {
     const {
       maxBytes: maxResponseBytes,
@@ -5332,7 +5347,7 @@ export class OneDriveClient {
   private async contentGet(
     apiPath: string,
     options: RequestOptions,
-    onProgress?: (downloaded: number, total: number) => void,
+    onProgress?: TransferProgressCallback,
     slowGate?: SlowConnectionGate,
   ): Promise<RequestUrlResponse> {
     throwIfAborted(this.abortSignal);
@@ -5343,19 +5358,14 @@ export class OneDriveClient {
     try {
       const timeoutMs = requestTimeoutWithCap(options.deadlineMs, options.perRequestTimeoutMs ?? DOWNLOAD_MAX_TIMEOUT_MS);
       this.diag?.log("onedrive", `contentGet — trying fetch, timeoutMs=${timeoutMs}, url=${sanitizeUrl(url)}`);
-      const response = await withAbortableTimeout(
-        (signal) => contentUrlFetch(
-          url,
-          token,
-          options.maxResponseBytes,
-          options.responseLabel,
-          onProgress,
-          signal,
-          slowGate,
-          options.maxResponseBytesDeclaredKind,
+      const response = await withPayloadActivity(
+        onProgress?.setPayloadActive,
+        () => withAbortableTimeout(
+          (signal) => contentUrlFetch(url, token, options.maxResponseBytes, options.responseLabel,
+            onProgress, signal, slowGate, options.maxResponseBytesDeclaredKind),
+          timeoutMs,
+          this.abortSignal,
         ),
-        timeoutMs,
-        this.abortSignal,
       );
       this.finishMetricAttempt(
         "contentFallback",
@@ -5389,7 +5399,11 @@ export class OneDriveClient {
       apiPath,
       undefined,
       undefined,
-      { ...options, observationAttemptOffset: 1 },
+      {
+        ...options,
+        observationAttemptOffset: 1,
+        payloadActivity: (active) => onProgress?.setPayloadActive?.(active),
+      },
     );
   }
 
@@ -5399,7 +5413,7 @@ export class OneDriveClient {
     localPath: string,
     expectedSha256: string | undefined,
     options: RequestOptions,
-    onProgress?: (downloaded: number, total: number) => void,
+    onProgress?: TransferProgressCallback,
     slowGate?: SlowConnectionGate,
     resumeState?: DownloadResumeState,
   ): Promise<DownloadToPathResult> {
@@ -5411,23 +5425,15 @@ export class OneDriveClient {
     try {
       const timeoutMs = requestTimeoutWithCap(options.deadlineMs, options.perRequestTimeoutMs ?? DOWNLOAD_MAX_TIMEOUT_MS);
       this.diag?.log("onedrive", `contentGetToPath — trying fetch stream, timeoutMs=${timeoutMs}, url=${sanitizeUrl(url)}`);
-      const result = await withAbortableTimeout(
-        (signal) => contentUrlFetchToBinaryFile(
-          url,
-          token,
-          adapter,
-          localPath,
-          expectedSha256,
-          options.maxResponseBytes,
-          options.responseLabel,
-          onProgress,
-          signal,
-          slowGate,
-          resumeState,
-          options.maxResponseBytesDeclaredKind,
+      const result = await withPayloadActivity(
+        onProgress?.setPayloadActive,
+        () => withAbortableTimeout(
+          (signal) => contentUrlFetchToBinaryFile(url, token, adapter, localPath, expectedSha256,
+            options.maxResponseBytes, options.responseLabel, onProgress, signal,
+            slowGate, resumeState, options.maxResponseBytesDeclaredKind),
+          timeoutMs,
+          this.abortSignal,
         ),
-        timeoutMs,
-        this.abortSignal,
       );
       this.finishMetricAttempt(
         "contentFallback",
@@ -5459,7 +5465,11 @@ export class OneDriveClient {
       apiPath,
       undefined,
       undefined,
-      { ...options, observationAttemptOffset: 1 },
+      {
+        ...options,
+        observationAttemptOffset: 1,
+        payloadActivity: (active) => onProgress?.setPayloadActive?.(active),
+      },
     );
     return writeArrayBufferToBinaryFile(
       adapter,
@@ -5571,13 +5581,12 @@ export class OneDriveClient {
             // classifies the response exactly like a thrown host error.
             throw: false,
           });
-        const response = options.sharedSyncProtocolRequestKey
-          ? await this.requestSharedSyncProtocolUrl(
-            options.sharedSyncProtocolRequestKey,
-            timeoutMs,
-            dispatch,
-          )
-          : await withTimeout(dispatch(), timeoutMs);
+        const response = await withPayloadActivity(
+          options.payloadActivity,
+          () => options.sharedSyncProtocolRequestKey
+            ? this.requestSharedSyncProtocolUrl(options.sharedSyncProtocolRequestKey, timeoutMs, dispatch)
+            : withTimeout(dispatch(), timeoutMs),
+        );
         if (!Number.isFinite(response.status) || response.status === 0) {
           throw new OneDriveError(
             OneDriveErrorType.NetworkError,

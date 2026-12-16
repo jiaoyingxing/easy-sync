@@ -1233,6 +1233,7 @@ export interface LocaleStrings {
   "syncView.history.mode.auto": string;
   "syncView.history.mode.first": string;
   "syncView.history.meta": string;
+  "syncView.history.metaUnknown": string;
 
   // ---- Confirm Modal ----
   "confirm.cancel": string;
@@ -1388,6 +1389,33 @@ export interface LocaleStrings {
   "recovery.noComparableVersion": string;
   "recovery.diffTooLarge": string;
   "recovery.diffIdentical": string;
+
+  // ---- Vault rename following ----
+  "syncView.vaultRename.title": string;
+  "syncView.vaultRename.nameDiffers": string;
+  "syncView.vaultRename.nameOccupied": string;
+  "syncView.vaultRename.followLine1": string;
+  "syncView.vaultRename.followLine2": string;
+  "syncView.vaultRename.desktopCloseHint": string;
+  "syncView.vaultRename.goRename": string;
+  "syncView.vaultRename.copyNewName": string;
+  "syncView.vaultRename.occupiedLine1": string;
+  "syncView.vaultRename.occupiedLine2": string;
+  "syncView.vaultRename.externalTitle": string;
+  "syncView.vaultRename.externalLine1": string;
+  "syncView.vaultRename.externalLine2": string;
+  "syncView.vaultRename.restore": string;
+  "syncView.vaultRename.adopt": string;
+  "notice.vaultRename.follow": string;
+  "notice.vaultRename.occupied": string;
+  "notice.vaultRename.success": string;
+  "notice.vaultRename.external": string;
+  "notice.vaultRename.restoreOccupied": string;
+  "notice.vaultRename.adoptOccupied": string;
+  "notice.vaultRename.actionFailed": string;
+  "vaultJoin.nameUnavailableTitle": string;
+  "vaultJoin.nameUnavailable": string;
+  "result.vaultRenamePending": string;
 }
 
 /** Language tag to locale mapping */

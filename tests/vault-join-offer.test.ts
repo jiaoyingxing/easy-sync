@@ -16,6 +16,8 @@ const rsOfferAwaitAction = vi.hoisted(() => vi.fn());
 const rsOfferArgs = vi.hoisted(() => [] as unknown[][]);
 const rsFailureAwaitAction = vi.hoisted(() => vi.fn());
 const rsFailureArgs = vi.hoisted(() => [] as unknown[][]);
+const syncPlanAlertArgs = vi.hoisted(() => [] as unknown[][]);
+const syncPlanAlertOpen = vi.hoisted(() => vi.fn());
 
 vi.mock("../src/auth/auth-module", () => ({
   AuthModule: class {},
@@ -79,7 +81,12 @@ vi.mock("../src/ui/ribbon-status", () => ({
 
 vi.mock("../src/ui/confirm-modal", () => ({
   ConfirmModal: class {},
-  SyncPlanAlertModal: class {},
+  SyncPlanAlertModal: class {
+    open = syncPlanAlertOpen;
+    constructor(...args: unknown[]) {
+      syncPlanAlertArgs.push(args);
+    }
+  },
 }));
 
 vi.mock("../src/ui/scope-crossing-prompt-modal", () => ({
@@ -134,6 +141,7 @@ vi.mock("../src/ui/rs-migration-failure-modal", () => ({
 
 import EasySyncPlugin from "../src/main";
 import { OneDriveDriveUnavailableError } from "../src/onedrive/types";
+import { VAULT_NAME_PENDING_ISSUE_PATH } from "../src/sync/vault-name-following";
 import { NOTICE_PRIORITY } from "../src/ui/notice-center";
 
 function makePlugin(): {
@@ -208,6 +216,8 @@ describe("maybeOfferExistingVaultJoin", () => {
     createGateAwaitDecision.mockReset();
     vaultJoinListAwaitAction.mockReset();
     vaultJoinListArgs.length = 0;
+    syncPlanAlertArgs.length = 0;
+    syncPlanAlertOpen.mockReset();
     vi.restoreAllMocks();
   });
 
@@ -295,6 +305,7 @@ describe("maybeOfferExistingVaultJoin", () => {
       "vaultJoin.listGuideStepSync",
     ]);
     expect(listViews.copiedNotice).toBe("vaultJoin.nameCopied");
+    expect(listViews.openVaultManagerLabel).toBe("syncView.vaultRename.goRename");
   });
 
   it("stops this round when the offer is dismissed", async () => {
@@ -304,6 +315,68 @@ describe("maybeOfferExistingVaultJoin", () => {
 
     await expect(callOffer(plugin)).resolves.toBe("abort");
     expect(vaultJoinListAwaitAction).not.toHaveBeenCalled();
+  });
+
+  it("blocks fresh creation when the local name is reserved or occupied in the shared registry", async () => {
+    const { plugin, t } = makePlugin();
+    attachDetection(plugin, []);
+    const isNewVaultNameAvailable = vi.fn().mockResolvedValue(false);
+    (plugin as never as { vaultNameFollowing: unknown }).vaultNameFollowing = {
+      isNewVaultNameAvailable,
+    };
+
+    await expect(callOffer(plugin)).resolves.toBe("abort");
+
+    expect(isNewVaultNameAvailable).toHaveBeenCalledWith("奇奇怪怪");
+    expect(vaultJoinArgs).toHaveLength(0);
+    expect(syncPlanAlertOpen).toHaveBeenCalledOnce();
+    expect(t).toHaveBeenCalledWith("vaultJoin.nameUnavailableTitle");
+    expect(t).toHaveBeenCalledWith(
+      "vaultJoin.nameUnavailable",
+      { name: "奇奇怪怪" },
+    );
+    const args = syncPlanAlertArgs[0] ?? [];
+    expect(args[1]).toBe("vaultJoin.nameUnavailableTitle");
+    expect(args[2]).toEqual(["vaultJoin.nameUnavailable"]);
+    expect(args[3]).toBe("syncView.vaultRename.goRename");
+  });
+
+  it("does not enter the typed fresh-creation gate for an unavailable name", async () => {
+    const { plugin } = makePlugin();
+    attachDetection(plugin, ["工作库"]);
+    vaultJoinAwaitAction.mockResolvedValueOnce({ action: "fresh-sync" });
+    (plugin as never as { vaultNameFollowing: unknown }).vaultNameFollowing = {
+      isNewVaultNameAvailable: vi.fn().mockResolvedValue(false),
+    };
+
+    await expect(callOffer(plugin)).resolves.toBe("abort");
+
+    expect(createGateAwaitDecision).not.toHaveBeenCalled();
+    expect(syncPlanAlertOpen).toHaveBeenCalledOnce();
+    expect(vaultJoinArgs).toHaveLength(1);
+  });
+
+  it("blocks fresh creation after a detection failure when the shared registry says the name is unavailable", async () => {
+    const { plugin } = makePlugin();
+    attachDetection(plugin, new Error("listing unavailable"));
+    (plugin as never as { vaultNameFollowing: unknown }).vaultNameFollowing = {
+      isNewVaultNameAvailable: vi.fn().mockResolvedValue(false),
+    };
+
+    await expect(callOffer(plugin)).resolves.toBe("abort");
+    expect(syncPlanAlertOpen).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the same-name fast path out of fresh-creation admission", async () => {
+    const { plugin } = makePlugin();
+    attachDetection(plugin, "same-name");
+    const isNewVaultNameAvailable = vi.fn().mockResolvedValue(false);
+    (plugin as never as { vaultNameFollowing: unknown }).vaultNameFollowing = {
+      isNewVaultNameAvailable,
+    };
+
+    await expect(callOffer(plugin)).resolves.toBe("continue");
+    expect(isNewVaultNameAvailable).not.toHaveBeenCalled();
   });
 
   it("stays silent when the same-name fast path answered without listing", async () => {
@@ -879,5 +952,219 @@ describe("Remotely Save destination pre-check (2026-11-17 P2)", () => {
 
     expect(rsOfferArgs).toHaveLength(0);
     expect(rsFailureArgs).toHaveLength(1);
+  });
+});
+
+describe("resolveVaultNameExternalChoice", () => {
+  function callExternal(
+    plugin: EasySyncPlugin,
+    choice: "restore" | "adopt",
+  ): Promise<void> {
+    return (plugin as never as {
+      resolveVaultNameExternalChoice(choice: "restore" | "adopt"): Promise<void>;
+    }).resolveVaultNameExternalChoice(choice);
+  }
+
+  function setup(plugin: EasySyncPlugin, outcome: unknown) {
+    const reconcilePendingIssues = vi.fn().mockResolvedValue(undefined);
+    plugin.state = {
+      remoteScope: {
+        accountId: "account",
+        driveId: "drive",
+        vaultFolderId: "vault",
+        filesRootId: "files",
+      },
+      pendingIssues: [{
+        path: VAULT_NAME_PENDING_ISSUE_PATH,
+        actionType: "retryLater",
+        issueCode: "vault-name-external",
+        reason: "external",
+        updatedAt: 1,
+        vaultRename: { targetName: "taken", originalName: "recorded" },
+      }],
+      reconcilePendingIssues,
+    } as never;
+    const resolveExternalCloudRename = outcome instanceof Error
+      ? vi.fn().mockRejectedValue(outcome)
+      : vi.fn().mockResolvedValue(outcome);
+    (plugin as never as { vaultNameFollowing: unknown }).vaultNameFollowing = {
+      resolveExternalCloudRename,
+    };
+    vi.spyOn(plugin as never as Record<string, never>, "ensureStateLoaded")
+      .mockResolvedValue(undefined);
+    vi.spyOn(plugin as never as Record<string, never>, "acquireOpLock")
+      .mockReturnValue(null);
+    const release = vi.spyOn(plugin as never as Record<string, never>, "releaseOpLock")
+      .mockImplementation(() => undefined);
+    const startManualSync = vi.spyOn(
+      plugin as never as Record<string, never>,
+      "startManualSync",
+    ).mockResolvedValue(undefined);
+    return {
+      reconcilePendingIssues,
+      resolveExternalCloudRename,
+      startManualSync,
+      release,
+    };
+  }
+
+  it("re-syncs after a successful restore or adopt and leaves row cleanup to the gate", async () => {
+    const { plugin } = makePlugin();
+    const setupResult = setup(plugin, "resolved");
+
+    await callExternal(plugin, "restore");
+
+    expect(setupResult.resolveExternalCloudRename)
+      .toHaveBeenCalledWith(expect.objectContaining({ vaultFolderId: "vault" }), "restore");
+    expect(setupResult.reconcilePendingIssues).not.toHaveBeenCalled();
+    expect(setupResult.startManualSync).toHaveBeenCalledOnce();
+    expect(setupResult.release).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the row and reports the specific occupied failure for adopt and restore", async () => {
+    const { plugin, t } = makePlugin();
+    const adopt = setup(plugin, "adopt-occupied");
+
+    await callExternal(plugin, "adopt");
+    expect(t).toHaveBeenCalledWith(
+      "notice.vaultRename.adoptOccupied",
+      { name: "taken" },
+    );
+    expect((plugin.noticeCenter as never as { show: ReturnType<typeof vi.fn> }).show)
+      .toHaveBeenCalledWith(expect.objectContaining({
+        message: "notice.vaultRename.adoptOccupied",
+        priority: NOTICE_PRIORITY.failure,
+      }));
+    expect(adopt.reconcilePendingIssues).not.toHaveBeenCalled();
+    expect(adopt.startManualSync).not.toHaveBeenCalled();
+
+    const restore = setup(plugin, "restore-occupied");
+    await callExternal(plugin, "restore");
+    expect(t).toHaveBeenCalledWith(
+      "notice.vaultRename.restoreOccupied",
+      { name: "recorded" },
+    );
+    expect(restore.reconcilePendingIssues).not.toHaveBeenCalled();
+    expect(restore.startManualSync).not.toHaveBeenCalled();
+  });
+
+  it("reports a generic failure and keeps the row for unexpected errors", async () => {
+    const { plugin } = makePlugin();
+    const failed = setup(plugin, new Error("network"));
+
+    await callExternal(plugin, "adopt");
+
+    expect((plugin.noticeCenter as never as { show: ReturnType<typeof vi.fn> }).show)
+      .toHaveBeenCalledWith(expect.objectContaining({
+        message: "notice.vaultRename.actionFailed",
+        priority: NOTICE_PRIORITY.failure,
+      }));
+    expect(failed.reconcilePendingIssues).not.toHaveBeenCalled();
+    expect(failed.startManualSync).not.toHaveBeenCalled();
+    expect(failed.release).toHaveBeenCalledOnce();
+  });
+
+  it("does not touch the cloud while a sync already owns the lock", async () => {
+    const { plugin } = makePlugin();
+    const setupResult = setup(plugin, "resolved");
+    vi.spyOn(plugin as never as Record<string, never>, "acquireOpLock")
+      .mockReturnValue("sync");
+    const busy = vi.spyOn(plugin as never as Record<string, never>, "showSyncBusyHint")
+      .mockImplementation(() => undefined);
+
+    await callExternal(plugin, "adopt");
+
+    expect(busy).toHaveBeenCalledOnce();
+    expect(setupResult.resolveExternalCloudRename).not.toHaveBeenCalled();
+    expect(setupResult.startManualSync).not.toHaveBeenCalled();
+  });
+});
+
+describe("vault-name deregistration hooks", () => {
+  it("unregisters this device on logout and when switching away to WebDAV", async () => {
+    const { plugin } = makePlugin();
+    const unregisterCurrentDevice = vi.fn().mockResolvedValue(undefined);
+    (plugin as never as { vaultNameFollowing: unknown }).vaultNameFollowing = {
+      unregisterCurrentDevice,
+    };
+    plugin.auth = {
+      logout: vi.fn().mockResolvedValue(undefined),
+    } as never;
+    vi.spyOn(plugin as never as Record<string, never>, "invalidateAndDrainSyncActivity")
+      .mockResolvedValue(true);
+    vi.spyOn(plugin as never as Record<string, never>, "acquireOpLock")
+      .mockReturnValue(null);
+    vi.spyOn(plugin as never as Record<string, never>, "releaseOpLock")
+      .mockImplementation(() => undefined);
+
+    await plugin.logoutUser();
+    expect(unregisterCurrentDevice).toHaveBeenCalledTimes(1);
+
+    const switchSpy = vi.spyOn(
+      plugin.cloudActivationController,
+      "switchActiveCloud",
+    ).mockResolvedValue(true);
+    await (plugin as never as {
+      switchActiveCloud(provider: "onedrive" | "webdav"): Promise<boolean>;
+    }).switchActiveCloud("webdav");
+    expect(unregisterCurrentDevice).toHaveBeenCalledTimes(2);
+    expect(switchSpy).toHaveBeenCalledWith("webdav");
+
+    await (plugin as never as {
+      switchActiveCloud(provider: "onedrive" | "webdav"): Promise<boolean>;
+    }).switchActiveCloud("onedrive");
+    expect(unregisterCurrentDevice).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the device registered when switching away to WebDAV is refused", async () => {
+    const { plugin } = makePlugin();
+    const unregisterCurrentDevice = vi.fn().mockResolvedValue(undefined);
+    (plugin as never as { vaultNameFollowing: unknown }).vaultNameFollowing = {
+      unregisterCurrentDevice,
+    };
+    vi.spyOn(plugin.cloudActivationController, "switchActiveCloud")
+      .mockResolvedValue(false);
+
+    await expect((plugin as never as {
+      switchActiveCloud(provider: "onedrive" | "webdav"): Promise<boolean>;
+    }).switchActiveCloud("webdav")).resolves.toBe(false);
+
+    expect(unregisterCurrentDevice).not.toHaveBeenCalled();
+  });
+});
+
+describe("vault-name pending guard for side actions", () => {
+  it("blocks a conflict side action before touching the provider while a vault-name row is pending", async () => {
+    const { plugin } = makePlugin();
+    const resolveConflictKeepLocal = vi.fn().mockResolvedValue(undefined);
+    plugin.syncExecutor = {
+      isRunning: false,
+      hasSideActionsInFlight: false,
+      resolveConflictKeepLocal,
+    } as never;
+    plugin.state = {
+      isV2StateActive: true,
+      hasV2StateLoadRecoveryBlock: false,
+      hasV2RemoteScopeRecovery: false,
+      pendingIssues: [{
+        path: VAULT_NAME_PENDING_ISSUE_PATH,
+        issueCode: "vault-name-following",
+        actionType: "retryLater",
+        updatedAt: 1,
+      }],
+      pendingConflicts: [{ path: "note.md" }],
+      pendingRemoteDeletes: [],
+    } as never;
+    vi.spyOn(plugin as never as Record<string, never>, "ensureStateLoaded")
+      .mockResolvedValue(undefined);
+
+    await expect(plugin.resolveConflictKeepLocal("note.md")).resolves.toBe(false);
+
+    expect(resolveConflictKeepLocal).not.toHaveBeenCalled();
+    expect((plugin.noticeCenter as never as { show: ReturnType<typeof vi.fn> }).show)
+      .toHaveBeenCalledWith(expect.objectContaining({
+        message: "result.vaultRenamePending",
+        category: "safety",
+      }));
   });
 });
