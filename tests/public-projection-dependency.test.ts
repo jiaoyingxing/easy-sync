@@ -55,6 +55,12 @@ const NOT_PROJECTED_TESTS = new Set([
   // 2026-11-12 补入：提交门与文档工具链的行为测试直接跑 scripts/dev 与
   // scripts/docs 下的开发脚本，这些目录不投影。
   "tests/dev-gate-scripts.test.ts",
+  // 2026-12-19 补入：release 状态生成器与文档写回门只存在于源码仓
+  // scripts/docs；公开仓不投影 docs，两件测试必须在公开面移除。
+  // 同日公开仓 1.8.4 CI 的 verify 因子目录测试漏过旧的一层扫描而报
+  // MODULE_NOT_FOUND；下面的扫描同时改为递归 tests/。
+  "tests/scripts/doc-release-status.test.ts",
+  "tests/scripts/doc-write-gate.test.ts",
 ]);
 
 /** 引号里出现的 scripts 路径（够用的启发式：不走注释与正则误伤）。 */
@@ -63,15 +69,25 @@ function referencedScriptPaths(source: string): string[] {
   return [...new Set(matches.map((match) => match[1]))];
 }
 
+/** tests/ 的主体在顶层，但脚本／工具测试可位于子目录；公开面依赖门须递归。 */
+function testFilesUnder(directory: string): string[] {
+  const files: string[] = [];
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const path = `${directory}/${entry.name}`;
+    if (entry.isDirectory()) files.push(...testFilesUnder(path));
+    else if (entry.name.endsWith(".test.ts")) files.push(path);
+  }
+  return files;
+}
+
 describe("public projection dependency gate", () => {
   // 超时分档（2026-10-17，B12 时基健康）：本条是**整仓扫描型**门——同步读遍
   // `tests/` 下全部用例文件（2026-11-12 实测 265 个 / 6,289,910 B ≈ 6.0 MiB）。耗时由仓库规模与磁盘／杀软
   // 负载决定，不属判据；给 30s 余量（实测 58–126ms，余量 ≳238x）。
   it("keeps every test that reads a non-projected script on the not-projected list", () => {
     const offenders: Array<{ file: string; script: string }> = [];
-    const scanned = readdirSync("tests").filter((name) => name.endsWith(".test.ts"));
-    for (const name of scanned) {
-      const file = `tests/${name}`;
+    const scanned = testFilesUnder("tests");
+    for (const file of scanned) {
       const source = readFileSync(file, "utf8");
       for (const script of referencedScriptPaths(source)) {
         if (PROJECTED_SCRIPTS.has(script)) continue;
