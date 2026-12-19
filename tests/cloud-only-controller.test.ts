@@ -51,6 +51,7 @@ function makeController(options: {
 } = {}) {
   const app = {
     vault: {
+      adapter: { remove: vi.fn().mockResolvedValue(undefined) },
       getAbstractFileByPath: vi.fn(() => null),
       getFiles: vi.fn(() => []),
       createFolder: vi.fn().mockResolvedValue(undefined),
@@ -611,11 +612,13 @@ describe("文件夹整夹释放", () => {
     return makeController({
       app: {
         vault: {
+          adapter: {
+            remove: overrides.removeDelete
+              ?? vi.fn().mockResolvedValue(undefined),
+          },
           getAbstractFileByPath: vi.fn((path: string) =>
             overrides.presentPaths?.includes(path) ? { path } : null),
           getFiles: vi.fn(() => overrides.files),
-          delete: overrides.removeDelete
-            ?? vi.fn().mockResolvedValue(undefined),
         },
         metadataCache: {},
         workspace: {
@@ -685,10 +688,14 @@ describe("文件夹整夹释放", () => {
     expect(harness.state.recordCloudOnlyFiles.mock.calls[0]![0]
       .map((item: AnyRecord) => item.path))
       .toEqual(["attachments/a.png", "attachments/b.png"]);
-    expect(harness.app.vault.delete).toHaveBeenCalledTimes(2);
+    expect(harness.app.vault.adapter.remove).toHaveBeenCalledTimes(2);
+    expect(harness.app.vault.adapter.remove.mock.calls).toEqual([
+      ["attachments/a.png"],
+      ["attachments/b.png"],
+    ]);
     // Records must be durable before any byte is deleted.
     expect(harness.state.recordCloudOnlyFiles.mock.invocationCallOrder[0])
-      .toBeLessThan(harness.app.vault.delete.mock.invocationCallOrder[0]!);
+      .toBeLessThan(harness.app.vault.adapter.remove.mock.invocationCallOrder[0]!);
   });
 
   it("removes the record again for a file whose delete failed", async () => {
@@ -745,7 +752,7 @@ describe("文件夹整夹释放", () => {
     );
 
     expect(harness.state.recordCloudOnlyFiles).not.toHaveBeenCalled();
-    expect(harness.app.vault.delete).not.toHaveBeenCalled();
+    expect(harness.app.vault.adapter.remove).not.toHaveBeenCalled();
   });
 });
 

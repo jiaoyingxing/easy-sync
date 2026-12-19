@@ -60,7 +60,7 @@ export function buildScopePage(
     type: "page",
     name: t("settings.syncScope.name"),
     items: [
-      buildSettingRuleRow(t, plugin, host, "scopeExclusionMark"),
+      buildSettingRuleRow(t, plugin, host, "scopeExclusionDeviceOnly"),
       {
         name: t("settings.syncExclusion.folders.name"),
         render: (setting) => applyExcludedFoldersRow(setting, host),
@@ -73,7 +73,7 @@ export function buildScopePage(
         type: "group",
         heading: t("settings.syncContent.heading"),
         items: [
-          buildSettingRuleRow(t, plugin, host, "syncContent"),
+          buildSettingRuleRow(t, plugin, host, "syncContentBrief"),
           ...scopeToggles.map((config) => ({
             name: t(`${config.key}.name`),
             desc: t(`${config.key}.desc`),

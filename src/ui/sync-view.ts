@@ -24,6 +24,7 @@ import {
   copyVaultRenameName, isVaultRenameIssueCode, openHostVaultManager,
   renderVaultRenamePendingIssue,
 } from "./vault-rename-row";
+import { renderMissingCloudRepositorySection } from "./cloud-repo-missing";
 import { releasePageUrl } from "../update-notes";
 import type EasySyncPlugin from "../main";
 import type { CommunityPluginAdoptionRow } from "../main";
@@ -142,6 +143,8 @@ interface StatusPanelState {
   canCancel: boolean;
   lastSyncTime: number;
   pendingCount: number;
+  /** Durable "cloud repository missing" prompt; top status is "需要处理 1". */
+  remoteScopeMissing: boolean;
   planReviewActive: boolean;
   planReviewRevision: number;
   planReviewDetailsState: "ready" | "recovering" | "retry";
@@ -155,7 +158,13 @@ interface StatusPanelState {
   progress: Readonly<SyncProgressState>;
 }
 
-type SyncViewBodyMode = "plan" | "progress" | "pending" | "recovery" | "idle";
+type SyncViewBodyMode =
+  | "plan"
+  | "remoteScope"
+  | "progress"
+  | "pending"
+  | "recovery"
+  | "idle";
 
 /** 工具栏「全部展开／折叠」的会话级覆盖。它只由用户点击改变，跨正文重建与
  *  计划修订保持；"default" 表示交回各区域自己的类别默认态。 */
@@ -196,12 +205,16 @@ export function resolveSyncViewBodyMode(input: {
   hasSyncState: boolean;
   fullSyncRunning: boolean;
   pendingCount: number;
+  remoteScopeMissing?: boolean;
   sideActionResultsVisible: boolean;
   mutationRecoveryVisible?: boolean;
   remoteScopeRecoveryFailureVisible?: boolean;
   updatePromptVisible?: boolean;
 }): SyncViewBodyMode {
   if (input.planReviewActive && input.hasSyncState) return "plan";
+  if (input.remoteScopeMissing === true && !input.fullSyncRunning) {
+    return "remoteScope";
+  }
   // Pending rows stay visible even while a full sync round is running, so
   // every row type keeps the "click one, it leaves the list, the rest stay
   // clickable" contract (continuous click-in). The top status panel already
@@ -1929,7 +1942,7 @@ export function shouldExpandAllVisibleDetails(
 
 /**
  * 工具栏「全部展开／折叠」只批量开合决策面（计划分组、决策行、恢复详情、
- * 历史轮次）。结果折叠组「大型文件排除」不是决策项：每个历史轮次最多保留
+ * 历史轮次）。结果折叠组「不同步的大文件」不是决策项：每个历史轮次最多保留
  * 200 条路径，一次全开会把历史区撑成数千行的路径墙（2026-11-17 用户反馈：
  * 批量按钮把该组一起展开，反复点击后内容膨胀）。该组的开合只服从用户对它
  * 自己的点击，不写会话级覆盖，也不参与按钮的「是否已全部展开」判定。
@@ -2240,11 +2253,11 @@ export class EasySyncSyncView extends ItemView {
    * own writes never produce one.
    */
   private readonly handlePlanRowToggleIntent = (event: Event): void => {
-    const target = event.target as Node | null;
-    if (!target || !target.instanceOf(HTMLElement)) return;
+    const target = event.target as Element | null;
+    if (!target || typeof target.closest !== "function") return;
     const summary = target.closest("summary");
-    const host = summary?.parentElement ?? null;
-    if (!host || !host.instanceOf(HTMLDetailsElement)) return;
+    const host = summary?.parentElement as HTMLDetailsElement | null;
+    if (!host || typeof host.open !== "boolean") return;
     const key = host.dataset.easySyncPlanRow;
     if (!key) return;
     this.rememberPlanRowExpansion(key, !host.open);
@@ -2611,7 +2624,6 @@ export class EasySyncSyncView extends ItemView {
       this.updateProgressBarWidth(progress);
     }
 
-
     if (bodyMode === "plan" && syncState) {
       this.renderPlanReviewSection(
         content,
@@ -2621,6 +2633,8 @@ export class EasySyncSyncView extends ItemView {
         pendingDeletes,
         planReviewRefreshed,
       );
+    } else if (bodyMode === "remoteScope") {
+      this.renderRemoteScopeMissingSection(content);
     } else if (bodyMode === "progress") {
       this.renderProgressPanel(content, progress);
       this.renderRemoteScopeRecoveryFailure(
@@ -2751,7 +2765,10 @@ export class EasySyncSyncView extends ItemView {
       .filter((item) => !this.plugin.syncExecutor?.isSideActionQueued(item.path));
     const pendingIssueGroups = groupPendingIssuesForReview(pendingIssues);
     const adoptionRows = this.plugin.getCommunityPluginAdoptionRows();
-    const planReviewActive = syncState?.planReviewActive ?? false;
+    const remoteScopeMissing =
+      syncState?.awaitingV2RemoteScopeDecision === true;
+    const planReviewActive =
+      (syncState?.planReviewActive ?? false) && !remoteScopeMissing;
     // Retained-folder notes are context for the local-only file rows, not
     // tasks: the files inside are already counted one by one, so counting the
     // note too would inflate "需要处理 N" without adding an exit.
@@ -2781,6 +2798,7 @@ export class EasySyncSyncView extends ItemView {
       hasSyncState: Boolean(syncState),
       fullSyncRunning,
       pendingCount,
+      remoteScopeMissing,
       sideActionResultsVisible,
       mutationRecoveryVisible: mutationRecovery !== null,
       remoteScopeRecoveryFailureVisible: Boolean(
@@ -2855,6 +2873,7 @@ export class EasySyncSyncView extends ItemView {
       canCancel,
       lastSyncTime: syncState?.lastSyncTime ?? 0,
       pendingCount,
+      remoteScopeMissing,
       planReviewActive,
       planReviewRevision: syncState?.planReviewRevision ?? 0,
       planReviewDetailsState,
@@ -3474,8 +3493,7 @@ export class EasySyncSyncView extends ItemView {
     this.progressSkipRowsLedger = diff.nextLedger;
     if (diff.removePaths.length > 0) {
       const removeSet = new Set(diff.removePaths);
-      for (const row of Array.from(this.progressSkipListEl.children)) {
-        if (!row.instanceOf(HTMLElement)) continue;
+      for (const row of Array.from(this.progressSkipListEl.children) as HTMLElement[]) {
         const path = row.dataset.easySyncCompletedPath;
         if (path && removeSet.has(path)) {
           this.removeAdjacentPathLayoutDirectory(row);
@@ -3521,7 +3539,6 @@ export class EasySyncSyncView extends ItemView {
     this.render();
   }
 
-
   private renderToolbar(container: HTMLElement): void {
     const t = this.plugin.i18n.t.bind(this.plugin.i18n);
     const toolbar = container.createDiv("nav-header");
@@ -3561,6 +3578,7 @@ export class EasySyncSyncView extends ItemView {
     const indicator = container.createDiv("easy-sync-transfer-rate");
     if (this.platformFacts.isMobile) {
       indicator.addClass("is-mobile-footer");
+      container.createSpan({ cls: "easy-sync-transfer-rate-tail", attr: { "aria-hidden": "true" } });
     } else {
       indicator.addClass("is-panel-footer");
     }
@@ -3759,7 +3777,7 @@ export class EasySyncSyncView extends ItemView {
       ".easy-sync-transfer-rate",
     );
     if (!chip) {
-      indicator?.remove();
+      indicator?.remove(); this.contentEl.querySelector(".easy-sync-transfer-rate-tail")?.remove();
       return;
     }
     if (!indicator) {
@@ -4411,6 +4429,7 @@ export class EasySyncSyncView extends ItemView {
     syncEntryInProgress: boolean;
     lastSyncTime: number;
     pendingCount: number;
+    remoteScopeMissing: boolean;
     planReviewActive: boolean;
     planReviewRefreshed: boolean;
     autoSyncPaused: boolean;
@@ -4434,6 +4453,7 @@ export class EasySyncSyncView extends ItemView {
       cancelling: state.progress.cancelRequested,
       syncing: state.isRunning || state.syncEntryInProgress,
       needsAttention: state.pendingCount > 0
+        || state.remoteScopeMissing
         || state.planReviewActive
         || state.autoSyncPaused
         || state.mutationRecovery !== null,
@@ -4475,6 +4495,12 @@ export class EasySyncSyncView extends ItemView {
       case "syncing":
         return { status, label: this.runningStatusLabel(state.progress, now) };
       case "attention":
+        if (state.remoteScopeMissing) {
+          return {
+            status,
+            label: t("syncView.issues.title", { count: 1 }),
+          };
+        }
         if (state.pendingCount > 0) {
           return { status, label: t("syncView.issues.title", { count: state.pendingCount }) };
         }
@@ -6426,7 +6452,7 @@ export class EasySyncSyncView extends ItemView {
 
   /**
    * 同步历史的「文件夹排除」折叠组（2026-11-17 用户要求）：只展示当轮生效
-   * 的排除文件夹路径，不展开具体文件。视觉壳与「大型文件排除」同族（复用
+   * 的排除文件夹路径，不展开具体文件。视觉壳与「不同步的大文件」同族（复用
    * `.easy-sync-history-skip-group`），因此默认收起、且与结果折叠组一样被
    * `isToolbarBulkToggleTarget` 排除在工具栏批量开合之外。
    */
@@ -6477,6 +6503,18 @@ export class EasySyncSyncView extends ItemView {
     return t("syncPlan.oneWayNote.both", { localOnly, copies });
   }
 
+  private renderRemoteScopeMissingSection(container: HTMLElement): void {
+    const t = this.plugin.i18n.t.bind(this.plugin.i18n);
+    renderMissingCloudRepositorySection(container, t, {
+      onRetry: () => {
+        void this.plugin.startManualSync();
+      },
+      onCreate: () => {
+        void this.plugin.openNewCloudRepositoryDialog();
+      },
+    });
+  }
+
   private renderPlanReviewSection(
     container: HTMLElement,
     counts: { uploads: number; downloads: number; folders?: number; deletes: number; conflicts: number; skipped: number; localOnlyCopies?: number } | null,
@@ -6486,11 +6524,9 @@ export class EasySyncSyncView extends ItemView {
     planReviewRefreshed: boolean,
   ): void {
     const t = this.plugin.i18n.t.bind(this.plugin.i18n);
-    // The visible heading is intentionally gone: the fixed top status row is
-    // the only visible label for this body (plan review active is exactly the
-    // state that renders it), and the summary is the first readable line. The
-    // section keeps a programmatic group name so screen readers do not lose
-    // the region — same shape as the recovery section.
+    // The fixed top status row is the only visible label (plan review active is
+    // exactly the state that renders it). The section keeps a programmatic group
+    // name so screen readers do not lose the region — same shape as recovery.
     const section = container.createDiv("easy-sync-section");
     section.setAttribute("role", "group");
     section.setAttribute("aria-label", t("syncPlan.sectionTitle"));
@@ -6510,16 +6546,14 @@ export class EasySyncSyncView extends ItemView {
     const oneWaySuffix = oneWayNote ? ` ${oneWayNote}` : "";
     const renderSummaryLine = (base: string): void => {
       // One slot, two roles: the flow line states what confirming does; the
-      // decision note is appended only when the plan actually carries decision
-      // rows. Activation reviews defer those rows to after the run (they are
-      // read-only here); ordinary plans decide them inline right now — each
-      // sentence must say the timing its rows really have.
+      // decision note appends only when the plan carries decision rows. Activation
+      // reviews defer those rows to after the run (read-only here); ordinary plans
+      // decide them inline right now, so each sentence states its real timing.
       const decisionNote = hasDecisionRows
         ? ` ${t("syncPlan.activationDecisionSummary")}`
         : "";
-      panel.createDiv("setting-item-description").setText(
-        `${base}${oneWaySuffix}${decisionNote}`,
-      );
+      const text = `${base}${oneWaySuffix}${decisionNote}`;
+      panel.createDiv("setting-item-description").setText(text);
     };
     // 首次接上云端的两类审阅（首建／加入已有同步）多一条范围入口：这时计划
     // 只按当前范围算好，用户想先少同步一些，唯一可做的事就是改范围。按钮复用
@@ -6537,8 +6571,7 @@ export class EasySyncSyncView extends ItemView {
     };
 
     if (planReviewRefreshed) {
-      // 计划在展示期间被重新生成：同一个说明槽位改说既有的「已更新」句
-      // （弹框正文逐字复用，不新增文案）。与下方流程句分支互斥，仍是单块。
+      // 计划展示期间被重新生成：同一说明槽位改说既有的「已更新」句，单块互斥。
       panel.createDiv("setting-item-description").setText(
         `${t("syncPlan.reviewUpdatedMessage")}${oneWaySuffix}`,
       );
@@ -6548,29 +6581,20 @@ export class EasySyncSyncView extends ItemView {
       activationReviewKind === "v2-cloud-join"
       || activationReviewKind === "v2-first-sync"
     ) {
-      // 2026-12-02 拍板：首建与加入已有同步共用同一句确认闸门话术。
-      // 这句只说「确认后才按计划同步」，不再陈述首次／加入的差异；
-      // 调整范围由下方的「调整范围」按钮承接，不再写进句子。
+      // 2026-12-02 拍板：首建与加入共用同一确认闸门句；只说确认后才同步，
+      // 不再陈述首次／加入的差异或调整范围（由下方「调整范围」按钮承接）。
       renderSummaryLine(t("syncPlan.cloudJoinSummary"));
     } else if (activationReviewKind === "v2-rs-adoption") {
       renderSummaryLine(t("syncPlan.rsAdoptionSummary"));
     } else if (
-      items.some(
-        (item) => item.type === SyncActionType.RecreateRemoteScope,
-      )
-    ) {
-      renderSummaryLine(t("syncPlan.remoteScopeRecreateSummary"));
-    } else if (
-      // Ordinary plans only: the note states the confirm button's boundary
-      // and the decision rows' own timing — they are decidable inline now.
+      // Ordinary plans only: the note states the confirm boundary and decision-row timing.
       hasDecisionRows
     ) {
       panel.createDiv("setting-item-description").setText(
         `${t("syncPlan.confirmBoundarySummary")}${oneWaySuffix}`,
       );
     } else if (oneWayNote) {
-      // 上面各分支都没占这个槽位（普通审阅里既没有决策行、也没有激活类流程句）：
-      // 告知句自己占它——否则这一屏对"有多少本机内容不会被上传"一个字都不说。
+      // 无流程句时由单向告知句自占槽位：这一屏对“有多少本机内容不会上传”不能失声。
       panel.createDiv("setting-item-description").setText(oneWayNote);
     }
 
@@ -6922,8 +6946,8 @@ export class EasySyncSyncView extends ItemView {
     const rows = root.querySelectorAll<HTMLElement>("[data-easy-sync-plan-row]");
     for (const row of Array.from(rows)) {
       const key = row.dataset.easySyncPlanRow;
-      if (!key || !row.instanceOf(HTMLDetailsElement)) continue;
-      row.open = this.resolvePlanRowOpen(key, batchedRows);
+      if (!key || typeof (row as HTMLDetailsElement).open !== "boolean") continue;
+      (row as HTMLDetailsElement).open = this.resolvePlanRowOpen(key, batchedRows);
     }
   }
 

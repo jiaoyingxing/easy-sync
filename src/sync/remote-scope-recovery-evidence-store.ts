@@ -9,6 +9,7 @@ import { sha256Hex } from "../crypto";
 import { isRecord } from "../obsidian-compat";
 import { retryIndexedDbTransaction } from "./indexeddb-transaction-retry";
 import { isIndexedDbVaultInstanceId } from "./indexeddb-vault-namespace";
+import { watchIndexedDbConnectionLoss } from "./indexeddb-connection-recovery";
 import { isSyncScope, type SyncScope } from "./types";
 
 const DATABASE_SCHEMA_VERSION = 1;
@@ -448,10 +449,17 @@ implements RemoteScopeRecoveryEvidenceStore {
 
   private open(): Promise<IDBPDatabase<RemoteScopeRecoveryEvidenceDb>> {
     if (!this.dbPromise) {
-      this.dbPromise = this.openValidatedDatabase().catch((error) => {
-        this.dbPromise = null;
+      let pending: Promise<IDBPDatabase<RemoteScopeRecoveryEvidenceDb>>;
+      pending = this.openValidatedDatabase().then((db) => {
+        watchIndexedDbConnectionLoss(db, () => {
+          if (this.dbPromise === pending) this.dbPromise = null;
+        });
+        return db;
+      }).catch((error) => {
+        if (this.dbPromise === pending) this.dbPromise = null;
         throw error;
       });
+      this.dbPromise = pending;
     }
     return this.dbPromise;
   }

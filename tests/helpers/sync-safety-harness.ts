@@ -67,6 +67,7 @@ import {
 import type { SyncAnchorV2 } from "../../src/sync/state-envelope-v2";
 import { convergeDeadFolderFactsV2 } from "../../src/sync/dead-folder-convergence";
 import { convergeSamePathFolderReplacementsV2 } from "../../src/sync/same-path-folder-replacement";
+import { convergeReleasedFileAnchorPathsV2 } from "../../src/sync/identity-rename-v2";
 import { createFileStateShadowEnvelopeV2 } from "./file-state-shadow-v2";
 import {
   makePublic113InterruptedUploadBatch,
@@ -495,6 +496,27 @@ export function makeActiveV2State(
         retiredFolderAnchors: result.retiredFolderAnchors,
         retiredFileAnchors: result.retiredFileAnchors,
       };
+    }),
+    convergeReleasedFileAnchorPaths: vi.fn(async (
+      input: Parameters<StateManager["convergeReleasedFileAnchorPaths"]>[0],
+    ): Promise<Awaited<ReturnType<StateManager["convergeReleasedFileAnchorPaths"]>>> => {
+      if (!sameSyncScope(envelope.scope, input.scope)) {
+        return { status: "blocked", rebound: 0, reason: "scope-changed" };
+      }
+      const result = convergeReleasedFileAnchorPathsV2({
+        envelope,
+        releasedRemoteIds: state.cloudOnlyRemoteIds,
+        localFiles: input.localFiles,
+        includeFilePath: input.includeFilePath,
+        committedAt: input.now ?? 2,
+      });
+      if (result.status === "unchanged") {
+        return { status: "none", rebound: 0 };
+      }
+      envelope = result.envelope;
+      commitSeq = envelope.meta.commitSeq;
+      committedAt = envelope.meta.committedAt;
+      return { status: "accepted", rebound: result.rebound };
     }),
     // Production folds a provably dead folder lineage state-only before the
     // plan (sync-executor retireDeadFolderFactsBeforePlan). Older tests using

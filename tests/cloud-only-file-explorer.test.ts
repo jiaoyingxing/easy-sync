@@ -4,7 +4,7 @@ vi.mock("obsidian", async (importOriginal) => {
   const actual = await importOriginal<typeof import("obsidian")>();
   return { ...actual, setIcon: vi.fn() };
 });
-import { setIcon } from "obsidian";
+import { setIcon, TFile } from "obsidian";
 import {
   installCloudOnlyFileExplorer,
   type CloudOnlyViewRecord,
@@ -47,6 +47,7 @@ function makeEl(): {
   remove: () => void;
   listeners: Array<{ type: string; fn: (e: unknown) => void; capture: boolean }>;
   addEventListener: (type: string, fn: (e: unknown) => void, capture?: boolean) => void;
+  removeEventListener: (type: string, fn: (e: unknown) => void, capture?: boolean) => void;
 } {
   const el = {
     children: [] as unknown[],
@@ -93,6 +94,17 @@ function makeEl(): {
       capture?: boolean,
     ) {
       el.listeners.push({ type, fn, capture: capture === true });
+    },
+    removeEventListener(
+      type: string,
+      fn: (e: unknown) => void,
+      capture?: boolean,
+    ) {
+      const index = el.listeners.findIndex((listener) =>
+        listener.type === type
+        && listener.fn === fn
+        && listener.capture === (capture === true));
+      if (index >= 0) el.listeners.splice(index, 1);
     },
   };
   return el;
@@ -172,7 +184,12 @@ function makeApp(options: FakeViewOptions = {}) {
   }
   const containers = new Map<string, HostContainer>();
   const realFiles = new Map<string, FakeFile>();
-  const realFile = { path: "a.md", name: "a.md", basename: "a", extension: "md" };
+  const realFile = Object.assign(new TFile(), {
+    path: "a.md",
+    name: "a.md",
+    basename: "a",
+    extension: "md",
+  });
 
   /**
    * One container class per app, so a test's prototype patch never leaks into
@@ -509,17 +526,21 @@ describe("cloud-only file-list projection", () => {
     handle.uninstall();
   });
 
-  it("disables rename on the injected row", () => {
+  it("cancels rename on the injected row and reports the hint", () => {
     // F2 would turn the title into a contenteditable input and then hand the
     // fake file to the host rename, which throws from a timeout and freezes the
     // row in rename state.
     const { app, view, rowOfPath } = makeApp();
+    const exitRename = vi.fn();
+    Object.assign(view, { exitRename });
+    const blocked = vi.fn();
     const handle = installCloudOnlyFileExplorer({
       app: app as never,
       getRecords: () => records,
       onActivate: () => undefined,
       getStatusLabel: () => "status",
       onContextMenu: () => undefined,
+      onReleasedRenameBlocked: blocked,
     });
     view.sort();
     const injected = rowOfPath("attachments/report.pdf") as {
@@ -527,6 +548,61 @@ describe("cloud-only file-list projection", () => {
     };
     expect(injected).toBeDefined();
     expect(() => injected.startRename?.()).not.toThrow();
+    expect(exitRename).toHaveBeenCalledTimes(1);
+    expect(blocked).toHaveBeenCalledTimes(1);
+    expect(blocked).toHaveBeenCalledWith("attachments/report.pdf");
+    handle.uninstall();
+  });
+
+  it("cancels dragging a released row and reports the hint once per gesture", () => {
+    const { app, view, rowOfPath } = makeApp();
+    let current: CloudOnlyViewRecord[] = [
+      { path: "attachments/report.pdf", size: 5 * 1024 * 1024 },
+    ];
+    const blocked = vi.fn();
+    const handle = installCloudOnlyFileExplorer({
+      app: app as never,
+      getRecords: () => current,
+      onActivate: () => undefined,
+      getStatusLabel: () => "status",
+      onContextMenu: () => undefined,
+      onReleasedFileDragBlocked: blocked,
+    });
+    view.sort();
+    const injected = rowOfPath("attachments/report.pdf") as {
+      selfEl: {
+        listeners: Array<{
+          type: string;
+          fn: (event: unknown) => void;
+          capture: boolean;
+        }>;
+      };
+    };
+    const dragGuards = () => injected.selfEl.listeners.filter(
+      (listener) => listener.type === "dragstart" && listener.capture,
+    );
+    expect(dragGuards()).toHaveLength(1);
+
+    // Re-projecting and refreshing the same host element never stacks guards.
+    view.sort();
+    handle.refresh();
+    view.sort();
+    expect(dragGuards()).toHaveLength(1);
+
+    const event = {
+      preventDefault: vi.fn(),
+      stopImmediatePropagation: vi.fn(),
+    };
+    dragGuards()[0]!.fn(event);
+    expect(event.preventDefault).toHaveBeenCalledTimes(1);
+    expect(event.stopImmediatePropagation).toHaveBeenCalledTimes(1);
+    expect(blocked).toHaveBeenCalledTimes(1);
+    expect(blocked).toHaveBeenCalledWith("attachments/report.pdf");
+
+    // The row going away (record retired) removes the guard with it.
+    current = [];
+    handle.refresh();
+    expect(dragGuards()).toHaveLength(0);
     handle.uninstall();
   });
 
@@ -1377,10 +1453,26 @@ describe("file-list exclusion badges", () => {
 });
 
 describe("released folder rows", () => {
-  it("projects a released folder through the host's own row", () => {
+  it("owns a released folder's gestures and explains blocked rename/drag", () => {
     const parts = makeApp({ withFolders: ["attachments"] });
     const nativeRename = (parts.fileItems.attachments as { startRename?: unknown })
       .startRename;
+    const nativeShell = (parts.fileItems.attachments as {
+      selfEl: {
+        draggable?: boolean;
+        listeners?: Array<{
+          type: string;
+          fn: (event: unknown) => void;
+          capture: boolean;
+        }>;
+      };
+    }).selfEl;
+    // The host's drag manager sets `draggable = true` when it renders the row.
+    nativeShell.draggable = true;
+    const exitRename = vi.fn();
+    const blocked = vi.fn();
+    Object.assign(parts.view, { exitRename });
+    const onFolderContextMenu = vi.fn();
     const handle = installCloudOnlyFileExplorer({
       app: parts.app as never,
       getRecords: () => [{ path: "attachments/a.png", size: 10 }],
@@ -1390,7 +1482,8 @@ describe("released folder rows", () => {
       getReleasedFolders: () => new Map([["attachments", 1]]),
       getFolderReleaseMark: (path) =>
         path === "attachments" ? { label: "1 cloud" } : null,
-      onFolderContextMenu: vi.fn(),
+      onFolderContextMenu,
+      onReleasedFolderMutationBlocked: blocked,
     });
 
     parts.view.sort();
@@ -1408,13 +1501,59 @@ describe("released folder rows", () => {
     // The row is the host's, and it stays in the host index: that entry is what
     // makes `sort()` render the folder and refresh its children.
     expect(parts.fileItems.attachments).toBe(folderRow);
-    // Native gestures belong to the host: the release entries arrive through
-    // its `file-menu` event, so the row's own rename/context-menu handlers must
-    // not be replaced by the projection.
-    expect((parts.fileItems.attachments as { startRename?: unknown }).startRename)
-      .toBe(nativeRename);
-    expect((folderRow!.selfEl as { oncontextmenu?: unknown } | undefined)?.oncontextmenu)
-      .toBeUndefined();
+    const hosted = parts.fileItems.attachments as unknown as {
+      startRename: () => void;
+      collapsed: boolean;
+      selfEl: {
+        onclick?: unknown;
+        oncontextmenu?: unknown;
+        draggable?: boolean;
+      };
+    };
+    // While the whole subtree is released the projection owns the row's
+    // gestures: rename is replaced and context menu no longer exposes native
+    // byte-dependent actions. Drag stays native only so the capture guard sees
+    // the real dragstart, cancels it and explains why nothing moved.
+    expect(hosted.startRename).not.toBe(nativeRename);
+    expect(() => hosted.startRename()).not.toThrow();
+    expect(exitRename).toHaveBeenCalledTimes(1);
+    expect(blocked).toHaveBeenCalledTimes(1);
+    expect(blocked).toHaveBeenCalledWith("attachments");
+    const drag = nativeShell.listeners?.find((listener) =>
+      listener.type === "dragstart" && listener.capture);
+    expect(drag).toBeDefined();
+    const dragEvent = {
+      preventDefault: vi.fn(),
+      stopImmediatePropagation: vi.fn(),
+    };
+    drag!.fn(dragEvent);
+    expect(dragEvent.preventDefault).toHaveBeenCalledTimes(1);
+    expect(dragEvent.stopImmediatePropagation).toHaveBeenCalledTimes(1);
+    expect(blocked).toHaveBeenCalledTimes(2);
+    expect(blocked).toHaveBeenLastCalledWith("attachments");
+    expect(hosted.selfEl.onclick).toEqual(expect.any(Function));
+    expect(hosted.selfEl.oncontextmenu).toEqual(expect.any(Function));
+    expect(hosted.selfEl.draggable).toBe(true);
+
+    const clickEvent = {
+      target: null,
+      preventDefault: vi.fn(),
+      stopPropagation: vi.fn(),
+    } as unknown as MouseEvent;
+    (hosted.selfEl.onclick as (event: MouseEvent) => void)(clickEvent);
+    expect(clickEvent.preventDefault).toHaveBeenCalledTimes(1);
+    expect(clickEvent.stopPropagation).toHaveBeenCalledTimes(1);
+    expect(hosted.collapsed).toBe(false);
+
+    const menuEvent = {
+      preventDefault: vi.fn(),
+      stopPropagation: vi.fn(),
+    } as unknown as MouseEvent;
+    (hosted.selfEl.oncontextmenu as (event: MouseEvent) => void)(menuEvent);
+    expect(menuEvent.preventDefault).toHaveBeenCalledTimes(1);
+    expect(menuEvent.stopPropagation).toHaveBeenCalledTimes(1);
+    expect(onFolderContextMenu).toHaveBeenCalledTimes(1);
+    expect(onFolderContextMenu).toHaveBeenCalledWith("attachments", menuEvent);
     // The released file lands in the virtual folder's own child container.
     expect(parts.rowOfPath("attachments/a.png")).toBeDefined();
     // The folder row carries the same derived cloud badge as a real folder row.
@@ -1424,8 +1563,13 @@ describe("released folder rows", () => {
     expect(badge).toBeDefined();
 
     handle.uninstall();
-    // Uninstall removes the projection, not the host's folder row.
+    // Uninstall removes the projection, not the host's folder row, and hands
+    // every native handler back.
     expect(parts.rowOfPath("attachments")).toBeDefined();
+    expect(hosted.startRename).toBe(nativeRename);
+    expect(hosted.selfEl.onclick).toBeNull();
+    expect(hosted.selfEl.oncontextmenu).toBeUndefined();
+    expect(hosted.selfEl.draggable).toBe(true);
   });
 
   it("keeps the real folder row and its released child when the folder is excluded", () => {
@@ -1470,6 +1614,14 @@ describe("released folder rows", () => {
     // is in `fileItems`; a projection that also removes that key leaves the
     // folder unrenderable for the rest of the view's life.
     const parts = makeApp({ withFolders: ["attachments"] });
+    const originalRow = parts.fileItems.attachments as unknown as {
+      startRename: () => void;
+      selfEl: { onclick?: unknown; oncontextmenu?: unknown; draggable?: unknown };
+    };
+    const nativeRename = originalRow.startRename;
+    const nativeClick = originalRow.selfEl.onclick;
+    const nativeContextMenu = originalRow.selfEl.oncontextmenu;
+    originalRow.selfEl.draggable = true;
     let current: CloudOnlyViewRecord[] = [{ path: "attachments/a.png", size: 10 }];
     let released = new Map([["attachments", 1]]);
     const handle = installCloudOnlyFileExplorer({
@@ -1484,7 +1636,18 @@ describe("released folder rows", () => {
     });
     parts.view.sort();
     const hostRow = parts.fileItems.attachments;
+    const hosted = hostRow as unknown as {
+      startRename?: () => void;
+      selfEl: {
+        onclick?: unknown;
+        oncontextmenu?: unknown;
+        draggable?: unknown;
+      };
+    };
     expect(hostRow).toBeDefined();
+    expect(hosted.startRename).not.toBe(nativeRename);
+    expect(hosted.selfEl.onclick).toEqual(expect.any(Function));
+    expect(hosted.selfEl.draggable).toBe(true);
 
     // The fetch lands: the host builds its own file row, the record retires and
     // the folder stops being fully released.
@@ -1492,6 +1655,11 @@ describe("released folder rows", () => {
     released = new Map();
     parts.addRealFile("attachments/a.png");
     handle.refresh();
+    // Native gestures return as soon as the release mark no longer holds.
+    expect(hosted.startRename).toBe(nativeRename);
+    expect(hosted.selfEl.onclick).toBe(nativeClick);
+    expect(hosted.selfEl.oncontextmenu).toBe(nativeContextMenu);
+    expect(hosted.selfEl.draggable).toBe(true);
     parts.view.sort();
 
     expect(parts.fileItems.attachments).toBe(hostRow);
@@ -1525,6 +1693,143 @@ describe("released folder rows", () => {
     handle.uninstall();
   });
 
+  it("does not revive the deleted host row when a released folder is recreated at the same path", () => {
+    // F67: deleting a fully released real folder makes the shell recovery
+    // create a new TFolder at the same path. The host then has a new row in
+    // `fileItems`, while the projection's old row belongs to the deleted
+    // folder. That cached row must retire instead of being inserted next to
+    // the live one on the following sort (which showed two folder trees and
+    // broke scrolling on the phone).
+    const parts = makeApp({ withFolders: ["attachments"] });
+    const released = new Map([["attachments", 1]]);
+    const handle = installCloudOnlyFileExplorer({
+      app: parts.app as never,
+      getRecords: () => [{ path: "attachments/a.png", size: 10 }],
+      onActivate: () => undefined,
+      getStatusLabel: () => "status",
+      onContextMenu: () => undefined,
+      getReleasedFolders: () => released,
+      getFolderReleaseMark: (path) =>
+        path === "attachments" ? { label: "1 cloud" } : null,
+      onFolderContextMenu: vi.fn(),
+    });
+    parts.view.sort();
+    const oldRow = parts.fileItems.attachments as { file?: FakeFolder };
+    const oldFolder = parts.folders.get("attachments")!;
+    expect(oldRow?.file).toBe(oldFolder);
+    expect(parts.rowsOf("/").filter((row) => row.file?.path === "attachments"))
+      .toHaveLength(1);
+
+    // Host onDelete(oldFolder): the vault unlinks the old folder and the view
+    // drops its row from `fileItems`. Its DOM is rebuilt by the next sort.
+    const rootFolder = parts.folders.get("/")!;
+    rootFolder.children.splice(rootFolder.children.indexOf(oldFolder), 1);
+    parts.folders.delete("attachments");
+    delete parts.fileItems.attachments;
+
+    // keepReleasedFolderOnDelete -> restoreReleasedFolderShell -> createFolder:
+    // a brand new TFolder at the same path, with a brand new host row.
+    const newFolder: FakeFolder & { name: string; basename: string } = {
+      path: "attachments",
+      name: "attachments",
+      basename: "attachments",
+      children: [],
+    };
+    parts.folders.set("attachments", newFolder);
+    rootFolder.children.push(newFolder);
+    (parts.view as { onCreate: (file: unknown) => unknown }).onCreate(newFolder);
+    const newRow = parts.fileItems.attachments;
+    expect(newRow).toBeDefined();
+    expect(newRow).not.toBe(oldRow);
+
+    // The first projection pass after recreation can arrive from a refresh
+    // (badge/record change) rather than from the host's own sort.
+    handle.refresh();
+    parts.view.sort();
+
+    const rows = parts.rowsOf("/").filter((row) => row.file?.path === "attachments");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toBe(newRow);
+    expect(oldRow).not.toBe(undefined);
+    expect(rows).not.toContain(oldRow);
+    // Later sorts and refreshes keep the single live row; they never insert
+    // the dead folder row again.
+    parts.view.sort();
+    handle.refresh();
+    parts.view.sort();
+    expect(parts.rowsOf("/").filter((row) => row.file?.path === "attachments"))
+      .toEqual([newRow]);
+    handle.uninstall();
+  });
+
+  it("rebinds released subfolders to the recovered tree instead of the deleted rows", () => {
+    const parts = makeApp({ withFolders: ["attachments", "attachments/sub"] });
+    const released = new Map([["attachments", 2], ["attachments/sub", 1]]);
+    const handle = installCloudOnlyFileExplorer({
+      app: parts.app as never,
+      getRecords: () => [
+        { path: "attachments/a.png", size: 10 },
+        { path: "attachments/sub/b.png", size: 10 },
+      ],
+      onActivate: () => undefined,
+      getStatusLabel: () => "status",
+      onContextMenu: () => undefined,
+      getReleasedFolders: () => released,
+      getFolderReleaseMark: (path) =>
+        released.has(path) ? { label: "cloud" } : null,
+      onFolderContextMenu: vi.fn(),
+    });
+    parts.view.sort();
+    const oldRootRow = parts.fileItems.attachments;
+    const oldSubRow = parts.fileItems["attachments/sub"];
+    expect(parts.rowsOf("attachments").map((row) => row.file?.path))
+      .toContain("attachments/sub");
+
+    // Delete the whole old tree, then recreate it bottom-up as the shell
+    // recovery's sequential createFolder calls do.
+    const rootFolder = parts.folders.get("/")!;
+    const oldRootFolder = parts.folders.get("attachments")!;
+    rootFolder.children.splice(rootFolder.children.indexOf(oldRootFolder), 1);
+    parts.folders.delete("attachments");
+    parts.folders.delete("attachments/sub");
+    delete parts.fileItems.attachments;
+    delete parts.fileItems["attachments/sub"];
+    const newRoot: FakeFolder & { name: string; basename: string } = {
+      path: "attachments",
+      name: "attachments",
+      basename: "attachments",
+      children: [],
+    };
+    parts.folders.set("attachments", newRoot);
+    rootFolder.children.push(newRoot);
+    (parts.view as { onCreate: (file: unknown) => unknown }).onCreate(newRoot);
+    const newSub: FakeFolder & { name: string; basename: string } = {
+      path: "attachments/sub",
+      name: "sub",
+      basename: "sub",
+      children: [],
+    };
+    newRoot.children.push(newSub);
+    parts.folders.set("attachments/sub", newSub);
+    (parts.view as { onCreate: (file: unknown) => unknown }).onCreate(newSub);
+    const newRootRow = parts.fileItems.attachments;
+    const newSubRow = parts.fileItems["attachments/sub"];
+    expect(newRootRow).not.toBe(oldRootRow);
+    expect(newSubRow).not.toBe(oldSubRow);
+
+    handle.refresh();
+    parts.view.sort();
+    parts.view.sort();
+
+    expect(parts.rowsOf("/").filter((row) => row.file?.path === "attachments"))
+      .toEqual([newRootRow]);
+    const subRows = parts.rowsOf("attachments")
+      .filter((row) => row.file?.path === "attachments/sub");
+    expect(subRows).toEqual([newSubRow]);
+    expect(subRows).not.toContain(oldSubRow);
+    handle.uninstall();
+  });
+
   it("still removes a stand-in row for a folder the vault no longer has", () => {
     // Only a released folder without a vault object needs the stand-in; when
     // the mark drops, that row must leave the container again.
@@ -1549,6 +1854,54 @@ describe("released folder rows", () => {
     handle.refresh();
 
     expect(parts.rowOfPath("ghost")).toBeUndefined();
+    handle.uninstall();
+  });
+
+  it("explains refused drag and rename on a released stand-in folder row", () => {
+    const parts = makeApp({ withFolders: ["attachments"] });
+    const exitRename = vi.fn();
+    Object.assign(parts.view, { exitRename });
+    const blocked = vi.fn();
+    const handle = installCloudOnlyFileExplorer({
+      app: parts.app as never,
+      getRecords: () => [{ path: "ghost/a.png", size: 10 }],
+      onActivate: () => undefined,
+      getStatusLabel: () => "status",
+      onContextMenu: () => undefined,
+      getReleasedFolders: () => new Map([["ghost", 1]]),
+      getFolderReleaseMark: () => null,
+      onReleasedFolderMutationBlocked: blocked,
+    });
+    parts.view.sort();
+
+    const row = parts.rowOfPath("ghost") as {
+      selfEl: {
+        draggable?: boolean;
+        listeners?: Array<{
+          type: string;
+          fn: (event: unknown) => void;
+          capture: boolean;
+        }>;
+      };
+      startRename?: () => void;
+    };
+
+    expect(row.selfEl.draggable).toBe(true);
+    row.startRename?.();
+    expect(exitRename).toHaveBeenCalledTimes(1);
+    expect(blocked).toHaveBeenCalledWith("ghost");
+
+    const drag = row.selfEl.listeners?.find((listener) =>
+      listener.type === "dragstart" && listener.capture);
+    expect(drag).toBeDefined();
+    const event = {
+      preventDefault: vi.fn(),
+      stopImmediatePropagation: vi.fn(),
+    };
+    drag!.fn(event);
+    expect(event.preventDefault).toHaveBeenCalledTimes(1);
+    expect(event.stopImmediatePropagation).toHaveBeenCalledTimes(1);
+    expect(blocked).toHaveBeenCalledTimes(2);
     handle.uninstall();
   });
 });

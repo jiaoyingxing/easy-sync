@@ -1,6 +1,4 @@
-import {
-  structuredCloneImplementation,
-} from "./structured-clone-compat";
+import { structuredCloneImplementation } from "./structured-clone-compat";
 import { addIcon, apiVersion, EventRef, getIconIds, Menu, Notice, Plugin, requestUrl, TFile, TFolder, WorkspaceLeaf } from "obsidian";
 
 import {
@@ -207,7 +205,7 @@ import {
   sameSyncScope,
   SyncActionType,
 } from "./sync/types";
-import { I18n } from "./i18n/index";
+import { I18n, presentKnownError } from "./i18n/index";
 import { OperationLifecycle } from "./sync/operation-lifecycle";
 import { EasySyncNoticeCenter, NOTICE_PRIORITY, type EasySyncNotificationPopupsLevel } from "./ui/notice-center";
 import {
@@ -1190,6 +1188,8 @@ export default class EasySyncPlugin extends Plugin {
   private v2StateReloadInFlight = false;
   private v2StateReloadAttempts = 0;
   private v2StateReloadRetryTimer: TimeoutHandle | null = null;
+  /** One automatic continuation after a state reload settles a transient IndexedDB failure. */
+  private readonly stateReloadRetryHint = new AutoSyncDirtyHint(() => this.runAutomaticSync("state-reload-recovery"), 1_000);
   private statusBarEl: HTMLElement | null = null;
   private mobileStatusBarObserver: MutationObserver | null = null;
   private mobileStatusBarResizeHandler: (() => void) | null = null;
@@ -3077,7 +3077,7 @@ export default class EasySyncPlugin extends Plugin {
     const requestedPaths = [...new Set(paths)];
     if (requestedPaths.length === 0) return false;
     // 批量删除确认后先弹一条总入队提示，避免用户误以为系统卡死。提示走
-    // ambient 过滤（遵循「通知弹窗」设置），用户关闭提示时不弹；处理中
+    // ambient 过滤（遵循「通知横幅」设置），用户关闭提示时不弹；处理中
     // 不再重复提示，进度由侧栏顶部进度展示承接。
     this.noticeCenter.show({
       key: "side-action:batch-delete:queueing",
@@ -3965,7 +3965,7 @@ export default class EasySyncPlugin extends Plugin {
    * (fresh join / restore / new install) carry their own semantics and are
    * excluded by the participating-before baseline.
    *
-   * Rendered at attention level so the「通知弹窗＝仅重要」setting still shows
+   * Rendered at attention level so the「通知横幅＝仅重要」setting still shows
    * it (ambient notices below attention are filtered there); only「关闭」hides
    * it, and the round history row stays the durable record.
    */
@@ -4110,8 +4110,8 @@ export default class EasySyncPlugin extends Plugin {
    * same recovery collision until the app restarts. Read-only with respect to
    * user files: this never applies, retries or deletes a mutation.
    */
-  private async reloadV2StateAfterFailedRun(): Promise<void> {
-    if (!this.state || this.v2StateReloadInFlight) return;
+  private async reloadV2StateAfterFailedRun(): Promise<boolean> {
+    if (!this.state || this.v2StateReloadInFlight) return false;
     this.v2StateReloadInFlight = true;
     try {
       await this.state.load();
@@ -4120,12 +4120,14 @@ export default class EasySyncPlugin extends Plugin {
         "V2 state reloaded after an incomplete run",
         { mutations: 0 },
       );
+      return !this.state.hasV2StateLoadRecoveryBlock;
     } catch (error) {
       this.diag.warn(
         "state",
         "V2 state reload after an incomplete run did not settle",
         describeError(error),
       );
+      return false;
     } finally {
       this.v2StateReloadInFlight = false;
     }
@@ -4291,10 +4293,15 @@ export default class EasySyncPlugin extends Plugin {
       const createsRemoteScope = (this.state.planReviewItems ?? []).some(
         (item) => item.type === SyncActionType.RecreateRemoteScope,
       );
-      if (
-        createsRemoteScope
-        && !await this.acknowledgeRemoteScopeCreation()
-      ) return;
+      if (createsRemoteScope || this.state.awaitingV2RemoteScopeDecision) {
+        if (
+          !await this.confirmNewRepositoryCreation(
+            "syncPlan.remoteScopeNewRepositoryMessage",
+          )
+        ) return;
+        await this.confirmAndRunNewCloudRepository();
+        return;
+      }
       await this.dispatchSyncRun({
         mode: "manual",
         skipConfirmation: reviewedAuthorization !== undefined,
@@ -4331,6 +4338,66 @@ export default class EasySyncPlugin extends Plugin {
       this.presentSyncEntryFailure(error, "plan review execution");
     } finally {
       this.releaseOpLock();
+    }
+  }
+
+  /**
+   * The sidebar's "新建云端仓库" action: retrying the connection never reaches
+   * this gate. Only the typed confirmation may persist the new-repository
+   * choice and start the idempotent create-missing transaction.
+   */
+  async openNewCloudRepositoryDialog(): Promise<void> {
+    if (!this.syncExecutor || !this.state) return;
+    if (this.acquireOpLock("sync")) {
+      this.showSyncBusyHint();
+      return;
+    }
+    try {
+      await this.ensureStateLoaded();
+      if (await this.dispatchV2StateLoadBlockIfPresent(
+        "manual",
+        "blocked new cloud repository result",
+      )) return;
+      if (!this.state.awaitingV2RemoteScopeDecision) {
+        this.syncView?.render();
+        return;
+      }
+      if (!await this.checkAccountBinding()) return;
+      if (
+        !await this.confirmNewRepositoryCreation(
+          "syncPlan.remoteScopeNewRepositoryMessage",
+        )
+      ) return;
+      await this.confirmAndRunNewCloudRepository();
+    } catch (error) {
+      this.presentSyncEntryFailure(error, "new cloud repository creation");
+    } finally {
+      this.releaseOpLock();
+    }
+  }
+
+  /** Caller already owns the sync lock and passed the typed gate. */
+  private async confirmAndRunNewCloudRepository(): Promise<void> {
+    if (!this.state) return;
+    await this.clearLegacyRemoteScopeReview();
+    await this.state.confirmV2RemoteScopeNewRepository();
+    await this.dispatchSyncRun({
+      mode: "manual",
+      skipConfirmation: false,
+      options: { recoverV2RemoteScope: true },
+      logLabel: "new cloud repository creation result",
+      renderAfter: true,
+    });
+  }
+
+  private async clearLegacyRemoteScopeReview(): Promise<void> {
+    if (!this.state?.planReviewActive) return;
+    const items = this.state.planReviewItems ?? [];
+    if (
+      items.length === 1
+      && items[0]?.type === SyncActionType.RecreateRemoteScope
+    ) {
+      await this.state.clearPlanReview();
     }
   }
 
@@ -4952,6 +5019,12 @@ export default class EasySyncPlugin extends Plugin {
     }
     const recoverV2RemoteScope =
       this.state?.hasV2RemoteScopeRecovery === true;
+    if (
+      recoverV2RemoteScope
+      && this.state?.awaitingV2RemoteScopeDecision
+    ) {
+      await this.clearLegacyRemoteScopeReview();
+    }
     if (this.state?.planReviewActive && !recoverV2RemoteScope) {
       await this.activateSyncView();
       this.syncView?.render();
@@ -5033,6 +5106,7 @@ export default class EasySyncPlugin extends Plugin {
    *  gives the user feedback. Feedback category (no explicit category) shows
    *  at every popups level; the single key updates in place on repeats. */
   private presentSyncEntryFailure(error: unknown, context: string): void {
+    const detail = presentKnownError(describeError(error), this.i18n.t.bind(this.i18n), this.i18n.language as "en" | "zh-cn") ?? describeError(error);
     this.diag?.error(
       "state",
       `sync entry did not start (${context})`,
@@ -5041,7 +5115,7 @@ export default class EasySyncPlugin extends Plugin {
     this.noticeCenter?.show({
       key: "sync-entry-failed",
       message: this.i18n.t("result.syncNotStarted", {
-        message: describeError(error),
+        message: detail,
       }),
       priority: NOTICE_PRIORITY.failure,
     });
@@ -5099,7 +5173,14 @@ export default class EasySyncPlugin extends Plugin {
     // reviewed bundle in state until SyncExecutor re-validates its digest.
     const recoverV2RemoteScope =
       this.state?.hasV2RemoteScopeRecovery === true;
-    const skipConfirmation = this.state?.planReviewActive ?? false;
+    const awaitingRemoteScopeDecision =
+      this.state?.awaitingV2RemoteScopeDecision === true;
+    if (awaitingRemoteScopeDecision) {
+      await this.clearLegacyRemoteScopeReview();
+    }
+    const skipConfirmation = awaitingRemoteScopeDecision
+      ? false
+      : (this.state?.planReviewActive ?? false);
     const reviewedAuthorization = skipConfirmation
       ? this.state?.planReviewAuthorization ?? undefined
       : undefined;
@@ -5108,15 +5189,10 @@ export default class EasySyncPlugin extends Plugin {
     const createFirstV2Protocol =
       reviewedAuthorization?.reviewKind === "v2-first-sync"
       || reviewedAuthorization?.reviewKind === "v2-rs-adoption";
-    const createsRemoteScope = skipConfirmation
-      && (this.state?.planReviewItems ?? []).some(
-        (item) => item.type === SyncActionType.RecreateRemoteScope,
-      );
     if (
       acknowledgeMigrationRisk
       && !await this.acknowledgeV2MigrationRisk()
     ) return;
-    if (createsRemoteScope && !await this.acknowledgeRemoteScopeCreation()) return;
 
     await this.dispatchSyncRun({
       mode: "manual",
@@ -5226,7 +5302,12 @@ export default class EasySyncPlugin extends Plugin {
   /** 「作为新仓库同步」的逐字门槛（2026-12-01）。门槛本体用共享
    *  `TypedGateModal`，与切云端／切单向同一形态：短语逐字一致前「新建」
    *  不可用，Esc／点外部＝取消（返回 false，调用方回到选择页）。 */
-  private async confirmNewRepositoryCreation(): Promise<boolean> {
+  private async confirmNewRepositoryCreation(
+    messageKey:
+      | "vaultJoin.createGateMessage"
+      | "syncPlan.remoteScopeNewRepositoryMessage" =
+        "vaultJoin.createGateMessage",
+  ): Promise<boolean> {
     const { TypedGateModal, typedGateViews } = await import(
       "./ui/typed-gate-modal"
     );
@@ -5234,7 +5315,7 @@ export default class EasySyncPlugin extends Plugin {
       this.app,
       typedGateViews(this.i18n.t.bind(this.i18n), {
         title: "vaultJoin.createGateTitle",
-        message: "vaultJoin.createGateMessage",
+        message: messageKey,
         input: "vaultJoin.createGateInput",
         phrase: "vaultJoin.createGatePhrase",
         confirm: "vaultJoin.createGateConfirm",
@@ -5253,20 +5334,6 @@ export default class EasySyncPlugin extends Plugin {
       t,
       {
         message: t("syncPlan.migrationConfirmMessage"),
-      },
-    ).awaitConfirm();
-  }
-
-  private async acknowledgeRemoteScopeCreation(): Promise<boolean> {
-    const t = this.t;
-    return new ConfirmModal(
-      this.app,
-      t("syncPlan.remoteScopeRecreateConfirmTitle"),
-      t("syncPlan.remoteScopeRecreateConfirm"),
-      t("confirm.cancel"),
-      t,
-      {
-        message: t("syncPlan.remoteScopeRecreateConfirmMessage"),
       },
     ).awaitConfirm();
   }
@@ -6014,13 +6081,15 @@ export default class EasySyncPlugin extends Plugin {
       newRemaining: 0,
     },
   ): Promise<void> {
+    let stateReloadSettled = false;
     if (result.stateReloadRequired && !recoveryOnly) {
       // Settle the recovery tail / advanced-database state before the result
       // handling below reads `this.state`, so the next round observed by the
       // user starts from the reconciled authority. Recovery-only runs keep
       // their own ledger expectations and are left untouched.
-      await this.reloadV2StateAfterFailedRun();
+      stateReloadSettled = await this.reloadV2StateAfterFailedRun();
     }
+    if (result.success) this.stateReloadRetryHint.cancel();
     // 「待同步」结算（2026-11-29）：健康轮会把 lastSyncTime 推进到本轮开始
     // 之后；只有那时才开始覆盖本轮开始前的改动。失败 / 取消轮不动水位线。
     this.settleLocalChangeWatermark();
@@ -6246,14 +6315,34 @@ export default class EasySyncPlugin extends Plugin {
       + (result.breakerDeferredErrors ?? 0)
       + (result.networkFailureErrors ?? 0)
       + (result.planningDeferredErrors ?? 0);
+    // A host IndexedDB connection lost or bare idb transaction abort after
+    // background suspension is a transient state-layer failure, not an unknown
+    // mutation outcome. Once state reload succeeds with no other blocker, keep
+    // the auto channel alive for one continuation. Pending hint is the one-shot
+    // gate: the continuation runs with it pending, so a second failure pauses
+    // normally; success cancels it.
+    const continueAfterTransientIndexedDbFailure =
+      !this.stateReloadRetryHint.pending
+      && stateReloadSettled
+      && result.stateReloadTransient === true
+      && result.errors === 1
+      && !result.authExpired
+      && !this.isCancelled(result)
+      && !this.isPlanReviewPaused(result)
+      && !(this.state?.planReviewActive ?? false)
+      && !this.autoSyncPaused
+      && this.isAutoSyncMasterEnabled()
+      && this.hasCompletedSyncState()
+      && !this.unloaded;
     const exemptFailuresOnly = exemptErrorFamilies > 0
       && exemptErrorFamilies === result.errors;
+    const failureExemptionApplies = exemptFailuresOnly || continueAfterTransientIndexedDbFailure;
     const pauseAutoSync =
       !retryableMutationRecovery
       && !retryingDescendantFileReconstruction
       && (
-      ((!result.success && !harmlessRejectedRun) && !exemptFailuresOnly)
-      || (result.errors > 0 && !exemptFailuresOnly)
+      ((!result.success && !harmlessRejectedRun) && !failureExemptionApplies)
+      || (result.errors > 0 && !failureExemptionApplies)
       || result.authExpired
       || this.isCancelled(result)
       || this.isPlanReviewPaused(result)
@@ -6280,6 +6369,10 @@ export default class EasySyncPlugin extends Plugin {
         this.mutationRecoveryBlockReason = "state-unavailable"; void this.attemptV2StateReloadSelfHeal();
       }
       return;
+    }
+    if (continueAfterTransientIndexedDbFailure) {
+      this.diag.log("state", "scheduling one automatic continuation after a transient IndexedDB failure", { mutations: 0 });
+      this.stateReloadRetryHint.mark();
     }
     if (result.success && result.deferred === 0 && this.autoSyncPaused) {
       this.autoSyncPaused = false;
@@ -7985,7 +8078,8 @@ export default class EasySyncPlugin extends Plugin {
       | "interval"
       | "dirty"
       | "recovery-continuation"
-      | "startup",
+      | "startup"
+      | "state-reload-recovery",
   ): Promise<boolean> {
     if (this.autoSyncPaused) return true;
     // F3-c：切换活动云端后的第一轮必须由用户手动发起（他自己点、看过计划
@@ -8000,7 +8094,7 @@ export default class EasySyncPlugin extends Plugin {
       } else if (this.autoSyncChangeDelaySeconds <= 0) {
         return true;
       }
-    } else if (trigger === "recovery-continuation") {
+    } else if (trigger === "recovery-continuation" || trigger === "state-reload-recovery") {
       // Inherits the round that started it; follows the master switch only.
       if (!this.isAutoSyncMasterEnabled()) return true;
     } else if (trigger === "startup") {
@@ -8268,6 +8362,7 @@ export default class EasySyncPlugin extends Plugin {
       compatClearInterval(this.autoSyncTimer);
       this.autoSyncTimer = null;
     }
+    this.stateReloadRetryHint.cancel();
     this.autoSyncDirtyHint.cancel();
     this.startupSyncRetryHint.cancel();
     this.mutationRecoveryScheduler.cancel();

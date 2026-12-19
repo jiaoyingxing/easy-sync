@@ -58,7 +58,7 @@ export function resolveSyncActionPresentation(
         "syncAction.recreateRemoteScope.active",
         "preparing",
         "folder",
-        "cloud-upload",
+        "alert-triangle",
       );
     case SyncActionType.Upload:
       return action(

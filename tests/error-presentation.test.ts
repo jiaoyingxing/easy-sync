@@ -245,4 +245,29 @@ describe("known plugin bundle error presentation", () => {
       "zh-cn",
     )).toBeNull();
   });
+
+  it("replaces the host IndexedDB page-refresh advice with the localized restart step", () => {
+    const withAdvice =
+      "Connection to Indexed Database server lost. Refresh the page to try again";
+    const zhCopy = "本机同步记录暂时无法读取，请完全退出并重新打开 Obsidian 后再同步";
+    const enCopy = "Local sync records are temporarily unavailable. Fully quit and reopen Obsidian, then sync again.";
+
+    expect(presentKnownError(withAdvice, zh(), "zh-cn")).toBe(zhCopy);
+    expect(presentKnownError(withAdvice, en(), "en")).toBe(enCopy);
+    // The suffix is advisory only; the connection-loss prefix alone identifies it.
+    expect(presentKnownError(
+      "Connection to Indexed Database server lost",
+      zh(),
+      "zh-cn",
+    )).toBe(zhCopy);
+    expect(zhCopy).not.toMatch(/Indexed|Refresh|刷新页面/);
+  });
+
+  it("keeps other IndexedDB errors unmapped", () => {
+    expect(presentKnownError(
+      "Attempt to delete range from database without an in-progress transaction",
+      zh(),
+      "zh-cn",
+    )).toBeNull();
+  });
 });

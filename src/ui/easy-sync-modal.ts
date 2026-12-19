@@ -305,8 +305,7 @@ export function bindModalKeyboardDismissal(modal: Modal): () => void {
   if (!hostPlatformFacts.isMobile) return () => undefined;
   const root = modal.contentEl;
   const releaseFocusedField = (event: MouseEvent): void => {
-    const activeElement = root.ownerDocument?.activeElement
-      ?? document.activeElement;
+    const activeElement = root.ownerDocument.activeElement;
     if (
       !activeElement
       || !isEditableField(activeElement)
@@ -353,7 +352,7 @@ export function bindModalKeyboardInset(
 ): () => void {
   if (!hostPlatformFacts.isMobile) return () => undefined;
   scrollEl.addClass("easy-sync-keyboard-inset");
-  const doc = scrollEl.ownerDocument ?? document;
+  const doc = scrollEl.ownerDocument;
   const win = doc.defaultView;
   if (!win) return () => undefined;
   const fieldSelector = options.fieldsSelector ?? "input, textarea";
@@ -411,7 +410,7 @@ export function bindModalKeyboardInset(
     previousVisibleBottom = visibleBottom;
 
     const active = doc.activeElement;
-    const field = active instanceof HTMLElement
+    const field = active instanceof win.HTMLElement
       && scrollEl.contains(active)
       && active.matches(fieldSelector)
       ? active
@@ -467,7 +466,7 @@ export function bindModalKeyboardInset(
       writeInset();
     }
     const active = doc.activeElement;
-    const fieldFocused = active instanceof HTMLElement
+    const fieldFocused = active instanceof win.HTMLElement
       && scrollEl.contains(active)
       && active.matches(fieldSelector);
     if (fieldFocused || keyboardOpen()) poll = win.requestAnimationFrame(tick);
@@ -498,4 +497,3 @@ export function bindModalKeyboardInset(
     scrollEl.style.removeProperty("--easy-sync-keyboard-inset");
   };
 }
-

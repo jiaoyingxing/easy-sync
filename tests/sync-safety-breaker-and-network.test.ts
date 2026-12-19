@@ -957,6 +957,80 @@ describe("network-class transfer failure marking (2026-10-16)", () => {
     expect(result.message).toBe("同步失败：网络请求失败");
   });
 
+  it("presents a lost IndexedDB connection as a localized restart step", async () => {
+    const { executor, mockState } = makeFailingDownloadExecutor(
+      new OneDriveError(OneDriveErrorType.NetworkError, "offline"),
+      new I18n("zh-cn"),
+    );
+    mockState.reconcilePendingIssues = vi.fn().mockRejectedValue(
+      new DOMException(
+        "Connection to Indexed Database server lost. Refresh the page to try again",
+        "UnknownError",
+      ),
+    );
+
+    const result = await executor.run("auto", {});
+
+    expect(result.success).toBe(false);
+    expect(result.errors).toBe(1);
+    expect(result.stateReloadRequired).toBe(true);
+    expect(result.stateReloadTransient).toBe(true);
+    expect(result.message).toBe(
+      "同步失败：本机同步记录暂时无法读取，请完全退出并重新打开 Obsidian 后再同步",
+    );
+  });
+
+  it("does not treat every IndexedDB UnknownError as a lost connection", async () => {
+    const { executor, mockState } = makeFailingDownloadExecutor(
+      new OneDriveError(OneDriveErrorType.NetworkError, "offline"),
+      new I18n("zh-cn"),
+    );
+    mockState.reconcilePendingIssues = vi.fn().mockRejectedValue(
+      new DOMException("The request failed", "UnknownError"),
+    );
+
+    const result = await executor.run("auto", {});
+
+    expect(result.stateReloadRequired).toBe(true);
+    expect(result.stateReloadTransient).not.toBe(true);
+  });
+
+  it("marks the idb bare AbortError for a settled state reload without calling it a lost connection", async () => {
+    const { executor, mockState } = makeFailingDownloadExecutor(
+      new OneDriveError(OneDriveErrorType.NetworkError, "offline"),
+      new I18n("zh-cn"),
+    );
+    // idb's transaction.done rejects with this shape when the host aborts the
+    // transaction without a request error. The report carries the same
+    // name/message/dbErrorKind triple from an iOS automatic round.
+    mockState.reconcilePendingIssues = vi.fn().mockRejectedValue(
+      new DOMException("AbortError", "AbortError"),
+    );
+
+    const result = await executor.run("auto", {});
+
+    expect(result.success).toBe(false);
+    expect(result.errors).toBe(1);
+    expect(result.stateReloadRequired).toBe(true);
+    expect(result.stateReloadTransient).toBe(true);
+    expect(result.message).toBe("同步失败：AbortError");
+  });
+
+  it("does not treat another AbortError message as the bare idb transaction abort", async () => {
+    const { executor, mockState } = makeFailingDownloadExecutor(
+      new OneDriveError(OneDriveErrorType.NetworkError, "offline"),
+      new I18n("zh-cn"),
+    );
+    mockState.reconcilePendingIssues = vi.fn().mockRejectedValue(
+      new DOMException("The transaction was aborted.", "AbortError"),
+    );
+
+    const result = await executor.run("auto", {});
+
+    expect(result.stateReloadRequired).toBe(true);
+    expect(result.stateReloadTransient).not.toBe(true);
+  });
+
   it("marks a run-level transient auth refresh network failure as network-class", async () => {
     // 2026-11-11 现场：设备休眠唤醒时访问令牌刷新遇到
     // `net::ERR_NETWORK_IO_SUSPENDED`，整轮在 Graph 准备前失败。它属于环境
@@ -1779,4 +1853,3 @@ describe("connection-speed in-flight overlay", () => {
     expect(settled?.upload.bytes ?? 0).toBe(0);
   });
 });
-

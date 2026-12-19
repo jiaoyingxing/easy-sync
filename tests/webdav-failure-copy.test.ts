@@ -18,7 +18,7 @@ describe("WebDAV failure copy (2026-11-29)", () => {
       .toBe("请先清理或扩大云端存储空间再试；空间不足时重试不会成功。");
     expect(en["settings.cloudTest.failed.storageFull"]).toBe("Cloud storage is full");
     expect(zhCN["settings.cloudTest.action.unknown"])
-      .toBe("请先重试；持续出现时导出诊断报告。");
+      .toBe("请先重试；持续出现时生成诊断报告。");
     expect(en["settings.cloudTest.failed.rateLimited"])
       .toBe("The server is rate limiting requests");
     expect(en["settings.cloudTest.failed.unknown"]).toBe("Unknown reason");

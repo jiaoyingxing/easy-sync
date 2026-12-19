@@ -1344,8 +1344,8 @@ body.theme-dark.is-mobile .view-content.easy-sync-view > .easy-sync-status-panel
 }
 
 /* 进度面板与其它段落一样保留自己的 `border-top`，不再按空窗期让线。
-   2026-11-21 曾用 `:has(> .easy-sync-progress-bar:only-child):not(:last-child)`
-   让面板在「只有一根条」时退掉这条线，用户 2026-11-23 实测后判为更差：线一
+   2026-11-21 曾按“面板内只有进度条”的 DOM 关系退掉这条线，用户 2026-11-23
+   实测后判为更差：线一
    消失，面板上方 8px 内衬失去上边界、读成一段凭空多出的顶部空白；首个条目
    结算、面板长出内容时线又回来，整块跳一次。暂时接受空窗期的「双线夹进度条」
    ——两条同色线中间夹一根 4px 空轨道。想再收成一条线时，去处见
@@ -1386,7 +1386,7 @@ body.theme-dark.is-mobile .view-content.easy-sync-view > .easy-sync-status-panel
    The host styles every raw button (`button:not(.clickable-icon)` adds the
    interactive background/shadow, `button` fixes the input height), and a
    class-only reset loses on specificity. Scope the reset to the recovery
-   body so it wins without !important. */
+   body so it wins without forced priority. */
 .easy-sync-section-body button.easy-sync-recovery-inline-action {
   align-self: flex-start;
   height: auto;
@@ -1791,6 +1791,61 @@ body.theme-dark.is-mobile .view-content.easy-sync-view > .easy-sync-status-panel
   white-space: nowrap;
 }
 
+/* 单条「重建云端同步目录」计划：正文是仓库对象块，不是动作分组或文件行。
+   仓库名立为对象；说明句与仓库名首字对齐、完整换行。整块不可点，
+   因此不带 hover、折叠、计数或底纹。 */
+.easy-sync-plan-object {
+  min-width: 0;
+  padding: 2px 4px 4px;
+}
+
+.easy-sync-plan-object-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  min-height: 22px;
+  color: var(--text-normal);
+  font-size: var(--font-ui-small);
+  font-weight: var(--font-medium, 500);
+  line-height: var(--line-height-tight);
+}
+
+.easy-sync-plan-object-icon {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  color: var(--text-muted);
+}
+
+.easy-sync-plan-object-icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+.easy-sync-plan-object-title {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.easy-sync-plan-object-desc {
+  margin: 3px 0 0 22px;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  line-height: var(--line-height-normal);
+  overflow-wrap: anywhere;
+}
+
+.easy-sync-plan-object-actions {
+  margin: 8px 0 0 22px;
+}
+
 .easy-sync-history-run {
   border: 0;
 }
@@ -2140,8 +2195,8 @@ body.is-mobile .easy-sync-local-only-batch-actions button {
 /* 设置窗左栏：宿主对第三方插件整栏隐藏页签图标（1.14 asar 规则原文
    `.vertical-tab-header-group-items[data-section="community-plugins"]
    .vertical-tab-nav-item-icon{display:none}`）。这里只放开本插件自己那一行（按
-   页签 id），其余插件行保持宿主给的纯文字形态；本规则 specificity 高于宿主隐藏
-   规则，不需要 !important。宿主改版 ⇒ 规则失效 ⇒ 回到纯文字，功能不受影响。 */
+    页签 id），其余插件行保持宿主给的纯文字形态；本规则 specificity 高于宿主隐藏
+    规则，不需要强制优先级。宿主改版 ⇒ 规则失效 ⇒ 回到纯文字，功能不受影响。 */
 .vertical-tab-header-group-items[data-section="community-plugins"] .vertical-tab-nav-item[data-setting-id="easy-sync"] .vertical-tab-nav-item-icon {
   display: flex;
 }
@@ -2212,11 +2267,11 @@ body.is-phone .easy-sync-settings-root-icon {
 
 /* 子页（支持页等）同款悬停底纹（2026-11-10 用户反馈「支持页面没挂上」）：
    1.13+ 声明式子页 `.setting-page` 不带 `easy-sync-settings-tab` 类，上面那条
-   根级规则在子页整体失配；与下方按钮 min-width 的子页补齐同一作用域写法——
-   以「当前激活的是本插件页签」为限定，只命中自家子页不外溅。仍须带
-   `.setting-group .setting-item` 前缀压过宿主行底色透明规则。 */
+   根级规则在子页整体失配；tab 在渲染时为本插件每一行挂
+   `easy-sync-settings-row`，由行类承接同一作用域（根页与子页皆可），不外溅。
+   仍须带 `.setting-group .setting-item` 前缀压过宿主行底色透明规则。 */
 @media (hover: hover) {
-  body:not(.is-mobile) .vertical-tabs-container:has(.vertical-tab-nav-item.is-active[data-setting-id="easy-sync"]) .setting-page .setting-group .setting-item.mod-navigable:hover {
+  body:not(.is-mobile) .setting-group .setting-item.easy-sync-settings-row.mod-navigable:hover {
     background-color: var(--background-modifier-hover);
   }
 }
@@ -2234,22 +2289,23 @@ body:not(.is-mobile) .easy-sync-settings-tab .setting-item-control button:not(.c
 /* 1.13+ 声明式设置页进入子页后，宿主另建 `.setting-page` 容器承载页内容，
    该容器不带插件页签根容器的 `easy-sync-settings-tab` 类 ⇒ 上面那条规则
    在子页整体失配，子页动作按钮退回 50px 自然宽，与根页 76px 的「打开」
-   不齐（2026-10-20 用户反馈）。以「当前激活的是本插件页签」为作用域补齐
-   子页；`:has()` 只在 1.13+ 声明式渲染（Chromium 105+）才会用到，旧宿主
-   没有 `.setting-page`，仍由上面那条规则覆盖。 */
-body:not(.is-mobile) .vertical-tabs-container:has(.vertical-tab-nav-item.is-active[data-setting-id="easy-sync"]) .setting-page .setting-item-control button:not(.clickable-icon) {
+   不齐（2026-10-20 用户反馈）。tab 给本插件自有设置行挂
+   `easy-sync-settings-row`，由行类承接同一最小宽度（根页与子页共用），
+   不改到宿主其他插件页。 */
+body:not(.is-mobile) .easy-sync-settings-row .setting-item-control button:not(.clickable-icon) {
   min-width: calc(4em + var(--size-4-3) * 2);
 }
 
 /* 宿主 1.15 手机端把 --interactive-normal 压成 --background-secondary（与灰面同色），
    普通宿主按钮的底色就“看不出来”（2026-11-28 用户安卓 1.15.0 实测）。按 OpenPlug
-   的平台专用写法：main.ts 以 Platform.isAndroidApp 给 body 挂 `.easy-sync-android`，
-   只在安卓亮色下把这一个按钮底色 token 换回宿主自己在手机弹框里的取值
-   `--background-modifier-hover`（宿主 `.is-phone .modal .modal:not(.mod-lg)` 同款）；
-   不写死颜色、不加描边，iOS / 桌面 / 深色不碰。 */
+    的平台专用写法：main.ts 以 Platform.isAndroidApp 给 body 挂 `.easy-sync-android`，
+    只在安卓亮色下把这一个按钮底色 token 换回宿主自己在手机弹框里的取值
+    `--background-modifier-hover`（宿主 `.is-phone .modal .modal:not(.mod-lg)` 同款）；
+    不写死颜色、不加描边，iOS / 桌面 / 深色不碰。设置行由 tab 渲染时挂
+    `easy-sync-settings-row`，子页与根页同一作用域。 */
 body.easy-sync-android:not(.theme-dark) .easy-sync-view,
 body.easy-sync-android:not(.theme-dark) .easy-sync-settings-tab,
-body.easy-sync-android:not(.theme-dark) .vertical-tabs-container:has(.vertical-tab-nav-item.is-active[data-setting-id="easy-sync"]) .setting-page {
+body.easy-sync-android:not(.theme-dark) .easy-sync-settings-row {
   --interactive-normal: var(--background-modifier-hover);
 }
 
@@ -2259,7 +2315,7 @@ body.easy-sync-android:not(.theme-dark) .vertical-tabs-container:has(.vertical-t
    1.15.1+ 上与原值相同。实心破坏档（mod-destructive.mod-cta）排除在外。 */
 body.easy-sync-android .easy-sync-view button.mod-destructive:not(.mod-cta),
 body.easy-sync-android .easy-sync-settings-tab button.mod-destructive:not(.mod-cta),
-body.easy-sync-android .vertical-tabs-container:has(.vertical-tab-nav-item.is-active[data-setting-id="easy-sync"]) .setting-page button.mod-destructive:not(.mod-cta),
+body.easy-sync-android .easy-sync-settings-row button.mod-destructive:not(.mod-cta),
 /* 同一缺口的 body 级弹框面：离开同步范围的确认键是淡红档（同一底栏另有
    恢复动作在竞争），不在上面三个容器内。只点名本插件的弹框类，不外溅。 */
 body.easy-sync-android .modal.easy-sync-prompt-modal button.mod-destructive:not(.mod-cta) {
@@ -2304,6 +2360,15 @@ body.easy-sync-android .modal.easy-sync-prompt-modal button.mod-destructive:not(
 
 .setting-group .easy-sync-setting-rule-acknowledged + .setting-item::before {
   content: none;
+}
+
+/* 规则行说明句的提醒色（2026-12-18 用户指定）：对齐官方设置页「硬件加速」
+   行的警告正文——只把这一句着成宿主警告橙，字号、字重、行高与其它行下说明
+   一致。颜色取宿主 `--text-warning`（宿主 `.mod-warning` 的现行取值；1.15.1
+   深色 #e9973f／浅色 #ec7500，随主题与自定义主题走），不硬编码、不碰按钮档，
+   作用域只到规则行说明，叶子设置项的说明不受影响。 */
+.easy-sync-setting-rule .setting-item-description {
+  color: var(--text-warning);
 }
 
 /* Contact buttons shared by the About author row and the support page top row
@@ -2473,14 +2538,14 @@ body:not(.is-mobile) .modal.mod-settings .easy-sync-settings-tab {
 .easy-sync-settings-footer-copyright {
   margin: 10px 0 0;
   color: var(--text-muted);
-  font-size: var(--font-ui-smaller);
+  font-size: calc(var(--font-ui-smaller) - 1px);
   line-height: 1.6;
 }
 
 .easy-sync-settings-footer-license {
   margin: 1px 0 0;
   color: var(--text-faint);
-  font-size: var(--font-ui-smaller);
+  font-size: calc(var(--font-ui-smaller) - 1px);
   line-height: 1.6;
 }
 
@@ -2722,6 +2787,11 @@ body.is-mobile .easy-sync-transfer-rate.is-mobile-footer.is-hidden {
   display: none;
 }
 
+/* Inert last sibling: keeps the mobile chip out of the host last-child pick. */
+.easy-sync-transfer-rate-tail {
+  display: none;
+}
+
 /* Before the first successful JS anchor the chip stays invisible but keeps
    its box (visibility, not display) so the anchor math can still measure
    its height — otherwise it would flash at the fallback position. */
@@ -2736,12 +2806,12 @@ body.is-mobile .easy-sync-transfer-rate.is-mobile-footer {
   bottom: auto;
   z-index: 1;
   display: inline-flex;
-  /* !important: the host gives the view-content's last child a large
-     bottom clearance on phones (Obsidian 1.13.7), which previously turned
-     this chip into a ~120px tall block. Color is deliberately NOT set here:
-     the is-low/zero level rules own it (they would otherwise lose to this
-     higher-specificity rule and the chip would stay gray). */
-  padding: 2px var(--size-4-2) 2px !important;
+  /* The host gives the view-content's last child a large bottom clearance on
+     phones (Obsidian 1.13.7). The hidden `.easy-sync-transfer-rate-tail`
+     sibling after this chip keeps it out of that host last-child match, so the
+     chip keeps its compact padding without a forced declaration. Color is deliberately
+     NOT set here: the is-low/zero level rules own it. */
+  padding: 2px var(--size-4-2) 2px;
   border-radius: var(--radius-s);
   white-space: nowrap;
   background: transparent;

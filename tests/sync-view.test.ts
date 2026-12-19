@@ -59,9 +59,10 @@ import zhCN from "../src/i18n/zh-cn";
 import { SyncActionType } from "../src/sync/types";
 import type { SyncProgressState } from "../src/sync/sync-progress";
 import type { SyncHistoryEntry } from "../src/sync/state-manager";
-import type { SyncPlanItem } from "../src/sync/types";
+import type { PlanReviewItem, SyncPlanItem } from "../src/sync/types";
 import { ConfirmModal } from "../src/ui/confirm-modal";
 import { formatFileSize } from "../src/ui/file-comparison-modal";
+import { renderMissingCloudRepositorySection } from "../src/ui/cloud-repo-missing";
 import { functionBody, readSourceFile } from "./helpers/source-scope";
 
 interface FakeHistoryElement {
@@ -70,11 +71,18 @@ interface FakeHistoryElement {
   text: string;
   open: boolean;
   dataset: Record<string, string>;
+  attributes: Record<string, string>;
   children: FakeHistoryElement[];
   createDiv(className?: string): FakeHistoryElement;
   createSpan(className?: string): FakeHistoryElement;
-  createEl(tag: string, className?: string): FakeHistoryElement;
+  createEl(
+    tag: string,
+    classNameOrOptions?:
+      | string
+      | { cls?: string; text?: string; attr?: Record<string, string> },
+  ): FakeHistoryElement;
   setText(text: string): FakeHistoryElement;
+  setAttribute(name: string, value: string): void;
   addEventListener(type: string, handler: () => void): void;
   readonly firstElementChild: FakeHistoryElement | null;
   listeners: Record<string, Array<() => void>>;
@@ -90,6 +98,7 @@ function createFakeHistoryElement(
     text: "",
     open: false,
     dataset: {},
+    attributes: {},
     children: [],
     createDiv(childClass = "") {
       const child = createFakeHistoryElement("div", childClass);
@@ -101,14 +110,24 @@ function createFakeHistoryElement(
       this.children.push(child);
       return child;
     },
-    createEl(childTag, childClass = "") {
-      const child = createFakeHistoryElement(childTag, childClass);
+    createEl(childTag, childClassOrOptions = "") {
+      const options = typeof childClassOrOptions === "string"
+        ? { cls: childClassOrOptions }
+        : childClassOrOptions;
+      const child = createFakeHistoryElement(childTag, options.cls ?? "");
+      if (options.text !== undefined) child.text = options.text;
+      for (const [name, value] of Object.entries(options.attr ?? {})) {
+        child.attributes[name] = value;
+      }
       this.children.push(child);
       return child;
     },
     setText(text) {
       this.text = text;
       return this;
+    },
+    setAttribute(name, value) {
+      this.attributes[name] = value;
     },
     listeners: {},
     addEventListener(type: string, handler: () => void) {
@@ -674,7 +693,7 @@ describe("shared sidebar detail controls", () => {
       source,
       "  private createFolderExclusionFold(",
     );
-    // 与「大型文件排除」共用折叠壳：默认收起、且被工具栏批量手势排除。
+    // 与「不同步的大文件」共用折叠壳：默认收起、且被工具栏批量手势排除。
     expect(fold).toContain("easy-sync-history-skip-group");
     expect(fold).toContain('t("syncView.folderExclusion.title"');
     expect(fold).toContain(
@@ -932,10 +951,21 @@ describe("sync view status copy and scrolling layout", () => {
       .toBe("Sync plan details are temporarily unavailable.");
     expect(zh.t("syncPlan.restoringDetails")).toBe("正在恢复计划明细");
     expect(zh.t("syncPlan.restoreDetails")).toBe("恢复计划明细");
-    expect(zh.t("syncPlan.remoteScopeRecreateSummary"))
-      .toBe("原云端同步目录无法继续使用。确认后重新创建目录并核对内容。");
-    expect(en.t("syncPlan.remoteScopeRecreateSummary"))
-      .toContain("previous cloud sync folder");
+    expect(zh.t("syncView.cloudRepoMissing.title")).toBe("未找到云端仓库");
+    expect(en.t("syncView.cloudRepoMissing.title")).toBe(
+      "Cloud repository not found",
+    );
+    expect(zh.t("syncView.cloudRepoMissing.description")).toBe(
+      "无法识别原来的云端仓库，可能已被删除，或暂时无法访问。",
+    );
+    expect(en.t("syncView.cloudRepoMissing.description")).toBe(
+      "EasySync cannot recognize the original cloud repository. It may have been deleted, or it may be temporarily unavailable.",
+    );
+    expect(zh.t("syncView.cloudRepoMissing.retry")).toBe("再次尝试连接");
+    expect(zh.t("syncView.cloudRepoMissing.create")).toBe("新建云端仓库");
+    expect(zh.t("syncPlan.remoteScopeNewRepositoryMessage")).toBe(
+      "新仓库与原仓库相互独立，即使日后找回原仓库，两边的记录也不会自动合并。",
+    );
     expect(zh.t("result.remoteReadUnavailable"))
       .toBe("暂时连不上云端，本轮没有同步任何文件；网络恢复后会自动重试。");
     expect(en.t("result.remoteReadUnavailable"))
@@ -4660,7 +4690,7 @@ describe("buildSyncViewContentKey", () => {
     expect(section).not.toContain('t("syncPlan.recalculate")');
     expect(section).not.toContain("this.plugin.rebuildPlanReview()");
     expect(section).not.toContain("this.plugin.executePlanReview()");
-    expect(section).toContain('t("syncPlan.remoteScopeRecreateSummary")');
+    expect(section).not.toContain("remoteScopeRecreateSummary");
     expect(groups).toContain('details.addEventListener("toggle"');
     expect(groups).toContain("this.measurePlanRowHeights(body)");
     expect(groups).toContain(
@@ -4729,17 +4759,14 @@ describe("buildSyncViewContentKey", () => {
     );
     const migrationIndex = section.indexOf('"syncPlan.migrationSummary"');
     const joinIndex = section.indexOf('"syncPlan.cloudJoinSummary"');
-    const recreateIndex = section.indexOf(
-      '"syncPlan.remoteScopeRecreateSummary"',
-    );
     const boundaryIndex = section.indexOf('"syncPlan.confirmBoundarySummary"');
     expect(decisionNoteIndex).toBeGreaterThan(-1);
     expect(migrationIndex).toBeGreaterThan(decisionNoteIndex);
     expect(joinIndex).toBeGreaterThan(migrationIndex);
     // 2026-12-02 拍板：首建与加入共用同一句确认闸门话术，不再有首建专属句。
     expect(section).not.toContain('"syncPlan.firstSyncSummary"');
-    expect(recreateIndex).toBeGreaterThan(joinIndex);
-    expect(boundaryIndex).toBeGreaterThan(recreateIndex);
+    expect(boundaryIndex).toBeGreaterThan(joinIndex);
+    expect(section).not.toContain("remoteScopeRecreateSummary");
     // The deferred note must flow through the same slot, not a second block.
     expect(section).toContain("renderSummaryLine");
     expect(section).toContain("hasDecisionRows");
@@ -4795,7 +4822,6 @@ describe("buildSyncViewContentKey", () => {
     expect(sharedBranch).not.toContain("renderAdjustScopeAction()");
     for (const excluded of [
       'activationReviewKind === "v2-migration"',
-      "remoteScopeRecreateSummary",
       "confirmBoundarySummary",
     ]) {
       const branchStart = section.indexOf(excluded);
@@ -5724,6 +5750,33 @@ describe("resolveSyncViewBodyMode", () => {
       sideActionResultsVisible: false,
       mutationRecoveryVisible: true,
     })).toBe("pending");
+  });
+
+  it("shows the missing-repository prompt unless a retry round is running", () => {
+    expect(resolveSyncViewBodyMode({
+      planReviewActive: false,
+      hasSyncState: true,
+      fullSyncRunning: false,
+      pendingCount: 0,
+      remoteScopeMissing: true,
+      sideActionResultsVisible: false,
+    })).toBe("remoteScope");
+    expect(resolveSyncViewBodyMode({
+      planReviewActive: false,
+      hasSyncState: true,
+      fullSyncRunning: false,
+      pendingCount: 3,
+      remoteScopeMissing: true,
+      sideActionResultsVisible: false,
+    })).toBe("remoteScope");
+    expect(resolveSyncViewBodyMode({
+      planReviewActive: false,
+      hasSyncState: true,
+      fullSyncRunning: true,
+      pendingCount: 0,
+      remoteScopeMissing: true,
+      sideActionResultsVisible: false,
+    })).toBe("progress");
   });
 
   it("keeps a finished cloud verification failure in the progress body", () => {
@@ -7866,6 +7919,135 @@ describe("one-way local-only rows (片④)", () => {
     expect(section).not.toContain("syncAction.summary.fileMoves");
     // 计数与明细的唯一展示面是分组行尾（历史与分组共用同一份标签表）。
     expect(source).toContain('"syncAction.summary.fileMoves"');
+  });
+});
+
+describe("missing cloud repository prompt", () => {
+  it("renders the warning, both real actions, and invokes only their own callbacks", () => {
+    const root = createFakeHistoryElement("div");
+    const t = new I18n("zh-cn").t.bind(new I18n("zh-cn"));
+    const onRetry = vi.fn();
+    const onCreate = vi.fn();
+    renderMissingCloudRepositorySection(
+      root as unknown as HTMLElement,
+      t,
+      { onRetry, onCreate },
+    );
+
+    expect(root.children.map((child) => child.className))
+      .toEqual(["easy-sync-section"]);
+    const section = root.children[0];
+    expect(section.attributes["role"]).toBe("group");
+    expect(section.attributes["aria-label"]).toBe("未找到云端仓库");
+    const object = section.children[0].children[0];
+    expect(object.children.map((child) => child.className)).toEqual([
+      "easy-sync-plan-object-head",
+      "easy-sync-plan-object-desc",
+      "easy-sync-item-actions easy-sync-plan-object-actions",
+    ]);
+    const head = object.children[0];
+    expect(head.children[0].className).toBe("easy-sync-plan-object-icon");
+    expect(head.children[1].className).toBe("easy-sync-plan-object-title");
+    expect(head.children[1].text).toBe("未找到云端仓库");
+    expect(object.children[1].text).toBe(
+      "无法识别原来的云端仓库，可能已被删除，或暂时无法访问。",
+    );
+    const actions = object.children[2];
+    expect(actions.children.map((button) => button.text)).toEqual([
+      "再次尝试连接",
+      "新建云端仓库",
+    ]);
+    expect(actions.children[0].className)
+      .toBe("easy-sync-action-chip is-accent");
+    expect(actions.children[1].className).toBe("easy-sync-action-chip");
+    expect(actions.children[0].attributes.type).toBe("button");
+    expect(actions.children[1].attributes.type).toBe("button");
+    actions.children[0].listeners.click![0]();
+    expect(onRetry).toHaveBeenCalledOnce();
+    expect(onCreate).not.toHaveBeenCalled();
+    actions.children[1].listeners.click![0]();
+    expect(onCreate).toHaveBeenCalledOnce();
+    const text = collectFakeHistoryText(root).join("\n");
+    expect(text).not.toContain("安卓手机测试仓库");
+    expect(text).not.toContain("目录");
+  });
+
+  it("keeps the prompt out of the plan body and uses the warning alert icon", () => {
+    const source = readSourceFile("src/ui/sync-view.ts");
+    const sectionStart = source.indexOf("private renderPlanReviewSection");
+    const sectionEnd = source.indexOf("private renderPlanGroups", sectionStart);
+    const section = source.slice(sectionStart, sectionEnd);
+    expect(section).not.toContain("renderRemoteScopeRecreateObject");
+    expect(section).not.toContain("isSingleRemoteScopeRecreatePlan");
+    expect(section).not.toContain("remoteScopeRecreateSummary");
+
+    const promptSource = readSourceFile("src/ui/cloud-repo-missing.ts");
+    expect(promptSource).toContain('setIcon(icon, "alert-triangle")');
+    expect(promptSource).not.toContain("folder-plus");
+    expect(promptSource).toContain("actions.onRetry()");
+    expect(promptSource).toContain("actions.onCreate()");
+    const renderCalls = source.slice(
+      source.indexOf("private renderRemoteScopeMissingSection"),
+      source.indexOf("private renderPlanReviewSection"),
+    );
+    expect(renderCalls).toContain("this.plugin.startManualSync()");
+    expect(renderCalls).toContain(
+      "this.plugin.openNewCloudRepositoryDialog()",
+    );
+    expect(renderCalls).not.toContain("executePlanReview");
+  });
+
+  it("uses the existing attention status and keeps the fixed primary action on immediate sync", () => {
+    const source = readSourceFile("src/ui/sync-view.ts");
+    expect(source).toContain(
+      "const planReviewActive =\n      (syncState?.planReviewActive ?? false) && !remoteScopeMissing;",
+    );
+    expect(source).toContain("if (state.remoteScopeMissing)");
+    expect(source).toContain(
+      'label: t("syncView.issues.title", { count: 1 })',
+    );
+    expect(resolveSyncViewPrimaryAction({
+      isLoggedIn: true,
+      isRunning: false,
+      canCancel: false,
+      cancelling: false,
+      planReviewActive: false,
+      planReviewDetailsState: "ready",
+      reviewKind: undefined,
+      recoveryActionKey: null,
+      isInitializing: false,
+      isPending: false,
+      devicePending: false,
+    })).toEqual({ kind: "sync-now" });
+  });
+
+  it("styles the prompt with the existing object block and no interactive-card chrome", () => {
+    const styles = readSourceFile("styles.css");
+    const rule = (selector: string) => {
+      const match = styles.match(new RegExp(
+        selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\s*\\{([^}]*)\\}",
+        "s",
+      ));
+      expect(match).not.toBeNull();
+      return match![1];
+    };
+
+    const head = rule(".easy-sync-plan-object-head");
+    expect(head).toContain("color: var(--text-normal);");
+    expect(head).toContain("font-size: var(--font-ui-small);");
+    expect(head).toContain("font-weight: var(--font-medium, 500);");
+    expect(head).toContain("line-height: var(--line-height-tight);");
+    const desc = rule(".easy-sync-plan-object-desc");
+    expect(desc).toContain("margin: 3px 0 0 22px;");
+    expect(desc).toContain("color: var(--text-muted);");
+    expect(desc).toContain("font-size: var(--font-ui-smaller);");
+    expect(desc).toContain("line-height: var(--line-height-normal);");
+    expect(desc).toContain("overflow-wrap: anywhere;");
+    expect(rule(".easy-sync-plan-object-actions"))
+      .toContain("margin: 8px 0 0 22px;");
+    const object = rule(".easy-sync-plan-object");
+    expect(object).not.toMatch(/(?:background|border|box-shadow|cursor)\s*:/);
+    expect(styles).not.toMatch(/\.easy-sync-plan-object(?:-head|-title|-desc)?:hover/);
   });
 });
 

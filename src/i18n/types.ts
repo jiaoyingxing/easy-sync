@@ -210,6 +210,7 @@ export interface LocaleStrings {
   "settings.syncScope.intro": string;
   "settings.syncExclusion.intro": string;
   "settings.syncExclusion.folders.name": string;
+  "settings.syncExclusion.folders.desc": string;
   "settings.syncExclusion.add": string;
   "settings.syncExclusion.empty": string;
   "settings.syncExclusion.removeFolder": string;
@@ -648,6 +649,7 @@ export interface LocaleStrings {
   "result.descendantBaselineInterrupted": string;
   "result.v2ScopeRecoveryChanged": string;
   "result.remoteReadUnavailable": string;
+  "result.v2RemoteRepositoryMissing": string;
   "reason.remoteScopeRecreate": string;
   "result.communityPluginLocalIgnoreFailed": string;
   "notice.communityPlugins.loadFailed": string;
@@ -794,6 +796,7 @@ export interface LocaleStrings {
   "cloudOnly.notice.adoptedOutOfScopeDeletes": string;
   "cloudOnly.notice.releaseFailed": string;
   "cloudOnly.notice.notEligible": string;
+  "cloudOnly.notice.releasedMoveBlocked": string;
   "cloudOnly.notice.downloadConfirm": string;
   "cloudOnly.command.download": string;
   "cloudOnly.command.downloadAll": string;
@@ -1098,6 +1101,7 @@ export interface LocaleStrings {
   "error.present.plugin.incompatibleDesktopOnly": string;
   "error.present.plugin.incompatibleMinAppVersion": string;
   "error.present.plugin.localTargetChanged": string;
+  "error.present.storage.indexedDbConnectionLost": string;
   "error.present.file.downloadHashMismatch": string;
   "error.present.file.downloadSizeMismatch": string;
   "error.present.file.downloadTargetVerification": string;
@@ -1203,6 +1207,10 @@ export interface LocaleStrings {
   "mutationRecovery.reason.unknown": string;
   "syncView.issues.title": string;
   "syncView.issues.openFile": string;
+  "syncView.cloudRepoMissing.title": string;
+  "syncView.cloudRepoMissing.description": string;
+  "syncView.cloudRepoMissing.retry": string;
+  "syncView.cloudRepoMissing.create": string;
   /** S4 终止判据（2026-10-16 §六 S4）：同一项连续两次同步没有任何变化、
    *  当前版本也没有安全处置方式时的一句终局说明；同一事实一个 key，
    *  待处理行与核对区共用。 */
@@ -1293,9 +1301,7 @@ export interface LocaleStrings {
   "syncPlan.migrationConfirmTitle": string;
   "syncPlan.migrationConfirmMessage": string;
   "syncPlan.migrationConfirm": string;
-  "syncPlan.remoteScopeRecreateConfirmTitle": string;
-  "syncPlan.remoteScopeRecreateConfirmMessage": string;
-  "syncPlan.remoteScopeRecreateConfirm": string;
+  "syncPlan.remoteScopeNewRepositoryMessage": string;
   "confirm.pluginDowngradeTitle": string;
   "confirm.pluginDowngradeMessage": string;
   "confirm.pluginUpgradeTitle": string;
@@ -1315,7 +1321,6 @@ export interface LocaleStrings {
   "syncPlan.restoringDetails": string;
   "syncPlan.restoreDetails": string;
   "syncPlan.noChanges": string;
-  "syncPlan.remoteScopeRecreateSummary": string;
   "syncPlan.confirmBoundarySummary": string;
   "syncPlan.oneWayNote.both": string;
   "syncPlan.oneWayNote.localOnly": string;

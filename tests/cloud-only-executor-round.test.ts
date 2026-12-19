@@ -57,6 +57,10 @@ function makeRoundExecutor(options: {
   const deleteItem = vi.fn(async () => undefined);
   const uploadFile = vi.fn(async () => ({ id: "x", eTag: "y", cTag: "z" }));
   const downloadFile = vi.fn(async () => CONTENT.slice(0));
+  const downloadFileToPath = vi.fn(async () => ({
+    size: CONTENT.byteLength,
+    hash: "11".repeat(32),
+  }));
   const state = makeActiveV2State(
     options.entries,
     options.base ?? [],
@@ -69,6 +73,7 @@ function makeRoundExecutor(options: {
       deleteItem,
       uploadFile,
       downloadFile,
+      downloadFileToPath,
       hasDegradedDownloadPathThisRound: vi.fn().mockReturnValue(false),
     }),
     {
@@ -97,7 +102,14 @@ function makeRoundExecutor(options: {
     undefined,
     undefined,
   );
-  return { executor, deleteItem, uploadFile, downloadFile, state };
+  return {
+    executor,
+    deleteItem,
+    uploadFile,
+    downloadFile,
+    downloadFileToPath,
+    state,
+  };
 }
 
 describe("cloud-only protection in a full sync round", () => {
@@ -204,6 +216,55 @@ describe("cloud-only protection in a full sync round", () => {
     expect(deleteItem).not.toHaveBeenCalled();
     expect(result.deleted).toBe(0);
     expect(result.conflicts ?? 0).toBe(0);
+  });
+
+  it("follows a released file's cloud rename without fetching its bytes back", async () => {
+    const oldPath = "report.pdf";
+    const newPath = "renamed.pdf";
+    const driveId = "id-report";
+    const {
+      executor,
+      state,
+      deleteItem,
+      downloadFile,
+      downloadFileToPath,
+    } = makeRoundExecutor({
+      entries: [remoteFile(oldPath, { driveId })],
+      base: [{
+        path: oldPath,
+        hash: "11".repeat(32),
+        size: CONTENT.byteLength,
+        eTag: `etag-${oldPath}`,
+      }],
+      scan: { entries: [] },
+      stateOverrides: {
+        cloudOnlyPaths: [oldPath],
+        cloudOnlyRemoteIds: [driveId],
+        cloudOnlyRecordsCorrupt: false,
+        cloudOnlyRecordsNeverSeen: false,
+      },
+    });
+    // What the next remote scan observes after another device renames the
+    // released file: same stable identity, new path. The release record still
+    // names the old path until post-round reconciliation runs.
+    await state.setRemoteState(
+      [remoteFile(newPath, {
+        driveId,
+        cTag: `ctag-${oldPath}`,
+        eTag: `etag-${newPath}`,
+      })],
+      "delta-renamed",
+      state.remoteScope!,
+    );
+
+    const result = await executor.run("manual", {});
+
+    expect(result.success).toBe(true);
+    expect(result.downloaded ?? 0).toBe(0);
+    expect(result.conflicts ?? 0).toBe(0);
+    expect(deleteItem).not.toHaveBeenCalled();
+    expect(downloadFile).not.toHaveBeenCalled();
+    expect(downloadFileToPath).not.toHaveBeenCalled();
   });
 });
 

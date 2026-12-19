@@ -16,7 +16,6 @@ import {
   wideEnvelope,
 } from "./helpers/state-manager-v2-harness";
 import { StateManager } from "../src/sync/state-manager";
-import { canonicalPlanDigestV2 } from "../src/sync/canonical-plan-v2";
 import { reduceFileStateEnvelopeV2 } from "../src/sync/file-state-reducer-v2";
 import type {
   FolderMutationIntentV2,
@@ -24,7 +23,6 @@ import type {
   MutationLedgerEntryV1,
   MutationReceiptV1,
 } from "../src/sync/types";
-import { SyncActionType } from "../src/sync/types";
 
 describe("StateManager V2 production controller", () => {
   it("clears a scope hold only from a proof of the exact committed scope", async () => {
@@ -74,7 +72,7 @@ describe("StateManager V2 production controller", () => {
     expect(restarted.remoteScope).toEqual(scope);
   });
 
-  it("persists scope bootstrap review before confirming create-only authority", async () => {
+  it("persists explicit new-repository confirmation before create-only replay", async () => {
     const harness = makeHarness();
     const state = new StateManager(harness.plugin);
     await state.load();
@@ -82,65 +80,29 @@ describe("StateManager V2 production controller", () => {
       observedScope: null,
       now: 60,
     });
+    const stagedSeq = harness.readCommitted().meta.commitSeq;
+    expect(state.awaitingV2RemoteScopeDecision).toBe(true);
+    expect(state.planReviewActive).toBe(false);
+    expect(state.activeV2RemoteScopeRecovery?.scopeBootstrap).toBeUndefined();
 
-    const staged = await state.stageV2RemoteScopeBootstrapReview(70);
-    expect(staged.remoteScopeRecovery?.scopeBootstrap).toEqual({
+    const confirmed = await state.confirmV2RemoteScopeNewRepository(80);
+
+    expect(confirmed.remoteScopeRecovery?.scopeBootstrap).toEqual({
       schemaVersion: 1,
       kind: "v2-remote-scope-bootstrap-review",
-      phase: "pending",
-      reviewSourceCommitSeq: staged.meta.commitSeq,
-      requestedAt: 70,
-    });
-    const items = [{
-      type: SyncActionType.RecreateRemoteScope,
-      path: "testVault",
-      reason: "reason.remoteScopeRecreate",
-      reviewImpactCount: 1,
-    }];
-    const identity = {
-      version: 3 as const,
-      scope,
-      sourceCommitSeq: staged.meta.commitSeq,
-      digest: canonicalPlanDigestV2({
-        items,
-        lastTotalFiles: 1,
-        scope,
-        sourceCommitSeq: staged.meta.commitSeq,
-      }),
-    };
-    await state.setPlanReviewBundle(
-      items,
-      {
-        uploads: 0,
-        downloads: 0,
-        folders: 1,
-        deletes: 0,
-        conflicts: 0,
-        skipped: 0,
-      },
-      scope,
-      identity,
-    );
-    const authorization = state.planReviewAuthorization;
-    expect(authorization).not.toBeNull();
-
-    const confirmed = await state.confirmV2RemoteScopeBootstrapReview(
-      authorization!,
-      80,
-    );
-
-    expect(confirmed.remoteScopeRecovery?.scopeBootstrap).toMatchObject({
       phase: "confirmed",
-      reviewSourceCommitSeq: staged.meta.commitSeq,
-      requestedAt: 70,
+      reviewSourceCommitSeq: stagedSeq,
+      requestedAt: 80,
       confirmedAt: 80,
     });
-    expect(confirmed.meta.commitSeq).toBe(staged.meta.commitSeq + 1);
+    expect(confirmed.meta.commitSeq).toBe(stagedSeq + 1);
+    expect(state.awaitingV2RemoteScopeDecision).toBe(false);
     expect(state.planReviewActive).toBe(false);
     expect(state.hasV2RemoteScopeRecovery).toBe(true);
 
     const restarted = new StateManager(harness.plugin);
     await restarted.load();
+    expect(restarted.awaitingV2RemoteScopeDecision).toBe(false);
     expect(
       restarted.activeV2RemoteScopeRecovery?.scopeBootstrap?.phase,
     ).toBe("confirmed");

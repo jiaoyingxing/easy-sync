@@ -14,6 +14,29 @@ import type { SettingsFooterLanguage } from "./footer";
 import { OBSIDIAN_DOWNLOAD_URL } from "./links";
 import { buildRootSettingDefinitions } from "./root";
 
+const SETTINGS_ROW_CLASS = "easy-sync-settings-row";
+
+/**
+ * Mark every declarative settings row owned by this tab. Sub-pages are
+ * reparented into a host `.setting-page` container that drops the tab's root
+ * class, so row-scoped CSS must travel with the row itself. This keeps the
+ * styles scoped to EasySync without a relational parent selector.
+ */
+function markSettingsRows(items: SettingDefinitionItem[]): void {
+  for (const item of items) {
+    if ("render" in item && typeof item.render === "function") {
+      const render = item.render;
+      item.render = (setting, group) => {
+        setting.settingEl.addClass(SETTINGS_ROW_CLASS);
+        return render(setting, group);
+      };
+    }
+    if ("items" in item && Array.isArray(item.items)) {
+      markSettingsRows(item.items);
+    }
+  }
+}
+
 export class EasySyncSettingTab extends PluginSettingTab {
   plugin: EasySyncPlugin;
   /** 1.13+ 根级导航行图标的补挂观察器（宿主重建根行后自动补）。 */
@@ -50,13 +73,15 @@ export class EasySyncSettingTab extends PluginSettingTab {
     // en／zh-cn；这里显式落到页脚文档链接需要的两值类型。
     const language: SettingsFooterLanguage =
       this.plugin.i18n.language === "zh-cn" ? "zh-cn" : "en";
-    return buildRootSettingDefinitions(
+    const definitions = buildRootSettingDefinitions(
       this.plugin.i18n.t.bind(this.plugin.i18n),
       this.plugin,
       () => this.refreshSyncState(),
       () => this.noteExclusionChange(),
       language,
     );
+    markSettingsRows(definitions);
+    return definitions;
   }
 
   /**

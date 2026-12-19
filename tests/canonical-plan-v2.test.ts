@@ -228,6 +228,8 @@ function build(input: {
   localFileMoveHints?: Parameters<
     typeof buildCanonicalPlanCandidateV2
   >[0]["localFileMoveHints"];
+  cloudOnlyPaths?: readonly string[];
+  cloudOnlyRemoteIds?: readonly string[];
   includeFilePath?: (path: string) => boolean;
   includeFolderPath?: (path: string) => boolean;
   preserveFolderPath?: (path: string) => boolean;
@@ -240,6 +242,8 @@ function build(input: {
     skippedLarge: [],
     localMoveHints: input.localMoveHints,
     localFileMoveHints: input.localFileMoveHints,
+    cloudOnlyPaths: input.cloudOnlyPaths,
+    cloudOnlyRemoteIds: input.cloudOnlyRemoteIds,
     includeFilePath: input.includeFilePath,
     includeFolderPath: input.includeFolderPath,
     preserveFolderPath: input.preserveFolderPath,
@@ -4187,5 +4191,237 @@ describe("sibling deferral locality", () => {
     expect(candidate.folderPlan.items[0]).not.toHaveProperty(
       "carriesMovedSubtree",
     );
+  });
+});
+
+describe("released files follow cloud moves without downloading", () => {
+  it("does not download a released file whose cloud identity changed path", () => {
+    const state = envelope({
+      files: [{ id: "file-a", name: "renamed.md" }],
+      folderAnchors: [],
+      fileAnchors: [fileAnchor("file-a", "report.md")],
+    });
+
+    const candidate = build({
+      state,
+      localFiles: [],
+      cloudOnlyPaths: ["report.md"],
+      cloudOnlyRemoteIds: ["file-a"],
+    });
+
+    expect(candidate.status).toBe("planned");
+    expect(candidate.items).toEqual([]);
+  });
+
+  it("stays inert after the release record catches up before the file anchor", () => {
+    const state = envelope({
+      files: [{ id: "file-a", name: "renamed.md" }],
+      folderAnchors: [],
+      fileAnchors: [fileAnchor("file-a", "report.md")],
+    });
+
+    const candidate = build({
+      state,
+      localFiles: [],
+      // The persisted record moved, while the committed file anchor still
+      // belongs to the old path. The stable id covers both spellings.
+      cloudOnlyPaths: ["renamed.md"],
+      cloudOnlyRemoteIds: ["file-a"],
+    });
+
+    expect(candidate.status).toBe("planned");
+    expect(candidate.items).toEqual([]);
+  });
+
+  it("downloads the same remote move when the file is not released (negative control)", () => {
+    const state = envelope({
+      files: [{ id: "file-a", name: "renamed.md" }],
+      folderAnchors: [],
+      fileAnchors: [fileAnchor("file-a", "report.md")],
+    });
+
+    const candidate = build({ state, localFiles: [] });
+
+    expect(candidate.status).toBe("planned");
+    expect(candidate.items.map((item) => [item.type, item.path])).toEqual([
+      [SyncActionType.Download, "renamed.md"],
+    ]);
+  });
+
+  it("keeps a real conflict when a local file already occupies the cloud destination", () => {
+    const state = envelope({
+      files: [{ id: "file-a", name: "renamed.md" }],
+      folderAnchors: [],
+      fileAnchors: [fileAnchor("file-a", "report.md")],
+    });
+
+    const candidate = build({
+      state,
+      localFiles: [localFile("renamed.md", "b".repeat(64))],
+      cloudOnlyPaths: ["report.md"],
+      cloudOnlyRemoteIds: ["file-a"],
+    });
+
+    expect(candidate.status).toBe("planned");
+    expect(candidate.items).toContainEqual(expect.objectContaining({
+      type: SyncActionType.Conflict,
+      path: "renamed.md",
+    }));
+  });
+
+  it("keeps the local collision when the released cloud destination differs only by spelling case", () => {
+    const state = envelope({
+      files: [{ id: "file-a", name: "report.md" }],
+      folderAnchors: [],
+      fileAnchors: [fileAnchor("file-a", "Report.md")],
+    });
+
+    const candidate = build({
+      state,
+      localFiles: [localFile("REPORT.md", "b".repeat(64))],
+      cloudOnlyPaths: ["Report.md"],
+      cloudOnlyRemoteIds: ["file-a"],
+    });
+
+    expect(candidate.status).toBe("planned");
+    expect(candidate.items.map((item) => item.type)).not.toContain(
+      SyncActionType.Upload,
+    );
+    expect(candidate.items.map((item) => item.type)).not.toContain(
+      SyncActionType.Download,
+    );
+  });
+
+  it("moves the local folder shell when the cloud renamed a wholly released folder", () => {
+    const state = envelope({
+      folders: [{ id: "notes", name: "Archive" }],
+      files: [{ id: "file-a", name: "a.md", parentId: "notes" }],
+      folderAnchors: [folderAnchor("notes", "Notes")],
+      fileAnchors: [fileAnchor("file-a", "Notes/a.md")],
+    });
+
+    const candidate = build({
+      state,
+      localFiles: [],
+      localFolders: localFolders("Notes"),
+      cloudOnlyPaths: ["Notes/a.md"],
+      cloudOnlyRemoteIds: ["file-a"],
+    });
+
+    expect(candidate.status).toBe("planned");
+    expect(candidate.folderPlan.items).toEqual([expect.objectContaining({
+      type: "move-local",
+      sourcePath: "Notes",
+      targetPath: "Archive",
+      remoteId: "notes",
+    })]);
+    expect(candidate.items.map((item) => item.type)).toEqual([
+      SyncActionType.MoveLocalFolder,
+    ]);
+  });
+
+  it("moves the folder shell after its release record has already taken the cloud path", () => {
+    const state = envelope({
+      folders: [{ id: "notes", name: "Archive" }],
+      files: [{ id: "file-a", name: "a.md", parentId: "notes" }],
+      folderAnchors: [folderAnchor("notes", "Notes")],
+      fileAnchors: [fileAnchor("file-a", "Notes/a.md")],
+    });
+
+    const candidate = build({
+      state,
+      localFiles: [],
+      localFolders: localFolders("Notes"),
+      cloudOnlyPaths: ["Archive/a.md"],
+      cloudOnlyRemoteIds: ["file-a"],
+    });
+
+    expect(candidate.status).toBe("planned");
+    expect(candidate.items.map((item) => item.type)).toEqual([
+      SyncActionType.MoveLocalFolder,
+    ]);
+  });
+
+  it("creates a local shell at the cloud path when the released shell was missing", () => {
+    const state = envelope({
+      folders: [{ id: "notes", name: "Archive" }],
+      files: [{ id: "file-a", name: "a.md", parentId: "notes" }],
+      folderAnchors: [folderAnchor("notes", "Notes")],
+      fileAnchors: [fileAnchor("file-a", "Notes/a.md")],
+    });
+
+    const candidate = build({
+      state,
+      localFiles: [],
+      cloudOnlyPaths: ["Notes/a.md"],
+      cloudOnlyRemoteIds: ["file-a"],
+    });
+
+    expect(candidate.status).toBe("planned");
+    expect(candidate.items.map((item) => [item.type, item.path])).toEqual([
+      [SyncActionType.CreateLocalFolder, "Archive"],
+    ]);
+  });
+
+  it("creates only the missing local shells for a nested released subtree moved on the cloud", () => {
+    const state = envelope({
+      folders: [
+        { id: "notes", name: "Archive" },
+        { id: "nested", name: "nested", parentId: "notes" },
+      ],
+      files: [{ id: "file-a", name: "a.md", parentId: "nested" }],
+      folderAnchors: [
+        folderAnchor("notes", "Notes"),
+        folderAnchor("nested", "Notes/nested", "notes"),
+      ],
+      fileAnchors: [fileAnchor("file-a", "Notes/nested/a.md")],
+    });
+
+    const candidate = build({
+      state,
+      localFiles: [],
+      cloudOnlyPaths: ["Notes/nested/a.md"],
+      cloudOnlyRemoteIds: ["file-a"],
+    });
+
+    expect(candidate.status).toBe("planned");
+    expect(candidate.items.map((item) => [item.type, item.path])).toEqual([
+      [SyncActionType.CreateLocalFolder, "Archive"],
+      [SyncActionType.CreateLocalFolder, "Archive/nested"],
+    ]);
+  });
+
+  it("moves a mixed folder without turning its released member into a download", () => {
+    const state = envelope({
+      folders: [{ id: "notes", name: "Archive" }],
+      files: [
+        { id: "file-a", name: "a.md", parentId: "notes" },
+        { id: "file-b", name: "b.md", parentId: "notes", hash: hashB },
+      ],
+      folderAnchors: [folderAnchor("notes", "Notes")],
+      fileAnchors: [
+        fileAnchor("file-a", "Notes/a.md"),
+        fileAnchor("file-b", "Notes/b.md", hashB),
+      ],
+    });
+
+    const candidate = build({
+      state,
+      localFiles: [localFile("Notes/b.md", hashB)],
+      localFolders: localFolders("Notes"),
+      cloudOnlyPaths: ["Notes/a.md"],
+      cloudOnlyRemoteIds: ["file-a"],
+    });
+
+    expect(candidate.status).toBe("planned");
+    expect(candidate.folderPlan.items).toEqual([expect.objectContaining({
+      type: "move-local",
+      sourcePath: "Notes",
+      targetPath: "Archive",
+      remoteId: "notes",
+    })]);
+    expect(candidate.items.map((item) => item.type)).toEqual([
+      SyncActionType.MoveLocalFolder,
+    ]);
   });
 });

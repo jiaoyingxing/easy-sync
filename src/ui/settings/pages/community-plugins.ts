@@ -28,7 +28,7 @@ export function buildCommunityPluginSyncPage(
     items: [
       // 2026-11-10 拆页同步拆规则：原同步范围页「内容板块」那条（⚙ 逐插件参与）
       // 随社区插件两行搬来这里，单独一条、独立「我知道了」记忆。
-      buildSettingRuleRow(t, plugin, host, "communityPlugins"),
+      buildSettingRuleRow(t, plugin, host, "communityPluginsBrief"),
       {
         name: t("settings.syncCommunityPlugins.name"),
         desc: t("settings.syncCommunityPlugins.desc"),

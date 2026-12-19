@@ -16,8 +16,8 @@ const EXPECTED: Record<
   [SyncActionType.Download]: { group: "download", zh: "下载", en: "Download" },
   [SyncActionType.RecreateRemoteScope]: {
     group: "remotePreparation",
-    zh: "准备云端同步目录",
-    en: "Prepare cloud sync folder",
+    zh: "新建云端仓库",
+    en: "Create a cloud repository",
   },
   [SyncActionType.CreateRemoteFolder]: {
     group: "folderCreate",
@@ -127,6 +127,9 @@ describe("sync action presentation", () => {
       expect(en.t(presentation.activeLabelKey)).not.toBe(presentation.activeLabelKey);
       expect(presentation.icon).not.toBe("");
     }
+    // 旧内部动作改表示新建云端仓库；缺失提示本身统一用警示三角。
+    expect(resolveSyncActionPresentation(SyncActionType.RecreateRemoteScope).icon)
+      .toBe("alert-triangle");
   });
 
   it("keeps direction and object identity in move/rename activity labels", () => {
@@ -186,12 +189,12 @@ describe("sync action presentation", () => {
       .toBe("同步完成（108 项按设置跳过）");
     expect(en.t("result.skippedBySettings", { skipped: 108 }))
       .toBe("Sync complete (108 skipped per your settings).");
-    // 折叠组标题（运行中与历史共用）：性质词用设置名「大型文件排除」，
+    // 折叠组标题（运行中与历史共用）：性质词用设置名「不同步的大文件」，
     // 徽标措辞候选另评。
     expect(zh.t("syncView.skipGroup.title", { count: 3 }))
-      .toBe("大型文件排除 3 个");
+      .toBe("不同步的大文件 3 个");
     expect(en.t("syncView.skipGroup.title", { count: 3 }))
-      .toBe("3 excluded by size limit");
+      .toBe("3 large file(s) not synced");
   });
 
   it("keeps the executor round-message split between expected skips and pending rows", () => {

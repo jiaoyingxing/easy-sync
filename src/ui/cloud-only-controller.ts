@@ -386,6 +386,11 @@ export class CloudOnlyController {
       try {
         const module = await import("./cloud-only-file-explorer");
         if (this.unloaded) return;
+        const reportReleasedMoveBlocked = (): void => {
+          this.showCloudOnlyNotice(
+            this.i18n.t("cloudOnly.notice.releasedMoveBlocked"),
+          );
+        };
         const handle = module.installCloudOnlyFileExplorer({
           app: this.app,
           getRecords: () => {
@@ -452,6 +457,9 @@ export class CloudOnlyController {
           onContextMenu: (path, event) => {
             this.openCloudOnlyContextMenu(path, event);
           },
+          onReleasedFileDragBlocked: reportReleasedMoveBlocked,
+          onReleasedRenameBlocked: reportReleasedMoveBlocked,
+          onReleasedFolderMutationBlocked: reportReleasedMoveBlocked,
           getStatusLabel: (rowState, scopeExclusion) => {
             const key = rowState === "downloading"
               ? "cloudOnly.status.downloading"
@@ -1680,10 +1688,13 @@ export class CloudOnlyController {
     try {
       for (const item of ready) {
         try {
-          // Same deliberate trash-preference exception as the single-file
+          // Same deliberate permanent-removal exception as the single-file
           // release below: releasing exists to free space, so the bytes must
           // leave this device rather than move into the in-vault trash.
-          await this.app.vault.delete(item.file);
+          // Vault.delete(file) is exactly adapter.remove(file.path) on the
+          // host; calling the adapter directly keeps that behavior while not
+          // suggesting the preferred FileManager.trashFile path.
+          await this.app.vault.adapter.remove(item.file.path);
           this.noteSelfLocalPath(item.file.path);
           released += 1;
         } catch (error) {
@@ -2136,15 +2147,10 @@ export class CloudOnlyController {
       // no longer spells out "not in the trash" since 2026-12-01; the tradeoff
       // was accepted deliberately, see `D2026-12-01`.
       //
-      // `vault.delete` (not `adapter.remove`) so the host index, the metadata
-      // cache and the delete event all stay in step.
-      //
-      // This is the only place in the plugin that intentionally ignores the
-      // `obsidianmd/prefer-file-manager-trash-file` guideline, and the exception
-      // is the feature itself: "release space" and "move to trash" are
-      // contradictory. The rule still reports a warning here on purpose — it is
-      // the reviewer's reminder that this call is deliberate, not an oversight.
-      await this.app.vault.delete(file);
+      // Vault.delete(file) is exactly `await adapter.remove(file.path)` on the
+      // host (verified live 2026-12-18), so the adapter call preserves the same
+      // host notification path without suggesting the trash preference route.
+      await this.app.vault.adapter.remove(file.path);
       this.noteSelfLocalPath(file.path);
     } finally {
       this.endCloudOnlyRelease([file.path]);

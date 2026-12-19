@@ -117,6 +117,10 @@ import {
   convergePathOnlyFileAnchorsV2,
 } from "./path-only-anchor-convergence";
 import {
+  convergeDeadFileAnchorCollisionsV2,
+} from "./dead-file-anchor-collision";
+import { convergeReleasedFileAnchorPathsV2 } from "./identity-rename-v2";
+import {
   convergeDeadFolderFactsV2,
 } from "./dead-folder-convergence";
 import {
@@ -4918,79 +4922,12 @@ export class StateManager {
   }
 
   /**
-   * Publish a durable review phase before any create-missing Graph request.
-   * The review is bound to the new envelope revision; a crash before the
-   * device-local review bundle is written can recreate the same bundle.
+   * Persist the user's explicit confirmation to create a new cloud repository
+   * after the committed scope went missing. This is the authorization checked
+   * by the idempotent create-missing replay; it no longer needs a generic sync
+   * plan review. Any legacy single-action review is cleared with the commit.
    */
-  async stageV2RemoteScopeBootstrapReview(
-    now = Date.now(),
-  ): Promise<SyncStateEnvelopeV2> {
-    let staged: SyncStateEnvelopeV2 | null = null;
-    const task = this.v2StateCommitQueue.then(async () => {
-      if (
-        this.v2StateLoadBlock
-        || !this.v2Store
-        || !this.v2Envelope
-      ) {
-        throw new Error("V2 remote scope bootstrap review is not available");
-      }
-      const current = this.v2Envelope;
-      const currentRecovery = current.remoteScopeRecovery;
-      if (!currentRecovery) {
-        throw new Error("V2 remote scope bootstrap review is not available");
-      }
-      if (
-        currentRecovery.observedScope !== null
-        || this.mutationLedgerCorrupt
-        || this.mutationRecoveryQuarantineCorrupt
-        || this.mutationLedger.length > 0
-        || await this.v2Store.hasRecoveryJournal()
-      ) {
-        throw new Error("V2 remote scope bootstrap review is not safe");
-      }
-      if (currentRecovery.scopeBootstrap) {
-        staged = structuredClone(current);
-        return;
-      }
-      const recovery: RemoteScopeRecoveryV2 = {
-        ...structuredClone(currentRecovery),
-        sourceCommitSeq: current.meta.commitSeq,
-        scopeBootstrap: {
-          schemaVersion: 1,
-          kind: "v2-remote-scope-bootstrap-review",
-          phase: "pending",
-          reviewSourceCommitSeq: current.meta.commitSeq + 1,
-          requestedAt: now,
-        },
-      };
-      const candidate: SyncStateEnvelopeV2 = {
-        ...structuredClone(current),
-        meta: {
-          ...current.meta,
-          commitSeq: current.meta.commitSeq + 1,
-          committedAt: now,
-        },
-        remoteScopeRecovery: recovery,
-      };
-      await this.publishV2Candidate(current, candidate);
-      this.activateV2Envelope(candidate);
-      staged = structuredClone(candidate);
-    });
-    this.v2StateCommitQueue = task.catch(() => undefined);
-    await task;
-    if (!staged) {
-      throw new Error("V2 remote scope bootstrap review was not staged");
-    }
-    return staged;
-  }
-
-  /**
-   * Convert an exact visible review into durable create-only authority.
-   * This still performs no Graph request. Once confirmed, a later explicit
-   * manual run may idempotently finish the remote infrastructure bootstrap.
-   */
-  async confirmV2RemoteScopeBootstrapReview(
-    expected: PlanReviewAuthorization,
+  async confirmV2RemoteScopeNewRepository(
     now = Date.now(),
   ): Promise<SyncStateEnvelopeV2> {
     let confirmed: SyncStateEnvelopeV2 | null = null;
@@ -5000,49 +4937,38 @@ export class StateManager {
         || !this.v2Store
         || !this.v2Envelope
       ) {
-        throw new Error("V2 remote scope bootstrap confirmation is not available");
+        throw new Error("V2 new cloud repository confirmation is not available");
       }
       const current = this.v2Envelope;
       const recovery = current.remoteScopeRecovery;
-      if (!recovery) {
-        throw new Error("V2 remote scope bootstrap confirmation is not available");
-      }
-      const bootstrap = recovery.scopeBootstrap;
-      const activeAuthorization = this.planReviewAuthorization;
       if (
-        recovery.observedScope !== null
-        || !bootstrap
-        || bootstrap.phase !== "pending"
-        || !expected.canonicalIdentity
-        || !activeAuthorization
-        || expected.revision !== activeAuthorization.revision
-        || !sameSyncScope(expected.scope, current.scope)
-        || !sameSyncScope(activeAuthorization.scope, current.scope)
-        || !sameCanonicalPlanIdentityV2(
-          expected.canonicalIdentity,
-          activeAuthorization.canonicalIdentity,
-        )
-        || expected.canonicalIdentity.sourceCommitSeq
-          !== bootstrap.reviewSourceCommitSeq
-        || expected.canonicalIdentity.sourceCommitSeq
-          !== current.meta.commitSeq
-        || expected.canonicalIdentity.digest !== this.planReviewDigest
+        !recovery
+        || recovery.observedScope !== null
         || this.mutationLedgerCorrupt
         || this.mutationRecoveryQuarantineCorrupt
         || this.mutationLedger.length > 0
         || await this.v2Store.hasRecoveryJournal()
       ) {
-        throw new Error(
-          "V2 remote scope bootstrap review authorization is stale",
-        );
+        throw new Error("V2 new cloud repository confirmation is not safe");
       }
+      if (recovery.scopeBootstrap?.phase === "confirmed") {
+        confirmed = structuredClone(current);
+        return;
+      }
+      const requestedAt = Math.min(
+        now,
+        recovery.scopeBootstrap?.requestedAt ?? now,
+      );
       const nextRecovery: RemoteScopeRecoveryV2 = {
         ...structuredClone(recovery),
         sourceCommitSeq: current.meta.commitSeq,
         scopeBootstrap: {
-          ...structuredClone(bootstrap),
+          schemaVersion: 1,
+          kind: "v2-remote-scope-bootstrap-review",
           phase: "confirmed",
-          confirmedAt: now,
+          reviewSourceCommitSeq: current.meta.commitSeq,
+          requestedAt,
+          confirmedAt: Math.max(now, requestedAt),
         },
       };
       const candidate: SyncStateEnvelopeV2 = {
@@ -5050,7 +4976,7 @@ export class StateManager {
         meta: {
           ...current.meta,
           commitSeq: current.meta.commitSeq + 1,
-          committedAt: now,
+          committedAt: Math.max(now, current.meta.committedAt),
         },
         remoteScopeRecovery: nextRecovery,
       };
@@ -5062,7 +4988,7 @@ export class StateManager {
     this.v2StateCommitQueue = task.catch(() => undefined);
     await task;
     if (!confirmed) {
-      throw new Error("V2 remote scope bootstrap review was not confirmed");
+      throw new Error("V2 new cloud repository confirmation was not saved");
     }
     return confirmed;
   }
@@ -10110,6 +10036,161 @@ export class StateManager {
   }
 
   /**
+   * Retire file anchors whose remote identity is provably gone when another
+   * live identity already owns the same path and has a prior anchor elsewhere.
+   * That ownership collision makes `applyBaseUpsert` refuse the path forever.
+   * The pure rule in `dead-file-anchor-collision.ts` owns the evidence gates;
+   * this method only previews it, checks the clean-state gate for planning
+   * callers, and commits through the normal envelope CAS.
+   *
+   * `allowPendingLedger` is for the recovery caller: a receipted download may
+   * already have applied its bytes locally while the ledger still holds the
+   * record. Planning callers omit it so the ordinary state-cleanliness gate
+   * (no ledger, review, scope recovery or migration hold) stays in front.
+   */
+  async convergeDeadFileAnchorCollisions(input: {
+    scope: Readonly<SyncScope>;
+    includeFilePath?: (path: string) => boolean;
+    allowPendingLedger?: boolean;
+    now?: number;
+  }): Promise<{
+    status: "accepted" | "none" | "blocked";
+    retired: number;
+    reason?: string;
+  }> {
+    const envelope = this.v2Envelope;
+    if (!envelope || !sameSyncScope(envelope.scope, input.scope)) {
+      return { status: "blocked", retired: 0, reason: "scope-changed" };
+    }
+    const committedAt = input.now ?? Date.now();
+    const converge = (current: SyncStateEnvelopeV2) =>
+      convergeDeadFileAnchorCollisionsV2({
+        envelope: current,
+        includeFilePath: input.includeFilePath,
+        committedAt,
+      });
+    const preview = converge(envelope);
+    if (preview.status === "unchanged") {
+      return { status: "none", retired: 0 };
+    }
+    if (
+      input.allowPendingLedger !== true
+      && await this.confirmedDescendantEvidenceBlocked(input.scope)
+    ) {
+      return {
+        status: "blocked",
+        retired: 0,
+        reason: "state-not-clean",
+      };
+    }
+    const expectedCommitSeq = envelope.meta.commitSeq;
+    const expectedLifecycleEpoch = envelope.meta.lifecycleEpoch;
+    const staleCommit = new Error(
+      "Dead file anchor collision convergence changed before state commit",
+    );
+    try {
+      await this.commitV2State((current) => {
+        if (
+          current.meta.commitSeq !== expectedCommitSeq
+          || current.meta.lifecycleEpoch !== expectedLifecycleEpoch
+          || !sameSyncScope(current.scope, input.scope)
+        ) throw staleCommit;
+        const applied = converge(current);
+        if (
+          applied.status !== "converged"
+          || applied.retired !== preview.retired
+        ) throw staleCommit;
+        return applied.envelope;
+      });
+    } catch (error) {
+      if (error === staleCommit) {
+        return {
+          status: "blocked",
+          retired: 0,
+          reason: "facts-changed",
+        };
+      }
+      throw error;
+    }
+    return { status: "accepted", retired: preview.retired };
+  }
+
+  /**
+   * Align a released file anchor's path to its stable remote identity's
+   * current path before planning. A released file has no local bytes, so this
+   * is a state-only projection: no file content, remote id or move action is
+   * written. Evidence gates and the pure rule live in
+   * `convergeReleasedFileAnchorPathsV2`; this method only checks the clean
+   * state gate and commits the preview through the envelope CAS.
+   */
+  async convergeReleasedFileAnchorPaths(input: {
+    scope: Readonly<SyncScope>;
+    localFiles: readonly LocalFileEntry[];
+    includeFilePath: (path: string) => boolean;
+    now?: number;
+  }): Promise<{
+    status: "accepted" | "none" | "blocked";
+    rebound: number;
+    reason?: string;
+  }> {
+    const envelope = this.v2Envelope;
+    if (!envelope || !sameSyncScope(envelope.scope, input.scope)) {
+      return { status: "blocked", rebound: 0, reason: "scope-changed" };
+    }
+    const committedAt = input.now ?? Date.now();
+    const releasedRemoteIds = this.cloudOnlyRemoteIds;
+    const converge = (current: SyncStateEnvelopeV2) =>
+      convergeReleasedFileAnchorPathsV2({
+        envelope: current,
+        releasedRemoteIds,
+        localFiles: input.localFiles,
+        includeFilePath: input.includeFilePath,
+        committedAt,
+      });
+    const preview = converge(envelope);
+    if (preview.status === "unchanged") {
+      return { status: "none", rebound: 0 };
+    }
+    if (await this.confirmedDescendantEvidenceBlocked(input.scope)) {
+      return {
+        status: "blocked",
+        rebound: 0,
+        reason: "state-not-clean",
+      };
+    }
+    const expectedCommitSeq = envelope.meta.commitSeq;
+    const expectedLifecycleEpoch = envelope.meta.lifecycleEpoch;
+    const staleCommit = new Error(
+      "Released file anchor path convergence changed before state commit",
+    );
+    try {
+      await this.commitV2State((current) => {
+        if (
+          current.meta.commitSeq !== expectedCommitSeq
+          || current.meta.lifecycleEpoch !== expectedLifecycleEpoch
+          || !sameSyncScope(current.scope, input.scope)
+        ) throw staleCommit;
+        const applied = converge(current);
+        if (
+          applied.status !== "converged"
+          || applied.rebound !== preview.rebound
+        ) throw staleCommit;
+        return applied.envelope;
+      });
+    } catch (error) {
+      if (error === staleCommit) {
+        return {
+          status: "blocked",
+          rebound: 0,
+          reason: "facts-changed",
+        };
+      }
+      throw error;
+    }
+    return { status: "accepted", rebound: preview.rebound };
+  }
+
+  /**
    * Fuse a local folder with the live cloud folder at the same path when the
    * committed folder anchor is provably dead. State-only: no Vault or provider
    * write. See `same-path-folder-fusion.ts` for the factual gates and the
@@ -13151,6 +13232,17 @@ export class StateManager {
 
   get hasV2RemoteScopeRecovery(): boolean {
     return this.v2Envelope?.remoteScopeRecovery !== undefined;
+  }
+
+  /** The committed cloud repository is missing at both its old identity and
+   *  its current vault path, and the user has not yet confirmed creating a new
+   *  one. This is the durable prompt state; retrying the connection only
+   *  re-observes the cloud and never confirms the new-repository action. */
+  get awaitingV2RemoteScopeDecision(): boolean {
+    const recovery = this.v2Envelope?.remoteScopeRecovery;
+    return recovery !== undefined
+      && recovery.observedScope === null
+      && recovery.scopeBootstrap?.phase !== "confirmed";
   }
 
   /** Immutable publication input for a cloud recovery hint. */

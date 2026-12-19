@@ -100,6 +100,21 @@ const KNOWN_PLUGIN_ERROR_PATTERNS: readonly KnownErrorPattern[] = [
 
 const INCOMPATIBLE_PREFIX = "Selected plugin bundle is incompatible (";
 
+/**
+ * The host WebView's IndexedDB connection can be lost after a long background
+ * suspension (phone/tablet; WebKit and Chromium surface this same text). Its
+ * advice to refresh the page does not apply to Obsidian, and the raw English
+ * string is not an actionable user-facing conclusion. Both locales get the
+ * localized next step; diagnostic logs keep the raw message.
+ */
+const INDEXED_DB_CONNECTION_LOST_MESSAGE =
+  "Connection to Indexed Database server lost";
+
+/** Whether a raw error message names the host's lost IndexedDB connection. */
+export function isIndexedDbConnectionLostMessage(message: string): boolean {
+  return message.includes(INDEXED_DB_CONNECTION_LOST_MESSAGE);
+}
+
 const INCOMPATIBLE_KINDS: Record<string, keyof LocaleStrings> = {
   downgrade: "error.present.plugin.incompatibleDowngrade",
   "desktop-only": "error.present.plugin.incompatibleDesktopOnly",
@@ -268,6 +283,9 @@ export function presentKnownError(
   t: PresentT,
   locale: PresentLocale,
 ): string | null {
+  if (isIndexedDbConnectionLostMessage(message)) {
+    return t("error.present.storage.indexedDbConnectionLost");
+  }
   return presentKnownPluginBundleError(message, t)
     ?? presentKnownFileError(message, t, locale);
 }

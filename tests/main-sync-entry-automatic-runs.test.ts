@@ -169,6 +169,27 @@ describe("main sync entry guards", () => {
     expect((plugin as never as { opLock: string | null }).opLock).toBeNull();
   });
 
+  it("runs the state-reload recovery continuation even when the interval channel is off", async () => {
+    const plugin = makePlugin();
+    plugin.syncInterval = 0;
+    plugin.autoSyncPaused = false;
+    plugin.auth = { authState: { isLoggedIn: true } } as never;
+    plugin.state = { planReviewActive: false, lastSyncTime: 1 } as never;
+    vi.spyOn(plugin, "isAutoSyncMasterEnabled").mockReturnValue(true);
+    vi.spyOn(plugin as never, "checkAccountBinding").mockResolvedValue(true);
+    vi.spyOn(plugin as never, "beginSyncNotice").mockImplementation(() => undefined);
+    vi.spyOn(plugin as never, "updateStatusBar").mockImplementation(() => undefined);
+    const run = vi.fn().mockResolvedValue(okResult());
+    plugin.syncExecutor = { isRunning: false, run } as never;
+
+    const consumed = await (plugin as never as {
+      runAutomaticSync: (trigger: "state-reload-recovery") => Promise<boolean>;
+    }).runAutomaticSync("state-reload-recovery");
+
+    expect(consumed).toBe(true);
+    expect(run).toHaveBeenCalledOnce();
+  });
+
   it("yields the automatic round while a conflict batch is in flight", async () => {
     const plugin = makePlugin();
     plugin.syncInterval = 3;

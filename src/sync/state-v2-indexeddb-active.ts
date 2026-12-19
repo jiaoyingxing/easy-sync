@@ -8,6 +8,7 @@ import {
 import { sha256Hex } from "../crypto";
 import { throwIfAborted } from "../obsidian-compat";
 import { isIndexedDbVaultInstanceId } from "./indexeddb-vault-namespace";
+import { watchIndexedDbConnectionLoss } from "./indexeddb-connection-recovery";
 import type { RemoteNodeV2 } from "./remote-index-v2";
 import {
   stateV2EnvelopeHeader,
@@ -712,7 +713,8 @@ export class StateV2IndexedDbActiveStore {
 
   private async open(): Promise<IDBPDatabase<StateV2ActiveDb>> {
     if (!this.dbPromise) {
-      this.dbPromise = openDB<StateV2ActiveDb>(
+      let pending: Promise<IDBPDatabase<StateV2ActiveDb>>;
+      pending = openDB<StateV2ActiveDb>(
         this.databaseName,
         DATABASE_SCHEMA_VERSION,
         {
@@ -729,10 +731,19 @@ export class StateV2IndexedDbActiveStore {
             void this.close();
           },
           terminated: () => {
-            this.dbPromise = null;
+            if (this.dbPromise === pending) this.dbPromise = null;
           },
         },
-      );
+      ).then((db) => {
+        watchIndexedDbConnectionLoss(db, () => {
+          if (this.dbPromise === pending) this.dbPromise = null;
+        });
+        return db;
+      });
+      this.dbPromise = pending;
+      void pending.catch(() => {
+        if (this.dbPromise === pending) this.dbPromise = null;
+      });
     }
     return this.dbPromise;
   }

@@ -2794,6 +2794,75 @@ describe("V1 to V2 controlled production activation", () => {
     });
   });
 
+  it("follows a released folder and its separately renamed released child in one round", async () => {
+    const harness = makeHarness();
+    await harness.state.load();
+    expect((await harness.executor.run(
+      "manual",
+      {},
+      false,
+      undefined,
+      { activateV2State: true },
+    )).success).toBe(true);
+
+    await harness.state.recordCloudOnlyFile({
+      version: 1,
+      remoteId: "file-a",
+      path: "Notes/a.md",
+      size: localA.size,
+      eTag: "etag-a",
+      cTag: "ctag-a",
+      sha256Hash: hashA,
+      recordedAt: 1,
+      lastRemoteSeenAt: 1,
+      source: "evicted",
+    });
+    harness.localEntryState.splice(0);
+    harness.files.delete("Notes/a.md");
+
+    const remoteFolder = findRemoteItemByPath(harness.remoteItemState, "Notes")!;
+    remoteFolder.name = "Archive";
+    remoteFolder.eTag = "etag-folder-notes-moved-remotely";
+    const remoteFile = harness.remoteItemState.find((item) => item.id === "file-a")!;
+    remoteFile.name = "b.md";
+    remoteFile.eTag = "etag-renamed-b";
+
+    const moved = await harness.executor.run("manual");
+
+    expect(moved).toMatchObject({
+      success: true,
+      foldersMoved: 1,
+      filesMoved: 0,
+      uploaded: 0,
+      downloaded: 0,
+      deleted: 0,
+      conflicts: 0,
+      deferred: 0,
+      errors: 0,
+    });
+    expect(harness.state.pendingIssues).toEqual([]);
+    expect(harness.state.mutationLedger).toEqual([]);
+    expect(Object.values(
+      harness.state.getCommittedV2Envelope()!.anchors.byAnchorId,
+    ).find((anchor) => anchor.remoteId === "file-a")).toMatchObject({
+      lastPath: "Archive/b.md",
+      confirmedBy: "released-file-path-convergence",
+    });
+    expect(harness.localFolderPaths.has("Notes")).toBe(false);
+    expect(harness.localFolderPaths.has("Archive")).toBe(true);
+    expect(harness.files.has("Archive/b.md")).toBe(false);
+
+    expect(await harness.executor.run("manual")).toMatchObject({
+      foldersMoved: 0,
+      uploaded: 0,
+      downloaded: 0,
+      deleted: 0,
+      conflicts: 0,
+      deferred: 0,
+      errors: 0,
+    });
+  });
+
   it("cold-starts from a committed folder move when bounded continuation was incomplete", async () => {
     const harness = makeHarness();
     const changedContent = "changed before the bounded scan became incomplete";

@@ -207,6 +207,24 @@ describe("settings tab", () => {
     expect(rule).toContain("margin: 0");
   });
 
+  it("keeps the footer copyright and license lines at the Resojot small-text step", () => {
+    // 2026-12-18 用户目测：根页页脚版权/许可两行比之前大，要恢复小字、与 Resojot 同档
+    // （宿主 --font-ui-smaller 再减 1px）；支持页两行详情保持 12px，不随本轮回退。
+    const styles = readSourceFile("styles.css");
+    for (const cls of [
+      "easy-sync-settings-footer-copyright",
+      "easy-sync-settings-footer-license",
+    ]) {
+      const rule = styles.match(
+        new RegExp(`\\.${cls}\\s*\\{([^}]*)\\}`),
+      )?.[1] ?? "";
+      expect(rule).toContain("font-size: calc(var(--font-ui-smaller) - 1px)");
+    }
+    expect(styles).not.toMatch(
+      /\.easy-sync-settings-footer-(copyright|license)\s*\{[^}]*font-size:\s*var\(--font-ui-smaller\)/u,
+    );
+  });
+
   it("keeps the footer axis stable when the settings page scrolls", () => {
     // 1.15.1 measured the desktop scrollbar stealing 12px from the content box:
     // the whole card block (and footer) sits 6px left of a non-scrolling tab.
@@ -231,9 +249,10 @@ describe("settings tab", () => {
     expect(rule).toContain("min-width: calc(4em + var(--size-4-3) * 2)");
     // 1.13+ sub-pages are reparented into a host-owned `.setting-page`
     // container that drops the tab class, so the rule above misses them.
-    // The active EasySync nav item scopes the same width to those pages.
+    // The tab marks each EasySync-owned row; the row class scopes the same
+    // width to sub-pages without relying on a parent :has() selector.
     const subpageRule = styles.match(
-      /body:not\(\.is-mobile\) \.vertical-tabs-container:has\(\.vertical-tab-nav-item\.is-active\[data-setting-id="easy-sync"\]\) \.setting-page \.setting-item-control button:not\(\.clickable-icon\)\s*\{([^}]*)\}/,
+      /body:not\(\.is-mobile\) \.easy-sync-settings-row \.setting-item-control button:not\(\.clickable-icon\)\s*\{([^}]*)\}/,
     )?.[1] ?? "";
     expect(subpageRule).toContain("min-width: calc(4em + var(--size-4-3) * 2)");
   });
@@ -259,6 +278,9 @@ describe("settings tab", () => {
     expect(source).toContain("new ExtraButtonComponent(chipEl)");
     expect(source).toContain('.setIcon("x")');
     expect(foldersRow).toContain("renderExcludedFolderChips");
+    expect(foldersRow).toContain(
+      'setDesc(t("settings.syncExclusion.folders.desc"))',
+    );
   });
   it("mirrors the official hotkey chip geometry without depending on internal host classes", () => {
     const source = readSourceFile("src/ui/settings-page-rows.ts");
@@ -1463,8 +1485,13 @@ describe("settings tab", () => {
       "同步 Obsidian 书签列表（bookmarks.json）。",
     );
     expect(zhCN["settings.syncPluginFiles.name"]).toBe("EasySync 自同步");
+    // 2026-12-18 用户原句定稿：「同步更新」不限定上传或下载方向；
+    // 不再列三件套文件名，也不再写关闭后的上传／接收后果。
     expect(zhCN["settings.syncPluginFiles.desc"]).toBe(
-      "同步 EasySync 自身的插件文件（main.js、manifest.json、styles.css）。关闭后，本设备不再上传或接收这些文件；EasySync 的设置数据不参与同步。",
+      "同步 EasySync 的更新，不包括设置数据。",
+    );
+    expect(en["settings.syncPluginFiles.desc"]).toBe(
+      "Sync EasySync updates, but not its settings data.",
     );
     const configSource = readSourceFile("src/ui/config-sync-modal.ts");
     // Self-sync is a device-local switch again (default on): the row sits
@@ -1501,7 +1528,7 @@ describe("settings tab", () => {
       "Sync the plugin itself (main.js, manifest.json, styles.css); enabled state, plugin settings, and cached data are not included.",
     );
     expect(zhCN["settings.syncPluginData.desc"]).toBe(
-      "同步所选插件的设置（data.json）。开启此项的设备共用一份设置，任一处修改都会替换其他设备上的设置；需按设备区分的插件请勿纳入。",
+      "同步所选插件的设置（data.json）。开启此项的设备共用一份设置，任一设备的修改都会替换其他设备上的设置；需按设备区分的插件请勿纳入。",
     );
     expect(en["settings.syncPluginData.desc"]).toBe(
       "Sync settings for selected plugins (data.json). Devices with this on share one copy, so a change on any device replaces the settings on the others; leave out plugins that need per-device settings.",
@@ -1516,10 +1543,16 @@ describe("settings tab", () => {
       "开启社区插件数据同步？",
     );
     expect(zhCN["settings.communityPlugins.data.experimentalBulkStep.shared"]).toBe(
-      "各设备共用一份插件设置。",
+      "开启此项的设备共用一份插件设置。",
     );
     expect(zhCN["settings.communityPlugins.data.experimentalBulkStep.replace"]).toBe(
-      "任何设备修改，都会覆盖其他设备的设置。",
+      "任何设备的修改，都会替换其他设备上的设置。",
+    );
+    expect(en["settings.communityPlugins.data.experimentalBulkStep.shared"]).toBe(
+      "Devices with this on share one copy of plugin settings.",
+    );
+    expect(en["settings.communityPlugins.data.experimentalBulkStep.replace"]).toBe(
+      "A change on any device replaces the settings on the others.",
     );
     expect(zhCN["settings.communityPlugins.data.experimentalBulkStep.conflict"]).toBe(
       "两台设备同时修改会冲突，只能整份二选一；另一边的修改会丢失。",
@@ -1615,22 +1648,27 @@ describe("settings tab", () => {
 
   it("keeps sync exclusion copy device-local and non-destructive in both locales", () => {
     expect(zhCN["settings.syncScope.name"]).toBe("同步范围");
-    // 规则句（用户 2026-10-12 定稿、2026-12-02 重定为「逐个选择」）：两设备语义
-    // ＋⚙ 引导；同一句也作同步视图「范围管理」弹框（scope 视图）的 intro，
-    // 弹框 intro 下方同样有带 ⚙ 的行。
+    // 2026-12-18 用户精简定稿：其余四条规则句依靠所在页面的 UI 语境省去主语
+    // 与通用前提，只保留本句独自承责的规则；⚙ 仍须写明「下方」（句内图标不可点）。
+    expect(zhCN["settings.syncContent.intro"]).toBe(
+      "其他设备同样开启后才会相互同步。",
+    );
+    expect(en["settings.syncContent.intro"]).toBe(
+      "Sync starts only once your other devices enable these settings too.",
+    );
     expect(zhCN["settings.syncScope.intro"]).toBe(
-      "设置仅对本设备生效，当其他设备也开启后，才会相互同步。点击下方 ⚙，逐个选择让哪些插件参与同步。",
+      "其他设备也开启后才会相互同步。点击下方 ⚙ 可逐个选择要同步的插件。",
     );
     expect(en["settings.syncScope.intro"]).toBe(
-      "These settings apply to this device only; sync starts only once your other devices enable them too. Click the gear below to choose, plugin by plugin, which ones take part in sync.",
+      "Sync starts only once your other devices enable it too. Click the gear below to choose, plugin by plugin, which ones take part in sync.",
     );
-    // 自动同步规则句（用户 2026-09-23 定稿、2026-12-02 改为「因故暂停」并补主语）：
-    // 0 值语义 + 暂停后不会自行恢复。
+    // 自动同步规则句（2026-12-18 精简定稿）：页面语境承担对象；保留 0 值语义 +
+    // 暂停后不会自动恢复。
     expect(zhCN["settings.autoSync.intro"]).toBe(
-      "滑条拖到最左端（数值归零）即关闭。自动同步因故暂停后不会自行恢复，需手动同步一次。",
+      "拖到最左端（归零）即可关闭。暂停后不会自动恢复，需手动同步一次。",
     );
     expect(en["settings.autoSync.intro"]).toBe(
-      "Drag a slider fully to the left (zero) to turn it off. If auto sync pauses, it does not resume on its own — one manual sync is needed.",
+      "Drag to the far left (zero) to turn it off. Once paused, it won’t resume on its own; one manual sync is needed.",
     );
     // 整包冲突行（用户 2026-09-23 定稿）：标题只用品牌名，原因句问「保留哪一份」。
     expect(zhCN["syncView.selfBundleReview.title"]).toBe("EasySync");
@@ -1650,14 +1688,49 @@ describe("settings tab", () => {
       /\.easy-sync-modal-intro\s*\{[^}]*flex:\s*0 0 auto/s,
     );
     expect(en["settings.syncScope.name"]).toBe("Sync scope");
-    // 2026-12-02 重定：同页还有「大型文件排除」，规则句须同时覆盖文件夹与大文件，
-    // 并写明两端都不删。
+    // 2026-12-18 用户定稿：规则句先说以下内容不参与同步与文件列表 ⊘ 的含义，
+    // 两项名称与说明在各自行内讲清；文件夹项说明「整个文件夹及其内容」。
+    // 同日尾括注统一为「仅在本设备生效」，排除句换新 ruleId。
     expect(zhCN["settings.syncExclusion.intro"]).toBe(
-      "此设置仅对本设备生效。被排除的文件夹和大文件会在列表中显示 ⊘ 标记，不参与同步，也不会从本机或云端删除。",
+      "以下内容不参与同步，文件列表中带 ⊘ 图标表示不同步。（仅在本设备生效）",
     );
     expect(zhCN["settings.syncExclusion.folders.name"]).toBe("不同步的文件夹");
+    expect(zhCN["settings.syncExclusion.folders.desc"]).toBe(
+      "整个文件夹及其内容均不同步。",
+    );
+    expect(zhCN["settings.syncExclusion.empty"]).toBe("尚未添加文件夹。");
+    expect(zhCN["settings.maxFileSize.name"]).toBe("不同步的大文件");
+    expect(zhCN["settings.maxFileSize.desc"]).toBe(
+      "单个文件超过 {size} 时不同步。选择“不限”则不限制文件大小。",
+    );
+    expect(zhCN["settings.maxFileSize.descUnlimited"]).toBe("尚未设置。");
     expect(en["settings.syncExclusion.intro"]).toBe(
-      "This setting applies to this device only. Excluded folders and large files show a ⊘ mark in the file list. They are not synced and are not deleted from this device or the cloud.",
+      "The following items don’t take part in sync. A ⊘ in the file list means an item isn’t synced. (This device only.)",
+    );
+    expect(en["settings.syncExclusion.folders.desc"]).toBe(
+      "The whole folder and everything inside it don’t sync.",
+    );
+    expect(en["settings.syncExclusion.empty"]).toBe("No folders added.");
+    expect(en["settings.maxFileSize.name"]).toBe("Large files not synced");
+    expect(en["settings.maxFileSize.desc"]).toBe(
+      "A single file larger than {size} won’t sync. Choose “Unlimited” for no file size limit.",
+    );
+    expect(en["settings.maxFileSize.descUnlimited"]).toBe("No limit set.");
+    expect(zhCN["settings.syncExclusion.markLargeFile"]).toBe("超过大小上限，不同步");
+    expect(en["settings.syncExclusion.markLargeFile"]).toBe(
+      "Over the size limit; not synced",
+    );
+    expect(zhCN["cloudOnly.status.releasedSizeExcluded"]).toBe(
+      "仅云端：本机已释放；超过大小上限",
+    );
+    expect(en["cloudOnly.status.releasedSizeExcluded"]).toBe(
+      "Cloud only (released on this device); over the size limit",
+    );
+    expect(zhCN["cloudOnly.detail.sizeExcludedHint"]).toBe(
+      "这个文件超过了大小上限，不参与同步。下载只恢复到本机，不会参与同步。",
+    );
+    expect(en["cloudOnly.detail.sizeExcludedHint"]).toBe(
+      "This file is over the size limit, so it is not synced. Downloading restores it to this device only; it will not be synced.",
     );
   });
 
@@ -1749,12 +1822,12 @@ describe("settings tab", () => {
   });
 
   it("keeps automatic handling copy directional and condition-accurate", () => {
-    // 2026-12-02 重定：先讲「开启＝预先授权，拿不准仍会停」，再保留原有时机句。
+    // 2026-12-18 精简定稿：条件由下方各项交代；保留「开启＝预先授权，拿不准会停」与时机句。
     expect(zhCN["settings.automaticHandling.intro"]).toBe(
-      "打开后符合条件的会直接处理，不再逐次确认；无法安全判断时仍会停下询问。选项从下一次同步起生效，不会立即改动文件。",
+      "开启后自动处理，不再逐次确认；无法安全判断时会停下询问。从下一次同步起生效，不会立即改动文件。",
     );
     expect(en["settings.automaticHandling.intro"]).toBe(
-      "When on, matching cases are handled directly without asking each time; when the outcome cannot be judged safe, EasySync still stops and asks. Changes take effect from the next sync and do not modify files immediately.",
+      "When on, cases are handled automatically without asking each time; if the outcome cannot be judged safe, EasySync stops and asks. Changes take effect from the next sync and do not modify files immediately.",
     );
     expect(zhCN["settings.automaticHandling.autoDeleteLocalFiles.name"]).toBe(
       "将云端删除同步到本机",
@@ -1783,6 +1856,37 @@ describe("settings tab", () => {
     expect(en["settings.automaticHandling.mergeNonOverlappingText.desc"]).toContain(
       "leave them for manual handling",
     );
+  });
+
+  it("keeps the unified settings terms and diagnostic-report action wording", () => {
+    // 2026-12-18 用户逐条同意：成熟度统一用「实验性」，核心插件不混叫内置插件，
+    // 局域网加速直接点名 Obsidian；WebDAV 根路径占用统一说仓库。
+    expect(zhCN["settings.webdav.connection.name"]).toBe("WebDAV（实验性）");
+    expect(zhCN["cloudChoice.webdav.name"]).toBe("WebDAV（实验性）");
+    expect(zhCN["settings.syncCorePlugins.desc"]).toBe(
+      "同步核心插件的启用状态（core-plugins.json）。核心插件由 Obsidian 自带，无独立代码文件。",
+    );
+    expect(en["settings.syncCorePlugins.desc"]).toBe(
+      "Sync which core plugins are enabled (core-plugins.json). Core plugins are part of Obsidian and have no separate code files.",
+    );
+    expect(zhCN["settings.webdav.rootPrefix.otherVault"]).toBe(
+      "这个文件夹已被另一个仓库使用。请换一个文件夹。",
+    );
+    expect(zhCN["settings.lanAcceleration.desc"]).toContain(
+      "达到触发大小的文件通过局域网传输",
+    );
+    expect(zhCN["settings.lanAcceleration.desc"]).toContain(
+      "换网络或重启 Obsidian 后需要重新建立。",
+    );
+    // 设置页维护区按钮叫「生成报告」，全产品提示统一说「生成诊断报告」。
+    expect(Object.values(zhCN).some((value) => value.includes("导出诊断报告"))).toBe(
+      false,
+    );
+    expect(
+      Object.values(en).some((value) =>
+        /export(?:ing)? a diagnostic report/i.test(value)
+      ),
+    ).toBe(false);
   });
 });
 

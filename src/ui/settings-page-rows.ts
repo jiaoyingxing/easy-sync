@@ -565,15 +565,21 @@ export function applyExcludedFoldersRow(
 ): void {
   const { plugin, t } = host;
   let loading = false;
-  setting.controlEl.empty();
+  setting
+    .setName(t("settings.syncExclusion.folders.name"))
+    .setDesc(t("settings.syncExclusion.folders.desc"))
+    .controlEl.empty();
 
-  const chipHost = ensureDescSlot(setting, "easy-sync-exclusion-chips-host");
   const renderChips = (): void => {
+    const descriptionEl = descTextEl(setting);
     if (plugin.excludedFolders.length === 0) {
-      chipHost.setText(t("settings.syncExclusion.empty"));
-      chipHost.removeClass("easy-sync-exclusion-chips");
+      descriptionEl.setText(
+        `${t("settings.syncExclusion.folders.desc")}${t("settings.syncExclusion.empty")}`,
+      );
       return;
     }
+    descriptionEl.setText(t("settings.syncExclusion.folders.desc"));
+    const chipHost = ensureDescSlot(setting, "easy-sync-exclusion-chips-host");
     renderExcludedFolderChips(chipHost, plugin.excludedFolders, {
       removeLabel: (path) => t("settings.syncExclusion.removeFolder", { path }),
       onRemove: async (path) => {
@@ -593,7 +599,6 @@ export function applyExcludedFoldersRow(
   };
 
   setting
-    .setName(t("settings.syncExclusion.folders.name"))
     .addButton((button) => {
       button.setButtonText(t("settings.syncExclusion.add")).onClick(() => {
         void (async () => {
@@ -647,7 +652,7 @@ export function applyExcludedFoldersRow(
   renderChips();
 }
 
-/** 大型文件排除行（预设下拉＋自定义输入；超限文件不参与同步）。 */
+/** 不同步的大文件行（预设下拉＋自定义输入；超限文件不参与同步）。 */
 export function applyMaxFileSizeRow(
   setting: Setting,
   host: SettingsPageRowHost,
@@ -923,7 +928,7 @@ export function applyAutomaticHandlingRow(
 // 显示页
 // ===========================================================================
 
-/** 通知弹窗档位行（下拉＋档位说明句）。 */
+/** 通知横幅档位行（下拉＋档位说明句）。 */
 export function applyNotificationPopupsRow(
   setting: Setting,
   host: SettingsPageRowHost,

@@ -26,6 +26,8 @@ import { getLanguage } from "obsidian";
 import en from "./en";
 import zhCN from "./zh-cn";
 
+export { presentKnownError } from "./error-presentation";
+
 /** All available locales */
 const LOCALES: LocaleMap = {
   en,

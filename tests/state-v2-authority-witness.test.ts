@@ -136,7 +136,9 @@ describe("StateV2AuthorityWitnessStore", () => {
     vi.stubGlobal("structuredClone", undefined);
 
     try {
-      await import("../src/structured-clone-compat");
+      const { installStructuredCloneCompatibility } =
+        await import("../src/structured-clone-compat");
+      expect(installStructuredCloneCompatibility(globalThis)).toBe("polyfill");
       expect(typeof globalThis.structuredClone).toBe("function");
 
       await expect(harness.store.publishActive(manifest, 20))

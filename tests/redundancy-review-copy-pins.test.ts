@@ -39,4 +39,23 @@ describe("user copy pins (redundancy review 2026-10-22)", () => {
       "Shows only critical reminders and some action results.",
     );
   });
+
+  it("pins the unified notification wording for all and important tiers", () => {
+    const zh = new I18n("zh-cn");
+    const en = new I18n("en");
+    expect(zh.t("settings.notificationPopups.name")).toBe("通知横幅");
+    expect(en.t("settings.notificationPopups.name")).toBe("Notification banners");
+    expect(zh.t("settings.notificationPopups.hint.all")).toBe(
+      "显示每次同步的进度与结果通知。",
+    );
+    expect(zh.t("settings.notificationPopups.hint.important")).toBe(
+      "只显示冲突、失败等需要关注的结果；同步进度和完成等常规通知不再显示。",
+    );
+    expect(en.t("settings.notificationPopups.hint.all")).toBe(
+      "Shows progress and result notifications for each sync.",
+    );
+    expect(en.t("settings.notificationPopups.hint.important")).toBe(
+      "Keeps only results that need attention, such as conflicts and failures; routine notifications such as sync progress and completion are no longer shown.",
+    );
+  });
 });

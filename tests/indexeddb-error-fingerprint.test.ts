@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   classifyIndexedDbError,
   fingerprintIndexedDbError,
+  isBareIndexedDbTransactionAbort,
 } from "../src/sync/indexeddb-error-fingerprint";
 
 describe("classifyIndexedDbError", () => {
@@ -122,5 +123,20 @@ describe("fingerprintIndexedDbError", () => {
     expect(fingerprint!.message).toBe("Unable to delete file");
     expect(fingerprint!.name).toBe("UnknownError");
     expect(fingerprint!.stackFirstFrame).toContain("removeRecord");
+  });
+});
+
+describe("isBareIndexedDbTransactionAbort", () => {
+  it("matches only the idb transaction.done fallback present in the iOS report", () => {
+    expect(isBareIndexedDbTransactionAbort(
+      new DOMException("AbortError", "AbortError"),
+    )).toBe(true);
+    expect(isBareIndexedDbTransactionAbort(
+      new DOMException("The transaction was aborted.", "AbortError"),
+    )).toBe(false);
+    expect(isBareIndexedDbTransactionAbort(
+      Object.assign(new Error("Aborted"), { name: "AbortError" }),
+    )).toBe(false);
+    expect(isBareIndexedDbTransactionAbort(new TypeError("boom"))).toBe(false);
   });
 });

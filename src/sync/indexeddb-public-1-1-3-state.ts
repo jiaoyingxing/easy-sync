@@ -8,6 +8,7 @@ import {
 import { sha256Hex } from "../crypto";
 import { throwIfAborted } from "../obsidian-compat";
 import { isIndexedDbVaultInstanceId } from "./indexeddb-vault-namespace";
+import { watchIndexedDbConnectionLoss } from "./indexeddb-connection-recovery";
 import {
   createCanonicalPlannerStateV2,
   type CanonicalPlannerStateV2,
@@ -443,7 +444,8 @@ implements Public113IndexedDbCandidateStore {
 
   private async open(): Promise<IDBPDatabase<Public113StateDb>> {
     if (!this.dbPromise) {
-      this.dbPromise = openDB<Public113StateDb>(
+      let pending: Promise<IDBPDatabase<Public113StateDb>>;
+      pending = openDB<Public113StateDb>(
         this.databaseName,
         DATABASE_SCHEMA_VERSION,
         {
@@ -460,10 +462,19 @@ implements Public113IndexedDbCandidateStore {
             void this.close();
           },
           terminated: () => {
-            this.dbPromise = null;
+            if (this.dbPromise === pending) this.dbPromise = null;
           },
         },
-      );
+      ).then((db) => {
+        watchIndexedDbConnectionLoss(db, () => {
+          if (this.dbPromise === pending) this.dbPromise = null;
+        });
+        return db;
+      });
+      this.dbPromise = pending;
+      void pending.catch(() => {
+        if (this.dbPromise === pending) this.dbPromise = null;
+      });
     }
     return this.dbPromise;
   }

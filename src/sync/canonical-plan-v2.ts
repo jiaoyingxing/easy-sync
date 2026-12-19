@@ -47,7 +47,7 @@ import {
 import {
   crossPathIdentityConflictItemV2,
   identityMovePendingItem,
-  planIdentityRenamesFromStateV2,
+  planIdentityRenamesFromStateV2, resolveCloudOnlyPathsForPlanningV2,
   settleIdentityMoveVerificationV2,
   type IdentityMoveVerificationV2,
   type IdentityRenameActionV2,
@@ -393,8 +393,8 @@ export function buildCanonicalPlanCandidateFromStateV2(
   input: CanonicalPlanViewFactsV2,
 ): CanonicalPlanCandidateV2 {
   const includeFilePath = input.includeFilePath ?? (() => true);
-  const localFiles = input.localFiles.filter((entry) =>
-    includeFilePath(entry.path));
+  const releasedPlanning = resolveCloudOnlyPathsForPlanningV2(input);
+  const localFiles = input.localFiles.filter((entry) => includeFilePath(entry.path));
   const fileFacts = projectCanonicalFileFactsFromStateV2(
     input.state,
     includeFilePath,
@@ -404,7 +404,7 @@ export function buildCanonicalPlanCandidateFromStateV2(
     remoteEntries: fileFacts.remoteEntries,
     baseEntries: fileFacts.baseEntries,
     skippedLarge: input.skippedLarge.filter(includeFilePath),
-    cloudOnlyPaths: input.cloudOnlyPaths?.filter(includeFilePath),
+    cloudOnlyPaths: releasedPlanning.paths?.filter(includeFilePath),
     configDir: input.configDir,
     maxFileSizeBytes: input.maxFileSizeBytes,
     providerUploadLimitBytes: input.providerUploadLimitBytes,
@@ -413,7 +413,7 @@ export function buildCanonicalPlanCandidateFromStateV2(
   });
 
   return composeCanonicalActionsV2({
-    ...input,
+    ...input, cloudOnlyPaths: releasedPlanning.paths, cloudOnlyRemoteIds: releasedPlanning.remoteIds,
     localFiles,
     fileItems: filePlan.items,
     lastTotalFiles: filePlan.lastTotalFiles,
@@ -1009,7 +1009,7 @@ function composeCanonicalActionsV2(
     localFolderScanComplete: input.localFolderScanComplete,
     localMoveHints: input.localMoveHints,
     localFolderDeleteHints: input.localFolderDeleteHints,
-    includeFilePath: input.includeFilePath,
+    includeFilePath: input.includeFilePath, cloudOnlyPaths: input.cloudOnlyPaths, cloudOnlyRemoteIds: input.cloudOnlyRemoteIds,
     includeFolderPath: input.includeFolderPath,
     preserveFolderPath: input.preserveFolderPath,
     recreateRemoteDeletedFolderWithLocalContent:

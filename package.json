@@ -1,9 +1,9 @@
 {
   "name": "easy-sync",
-  "version": "1.8.3",
+  "version": "1.8.4",
   "description": "EasySync / 易同步 — Obsidian OneDrive sync with minimal setup, clear status, and controlled conflict handling",
   "main": "main.js",
-  "easySyncBuildStamp": 1797405863335,
+  "easySyncBuildStamp": 1797676170304,
   "scripts": {
     "typecheck": "tsc -noEmit -skipLibCheck",
     "build": "tsc -noEmit -skipLibCheck && node scripts/build-bundle.mjs && node scripts/minify-release-artifacts.mjs && node scripts/check-bundle-compat.cjs",
@@ -16,7 +16,7 @@
     "check:startup-budget": "node scripts/check-startup-budget.mjs",
     "check:structure": "node scripts/check-source-structure.mjs",
     "check:lockfile": "pwsh -NoProfile -File scripts/check-lockfile-ci.ps1",
-    "check:docs": "node scripts/docs/gen-topic-index.mjs --check && node scripts/docs/check-archive-index.mjs && node scripts/docs/check-handoff-pointers.mjs && node scripts/docs/check-doc-ids.mjs && node scripts/docs/check-source-paths.mjs && node scripts/docs/check-doc-system.mjs && node scripts/docs/check-temp-fields.mjs && node scripts/docs/check-doc-links.mjs && node scripts/docs/check-topic-entry.mjs && node scripts/docs/gen-tool-catalog.mjs --check && node scripts/docs/gen-decisions-index.mjs --check && node scripts/docs/check-doc-audit.mjs && node scripts/docs/check-temp-lifecycle.mjs",
+    "check:docs": "node scripts/docs/gen-topic-index.mjs --check && node scripts/docs/check-archive-index.mjs && node scripts/docs/check-handoff-pointers.mjs && node scripts/docs/check-doc-ids.mjs && node scripts/docs/check-source-paths.mjs && node scripts/docs/check-doc-system.mjs && node scripts/docs/check-temp-fields.mjs && node scripts/docs/check-doc-links.mjs && node scripts/docs/check-topic-entry.mjs && node scripts/docs/gen-tool-catalog.mjs --check && node scripts/docs/gen-decisions-index.mjs --check && node scripts/docs/gen-release-status.mjs --check && node scripts/docs/check-doc-audit.mjs && node scripts/docs/check-temp-lifecycle.mjs",
     "check:comments": "node scripts/dev/check-comments.mjs --errors-only --jsdoc",
     "check:modal": "node scripts/check-modal-contract.mjs",
     "tools": "node scripts/docs/gen-tool-catalog.mjs",

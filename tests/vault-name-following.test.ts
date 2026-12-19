@@ -821,4 +821,56 @@ describe("vault name following — confirmation and undo guards", () => {
     expect(saved.devices).not.toHaveProperty("device-a");
     expect(saved.retainedNames).toEqual(["old"]);
   });
+
+  it("hands a missing cloud repository's name registration to the newly created identity", async () => {
+    const naming = new FakeNaming();
+    const registry = createVaultNameRegistry();
+    registry.vaults[SCOPE_A.vaultFolderId] = entry("安卓手机测试仓库", {
+      "device-a": 2,
+      "device-b": 2,
+    }, {
+      revision: 2,
+      previousName: "旧名字",
+      retainedNames: ["旧名字"],
+    });
+    naming.seedRegistry(registry);
+    const newVaultId = "new-vault-id";
+    const newFilesId = "new-files-id";
+    naming.seedFolder(newVaultId, "安卓手机测试仓库");
+    const local = makeStore(localState({
+      confirmedName: "安卓手机测试仓库",
+      confirmedRevision: 2,
+    }));
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => "安卓手机测试仓库",
+      local.store,
+    );
+
+    await controller.transferMissingVaultRegistration({
+      previousVaultId: SCOPE_A.vaultFolderId,
+      nextVaultId: newVaultId,
+      nextName: "安卓手机测试仓库",
+    });
+
+    const transferred = naming.decoded();
+    expect(transferred.vaults[SCOPE_A.vaultFolderId]).toBeUndefined();
+    expect(transferred.vaults[newVaultId]).toEqual({
+      ...entry("安卓手机测试仓库", { "device-a": 2, "device-b": 2 }, {
+        revision: 2,
+        previousName: "旧名字",
+        retainedNames: ["旧名字"],
+      }),
+    });
+    expect(naming.updateCalls).toBe(1);
+
+    const newScope = {
+      ...SCOPE_A,
+      vaultFolderId: newVaultId,
+      filesRootId: newFilesId,
+    };
+    await expect(controller.evaluate(newScope)).resolves.toEqual({
+      kind: "proceed",
+    });
+  });
 });

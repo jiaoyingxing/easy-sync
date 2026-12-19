@@ -245,7 +245,7 @@ describe("S3 根目录只读预检", () => {
     });
   });
 
-  it("被别的笔记库占用：拒绝，且指明是别的库", async () => {
+  it("被别的仓库占用：拒绝，且指明是别的仓库", async () => {
     const verdict = await precheckWebDavRoot({
       coordinates: COORDINATES,
       password: "pw",

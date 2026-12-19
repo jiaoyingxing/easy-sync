@@ -114,7 +114,7 @@ describe("one-way local-only three-piece copy (三件优化)", () => {
     expect(zh.t("settings.localOnlyIgnored.name")).toBe("不再提醒的文件");
     expect(en.t("settings.localOnlyIgnored.name")).toBe("Files with reminders off");
     expect(zh.t("settings.localOnlyIgnored.desc", { count: 2 })).toBe(
-      "单向同步期间，你有 2 个文件选择了“留在本机”。重置后，它会重新出现在同步面板，可再次选择上传到云端或留在本机。",
+      "单向同步期间，你有 2 个文件选择了“留在本机”。重置后，它们会重新出现在同步面板，可再次选择上传到云端或留在本机。",
     );
     expect(en.t("settings.localOnlyIgnored.desc", { count: 2 })).toBe(
       "While One-way sync is on, you chose “Keep on this device” for 2 file(s). After you reset, they will appear in the sync panel again, where you can choose to upload them to the cloud or keep them on this device.",

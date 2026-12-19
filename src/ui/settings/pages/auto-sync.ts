@@ -26,7 +26,7 @@ export function buildAutoSyncPage(
     type: "page",
     name: t("settings.autoSync.name"),
     items: [
-      buildSettingRuleRow(t, plugin, host, "autoSync"),
+      buildSettingRuleRow(t, plugin, host, "autoSyncBrief"),
       {
         name: t("settings.autoSync.name"),
         desc: autoSyncDesc(),
@@ -63,7 +63,7 @@ export function buildAutoSyncPage(
         // 根级「自动处理」行上，本重构把它迁到页内分组（2026-10-12 迁移）。
         visible: () => plugin.syncDirection !== "one-way",
         items: [
-          buildSettingRuleRow(t, plugin, host, "autoHandling"),
+          buildSettingRuleRow(t, plugin, host, "autoHandlingBrief"),
           {
             name: t("settings.automaticHandling.autoDeleteLocalFiles.name"),
             desc: t("settings.automaticHandling.autoDeleteLocalFiles.desc"),

@@ -22,6 +22,7 @@ type SyncAnchorConfirmationV2 =
   | "rename-cas"
   | "folder-move-cas"
   | "folder-spelling-convergence"
+  | "released-file-path-convergence"
   | "merge-cas"
   | "user-resolution";
 
@@ -1314,6 +1315,7 @@ function isAnchorConfirmation(
     "rename-cas",
     "folder-move-cas",
     "folder-spelling-convergence",
+    "released-file-path-convergence",
     "merge-cas",
     "user-resolution",
   ].includes(String(value));

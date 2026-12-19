@@ -46,7 +46,6 @@ import { isPluginSelected } from "../src/sync/community-plugin-sync-policy";
 import type { SyncStateEnvelopeV2 } from "../src/sync/state-envelope-v2";
 import { ConfigSyncModal } from "../src/ui/config-sync-modal";
 import { SequentialSettingsUpdateQueue } from "../src/ui/sequential-settings-update-queue";
-import { canonicalPlanDigestV2 } from "../src/sync/canonical-plan-v2";
 import { KEY_PUBLIC_113_CUTOVER } from "../src/sync/public-1-1-3-cutover";
 import {
   IndexedDbPublic113StateStore,
@@ -3251,7 +3250,7 @@ describe("V1 to V2 controlled production activation", () => {
 
     const paused = await harness.executor.run("auto");
 
-    expect(paused.message).toBe("result.v2ScopeRecoveryPending");
+    expect(paused.message).toBe("result.v2RemoteRepositoryMissing");
     expect(paused.deferred).toBe(1);
     expect(paused.errors).toBe(0);
     expect(harness.state.isV2StateActive).toBe(true);
@@ -3266,7 +3265,7 @@ describe("V1 to V2 controlled production activation", () => {
     expectNoFileMutations(harness.mutations);
   });
 
-  it("recreates a missing remote scope only after a durable visible review", async () => {
+  it("creates a new cloud repository only after an explicit durable confirmation", async () => {
     const harness = makeHarness();
     await harness.state.load();
     expect((await harness.executor.run(
@@ -3299,36 +3298,27 @@ describe("V1 to V2 controlled production activation", () => {
       ),
     );
     const onConfirmThreshold = vi.fn(async () => false);
-    const reviewed = await harness.executor.run(
+    const awaiting = await harness.executor.run(
       "manual",
       { onConfirmThreshold },
     );
 
-    expect(reviewed.message).toBe("result.pausedForReview");
-    expect(onConfirmThreshold).toHaveBeenCalledTimes(1);
-    const plan = onConfirmThreshold.mock.calls[0]![0];
-    expect(plan.items).toEqual([expect.objectContaining({
-      type: SyncActionType.RecreateRemoteScope,
-      path: "testVault",
-      reason: "reason.remoteScopeRecreate",
-    })]);
-    expect(plan.canonicalReview?.counts.folders).toBe(1);
-    expect(
-      harness.state.activeV2RemoteScopeRecovery?.scopeBootstrap?.phase,
-    ).toBe("pending");
+    expect(awaiting.message).toBe("result.v2RemoteRepositoryMissing");
+    expect(onConfirmThreshold).not.toHaveBeenCalled();
+    expect(harness.state.planReviewActive).toBe(false);
+    expect(harness.state.awaitingV2RemoteScopeDecision).toBe(true);
+    expect(harness.state.activeV2RemoteScopeRecovery?.scopeBootstrap).toBeUndefined();
     expect(harness.client.initVaultScope).not.toHaveBeenCalledWith(
       "testVault",
       { createMissing: true },
     );
 
-    await harness.state.setPlanReviewBundle(
-      plan.items,
-      plan.canonicalReview!.counts,
-      plan.scope!,
-      plan.canonicalIdentity,
-    );
-    const authorization = harness.state.planReviewAuthorization;
-    expect(authorization).not.toBeNull();
+    await harness.state.confirmV2RemoteScopeNewRepository(75);
+    expect(harness.state.awaitingV2RemoteScopeDecision).toBe(false);
+    expect(
+      harness.state.activeV2RemoteScopeRecovery?.scopeBootstrap?.phase,
+    ).toBe("confirmed");
+
     let createAttempts = 0;
     vi.mocked(harness.client.initVaultScope).mockImplementation(
       async (_vaultName, options) => {
@@ -3354,6 +3344,26 @@ describe("V1 to V2 controlled production activation", () => {
     (harness.client as unknown as {
       restoreVaultScopeByIdentity: typeof restoreCreated;
     }).restoreVaultScopeByIdentity = restoreCreated;
+    const transferMissingVaultRegistration = vi.fn().mockResolvedValue(undefined);
+    harness.executor.setVaultNameFollowing({
+      evaluate: vi.fn().mockResolvedValue({ kind: "proceed" }),
+      transferMissingVaultRegistration,
+    } as never);
+    (harness.client as unknown as { vaultNaming?: unknown }).vaultNaming = {};
+    const originalGetDriveItemMetadataById =
+      vi.mocked(harness.client.getDriveItemMetadataById).getMockImplementation();
+    vi.mocked(harness.client.getDriveItemMetadataById).mockImplementation(
+      async (id: string) => id === "vault-created"
+        ? {
+            id,
+            name: "testVault",
+            folder: {},
+            eTag: "created-folder-etag",
+          } as never
+        : originalGetDriveItemMetadataById
+          ? originalGetDriveItemMetadataById(id as never)
+          : null,
+    );
     vi.mocked(harness.scanner.scanAll).mockResolvedValueOnce({
       entries: [],
       folders: [],
@@ -3378,8 +3388,8 @@ describe("V1 to V2 controlled production activation", () => {
     const interrupted = await harness.executor.run(
       "manual",
       {},
-      true,
-      authorization!,
+      false,
+      undefined,
       { recoverV2RemoteScope: true },
     );
 
@@ -3416,6 +3426,12 @@ describe("V1 to V2 controlled production activation", () => {
       accountId: scope.accountId,
       ...createdScope,
     });
+    expect(transferMissingVaultRegistration).toHaveBeenCalledOnce();
+    expect(transferMissingVaultRegistration).toHaveBeenCalledWith({
+      previousVaultId: scope.vaultFolderId,
+      nextVaultId: "vault-created",
+      nextName: "testVault",
+    });
     expectNoFileMutations(harness.mutations);
   });
 
@@ -3434,41 +3450,7 @@ describe("V1 to V2 controlled production activation", () => {
       observedScope: null,
       now: 60,
     });
-    const staged = await harness.state.stageV2RemoteScopeBootstrapReview(70);
-    const item = {
-      type: SyncActionType.RecreateRemoteScope,
-      path: "testVault",
-      reason: "reason.remoteScopeRecreate",
-      reviewImpactCount: 1,
-    };
-    const identity = {
-      version: 3 as const,
-      scope,
-      sourceCommitSeq: staged.meta.commitSeq,
-      digest: canonicalPlanDigestV2({
-        items: [item],
-        lastTotalFiles: 1,
-        scope,
-        sourceCommitSeq: staged.meta.commitSeq,
-      }),
-    };
-    await harness.state.setPlanReviewBundle(
-      [item],
-      {
-        uploads: 0,
-        downloads: 0,
-        folders: 1,
-        deletes: 0,
-        conflicts: 0,
-        skipped: 0,
-      },
-      scope,
-      identity,
-    );
-    await harness.state.confirmV2RemoteScopeBootstrapReview(
-      harness.state.planReviewAuthorization!,
-      80,
-    );
+    await harness.state.confirmV2RemoteScopeNewRepository(80);
 
     const restartedState = new StateManager(harness.plugin);
     await restartedState.load();

@@ -472,13 +472,13 @@ describe("云端入口始终可见（2026-11-21 撤掉构建期白名单）", ()
     expect(webdavRow?.desc).toBe("未登录");
   });
 
-  it("行名带「试验性」标注、不带「连接」后缀；说明句只写状态（2026-11-22 起标注从说明句挪到行名）", () => {
+  it("行名带「实验性」标注、不带「连接」后缀；说明句只写状态（2026-11-22 起标注从说明句挪到行名）", () => {
     // 行名：用户原话「叫'WebDAV连接' 是为了要跟'OneDrive 账号'对账吗？大可不必，
     // 如果直接叫WebDAV更好，就叫 WebDAV」。标注：2026-11-21 挂在说明句上，
     // 2026-11-22 用户目测后拍板挪到行名——说明句只回答「现在连上没有」。
     const zh = new I18n("zh-cn");
     const en = new I18n("en");
-    expect(zh.t("settings.webdav.connection.name")).toBe("WebDAV（试验性）");
+    expect(zh.t("settings.webdav.connection.name")).toBe("WebDAV（实验性）");
     expect(en.t("settings.webdav.connection.name")).toBe("WebDAV (experimental)");
     // 行名不带「连接」后缀。
     expect(zh.t("settings.webdav.connection.name")).not.toContain("连接");

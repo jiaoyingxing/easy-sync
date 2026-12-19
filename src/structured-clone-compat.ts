@@ -50,19 +50,23 @@ function isEasySyncPolyfill(value: unknown): boolean {
  * Android's OS version does not determine its installed WebView version.
  * Older WebViews can support IndexedDB while still lacking the global
  * structuredClone() helper used by EasySync's immutable state transitions.
+ *
+ * Obsidian exposes the global registry through `window` on desktop and
+ * mobile. Tests pass their host explicitly.
  */
-export function installStructuredCloneCompatibility():
-  StructuredCloneImplementation {
-  if (typeof structuredClone === "function") {
-    return isEasySyncPolyfill(structuredClone)
+export function installStructuredCloneCompatibility(
+  target: object = window,
+): StructuredCloneImplementation {
+  const host = target as { structuredClone?: unknown };
+  if (typeof host.structuredClone === "function") {
+    return isEasySyncPolyfill(host.structuredClone)
       ? "polyfill"
       : "native";
   }
-  // 兼容垫片写的是语言级内建的“全局注册表”本体：消费方（含 V2 状态机测试）
-  // 以 globalThis 可见性为契约。官方 no-global-this 规则面向 UI 对象的弹窗安全，
-  // 与本文件的语义正交；该规则的行内禁用被官方禁止（eslint-comments/no-restricted-disable
-  // 封禁 obsidianmd/* 命名空间，2026-09-08 实测复现），故此处保留并接受告警。
-  Object.defineProperty(globalThis, "structuredClone", {
+  // `window` is the same global registry as the bare `structuredClone`
+  // identifier in the host (desktop and mobile). Defining it there keeps
+  // every bare consumer on the polyfill without crossing popout windows.
+  Object.defineProperty(target, "structuredClone", {
     configurable: true,
     enumerable: false,
     value: structuredCloneCompat,
@@ -71,5 +75,7 @@ export function installStructuredCloneCompatibility():
   return "polyfill";
 }
 
-export const structuredCloneImplementation =
-  installStructuredCloneCompatibility();
+export const structuredCloneImplementation: StructuredCloneImplementation =
+  typeof window !== "undefined" && window.window === window
+    ? installStructuredCloneCompatibility(window)
+    : "native";

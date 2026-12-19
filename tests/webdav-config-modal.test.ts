@@ -290,8 +290,8 @@ describe("根路径默认值与字段提示（F4/S2＋A9）", () => {
     buttonInstances.length = 0;
     const submit = vi.fn(async () => ({
       ok: false as const,
-      message: "这个文件夹已被另一个笔记库使用。请换一个文件夹。",
-      rootPrefixError: "这个文件夹已被另一个笔记库使用。请换一个文件夹。",
+      message: "这个文件夹已被另一个仓库使用。请换一个文件夹。",
+      rootPrefixError: "这个文件夹已被另一个仓库使用。请换一个文件夹。",
     }));
     const { modal, closeSpy } = buildModal({
       submit,

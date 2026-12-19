@@ -1,6 +1,11 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
-import { Setting, ButtonComponent, ToggleComponent } from "./__mocks__/obsidian";
+import {
+  ButtonComponent,
+  DropdownComponent,
+  Setting,
+  ToggleComponent,
+} from "./__mocks__/obsidian";
 import {
   buildLoginPage,
   buildRootSettingDefinitions,
@@ -10,6 +15,7 @@ import {
 import { I18n } from "../src/i18n";
 import { computeWebDavConfigFingerprint } from "../src/cloud/cloud-settings";
 import { LanDiagnostics } from "../src/sync/lan-diagnostics";
+import { applyMaxFileSizeRow } from "../src/ui/settings-page-rows";
 import type EasySyncPlugin from "../src/main";
 
 // The reset definition opens a ConfirmModal before clearing state. Mock it so
@@ -320,6 +326,36 @@ describe("buildSettingDefinitions", () => {
     expect(plugin.notificationPopups).toBe(snapshot.notificationPopups);
   });
 
+  it("switches the size-limit description between a finite limit and unlimited", async () => {
+    const plugin = createMockPlugin();
+    const i18n = new I18n("zh-cn");
+    const t = i18n.t.bind(i18n);
+    const setting = new Setting({} as HTMLElement);
+    const render = () =>
+      applyMaxFileSizeRow(setting as never, {
+        plugin,
+        t,
+        refresh: vi.fn(),
+        noteExclusionChange: vi.fn(),
+      });
+
+    plugin.syncMaxFileSizeMb = 500;
+    render();
+    expect(setting.descEl.textContent).toBe(
+      t("settings.maxFileSize.desc", { size: "500 MB" }),
+    );
+
+    const dropdown = DropdownComponent.instances.at(-1);
+    expect(dropdown).toBeDefined();
+    await dropdown!.triggerChange("unlimited");
+    await vi.waitFor(() =>
+      expect(setting.descEl.textContent).toBe(
+        t("settings.maxFileSize.descUnlimited"),
+      ),
+    );
+    expect(plugin.syncMaxFileSizeMb).toBe(-1);
+  });
+
   it("progressively discloses the notification pop-ups level hint", async () => {
     const plugin = createMockPlugin();
     const i18n = new I18n("zh-cn");
@@ -428,6 +464,9 @@ describe("buildSettingDefinitions", () => {
     let acknowledgeButton: { cta: boolean } | null = null;
     const rowEl = {
       classes: new Set<string>(),
+      addClass(token: string) {
+        this.classes.add(token);
+      },
       toggleClass(token: string, on?: boolean) {
         if (on ?? true) this.classes.add(token);
         else this.classes.delete(token);
@@ -458,11 +497,13 @@ describe("buildSettingDefinitions", () => {
       },
     };
     ruleRow.render!(setting as never);
+    // 规则行挂插件作用域类；说明句的宿主警告橙由 styles.css 只作用于它。
+    expect(rowEl.classes.has("easy-sync-setting-rule")).toBe(true);
     // 未收起：不得挂收起标记类（分割线随组内首行语义由宿主豁免）。
     expect(rowEl.classes.has("easy-sync-setting-rule-acknowledged")).toBe(false);
     expect(acknowledgeButton!.cta).toBe(true);
     await clickHandler!();
-    expect(plugin.acknowledgeSettingRule).toHaveBeenCalledWith("scopeExclusionMark");
+    expect(plugin.acknowledgeSettingRule).toHaveBeenCalledWith("scopeExclusionDeviceOnly");
     await vi.waitFor(() => expect(ruleRow.visible?.()).toBe(false));
     // 收起标记类同时承担行级 display:none 与后继行分割线抑制；宿主的行间
     // 分割线画在后继行 ::before 上、只豁免 DOM :first-child，display:none 仍
@@ -486,6 +527,15 @@ describe("buildSettingDefinitions", () => {
     );
     expect(css).toContain(
       ".setting-group .easy-sync-setting-rule-acknowledged + .setting-item::before",
+    );
+  });
+
+  // 规则行说明句改宿主警告橙（2026-12-18 用户指定，对齐官方设置页警告正文）：
+  // 走宿主 --text-warning 变量、只命中规则行的 .setting-item-description。
+  it("colors the rule sentence with the host warning token, scoped to rule rows", () => {
+    const css = readFileSync("styles.css", "utf8");
+    expect(css).toMatch(
+      /\.easy-sync-setting-rule\s+\.setting-item-description\s*\{[^}]*color:\s*var\(--text-warning\)/,
     );
   });
 
@@ -1042,7 +1092,9 @@ describe("root navigation (2026-11-10 窄列表)", () => {
     expect(en.map((link) => link.label)).toEqual([
       "Docs", "Changelog", "Feedback", "Contact",
     ]);
-    expect(en[0].url).toContain("README-en.md");
+    expect(en[0].url).toBe(
+      "https://github.com/jiaoyingxing/easy-sync/blob/main/README-en.md",
+    );
   });
 
   it("moves the community-plugin rows out of the scope page into their own page", () => {

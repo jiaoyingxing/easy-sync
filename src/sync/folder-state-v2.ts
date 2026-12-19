@@ -124,6 +124,15 @@ interface FolderStatePlanInputV2 {
    * 现役 delete/create 判定，避免把重新进入范围的替换 id 当成合并问题。
    */
   allowSamePathSharedFolderReview?: boolean;
+  /**
+   * Paths whose bytes were deliberately released on this device. A released
+   * file keeps its committed anchor and still exists in the cloud, but it must
+   * not be counted as missing local content when an anchored folder moves.
+   */
+  cloudOnlyPaths?: readonly string[];
+  /** Stable cloud ids of those released files; unlike record paths they
+   *  survive a remote rename before the local records and anchors catch up. */
+  cloudOnlyRemoteIds?: readonly string[];
 }
 
 interface FolderStatePlanViewInputV2
@@ -289,6 +298,12 @@ export function planFolderStateFromViewV2(
   const includeFilePath = input.includeFilePath ?? (() => true);
   const includeFolderPath = input.includeFolderPath ?? (() => true);
   const preserveFolderPath = input.preserveFolderPath ?? (() => false);
+  const releasedRemoteIds = new Set(input.cloudOnlyRemoteIds ?? []);
+  const releasedPaths = new Set(
+    (input.cloudOnlyPaths ?? []).map((path) => identityPath(path)),
+  );
+  const isReleasedFileAnchor = (anchor: SyncAnchorV2): boolean =>
+    isReleasedFileAnchorV2(anchor, releasedRemoteIds, releasedPaths);
   const remotePathById = input.state.remotePathById;
   const localFoldersByIdentity = new Map<string, string>();
   const localFoldersExact = new Set<string>();
@@ -373,6 +388,7 @@ export function planFolderStateFromViewV2(
     localFoldersExact,
     localFoldersByIdentity,
     validLocalMoveHints,
+    isReleasedFileAnchor,
     includeFilePath,
     includeFolderPath,
     occupiedAnchoredLocalIdentities,
@@ -411,6 +427,7 @@ export function planFolderStateFromViewV2(
     localEvidenceConflicts,
     localScopeCrossings,
     localTrashDeletes,
+    isReleasedFileAnchor,
     unclaimedLocalFolders,
     unclaimedFileCounts,
     unclaimedRenameSuspects,
@@ -457,6 +474,7 @@ export function planFolderStateFromViewV2(
   // one-round wait into a user decision; the destructive stale-identity exit
   // on the conflict row is not a safe answer to a transient parent create.
   suppressParentChainConflictsCoveredByPlannedCreates(candidates);
+  suppressDerivedFolderDecisionsCoveredByHigherConflict(candidates);
 
   const collapsed = collapseCoveredMoves(candidates)
     .sort(comparePlanCandidate);
@@ -741,6 +759,7 @@ interface AnchorLocalEvidenceInputV2 {
   localFoldersExact: ReadonlySet<string>;
   localFoldersByIdentity: ReadonlyMap<string, string>;
   validLocalMoveHints: readonly LocalFolderMoveHintV1[];
+  isReleasedFileAnchor: (anchor: SyncAnchorV2) => boolean;
   includeFilePath: (path: string) => boolean;
   includeFolderPath: (path: string) => boolean;
   occupiedAnchoredLocalIdentities: ReadonlySet<string>;
@@ -752,6 +771,20 @@ interface AnchorLocalEvidenceInputV2 {
 }
 
 /**
+ * Whether a committed file anchor describes bytes deliberately absent on this
+ * device. Identity is authoritative; the recorded path and committed anchor
+ * path cover the two sides while a cloud rename is being reconciled.
+ */
+function isReleasedFileAnchorV2(
+  anchor: Readonly<SyncAnchorV2>,
+  releasedRemoteIds: ReadonlySet<string>,
+  releasedPaths: ReadonlySet<string>,
+): boolean {
+  return Boolean(anchor.remoteId && releasedRemoteIds.has(anchor.remoteId))
+    || releasedPaths.has(identityPath(anchor.lastPath));
+}
+
+/**
  * Resolve each anchored folder's local evidence before the anchored candidate
  * pass: the exact local path at the committed location, the local
  * rename-evidence conflict, the projected move-hint targets, vault-trash
@@ -760,7 +793,7 @@ interface AnchorLocalEvidenceInputV2 {
  */
 function resolveAnchorLocalEvidenceV2({
   anchors, localFoldersExact, localFoldersByIdentity, validLocalMoveHints,
-  includeFilePath, includeFolderPath, occupiedAnchoredLocalIdentities, input,
+  isReleasedFileAnchor, includeFilePath, includeFolderPath, occupiedAnchoredLocalIdentities, input,
   localEvidenceConflicts, localTrashDeletes, localScopeCrossings, inferredLocalByRemoteId,
 }: AnchorLocalEvidenceInputV2): void {
   for (const anchor of anchors) {
@@ -791,6 +824,7 @@ function resolveAnchorLocalEvidenceV2({
         input.localFolders,
         includeFilePath,
         includeFolderPath,
+        isReleasedFileAnchor,
       );
       if (
         input.allowCaseOnlyFolderRename === true
@@ -852,6 +886,7 @@ function resolveAnchorLocalEvidenceV2({
         localFoldersExact,
         occupiedAnchoredLocalIdentities,
         includeFilePath,
+        isReleasedFileAnchor,
       );
     if (inferred) inferredLocalByRemoteId.set(anchor.remoteId, inferred);
   }
@@ -880,6 +915,7 @@ function planAnchoredFolderCandidatesV2(args: {
   localEvidenceConflicts: ReadonlySet<string>;
   localScopeCrossings: ReadonlyMap<string, string>;
   localTrashDeletes: ReadonlyMap<string, string>;
+  isReleasedFileAnchor: (anchor: SyncAnchorV2) => boolean;
   unclaimedLocalFolders: readonly LocalFolderEntry[];
   unclaimedFileCounts: ReadonlyMap<string, number>;
   unclaimedRenameSuspects: (anchor: FolderAnchorV2) => string[];
@@ -909,6 +945,7 @@ function planAnchoredFolderCandidatesV2(args: {
     localEvidenceConflicts,
     localScopeCrossings,
     localTrashDeletes,
+    isReleasedFileAnchor,
     unclaimedLocalFolders,
     unclaimedFileCounts,
     unclaimedRenameSuspects,
@@ -999,6 +1036,52 @@ function planAnchoredFolderCandidatesV2(args: {
       continue;
     }
     if (!inferredLocalPath) {
+      const descendantAnchors = input.state.fileAnchors.filter((fileAnchor) =>
+        isDescendant(fileAnchor.lastPath, anchor.lastPath)
+        && includeFilePath(fileAnchor.lastPath));
+      const onlyReleasedBytes = descendantAnchors.length > 0
+        && descendantAnchors.every((fileAnchor) =>
+          isReleasedFileAnchor(fileAnchor))
+        && !input.localFiles.some((file) =>
+          includeFilePath(file.path) && isAtOrBelow(file.path, anchor.lastPath));
+      const remoteTargetKey = identityPath(remotePath);
+      if (
+        onlyReleasedBytes
+        && nfcPath(remotePath) !== nfcPath(anchor.lastPath)
+        && includeFolderPath(anchor.lastPath)
+        && includeFolderPath(remotePath)
+      ) {
+        // The cloud folder identity still exists at its new path while this
+        // device has only released bytes under the old one (the empty shell
+        // may be absent, with the projection rendering a stand-in). Materialise
+        // a local shell at the cloud position: the create receipt rebinds the
+        // existing folder anchor without downloading any descendant file.
+        if (
+          localFoldersByIdentity.has(remoteTargetKey)
+          || localFilesByIdentity.has(remoteTargetKey)
+        ) {
+          candidates.push(conflictCandidate(
+            anchor.lastPath,
+            "target-occupied",
+            anchor.remoteId,
+            [{ side: "remote", root: remotePath }],
+            input,
+            remotePathById,
+          ));
+        } else {
+          candidates.push(actionCandidate(
+            "create-local",
+            remotePath,
+            undefined,
+            remotePath,
+            anchor.remoteId,
+            [{ side: "remote", root: remotePath }],
+            input,
+            remotePathById,
+          ));
+        }
+        continue;
+      }
       const missingLocal = planAnchoredFolderMissingLocalV2({
         anchor,
         remotePath,
@@ -1065,6 +1148,7 @@ function planAnchoredFolderCandidatesV2(args: {
       localMoved,
       remoteMoved,
       validLocalMoveHints,
+      isReleasedFileAnchor,
       includeFilePath,
       includeFolderPath,
       input,
@@ -1195,6 +1279,7 @@ interface AnchoredFolderSubtreeInspectionInputV2 {
   localMoved: boolean;
   remoteMoved: boolean;
   validLocalMoveHints: readonly LocalFolderMoveHintV1[];
+  isReleasedFileAnchor: (anchor: SyncAnchorV2) => boolean;
   includeFilePath: (path: string) => boolean;
   includeFolderPath: (path: string) => boolean;
   input: FolderStatePlanViewInputV2;
@@ -1218,7 +1303,7 @@ interface AnchoredFolderSubtreeInspectionV2 {
  */
 function inspectAnchoredFolderSubtreesV2({
   anchor, inferredLocalPath, remotePath, localMoved, remoteMoved, validLocalMoveHints,
-  includeFilePath, includeFolderPath, input, remotePathById,
+  isReleasedFileAnchor, includeFilePath, includeFolderPath, input, remotePathById,
 }: AnchoredFolderSubtreeInspectionInputV2): AnchoredFolderSubtreeInspectionV2 {
   const localSubtreeComparison = compareLocalSubtreeToAnchors(
     anchor.lastPath,
@@ -1228,6 +1313,7 @@ function inspectAnchoredFolderSubtreesV2({
     input.localFolders,
     includeFilePath,
     includeFolderPath,
+    isReleasedFileAnchor,
   );
   const localUnchanged = localSubtreeComparison.contentMatches;
   const hasExactLocalMoveHint = validLocalMoveHints.some(
@@ -1264,6 +1350,7 @@ function inspectAnchoredFolderSubtreesV2({
       input.localFolders,
       includeFilePath,
       includeFolderPath,
+      isReleasedFileAnchor,
     );
   const remoteUnchanged = remoteSubtreeMatchesAnchors(
     anchor.lastPath,
@@ -1718,10 +1805,12 @@ function inferMovedLocalFolder(
   localFoldersExact: ReadonlySet<string>,
   occupiedAnchoredLocalIdentities: ReadonlySet<string>,
   includeFilePath: (path: string) => boolean,
+  isReleasedFileAnchor: (anchor: SyncAnchorV2) => boolean,
 ): string | undefined {
   const descendants = fileAnchors
     .filter((entry) => isDescendant(entry.lastPath, anchor.lastPath)
-      && includeFilePath(entry.lastPath));
+      && includeFilePath(entry.lastPath)
+      && !isReleasedFileAnchor(entry));
   if (descendants.length === 0) return undefined;
 
   let candidates: Set<string> | null = null;
@@ -1759,10 +1848,15 @@ function compareLocalSubtreeToAnchors(
   localFolders: readonly LocalFolderEntry[],
   includeFilePath: (path: string) => boolean,
   includeFolderPath: (path: string) => boolean,
+  isReleasedFileAnchor: (anchor: SyncAnchorV2) => boolean,
 ): { topologyMatches: boolean; contentMatches: boolean } {
   const expectedFiles = new Map<string, SyncAnchorV2>();
   for (const anchor of state.fileAnchors) {
-    if (isDescendant(anchor.lastPath, oldRoot) && includeFilePath(anchor.lastPath)) {
+    if (
+      isDescendant(anchor.lastPath, oldRoot)
+      && includeFilePath(anchor.lastPath)
+      && !isReleasedFileAnchor(anchor)
+    ) {
       expectedFiles.set(identityPath(relativePath(anchor.lastPath, oldRoot)), anchor);
     }
   }
@@ -1814,11 +1908,16 @@ function localSubtreeDiffIsAnchoredIncomingMoves(
   localFolders: readonly LocalFolderEntry[],
   includeFilePath: (path: string) => boolean,
   includeFolderPath: (path: string) => boolean,
+  isReleasedFileAnchor: (anchor: SyncAnchorV2) => boolean,
 ): boolean {
   const oldRoot = folderAnchor.lastPath;
   const expectedFiles = new Map<string, SyncAnchorV2>();
   for (const anchor of state.fileAnchors) {
-    if (isDescendant(anchor.lastPath, oldRoot) && includeFilePath(anchor.lastPath)) {
+    if (
+      isDescendant(anchor.lastPath, oldRoot)
+      && includeFilePath(anchor.lastPath)
+      && !isReleasedFileAnchor(anchor)
+    ) {
       expectedFiles.set(identityPath(relativePath(anchor.lastPath, oldRoot)), anchor);
     }
   }
@@ -2139,6 +2238,59 @@ function suppressParentChainConflictsCoveredByPlannedCreates(
         ? plannedRemoteCreates
         : plannedLocalCreates;
       return planned.has(identityPath(parent));
+    });
+    if (covered) candidates.splice(index, 1);
+  }
+}
+
+/**
+ * F68 (2026-12-18): one folder conflict already covers a local destination
+ * subtree; conflicts and unanchored creates inside it are only consequences of
+ * that decision, not additional decisions for the user. Showing them side by
+ * side bogs the pending list down with indistinguishable exits — the derived
+ * `parent-chain-incomplete` rows have no folder anchor at their own path, so
+ * their stale-identity chip cannot even open a snapshot (`no-folder-anchor`).
+ * Hiding them here is safe: after the covering conflict is resolved, the next
+ * plan re-reads the same facts and emits the creates/conflicts it still needs.
+ * Only a same-side (local) coverage root can cover another candidate; remote
+ * coverage never hides a local decision.
+ */
+function suppressDerivedFolderDecisionsCoveredByHigherConflict(
+  candidates: PlannedCandidate[],
+): void {
+  const conflicts = candidates.filter((candidate) => candidate.type === "conflict");
+  if (conflicts.length === 0) return;
+  const localRootsOf = (candidate: PlannedCandidate): string[] =>
+    candidate.coverage
+      .filter((entry) => entry.side === "local")
+      .map((entry) => entry.root);
+  // Only a *disputed destination* can cover other decisions. A conflict at
+  // the very path it is about (e.g. unanchored-shared-folder, whose local
+  // coverage equals its own path) still lets ordinary new children plan; the
+  // canonical parent-chain gate stays the authority for those.
+  const destinationRootsOf = (candidate: PlannedCandidate): string[] =>
+    localRootsOf(candidate).filter((root) => !isAtOrBelow(root, candidate.path));
+  const destinationRoots = conflicts.flatMap(destinationRootsOf);
+  if (destinationRoots.length === 0) return;
+  for (let index = candidates.length - 1; index >= 0; index--) {
+    const candidate = candidates[index];
+    if (candidate.type === "create-remote") {
+      const path = candidate.targetPath ?? candidate.path;
+      if (destinationRoots.some((root) => isAtOrBelow(path, root))) {
+        candidates.splice(index, 1);
+      }
+      continue;
+    }
+    if (candidate.type !== "conflict"
+      || candidate.reason !== "parent-chain-incomplete") continue;
+    const roots = localRootsOf(candidate);
+    if (roots.length === 0) continue;
+    const covered = conflicts.some((other) => {
+      if (other === candidate) return false;
+      const otherRoots = destinationRootsOf(other);
+      return otherRoots.some((root) =>
+        roots.every((path) => isAtOrBelow(path, root))
+        && roots.some((path) => nfcPath(path) !== nfcPath(root)));
     });
     if (covered) candidates.splice(index, 1);
   }

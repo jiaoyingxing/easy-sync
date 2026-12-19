@@ -81,11 +81,35 @@ describe("plan confirm boundary sentence and cloud join summary", () => {
     // 不再单独维护首建句（范围调整由「调整范围」按钮承接）。
     expect(zh.t("syncPlan.adjustScope")).toBe("调整范围");
     expect(en.t("syncPlan.adjustScope")).toBe("Adjust scope");
-    expect(zh.t("syncPlan.remoteScopeRecreateSummary")).toBe(
-      "原云端同步目录无法继续使用。确认后重新创建目录并核对内容。",
+    expect(zh.t("syncView.cloudRepoMissing.title")).toBe("未找到云端仓库");
+    expect(en.t("syncView.cloudRepoMissing.title")).toBe(
+      "Cloud repository not found",
     );
-    expect(en.t("syncPlan.remoteScopeRecreateSummary")).toBe(
-      "The previous cloud sync folder can no longer be used. After you confirm, EasySync will recreate the folder and check the content.",
+    expect(zh.t("syncView.cloudRepoMissing.description")).toBe(
+      "无法识别原来的云端仓库，可能已被删除，或暂时无法访问。",
+    );
+    expect(en.t("syncView.cloudRepoMissing.description")).toBe(
+      "EasySync cannot recognize the original cloud repository. It may have been deleted, or it may be temporarily unavailable.",
+    );
+    expect(zh.t("syncView.cloudRepoMissing.retry")).toBe("再次尝试连接");
+    expect(en.t("syncView.cloudRepoMissing.retry")).toBe(
+      "Try connecting again",
+    );
+    expect(zh.t("syncView.cloudRepoMissing.create")).toBe("新建云端仓库");
+    expect(en.t("syncView.cloudRepoMissing.create")).toBe(
+      "Create a cloud repository",
+    );
+    expect(zh.t("syncPlan.remoteScopeNewRepositoryMessage")).toBe(
+      "新仓库与原仓库相互独立，即使日后找回原仓库，两边的记录也不会自动合并。",
+    );
+    expect(en.t("syncPlan.remoteScopeNewRepositoryMessage")).toBe(
+      "The new repository and the original repository are independent. Even if the original repository is restored later, the records on both sides will not be merged automatically.",
+    );
+    expect(zh.t("result.v2RemoteRepositoryMissing")).toBe(
+      "未找到云端仓库，同步已暂停。请再次尝试连接，或新建云端仓库。",
+    );
+    expect(en.t("result.v2RemoteRepositoryMissing")).toBe(
+      "The cloud repository was not found, so sync is paused. Try connecting again, or create a new cloud repository.",
     );
     expect(zh.t("syncPlan.activationDecisionSummary")).toBe(
       "冲突和云端已删除的文件不会自动处理，同步完成后由你逐条决定。",

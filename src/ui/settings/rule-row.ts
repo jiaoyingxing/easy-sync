@@ -5,22 +5,23 @@ import { buildIntroTextWithInlineIcons } from "../config-sync-modal";
 import type { SettingsPageRowHost } from "../settings-page-rows";
 
 /** 设置页「规则」行：一条规则只解释它所在板块，可由「我知道了」收起（2026-10-12 拍板）。
- *  排除板块用 `scopeExclusionMark` 而不是原来的 scopeExclusion 键（2026-12-10）：
- *  规则句里新加了「文件列表里带 ⊘ 标记」这句，已经点过「我知道了」的用户
- *  也必须再看一次，否则标记对存量用户仍然无人解释。旧键留在设备记忆里不删。 */
+ *  2026-12-18 五条规则句一起改写/精简，五个 `ruleId` 都换成新键（如
+ *  `syncContentBrief`）；同日排除句尾改「仅在本设备生效」后，该条再由
+ *  scopeExclusionItems 换为 `scopeExclusionDeviceOnly`，让点过的用户也会
+ *  再看一次。旧键留在设备记忆里不删。 */
 type SettingsRuleId =
-  | "scopeExclusionMark"
-  | "syncContent"
-  | "communityPlugins"
-  | "autoSync"
-  | "autoHandling";
+  | "scopeExclusionDeviceOnly"
+  | "syncContentBrief"
+  | "communityPluginsBrief"
+  | "autoSyncBrief"
+  | "autoHandlingBrief";
 
 const SETTING_RULE_CONTENT_KEYS: Record<SettingsRuleId, string> = {
-  scopeExclusionMark: "settings.syncExclusion.intro",
-  syncContent: "settings.syncContent.intro",
-  communityPlugins: "settings.syncScope.intro",
-  autoSync: "settings.autoSync.intro",
-  autoHandling: "settings.automaticHandling.intro",
+  scopeExclusionDeviceOnly: "settings.syncExclusion.intro",
+  syncContentBrief: "settings.syncContent.intro",
+  communityPluginsBrief: "settings.syncScope.intro",
+  autoSyncBrief: "settings.autoSync.intro",
+  autoHandlingBrief: "settings.automaticHandling.intro",
 };
 
 export function buildSettingRuleRow(
@@ -38,6 +39,10 @@ export function buildSettingRuleRow(
     visible: () => !plugin.isSettingRuleAcknowledged(ruleId),
     render: (setting) => {
       setting.controlEl.empty();
+      // 行壳挂插件作用域类：styles.css 只把规则行的说明句着成宿主警告橙
+      //（2026-12-18 用户指定，对齐官方设置页「硬件加速」行的警告正文色）。
+      // 行名、字号、字重、按钮与收起逻辑不动；重复 render 幂等。
+      setting.settingEl.addClass("easy-sync-setting-rule");
       // 说明句内的 ⚙ 指代字符在两载体统一渲染为官方齿轮图标（2026-10-24）；
       // 其余三条规则句无该字符，助手原样返回字符串。
       setting

@@ -127,12 +127,12 @@ describe("侧栏登录入口：先问同步方式", () => {
     expect(openWebDavConfig).not.toHaveBeenCalled();
   });
 
-  // 2026-12-01 用户拍板稿：OneDrive 行只说「登录」，WebDAV 行名带「试验性」，
+  // 2026-12-01 用户拍板稿：OneDrive 行只说「登录」，WebDAV 行名带成熟度标注，
   // 小字换成「测试功能，遇到问题请联系作者」——不提「自己的网盘」，
-  // 因为 OneDrive 也是用户自己的账号，那样写有歧义。
+  // 因为 OneDrive 也是用户自己的账号，那样写有歧义。2026-12-18 统一标注用字为「实验性」。
   it("两行文案逐字是 2026-12-01 拍板稿", () => {
     expect(t.t("cloudChoice.onedrive.desc")).toBe("使用微软账号登录");
-    expect(t.t("cloudChoice.webdav.name")).toBe("WebDAV（试验性）");
+    expect(t.t("cloudChoice.webdav.name")).toBe("WebDAV（实验性）");
     expect(t.t("cloudChoice.webdav.desc")).toBe("测试功能，遇到问题请联系作者");
   });
 

@@ -1068,10 +1068,20 @@ type SessionTimerHost = Pick<Window, "setTimeout" | "clearTimeout">;
 /**
  * Timers follow the popout's window in production and the Node timer host in
  * tests, where `window` does not exist. They are pure wall-clock bounds, never
- * DOM work.
+ * DOM work. Node tests replace the timer globals after import (fake timers),
+ * so the fallback resolves them through getters on each use rather than
+ * freezing references. Production uses the window branch.
  */
+const nodeTimerHost: SessionTimerHost = {
+  get setTimeout(): Window["setTimeout"] {
+    return setTimeout;
+  },
+  get clearTimeout(): Window["clearTimeout"] {
+    return clearTimeout;
+  },
+};
 const sessionTimerHost: SessionTimerHost = typeof window === "undefined"
-  ? globalThis
+  ? nodeTimerHost
   : window.activeWindow ?? window;
 
 function startSessionTimer(callback: () => void, timeoutMs: number): SessionTimer {

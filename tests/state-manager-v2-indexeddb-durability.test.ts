@@ -254,7 +254,9 @@ describe("StateManager V2 production controller", () => {
 
   it("selects IndexedDB and recovers it on a host without native structuredClone", async () => {
     vi.stubGlobal("structuredClone", undefined);
-    await import("../src/structured-clone-compat");
+    const { installStructuredCloneCompatibility } =
+      await import("../src/structured-clone-compat");
+    expect(installStructuredCloneCompatibility(globalThis)).toBe("polyfill");
     expect(typeof globalThis.structuredClone).toBe("function");
     const harness = makeHarness({ indexedDbActive: true });
     const state = new StateManager(harness.plugin);

@@ -12,6 +12,7 @@ import {
 } from "../src/sync/state-manager";
 import { SyncActionType, type SyncPlan } from "../src/sync/types";
 import { NOTICE_PRIORITY } from "../src/ui/notice-center";
+import { I18n } from "../src/i18n";
 import {
   okResult,
   makePlugin,
@@ -20,6 +21,8 @@ import {
 const confirmModalAwaitConfirm = vi.hoisted(() => vi.fn());
 const scopeCrossingPromptAwaitChoice = vi.hoisted(() => vi.fn());
 const scopeCrossingPromptMockArgs = vi.hoisted(() => [] as unknown[][]);
+const typedGateAwaitDecision = vi.hoisted(() => vi.fn());
+const typedGateViewKeys = vi.hoisted(() => [] as unknown[][]);
 
 vi.mock("../src/auth/auth-module", () => ({
   AuthModule: class {
@@ -131,6 +134,16 @@ vi.mock("../src/ui/confirm-modal", () => ({
   },
 }));
 
+vi.mock("../src/ui/typed-gate-modal", () => ({
+  TypedGateModal: class {
+    awaitDecision = typedGateAwaitDecision;
+  },
+  typedGateViews: (_t: unknown, keys: unknown) => {
+    typedGateViewKeys.push([keys]);
+    return keys;
+  },
+}));
+
 vi.mock("../src/ui/scope-crossing-prompt-modal", () => ({
   ScopeCrossingPromptModal: class {
     awaitChoice = scopeCrossingPromptAwaitChoice;
@@ -145,6 +158,9 @@ describe("main sync entry guards", () => {
     vi.restoreAllMocks();
     confirmModalAwaitConfirm.mockReset();
     confirmModalAwaitConfirm.mockResolvedValue(true);
+    typedGateAwaitDecision.mockReset();
+    typedGateAwaitDecision.mockResolvedValue(true);
+    typedGateViewKeys.length = 0;
   });
 
   afterEach(() => {
@@ -758,52 +774,51 @@ describe("main sync entry guards", () => {
     });
   });
 
-  it("only asks to create a missing remote scope from the reviewed plan action", async () => {
+  it("retries a missing repository without confirming creation, and opens the new-repository gate only from its own action", async () => {
     const plugin = makePlugin();
-    const translate = vi.fn((key: string) => key);
-    plugin.i18n = { t: translate } as never;
-    const authorization = {
-      revision: 3,
-      scope: {
-        accountId: "account",
-        driveId: "drive",
-        vaultFolderId: "vault",
-        filesRootId: "root",
-      },
-    };
+    const confirmNewRepository = vi.fn().mockResolvedValue({});
+    const clearPlanReview = vi.fn().mockResolvedValue(true);
     plugin.state = {
       hasV2RemoteScopeRecovery: true,
-      planReviewActive: true,
-      planReviewItems: [{
-        type: SyncActionType.RecreateRemoteScope,
-        path: "vault",
-      }],
-      planReviewAuthorization: authorization,
+      awaitingV2RemoteScopeDecision: true,
+      planReviewActive: false,
+      lastSyncTime: 1,
+      baseSnapshot: [],
+      clearPlanReview,
+      confirmV2RemoteScopeNewRepository: confirmNewRepository,
     } as never;
-    vi.spyOn(plugin as never, "checkAccountBinding").mockResolvedValue(true);
+    vi.spyOn(plugin as never, "checkAccountBinding")
+      .mockResolvedValue(true);
+    vi.spyOn(plugin as never, "checkAccountBindingForSync")
+      .mockResolvedValue(true);
     vi.spyOn(plugin, "activateSyncView").mockResolvedValue(undefined);
     const run = vi.fn().mockResolvedValue(okResult());
-    plugin.syncExecutor = { isRunning: false, run } as never;
+    plugin.syncExecutor = {
+      isRunning: false,
+      hasSideActionsInFlight: false,
+      run,
+    } as never;
 
-    await plugin.startFirstSync();
-    expect(confirmModalAwaitConfirm).not.toHaveBeenCalled();
+    await plugin.startManualSync();
+    expect(typedGateAwaitDecision).not.toHaveBeenCalled();
+    expect(confirmNewRepository).not.toHaveBeenCalled();
+    expect(run.mock.calls[0]?.[2]).toBe(false);
+    expect(run.mock.calls[0]?.[3]).toBeUndefined();
     expect(run.mock.calls[0]?.[4]).toEqual({
       recoverV2RemoteScope: true,
     });
 
-    await plugin.executePlanReview();
-    expect(confirmModalAwaitConfirm).toHaveBeenCalledOnce();
-    expect(translate).toHaveBeenCalledWith(
-      "syncPlan.remoteScopeRecreateConfirmTitle",
-    );
-    expect(translate).toHaveBeenCalledWith(
-      "syncPlan.remoteScopeRecreateConfirmMessage",
-    );
-    expect(translate).toHaveBeenCalledWith(
-      "syncPlan.remoteScopeRecreateConfirm",
-    );
-    expect(run.mock.calls[1]?.[2]).toBe(true);
-    expect(run.mock.calls[1]?.[3]).toBe(authorization);
+    await plugin.openNewCloudRepositoryDialog();
+    expect(typedGateAwaitDecision).toHaveBeenCalledOnce();
+    expect(typedGateViewKeys[0]?.[0]).toMatchObject({
+      title: "vaultJoin.createGateTitle",
+      message: "syncPlan.remoteScopeNewRepositoryMessage",
+      phrase: "vaultJoin.createGatePhrase",
+      confirm: "vaultJoin.createGateConfirm",
+    });
+    expect(confirmNewRepository).toHaveBeenCalledOnce();
+    expect(run.mock.calls[1]?.[2]).toBe(false);
+    expect(run.mock.calls[1]?.[3]).toBeUndefined();
     expect(run.mock.calls[1]?.[4]).toEqual({
       recoverV2RemoteScope: true,
     });
@@ -2537,7 +2552,7 @@ describe("main sync entry guards", () => {
     }));
     expect(show).toHaveBeenCalledWith(expect.objectContaining({
       key: "sync-result:recovery-blocked",
-      message: "Some unfinished operations cannot be confirmed automatically. Open the EasySync sidebar for details, or export a diagnostic report.",
+      message: "Some unfinished operations cannot be confirmed automatically. Open the EasySync sidebar for details, or generate a diagnostic report.",
     }));
     expect(show.mock.calls[0]?.[0]?.message).not.toContain(
       "The sync location no longer matches",
@@ -3157,33 +3172,34 @@ describe("main sync entry guards", () => {
     });
   });
 
-  it("keeps a missing remote-scope plan pending when folder creation is cancelled", async () => {
+  it("keeps a missing remote scope pending without writes when new-repository confirmation is cancelled", async () => {
     const plugin = makePlugin();
     vi.spyOn(plugin as never, "checkAccountBinding").mockResolvedValue(true);
-    confirmModalAwaitConfirm.mockResolvedValueOnce(false);
+    typedGateAwaitDecision.mockResolvedValueOnce(false);
+    const clearPlanReview = vi.fn().mockResolvedValue(true);
+    const confirmNewRepository = vi.fn().mockResolvedValue({});
     plugin.state = {
+      awaitingV2RemoteScopeDecision: true,
       planReviewActive: true,
       hasV2RemoteScopeRecovery: true,
       planReviewItems: [{
         type: SyncActionType.RecreateRemoteScope,
         path: "vault",
       }],
-      planReviewAuthorization: {
-        revision: 4,
-        scope: {
-          accountId: "account",
-          driveId: "drive",
-          vaultFolderId: "vault",
-          filesRootId: "files",
-        },
-      },
+      clearPlanReview,
+      confirmV2RemoteScopeNewRepository: confirmNewRepository,
     } as never;
     const run = vi.fn().mockResolvedValue(okResult());
-    plugin.syncExecutor = { isRunning: false, run } as never;
+    plugin.syncExecutor = {
+      isRunning: false,
+      hasSideActionsInFlight: false,
+      run,
+    } as never;
 
-    await plugin.executePlanReview();
+    await plugin.openNewCloudRepositoryDialog();
 
-    expect(confirmModalAwaitConfirm).toHaveBeenCalledOnce();
+    expect(typedGateAwaitDecision).toHaveBeenCalledOnce();
+    expect(confirmNewRepository).not.toHaveBeenCalled();
     expect(run).not.toHaveBeenCalled();
     expect(plugin.state.planReviewActive).toBe(true);
   });
@@ -3662,7 +3678,7 @@ describe("main sync entry guards", () => {
     await expect(plugin.confirmRemoteDeletes(["a.md", "b.md"]))
       .resolves.toBe(true);
 
-    // 入队提示先于网关执行弹出，且走 ambient 过滤（遵循「通知弹窗」设置）。
+    // 入队提示先于网关执行弹出，且走 ambient 过滤（遵循「通知横幅」设置）。
     expect(show).toHaveBeenCalledWith(expect.objectContaining({
       key: "side-action:batch-delete:queueing",
       message: "notice.delete.queueing",
@@ -3993,6 +4009,36 @@ describe("main sync entry guards", () => {
       priority: NOTICE_PRIORITY.failure,
     }));
     expect((plugin as never as { opLock: string | null }).opLock).toBeNull();
+  });
+
+  it("presents a lost IndexedDB connection during entry loading with an actionable localized step", async () => {
+    const plugin = makePlugin();
+    const show = vi.fn();
+    plugin.noticeCenter = { show, clear: vi.fn(), dispose: vi.fn() } as never;
+    plugin.i18n = new I18n("zh-cn");
+    plugin.state = { hasV2StateLoadRecoveryBlock: false } as never;
+    plugin.syncExecutor = { isRunning: false, hasActivityInFlight: false } as never;
+    vi.spyOn(plugin as never, "hasCompletedSyncState").mockReturnValue(true);
+    vi.spyOn(plugin, "updateStatusBar").mockImplementation(() => undefined);
+    vi.mocked(plugin.ensureStateLoaded).mockRejectedValueOnce(
+      new DOMException(
+        "Connection to Indexed Database server lost. Refresh the page to try again",
+        "UnknownError",
+      ),
+    );
+
+    await expect(plugin.startManualSync()).resolves.toBeUndefined();
+
+    expect(show).toHaveBeenCalledWith(expect.objectContaining({
+      key: "sync-entry-failed",
+      message: "同步未能开始：本机同步记录暂时无法读取，请完全退出并重新打开 Obsidian 后再同步",
+      priority: NOTICE_PRIORITY.failure,
+    }));
+    expect(plugin.diag.error).toHaveBeenCalledWith(
+      "state",
+      "sync entry did not start (manual sync)",
+      expect.stringContaining("Connection to Indexed Database server lost"),
+    );
   });
 
   it("presents exactly one notice when the first-sync entry is rejected through the manual entry", async () => {

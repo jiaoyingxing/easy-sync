@@ -1896,4 +1896,122 @@ describe("main sync entry guards", () => {
     expect(startAutoSync).not.toHaveBeenCalled();
   });
 
+  describe("IndexedDB connection-loss recovery after backgrounding", () => {
+    function setupStateReloadTest(loadBlocked = false) {
+      const plugin = new EasySyncPlugin();
+      plugin.autoSyncPaused = false;
+      const load = vi.fn().mockResolvedValue(undefined);
+      plugin.state = {
+        planReviewActive: false,
+        hasV2StateLoadRecoveryBlock: loadBlocked,
+        isV2StateActive: true,
+        load,
+      } as never;
+      plugin.i18n = { t: (key: string) => key } as never;
+      vi.spyOn(plugin as never, "finishSyncNotice").mockImplementation(() => undefined);
+      vi.spyOn(plugin as never, "recordSyncHistory").mockResolvedValue(undefined);
+      vi.spyOn(plugin as never, "attemptV2StateReloadSelfHeal").mockResolvedValue(undefined);
+      vi.spyOn(plugin as never, "clearRibbonSuccess").mockImplementation(() => undefined);
+      vi.spyOn(plugin as never, "updateStatusBar").mockImplementation(() => undefined);
+      vi.spyOn(plugin, "isAutoSyncMasterEnabled").mockReturnValue(true);
+      vi.spyOn(plugin, "hasCompletedSyncState").mockReturnValue(true);
+      const saveSyncSettings = vi.spyOn(plugin, "saveSyncSettings").mockResolvedValue(undefined);
+      const stopAutoSync = vi.spyOn(plugin, "stopAutoSync").mockImplementation(() => undefined);
+      vi.spyOn(plugin, "startAutoSync").mockImplementation(() => undefined);
+      const runAutomaticSync = vi.spyOn(
+        plugin as never as { runAutomaticSync: (...args: unknown[]) => Promise<boolean> },
+        "runAutomaticSync",
+      ).mockResolvedValue(true);
+      const handleSyncResult = (
+        plugin as never as {
+          handleSyncResult: (result: SyncResult, mode: "auto") => Promise<void>;
+        }
+      ).handleSyncResult.bind(plugin);
+      return { plugin, load, saveSyncSettings, stopAutoSync, runAutomaticSync, handleSyncResult };
+    }
+
+    it("does not persist the automatic pause and schedules one continuation after a settled transient IndexedDB failure", async () => {
+      vi.useFakeTimers();
+      try {
+        const harness = setupStateReloadTest();
+        await harness.handleSyncResult({
+          ...okResult(),
+          success: false,
+          errors: 1,
+          stateReloadRequired: true,
+          stateReloadTransient: true,
+          message: "result.syncFailed",
+        }, "auto");
+
+        expect(harness.load).toHaveBeenCalledTimes(1);
+        expect(harness.plugin.autoSyncPaused).toBe(false);
+        expect(harness.stopAutoSync).not.toHaveBeenCalled();
+        expect(harness.saveSyncSettings).not.toHaveBeenCalled();
+        expect((harness.plugin as never as {
+          stateReloadRetryHint: { pending: boolean };
+        }).stateReloadRetryHint.pending).toBe(true);
+
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(harness.runAutomaticSync).toHaveBeenCalledWith("state-reload-recovery");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("keeps pausing other state failures that were not a lost IndexedDB connection", async () => {
+      const harness = setupStateReloadTest();
+      await harness.handleSyncResult({
+        ...okResult(),
+        success: false,
+        errors: 1,
+        stateReloadRequired: true,
+        message: "result.syncFailed",
+      }, "auto");
+
+      expect(harness.load).toHaveBeenCalledTimes(1);
+      expect(harness.plugin.autoSyncPaused).toBe(true);
+      expect(harness.stopAutoSync).toHaveBeenCalledOnce();
+      expect(harness.saveSyncSettings).toHaveBeenCalledOnce();
+      expect(harness.runAutomaticSync).not.toHaveBeenCalled();
+    });
+
+    it("keeps pausing when the state reload leaves a load block", async () => {
+      const harness = setupStateReloadTest(true);
+      await harness.handleSyncResult({
+        ...okResult(),
+        success: false,
+        errors: 1,
+        stateReloadRequired: true,
+        stateReloadTransient: true,
+        message: "result.syncFailed",
+      }, "auto");
+
+      expect(harness.load).toHaveBeenCalledTimes(1);
+      expect(harness.plugin.autoSyncPaused).toBe(true);
+      expect(harness.stopAutoSync).toHaveBeenCalledOnce();
+      expect(harness.saveSyncSettings).toHaveBeenCalledOnce();
+    });
+
+    it("does not schedule another continuation when the retry hits the transient IndexedDB failure again", async () => {
+      const harness = setupStateReloadTest();
+      const lostResult = {
+        ...okResult(),
+        success: false,
+        errors: 1,
+        stateReloadRequired: true,
+        stateReloadTransient: true,
+        message: "result.syncFailed",
+      };
+      await harness.handleSyncResult(lostResult, "auto");
+      expect(harness.plugin.autoSyncPaused).toBe(false);
+
+      await harness.handleSyncResult(lostResult, "auto");
+
+      expect(harness.plugin.autoSyncPaused).toBe(true);
+      expect(harness.stopAutoSync).toHaveBeenCalledOnce();
+      expect(harness.saveSyncSettings).toHaveBeenCalledOnce();
+    });
+
+  });
+
 });

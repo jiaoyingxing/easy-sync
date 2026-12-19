@@ -292,7 +292,7 @@ import {
   isolationCapsuleAdmits,
   type IsolationCapsuleId,
 } from "./isolation-capsules";
-import { fingerprintIndexedDbError } from "./indexeddb-error-fingerprint";
+import { fingerprintIndexedDbError, isBareIndexedDbTransactionAbort } from "./indexeddb-error-fingerprint";
 import { StateV2IndexedDbActiveStateError } from "./state-v2-indexeddb-active";
 import { isIndexedDbRecoveryRecordCollision } from "./state-v2-indexeddb-recovery";
 import {
@@ -480,7 +480,7 @@ import {
   type CommunityPluginManifestObservationV1,
 } from "./community-plugin-bundle";
 import { mergeCommunityPluginManifestObservations } from "./community-plugin-display-facts";
-import { presentKnownError, webDavFailureReasonKey } from "../i18n/error-presentation";
+import { isIndexedDbConnectionLostMessage, presentKnownError, webDavFailureReasonKey } from "../i18n/error-presentation";
 import {
   executeCommunityPluginCloudCleanupV1,
   planCommunityPluginCloudCleanupV1,
@@ -679,6 +679,9 @@ export interface SyncResult {
    *  the next round does not require an app restart. Read-only hint: it grants
    *  no mutation authority and must not change the run's visible outcome. */
   stateReloadRequired?: boolean;
+  /** The host lost its IndexedDB connection or aborted a bare `idb` transaction
+   *  (AbortError); Main may retry once after a settled state reload. */
+  stateReloadTransient?: boolean;
   /** Stopped before planning for a vault-name wait; Main keeps the row/Notice. */
   vaultNameFollowingPending?: boolean;
   metrics?: ExecutionMetrics;
@@ -2014,11 +2017,9 @@ type SettleAppliedMutationRecoveryArgs = {
 
 type SettleMissingV2RemoteScopeArgs = {
   result: SyncResult;
-  callbacks: SyncCallbacks;
   observedScope: SyncScope | null;
   sourceEnvelope: SyncStateEnvelopeV2;
   recovery: NonNullable<SyncStateEnvelopeV2["remoteScopeRecovery"]>;
-  reviewedAuthorization: PlanReviewAuthorization | undefined;
 };
 
 type SettleMissingV2RemoteScopeOutcome =
@@ -11472,6 +11473,105 @@ export class SyncExecutor {
   }
 
   /**
+   * Retire the dead competing file anchors that make a base upsert collide.
+   * The pure rule owns every evidence gate; this port only forwards the scope
+   * and the caller's path filter, and logs the state-only outcome.
+   */
+  private async convergeDeadFileAnchorCollisions(args: {
+    scope: SyncScope;
+    includeFilePath?: (path: string) => boolean;
+    allowPendingLedger?: boolean;
+  }): Promise<number> {
+    if (typeof this.state.convergeDeadFileAnchorCollisions !== "function") {
+      return 0;
+    }
+    const outcome = await this.state.convergeDeadFileAnchorCollisions(args);
+    if (outcome.status === "accepted" && outcome.retired > 0) {
+      this.diag?.log("state", "dead competing file anchors retired", {
+        retired: outcome.retired,
+        mutations: 0,
+      });
+      return outcome.retired;
+    }
+    if (outcome.status === "blocked") {
+      this.diag?.warn("state", "dead competing file anchors were not retired", {
+        reason: outcome.reason ?? "unknown",
+        mutations: 0,
+      });
+    }
+    return 0;
+  }
+
+  /** Planning-time caller: only complete scans and a clean state may retire
+   *  dead anchors; the state manager keeps that cleanliness gate. */
+  private async convergeDeadFileAnchorCollisionsBeforePlan(args: {
+    syncScope: SyncScope;
+    committedV2Envelope: SyncStateEnvelopeV2 | null;
+    prepareV2MigrationCandidate: boolean;
+    localFolderScanComplete: boolean;
+    includeFilePath: (path: string) => boolean;
+  }): Promise<SyncStateEnvelopeV2 | null> {
+    if (args.prepareV2MigrationCandidate) return null;
+    if (!args.committedV2Envelope || !args.localFolderScanComplete) return null;
+    if (!this.state.hasCompleteRemoteFolderIndex) return null;
+    const retired = await this.convergeDeadFileAnchorCollisions({
+      scope: args.syncScope,
+      includeFilePath: args.includeFilePath,
+    });
+    return retired > 0 ? this.state.getCommittedV2Envelope() : null;
+  }
+
+  /**
+   * Align released file anchors to their stable remote identity's current path
+   * before planning. The state manager owns the evidence gates and CAS commit;
+   * this port only supplies local facts and logs the state-only outcome.
+   */
+  private async convergeReleasedFileAnchorPathsBeforePlan(args: {
+    syncScope: SyncScope;
+    committedV2Envelope: SyncStateEnvelopeV2 | null;
+    prepareV2MigrationCandidate: boolean;
+    localEntries: readonly LocalFileEntry[];
+    localFolderScanComplete: boolean;
+    includeFilePath: (path: string) => boolean;
+    scopeExpansionActive: boolean;
+  }): Promise<SyncStateEnvelopeV2 | null> {
+    if (args.prepareV2MigrationCandidate || args.scopeExpansionActive) return null;
+    if (!args.committedV2Envelope || !args.localFolderScanComplete) return null;
+    if (!this.providerKeepsStableIdentity()) return null;
+    if (typeof this.state.convergeReleasedFileAnchorPaths !== "function") {
+      return null;
+    }
+    if (this.state.cloudOnlyRemoteIds.length === 0) return null;
+    const outcome = await this.state.convergeReleasedFileAnchorPaths({
+      scope: args.syncScope,
+      localFiles: args.localEntries,
+      includeFilePath: args.includeFilePath,
+    });
+    if (outcome.status === "accepted" && outcome.rebound > 0) {
+      this.diag?.log(
+        "state",
+        "released file anchors followed their remote path",
+        {
+          rebound: outcome.rebound,
+          mutations: 0,
+        },
+      );
+      return this.state.getCommittedV2Envelope();
+    }
+    if (outcome.status === "blocked") {
+      this.diag?.warn(
+        "state",
+        "released file anchors were not realigned",
+        {
+          reason: outcome.reason ?? "unknown",
+          mutations: 0,
+        },
+      );
+    }
+    return null;
+  }
+
+  /**
    * Fuse a local folder with the live cloud folder at the same path when the
    * committed folder anchor is provably dead. State-only; stable-id providers
    * only. Few same-path file differences are handed to the ordinary planner;
@@ -17233,7 +17333,6 @@ export class SyncExecutor {
         const recoveryResult = await this.runV2RemoteScopeRecovery({
           result, callbacks, operationEpoch, automaticHandlingPolicy,
           communityPluginSyncPolicy, enterPhase,
-          reviewedAuthorization: skipConfirmation ? reviewedAuthorization : undefined,
         });
         if (recoveryResult) return recoveryResult;
       }
@@ -17518,7 +17617,7 @@ export class SyncExecutor {
     return round;
   }
 
-  /** 5a 后的信封归一化：六个 state-only 调用与三个 include/preserve 谓词。 */
+  /** 5a 后的信封归一化：state-only 调用与三个 include/preserve 谓词。 */
   private async stepNormalizeEnvelopeFacts(args: {
     syncScope: SyncScope; committedV2Envelope: SyncStateEnvelopeV2 | null;
     prepareV2MigrationCandidate: boolean;
@@ -17594,6 +17693,17 @@ export class SyncExecutor {
         syncScope, committedV2Envelope, prepareV2MigrationCandidate,
         localEntries: planningLocalEntries, localFolders,
         localFolderScanComplete, includeFilePath: includeCanonicalFilePath,
+      })) ?? committedV2Envelope;
+    committedV2Envelope = await timePass("deadFileAnchorCollisions",
+      () => this.convergeDeadFileAnchorCollisionsBeforePlan({
+        syncScope, committedV2Envelope, prepareV2MigrationCandidate,
+        localFolderScanComplete, includeFilePath: includeCanonicalFilePath,
+      })) ?? committedV2Envelope;
+    committedV2Envelope = await timePass("releasedFileAnchorPaths",
+      () => this.convergeReleasedFileAnchorPathsBeforePlan({
+        syncScope, committedV2Envelope, prepareV2MigrationCandidate,
+        localEntries: planningLocalEntries, localFolderScanComplete,
+        includeFilePath: includeCanonicalFilePath, scopeExpansionActive,
       })) ?? committedV2Envelope;
     committedV2Envelope = await timePass("samePathFolderFusions",
       () => this.convergeSamePathFolderFusions({
@@ -17845,9 +17955,7 @@ export class SyncExecutor {
           // A known provider failure already has one localized presentation;
           // reuse it instead of showing the raw transport status (e.g. 507 ->
           // "OneDrive storage is full"). Unknown errors keep their own message.
-          const runFailureMessage = e instanceof RemoteError
-            ? this.failureReason(e)
-            : e instanceof Error ? e.message : "unknown error";
+          const runFailureMessage = e instanceof Error ? this.failureReason(e) : "unknown error";
           if (!recoveryOwnedFailure && isNetworkClassFailure(e)) {
             // A transient access-token refresh failure is an environmental
             // network event, not an unknown result: the credential is kept and
@@ -17898,10 +18006,8 @@ export class SyncExecutor {
             // Either way the next round is unrecoverable until the state is
             // reloaded; request that once here instead of making the user
             // restart the app.
-            result.stateReloadRequired =
-              dbFingerprint !== null
-              || e instanceof StateV2IndexedDbActiveStateError
-              || isIndexedDbRecoveryRecordCollision(e);
+            result.stateReloadRequired = dbFingerprint !== null || e instanceof StateV2IndexedDbActiveStateError || isIndexedDbRecoveryRecordCollision(e);
+            result.stateReloadTransient = isIndexedDbConnectionLostMessage(dbFingerprint?.message ?? "") || isBareIndexedDbTransactionAbort(e);
             this.diag?.error(
               "execute",
               "sync run failed unexpectedly",
@@ -18040,11 +18146,12 @@ export class SyncExecutor {
     if (metricsStarted) this.provider.finishRunMetrics();
     this.progressStore?.finish(this.t("syncView.failure.unknown"));
     callbacks.onStateChange?.();
-    const runFailureMessage = error instanceof RemoteError ? this.failureReason(error) : error instanceof Error ? error.message : "unknown error";
+    const runFailureMessage = error instanceof Error ? this.failureReason(error) : "unknown error";
     result.errors = 1;
     result.message = this.t("result.syncFailed", { message: runFailureMessage });
     const dbFingerprint = fingerprintIndexedDbError(error);
     result.stateReloadRequired = dbFingerprint !== null || error instanceof StateV2IndexedDbActiveStateError || isIndexedDbRecoveryRecordCollision(error);
+    result.stateReloadTransient = isIndexedDbConnectionLostMessage(dbFingerprint?.message ?? "") || isBareIndexedDbTransactionAbort(error);
     this.diag?.error("execute", "sync run failed before start",
       dbFingerprint ?? describeError(error));
     return result;
@@ -31747,7 +31854,6 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     automaticHandlingPolicy: AutomaticHandlingPolicy;
     communityPluginSyncPolicy: CommunityPluginSyncPolicyV1;
     enterPhase: (phase: SyncRunPhase) => void;
-    reviewedAuthorization?: PlanReviewAuthorization;
   }): Promise<SyncResult | null> {
     const {
       result,
@@ -31756,7 +31862,6 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       automaticHandlingPolicy,
       communityPluginSyncPolicy,
       enterPhase,
-      reviewedAuthorization,
     } = input;
     let sourceEnvelope = this.state.getCommittedV2Envelope();
     let recovery = sourceEnvelope?.remoteScopeRecovery;
@@ -31830,11 +31935,9 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     }
     const missingScopeSettlement = await this.settleMissingV2RemoteScope({
       result,
-      callbacks,
       observedScope,
       sourceEnvelope,
       recovery,
-      reviewedAuthorization,
     });
     if (missingScopeSettlement.handled) return missingScopeSettlement.value;
     sourceEnvelope = missingScopeSettlement.sourceEnvelope;
@@ -32491,46 +32594,23 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
   }
 
   /** A missing observed scope means the committed identity is unreachable:
-   *  publish the create-only infrastructure review for the user, or, once
-   *  that review is authorized, create the missing infrastructure and bind
-   *  it back to the exact identities. When the round continues instead of
-   *  ending here, the rebound identities travel back to the caller. */
+   *  wait in the durable recovery prompt until the user explicitly confirms
+   *  creating a new cloud repository, then create its infrastructure and bind
+   *  it back to the exact identities. Retrying the connection never confirms
+   *  that creation. When the round continues instead of ending here, the
+   *  rebound identities travel back to the caller. */
   private async settleMissingV2RemoteScope(args: SettleMissingV2RemoteScopeArgs): Promise<SettleMissingV2RemoteScopeOutcome> {
-    const { result, callbacks, reviewedAuthorization } = args;
+    const { result } = args;
     let sourceEnvelope: SyncStateEnvelopeV2 | null = args.sourceEnvelope;
     let recovery: SyncStateEnvelopeV2["remoteScopeRecovery"] = args.recovery;
     let observedScope: SyncScope | null = args.observedScope;
     if (!observedScope) {
-      if (!recovery.scopeBootstrap) {
-        sourceEnvelope =
-          await this.state.stageV2RemoteScopeBootstrapReview();
-        recovery = sourceEnvelope.remoteScopeRecovery;
-        this.currentRound.remote.startGeneration = this.state.remoteGeneration;
-      }
-      const reviewPlan = this.buildV2RemoteScopeBootstrapReview(
-        sourceEnvelope,
-      );
-      const reviewedBootstrap =
-        recovery?.scopeBootstrap?.phase === "pending"
-        && reviewedAuthorization?.canonicalIdentity !== undefined
-        && sameCanonicalPlanIdentityV2(
-          reviewedAuthorization.canonicalIdentity,
-          reviewPlan.canonicalIdentity,
-        )
-        && reviewedAuthorization.revision
-          === this.state.planReviewRevision
-        && sameSyncScope(
-          reviewedAuthorization.scope,
-          sourceEnvelope.scope,
-        );
-      if (!reviewedBootstrap) {
-        const publishPreview =
-          callbacks.onConfirmThreshold ?? callbacks.onFirstSyncPreview;
-        if (publishPreview) await publishPreview(reviewPlan);
-        this.markPlanReviewPaused(result);
+      if (recovery?.scopeBootstrap?.phase !== "confirmed") {
+        result.deferred = Math.max(1, result.deferred);
+        result.message = this.t("result.v2RemoteRepositoryMissing");
         this.diag?.warn(
           "state",
-          "missing V2 remote scope requires an explicit create-only infrastructure review",
+          "missing V2 remote scope awaits an explicit new cloud repository confirmation",
           {
             phase: recovery?.scopeBootstrap?.phase ?? null,
             mutations: 0,
@@ -32538,13 +32618,6 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
         );
         return { handled: true, value: result };
       }
-
-      sourceEnvelope =
-        await this.state.confirmV2RemoteScopeBootstrapReview(
-          reviewedAuthorization,
-        );
-      recovery = sourceEnvelope.remoteScopeRecovery;
-      this.currentRound.remote.startGeneration = this.state.remoteGeneration;
       observedScope = await this.createV2RemoteScopeInfrastructure(
         sourceEnvelope.scope.accountId,
         sourceEnvelope.scope,
@@ -32702,48 +32775,6 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     return false;
   }
 
-  private buildV2RemoteScopeBootstrapReview(
-    envelope: SyncStateEnvelopeV2,
-  ): SyncPlan {
-    const bootstrap = envelope.remoteScopeRecovery?.scopeBootstrap;
-    if (
-      envelope.remoteScopeRecovery?.observedScope !== null
-      || !bootstrap
-      || bootstrap.phase !== "pending"
-      || bootstrap.reviewSourceCommitSeq !== envelope.meta.commitSeq
-    ) {
-      throw new Error("V2 remote scope bootstrap review facts are invalid");
-    }
-    const items: SyncPlanItem[] = [{
-      type: SyncActionType.RecreateRemoteScope,
-      path: this.vaultName,
-      reason: "reason.remoteScopeRecreate",
-      reviewImpactCount: 1,
-    }];
-    const lastTotalFiles = Object.keys(
-      envelope.anchors.byAnchorId,
-    ).length;
-    const digest = canonicalPlanDigestV2({
-      items,
-      lastTotalFiles,
-      scope: envelope.scope,
-      sourceCommitSeq: envelope.meta.commitSeq,
-    });
-    return {
-      items,
-      lastTotalFiles,
-      confirmed: false,
-      scope: { ...envelope.scope },
-      canonicalIdentity: {
-        version: 3,
-        scope: { ...envelope.scope },
-        sourceCommitSeq: envelope.meta.commitSeq,
-        digest,
-      },
-      canonicalReview: summarizeCanonicalPlanReviewV2(items),
-    };
-  }
-
   private async createV2RemoteScopeInfrastructure(
     accountId: string,
     committedScope?: SyncScope | null,
@@ -32766,6 +32797,31 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       throw new Error(
         "Created V2 remote scope identities failed exact read-back",
       );
+    }
+    if (
+      committedScope
+      && created.vaultFolderId !== committedScope.vaultFolderId
+      && this.vaultNameFollowing
+      && this.provider.vaultNaming
+    ) {
+      const folder = await this.provider.getDriveItemMetadataById(
+        created.vaultFolderId,
+      );
+      if (
+        !folder
+        || folder.id !== created.vaultFolderId
+        || !folder.folder
+        || !folder.name
+      ) {
+        throw new Error(
+          "Created V2 remote repository name failed exact read-back",
+        );
+      }
+      await this.vaultNameFollowing.transferMissingVaultRegistration({
+        previousVaultId: committedScope.vaultFolderId,
+        nextVaultId: created.vaultFolderId,
+        nextName: folder.name,
+      });
     }
     return mergeCommittedProviderScopeFields(
       {
@@ -32881,7 +32937,11 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       observedScope: scopeLoss.observedScope,
     });
     result.deferred = Math.max(1, result.deferred);
-    result.message = this.t("result.v2ScopeRecoveryPending");
+    result.message = this.t(
+      recovery.observedScope === null
+        ? "result.v2RemoteRepositoryMissing"
+        : "result.v2ScopeRecoveryPending",
+    );
     this.diag?.warn(
       "state",
       "committed V2 remote scope is unreachable; staged a V2-only recovery hold without creating or mutating a remote scope",
@@ -34531,8 +34591,36 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     try {
       return await commit();
     } catch (error) {
+      let failure: unknown = error;
+      // A verified receipt can be refused because a dead competing anchor still
+      // owns its path. Retire only that dead claim (state-only) and let the
+      // same receipt face the ordinary reducer again. Every live or unproven
+      // shape leaves the helper at zero and keeps the existing blocked path.
+      if (isV2BaseUpsertRejectionError(failure) && this.activeSyncScope) {
+        const refusedPaths = new Set<string>();
+        for (const operationId of args.operationIds) {
+          const record = this.state.mutationLedger.find(
+            (entry) => entry.intent.operationId === operationId,
+          );
+          for (const base of record?.receipt?.checkpoint.baseUpserts ?? []) {
+            refusedPaths.add(base.path);
+          }
+        }
+        const retired = await this.convergeDeadFileAnchorCollisions({
+          scope: this.activeSyncScope,
+          includeFilePath: (path) => refusedPaths.has(path),
+          allowPendingLedger: true,
+        });
+        if (retired > 0) {
+          try {
+            return await commit();
+          } catch (retryError) {
+            failure = retryError;
+          }
+        }
+      }
       if (
-        isV2BaseUpsertRejectionError(error)
+        isV2BaseUpsertRejectionError(failure)
         && args.operationEpoch !== undefined
         && args.result
         && this.activeSyncScope
@@ -34542,7 +34630,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
           `recovery checkpoint rejected against the committed tree; rebuilding once — ${args.operationIds.join(", ")}`,
           {
             operations: args.operationIds.length,
-            error: describeError(error),
+            error: describeError(failure),
             mutations: 0,
           },
         );
@@ -34574,7 +34662,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       // outcome. A bare error here would abort the whole recovery loop and
       // leave every record behind this one unprocessed for the round
       // (2026-10-16 field case F29; SC-20 zero-write degradation target).
-      if (isV2StateAbsorptionRefusalError(error)) {
+      if (isV2StateAbsorptionRefusalError(failure)) {
         // Nothing settled this record (the reduction aborted), so the honest
         // reading is "everything still outstanding stays outstanding".
         const remaining = this.state.mutationLedger.length;
@@ -34583,7 +34671,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
           `recovery checkpoint cannot be absorbed by the committed state; keeping one record blocked — ${args.operationIds.join(", ")}`,
           {
             operations: args.operationIds.length,
-            error: describeError(error),
+            error: describeError(failure),
             activeLedgerRecords: remaining,
             mutations: 0,
           },
@@ -34598,10 +34686,10 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
             blockReason: "facts-changed",
             blockedOperationId: args.operationIds[0],
           },
-          error instanceof Error ? error : new Error(String(error)),
+          failure instanceof Error ? failure : new Error(String(failure)),
         );
       }
-      throw error;
+      throw failure;
     }
   }
 

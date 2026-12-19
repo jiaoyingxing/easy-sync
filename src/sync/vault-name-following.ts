@@ -966,6 +966,65 @@ export class VaultNameFollowingController {
     }
   }
 
+  /**
+   * The user explicitly confirmed creating a new cloud repository because the
+   * committed one and its current path were both missing. Hand the old
+   * vault identity's shared name record to the newly created identity in the
+   * same CAS registry so the next round does not reject the new repository as
+   * another vault's occupied name. The old entry is retired by replacement,
+   * never left behind as a same-name claimant.
+   */
+  async transferMissingVaultRegistration(input: {
+    previousVaultId: string;
+    nextVaultId: string;
+    nextName: string;
+  }): Promise<void> {
+    const naming = this.provider.vaultNaming;
+    if (!naming) return;
+    const { previousVaultId, nextVaultId, nextName } = input;
+    if (!previousVaultId || !nextVaultId || previousVaultId === nextVaultId) {
+      return;
+    }
+    for (let step = 0; step < MAX_FOLLOWING_STEPS; step += 1) {
+      const snapshot = await this.readRegistrySnapshot(naming);
+      if (!snapshot) return;
+      if (snapshot.registry.vaults[nextVaultId]) {
+        if (!snapshot.registry.vaults[previousVaultId]) return;
+        throw new Error(
+          "Cloud repository name registration has both old and new identities",
+        );
+      }
+      const previous = snapshot.registry.vaults[previousVaultId];
+      if (!previous) return;
+      const next = cloneVaultNameRegistry(snapshot.registry);
+      delete next.vaults[previousVaultId];
+      const moved = structuredClone(previous);
+      moved.intent = null;
+      if (moved.canonicalName !== nextName) {
+        const previousCanonical = moved.canonicalName;
+        moved.revision += 1;
+        moved.previousName = previousCanonical;
+        moved.canonicalName = nextName;
+        moved.lastChangeWasUndo = false;
+        if (
+          vaultNameKey(previousCanonical) !== vaultNameKey(nextName)
+          && !moved.retainedNames.some(
+            (name) => vaultNameKey(name) === vaultNameKey(previousCanonical),
+          )
+        ) {
+          moved.retainedNames.push(previousCanonical);
+        }
+      }
+      next.vaults[nextVaultId] = moved;
+      const write = await this.writeRegistry(naming, snapshot, next);
+      if (write === "conflict") continue;
+      return;
+    }
+    throw new Error(
+      "Cloud repository name registration did not converge after transfer",
+    );
+  }
+
   private async readRegistrySnapshot(
     naming: NamingProvider,
   ): Promise<RegistrySnapshot | null> {

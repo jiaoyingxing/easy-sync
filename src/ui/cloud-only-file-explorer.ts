@@ -41,9 +41,9 @@
 import {
   setIcon,
   setTooltip,
+  TFile,
   type App,
   type TAbstractFile,
-  type TFile,
 } from "obsidian";
 import type { LocalScopeMark } from "../sync/types";
 
@@ -112,6 +112,15 @@ interface ProjectedFolderRow {
    * out of that index.
    */
   hostOwned: boolean;
+}
+
+/** Native row handlers saved while a released real folder is plugin-owned. */
+interface HostFolderTakeover {
+  selfEl: HTMLElement;
+  click: unknown;
+  contextMenu: unknown;
+  startRename: PropertyDescriptor | undefined;
+  blockDrag: ((event: Event) => void) | undefined;
 }
 
 /**
@@ -191,6 +200,16 @@ interface CloudOnlyFileExplorerOptions {
   onActivate: (path: string) => void;
   /** Native context menu for a released row. */
   onContextMenu: (path: string, event: MouseEvent) => void;
+  /**
+   * A drag gesture started on a released file row. The projection already
+   * cancelled the drag; the caller owns the one-line hint. Optional so the
+   * projection keeps working without a notice sink.
+   */
+  onReleasedFileDragBlocked?: (path: string) => void;
+  /** A rename gesture reached a released file row; same one-line hint. */
+  onReleasedRenameBlocked?: (path: string) => void;
+  /** A drag or rename gesture reached a wholly released real folder row. */
+  onReleasedFolderMutationBlocked?: (path: string) => void;
   /** Localized tooltip/aria label for the row's current state. The object's
    *  name is deliberately NOT part of it: the row title, pointer and
    *  selection already identify the row. */
@@ -221,11 +240,12 @@ interface CloudOnlyFileExplorerOptions {
   onError?: (stage: string, error: unknown) => void;
   /**
    * Folders whose whole file subtree is released. A released folder that still
-   * exists in the vault is rendered by the host itself (its own row stays in
-   * the host index), so the projection only has to feed its child rows; a
-   * released folder the vault no longer has (a shell that could not be rebuilt)
-   * gets a stand-in row. Read on every projection; absent means no folder
-   * projection.
+   * exists in the vault keeps its host-built row in the host index so the host
+   * keeps rendering/refreshing it, but while the mark holds the projection
+   * takes over that row's gestures (plugin-only menu, no native delete/rename/
+   * drag) and restores the native handlers when the mark clears. A released
+   * folder the vault no longer has (a shell that could not be rebuilt) gets a
+   * stand-in row. Read on every projection; absent means no folder projection.
    */
   getReleasedFolders?: () => ReadonlyMap<string, number>;
   /** Native context menu for a projected folder row. */
@@ -492,6 +512,11 @@ function createController(
   /** Every badge element currently in the DOM, so uninstall can remove them
    *  (a WeakMap cannot be enumerated). */
   const scopeIconHosts = new Set<HTMLElement>();
+  /** Capture drag guards on virtual released file rows, one per row object. */
+  const releasedFileDragGuards = new WeakMap<
+    FileExplorerRow,
+    { host: HTMLElement; handler: (event: Event) => void }
+  >();
   let uninstalled = false;
   let recordsCache: { at: number; records: readonly CloudOnlyViewRecord[] } | null = null;
   let observer: MutationObserver | null = null;
@@ -578,10 +603,9 @@ function createController(
     next.stat = { ctime: record.ctime ?? mtime, mtime, size: record.size };
     next.deleted = false;
     // The object deliberately carries a real file's prototype so every host
-    // field lookup resolves, and it never enters the vault. The cast is the
-    // documented way to hand such a stand-in to `onCreate`; the plugin's lint
-    // rule forbids disabling itself, so the shape is asserted instead.
-    if (next instanceof Object) return next as unknown as TFile;
+    // field lookup resolves, and it never enters the vault. The runtime check
+    // proves that prototype chain before narrowing to TFile.
+    if (next instanceof TFile) return next;
     return null;
   };
 
@@ -623,8 +647,20 @@ function createController(
       }
       // F2 and the rename entry turn the title into a contenteditable input and
       // then hand the fake file to `fileManager.rename`, which throws from a
-      // timeout — leaving the row stuck and the list ignoring edits.
-      row.startRename = () => undefined;
+      // timeout — leaving the row stuck and the list ignoring edits. Leave
+      // host rename mode cleanly and say why nothing was renamed.
+      row.startRename = () => {
+        try {
+          (view as unknown as { exitRename?: () => void }).exitRename?.();
+        } catch (error) {
+          report("cancel-released-file-rename", error);
+        }
+        try {
+          options.onReleasedRenameBlocked?.(record.path);
+        } catch (error) {
+          report("released-file-rename-notice", error);
+        }
+      };
       markRow(row);
       decorateRow(row, record);
       const entry: ProjectedRow = { row, file: fake, prevRow: null };
@@ -660,6 +696,11 @@ function createController(
    * folder uses.
    */
   const folderRowByPath = new Map<string, ProjectedFolderRow>();
+  /**
+   * Native handlers of a real released folder row while the projection owns
+   * its gestures. Keyed by the host row object: the map dies with the row.
+   */
+  const hostFolderTakeovers = new WeakMap<FileExplorerRow, HostFolderTakeover>();
 
   const readReleasedFolders = (): ReadonlyMap<string, number> => {
     try {
@@ -686,7 +727,7 @@ function createController(
   const makeFakeFolder = (
     path: string,
     parent: FolderLike | null,
-  ): TFile | null => {
+  ): TAbstractFile | null => {
     const root = app.vault.getRoot?.() ?? null;
     if (!root) return null;
     const next: Record<string, unknown> = Object.create(
@@ -699,7 +740,142 @@ function createController(
     next.vault = app.vault;
     next.parent = parent ?? app.vault.getAbstractFileByPath(parentOf(path));
     next.deleted = false;
-    return next as unknown as TFile;
+    return next as unknown as TAbstractFile;
+  };
+
+  const restoreHostFolderTakeover = (row: FileExplorerRow): void => {
+    const saved = hostFolderTakeovers.get(row);
+    if (!saved) return;
+    hostFolderTakeovers.delete(row);
+    if (saved.blockDrag && typeof saved.selfEl.removeEventListener === "function") {
+      try {
+        saved.selfEl.removeEventListener("dragstart", saved.blockDrag, true);
+      } catch (error) {
+        report("restore-folder-drag", error);
+      }
+    }
+    const shell = saved.selfEl as unknown as {
+      onclick: unknown;
+      oncontextmenu: unknown;
+      draggable?: boolean;
+    };
+    try {
+      shell.onclick = saved.click;
+      shell.oncontextmenu = saved.contextMenu;
+      // The host's drag manager turns this back on when it renders the row;
+      // restoring native ownership must leave the row draggable again.
+      shell.draggable = true;
+    } catch (error) {
+      report("restore-folder-gestures", error);
+    }
+    try {
+      if (saved.startRename) {
+        Object.defineProperty(row, "startRename", saved.startRename);
+      } else {
+        delete (row as { startRename?: unknown }).startRename;
+      }
+    } catch (error) {
+      report("restore-folder-rename", error);
+    }
+  };
+
+  /**
+   * Own a real fully released folder row's gestures without taking its index
+   * entry. The host keeps rendering and refreshing the row, while right click/
+   * long press gets the plugin's small released-folder menu instead of the
+   * native one (which includes rename/delete/new-note and other actions that
+   * make no sense without local bytes). Title clicks only expand/collapse.
+   * Rename and drag are refused with the shared hint: drag stays native long
+   * enough to raise `dragstart`, where the capture guard cancels it before the
+   * host moves anything. `dropFolderRow` restores every handler when the folder
+   * stops being fully released.
+   */
+  const takeOverReleasedHostFolder = (path: string, row: FileExplorerRow): void => {
+    const selfEl = row.selfEl;
+    if (!selfEl) return;
+    const saved = hostFolderTakeovers.get(row);
+    if (saved?.selfEl === selfEl) return;
+    if (saved) restoreHostFolderTakeover(row);
+    const shell = selfEl as unknown as {
+      onclick: unknown;
+      oncontextmenu: unknown;
+      draggable?: boolean;
+    };
+    const blockDrag = (event: Event): void => {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      try {
+        options.onReleasedFolderMutationBlocked?.(path);
+      } catch (error) {
+        report("released-folder-drag-notice", error);
+      }
+    };
+    const takeover: HostFolderTakeover = {
+      selfEl,
+      click: shell.onclick,
+      contextMenu: shell.oncontextmenu,
+      startRename: Object.getOwnPropertyDescriptor(row, "startRename"),
+      blockDrag: undefined,
+    };
+    hostFolderTakeovers.set(row, takeover);
+    try {
+      row.startRename = () => {
+        // The host marks the row as being renamed and pushes its rename key
+        // scope before calling this method. Leave that state cleanly instead
+        // of pretending to start a rename that never completes.
+        try {
+          (view as unknown as { exitRename?: () => void }).exitRename?.();
+        } catch (error) {
+          report("cancel-folder-rename", error);
+        }
+        try {
+          options.onReleasedFolderMutationBlocked?.(path);
+        } catch (error) {
+          report("released-folder-rename-notice", error);
+        }
+      };
+      shell.onclick = (event: MouseEvent): void => {
+        const collapse = row.collapseEl;
+        const target = event.target as Node | null;
+        if (
+          collapse
+          && target
+          && (target === collapse
+            || (typeof collapse.contains === "function" && collapse.contains(target)))
+        ) {
+          // The host's own arrow listener already toggled this click.
+          return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        if (typeof row.setCollapsed === "function") {
+          row.setCollapsed(!row.collapsed);
+        } else {
+          row.collapsed = !row.collapsed;
+          row.el?.toggleClass("is-collapsed", row.collapsed);
+        }
+      };
+      shell.oncontextmenu = (event: MouseEvent): void => {
+        event.preventDefault();
+        event.stopPropagation();
+        try {
+          options.onFolderContextMenu?.(path, event);
+        } catch (error) {
+          report("folder-menu", error);
+        }
+      };
+      if (typeof selfEl.addEventListener === "function") {
+        selfEl.addEventListener("dragstart", blockDrag, true);
+        takeover.blockDrag = blockDrag;
+      }
+      // Keep the host's draggable row so a real pointer gesture reaches the
+      // capture guard above and explains why it was refused. The guard cancels
+      // the drag before the host can move the folder or show a drag result.
+      shell.draggable = true;
+    } catch (error) {
+      restoreHostFolderTakeover(row);
+      report("take-over-folder-gestures", error);
+    }
   };
 
   const insertFolderRow = (
@@ -737,19 +913,21 @@ function createController(
     const entry = folderRowByPath.get(path);
     if (!entry) return false;
     folderRowByPath.delete(path);
-    if (entry.hostOwned && readVaultFolder(path)) {
-      // The host owns this row: leave it exactly where the host put it. Only
-      // the projection's bookkeeping ends here (the badge pass has already
-      // dropped the cloud mark, and the host keeps the row and its children in
-      // step on the next sort). A missing index entry means an older projection
-      // took it away; the folder would stay invisible until the view is
-      // rebuilt, so hand the host its row back now.
-      try {
-        if (!explorer.fileItems[path]) explorer.onCreate(entry.file);
-      } catch (error) {
-        report("restore-folder-row", error);
+    if (entry.hostOwned) {
+      restoreHostFolderTakeover(entry.row);
+      // A host-owned row stays only while both the host index and the vault
+      // still point at the exact objects this entry described. After the host
+      // deletes a folder and shell recovery creates a new TFolder at the same
+      // path, `fileItems[path]` is a new row for a new object: the cached old
+      // row is a ghost and must leave instead of being handed back.
+      const realFolder = readVaultFolder(path);
+      if (
+        realFolder !== null
+        && entry.file === realFolder
+        && explorer.fileItems[path] === entry.row
+      ) {
+        return false;
       }
-      return false;
     }
     try {
       entry.row.el?.remove();
@@ -761,6 +939,10 @@ function createController(
     try {
       if (explorer.fileItems[path] === entry.row) {
         delete explorer.fileItems[path];
+      }
+      if (entry.hostOwned) {
+        (explorer.files as unknown as { delete?: (key: unknown) => unknown } | undefined)
+          ?.delete?.(entry.row.el);
       }
     } catch {
       // A stale key only costs a lookup.
@@ -775,7 +957,24 @@ function createController(
     const realFolder = readVaultFolder(path);
     const existing = folderRowByPath.get(path);
     if (existing) {
-      if (!existing.hostOwned && realFolder) {
+      if (existing.hostOwned) {
+        // The cached row is usable only while it is still both the host's
+        // indexed row and the current vault folder. After delete + shell
+        // recovery both are new objects at the same path; keeping the old row
+        // rendered the deleted folder next to the live one (F67).
+        const live = realFolder !== null
+          && existing.file === realFolder
+          && explorer.fileItems[path] === existing.row;
+        if (live) {
+          takeOverReleasedHostFolder(path, existing.row);
+          if (!target.children.includes(existing.row)) {
+            insertFolderRow(target, existing);
+            existing.container = target;
+          }
+          return existing;
+        }
+        dropFolderRow(path);
+      } else if (realFolder) {
         // The folder landed on disk after the stand-in was built (the delete
         // fallback restored the shell, or another writer recreated it). From
         // here the host's own row is authoritative; keeping both would render
@@ -808,12 +1007,26 @@ function createController(
         // Without `info` the virtual scroller reads `undefined.info`.
         row.info = { height: 0, computed: false, hidden: false };
       }
-      if (!hostOwned) {
+      if (hostOwned) {
+        // Keep the host row in its index (it is what renders and refreshes the
+        // folder), but own its gestures while the whole subtree is released.
+        takeOverReleasedHostFolder(path, row);
+      } else {
         // A stand-in has no vault object behind it, so the gestures that would
         // reach the vault (rename, the row's own context menu) are replaced for
-        // the folder menu. A real folder keeps every native handler: the
-        // plugin's release entries arrive through the host's `file-menu` event.
-        row.startRename = () => undefined;
+        // the folder menu.
+        row.startRename = () => {
+          try {
+            (view as unknown as { exitRename?: () => void }).exitRename?.();
+          } catch (error) {
+            report("cancel-folder-rename", error);
+          }
+          try {
+            options.onReleasedFolderMutationBlocked?.(path);
+          } catch (error) {
+            report("released-folder-rename-notice", error);
+          }
+        };
         const toggle = (event: MouseEvent): void => {
           event.preventDefault();
           event.stopPropagation();
@@ -831,6 +1044,19 @@ function createController(
             event.stopPropagation();
             options.onFolderContextMenu?.(path, event);
           };
+          const blockStandInDrag = (event: Event): void => {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            try {
+              options.onReleasedFolderMutationBlocked?.(path);
+            } catch (error) {
+              report("released-folder-drag-notice", error);
+            }
+          };
+          if (typeof row.selfEl.addEventListener === "function") {
+            row.selfEl.addEventListener("dragstart", blockStandInDrag, true);
+          }
+          row.selfEl.draggable = true;
         }
         if (row.collapseEl) row.collapseEl.onclick = toggle;
       }
@@ -1102,6 +1328,52 @@ function createController(
     }
   };
 
+  const removeReleasedFileDragGuard = (row: FileExplorerRow): void => {
+    const guard = releasedFileDragGuards.get(row);
+    if (!guard) return;
+    releasedFileDragGuards.delete(row);
+    try {
+      if (typeof guard.host.removeEventListener === "function") {
+        guard.host.removeEventListener("dragstart", guard.handler, true);
+      }
+    } catch (error) {
+      report("released-file-drag-cleanup", error);
+    }
+  };
+
+  /**
+   * A released file has no local bytes: the host must not start a drag that
+   * looks like a move or rename. Its native drag gesture is cancelled at the
+   * row element and the controller explains what to do instead. One guard per
+   * row object; a replaced host element moves the guard, and dropping the row
+   * removes it.
+   */
+  const guardReleasedFileDrag = (
+    row: FileExplorerRow,
+    host: HTMLElement,
+    path: string,
+  ): void => {
+    const existing = releasedFileDragGuards.get(row);
+    if (existing?.host === host) return;
+    if (existing) removeReleasedFileDragGuard(row);
+    if (typeof host.addEventListener !== "function") return;
+    const handler = (event: Event): void => {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      try {
+        options.onReleasedFileDragBlocked?.(path);
+      } catch (error) {
+        report("released-file-drag-notice", error);
+      }
+    };
+    try {
+      host.addEventListener("dragstart", handler, true);
+      releasedFileDragGuards.set(row, { host, handler });
+    } catch (error) {
+      report("released-file-drag-guard", error);
+    }
+  };
+
   /**
    * Drop our row for a path. From here on the path belongs to the host again:
    * a real file that landed there builds its own row on the next sort, because
@@ -1111,6 +1383,7 @@ function createController(
     const entry = rowByPath.get(path);
     rowByPath.delete(path);
     if (!entry) return false;
+    removeReleasedFileDragGuard(entry.row);
     try {
       const el = entry.row.el;
       if (el && el.parentNode) el.parentNode.removeChild(el);
@@ -1255,13 +1528,27 @@ function createController(
         }
       }
       // A folder stops being a released shell as soon as anything real lands
-      // under it. A real folder's row stays with the host (it renders it);
-      // only a stand-in has to leave the container, so only that needs a sort.
+      // under it: hand its row back to the native handlers. A live host row
+      // stays in place; a stale cached row, or a stand-in, must leave.
       const releasedFolders = readReleasedFolders();
       for (const path of [...folderRowByPath.keys()]
         .sort((left, right) => right.length - left.length)) {
+        const entry = folderRowByPath.get(path);
+        if (!entry) continue;
         if (!releasedFolders.has(path)) {
           if (dropFolderRow(path)) needsSort = true;
+          continue;
+        }
+        if (entry.hostOwned) {
+          const realFolder = readVaultFolder(path);
+          const live = realFolder !== null
+            && entry.file === realFolder
+            && explorer.fileItems[path] === entry.row;
+          if (!live) {
+            if (dropFolderRow(path)) needsSort = true;
+          } else {
+            takeOverReleasedHostFolder(path, entry.row);
+          }
         }
       }
       const memberCache = new Map<string, Set<unknown> | null>();
@@ -1443,6 +1730,7 @@ function createController(
     // same line box.
     const host = row.selfEl ?? row.el;
     if (!host) return;
+    guardReleasedFileDrag(row, host, record.path);
     let icon = host.querySelector<HTMLElement>(`.${STATUS_CLASS}`);
     if (!icon) {
       icon = host.createSpan({

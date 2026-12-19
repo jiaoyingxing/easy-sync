@@ -127,3 +127,15 @@ export function fingerprintIndexedDbError(
   }
   return fingerprint;
 }
+
+/**
+ * The `idb` wrapper rejects `transaction.done` with this bare shape when the
+ * host aborts the transaction without a request error. Keep the match to that
+ * exact library fallback; other AbortError messages still take their own path.
+ */
+export function isBareIndexedDbTransactionAbort(error: unknown): boolean {
+  const fingerprint = fingerprintIndexedDbError(error);
+  return fingerprint?.dbErrorKind === "indexeddb"
+    && fingerprint.name === "AbortError"
+    && fingerprint.message === "AbortError";
+}

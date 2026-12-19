@@ -16,7 +16,11 @@ import {
   type RemoteFileEntry,
   type SyncPlanItem,
 } from "./types";
-import type { SyncAnchorV2, SyncStateEnvelopeV2 } from "./state-envelope-v2";
+import {
+  validateEnvelope,
+  type SyncAnchorV2,
+  type SyncStateEnvelopeV2,
+} from "./state-envelope-v2";
 
 export type IdentityRenameActionV2 =
   | {
@@ -75,6 +79,169 @@ export type IdentityRenameActionV2 =
         | "replacement-with-local-relocation"
         | "same-path-identity-occupied";
     };
+
+/**
+ * Paths whose local absence is deliberate for this file-planning snapshot.
+ *
+ * The persisted record keeps its last reconciled path. After a cloud rename
+ * the same released identity can therefore be present at three spellings:
+ * the recorded path, its committed anchor path, and the current remote path.
+ * Expand to the current remote path only when no real local file occupies its
+ * identity-equivalent path. If a local file does occupy that slot, the release
+ * no longer explains the absence: exclude that identity and its anchor path so
+ * the ordinary file planner decides the real local copy instead.
+ */
+export function resolveCloudOnlyPathsForPlanningV2(input: {
+  cloudOnlyPaths?: readonly string[];
+  cloudOnlyRemoteIds?: readonly string[];
+  localFiles: readonly Pick<LocalFileEntry, "path">[];
+  state: {
+    remotePathById: ReadonlyMap<string, string>;
+    fileAnchors: readonly Readonly<SyncAnchorV2>[];
+  };
+}): { paths: readonly string[] | undefined; remoteIds: readonly string[] } {
+  if ((input.cloudOnlyPaths?.length ?? 0) === 0
+    && (input.cloudOnlyRemoteIds?.length ?? 0) === 0) {
+    return {
+      paths: input.cloudOnlyPaths,
+      remoteIds: input.cloudOnlyRemoteIds ?? [],
+    };
+  }
+  const releasedRemoteIds = new Set(input.cloudOnlyRemoteIds ?? []);
+  const localPaths = new Set(
+    input.localFiles.map((entry) => identityPath(entry.path)),
+  );
+  const collidedIds = new Set<string>();
+  const collidedPaths = new Set<string>();
+  if (releasedRemoteIds.size > 0 && localPaths.size > 0) {
+    for (const [remoteId, path] of input.state.remotePathById) {
+      if (releasedRemoteIds.has(remoteId) && localPaths.has(identityPath(path))) {
+        collidedIds.add(remoteId);
+        collidedPaths.add(identityPath(path));
+      }
+    }
+    for (const anchor of input.state.fileAnchors) {
+      if (anchor.remoteId && collidedIds.has(anchor.remoteId)) {
+        collidedPaths.add(identityPath(anchor.lastPath));
+      }
+    }
+  }
+  const paths = new Set(
+    (input.cloudOnlyPaths ?? []).filter((path) =>
+      !collidedPaths.has(identityPath(path))),
+  );
+  for (const id of collidedIds) releasedRemoteIds.delete(id);
+  for (const [remoteId, path] of input.state.remotePathById) {
+    if (releasedRemoteIds.has(remoteId)) paths.add(path);
+  }
+  return { paths: [...paths], remoteIds: [...releasedRemoteIds] };
+}
+
+interface ReleasedFileAnchorPathConvergenceInputV2 {
+  envelope: SyncStateEnvelopeV2;
+  releasedRemoteIds: readonly string[];
+  localFiles: readonly Pick<LocalFileEntry, "path">[];
+  includeFilePath: (path: string) => boolean;
+  committedAt: number;
+}
+
+type ReleasedFileAnchorPathConvergenceResultV2 =
+  | { status: "unchanged"; envelope: SyncStateEnvelopeV2 }
+  | { status: "converged"; rebound: number; envelope: SyncStateEnvelopeV2 };
+
+/**
+ * Point released file anchors at their stable remote identity's current path.
+ *
+ * A released file has no local bytes. When the cloud renames or moves that
+ * file — also when it moves the containing folder in the same round — the old
+ * `lastPath` is a stale projection. Align it before planning so the existing
+ * folder-move projection gate only sees anchors that still belong under the
+ * source folder and its receipt can keep its mechanical-translation check.
+ *
+ * Only the evidenced state-only case is handled: the committed remote index
+ * is complete, the same remote id still projects to a file, both old and new
+ * paths are in sync scope and free of real local files, and no other anchor
+ * already owns the new path or its identity spelling. Anything else stays
+ * untouched; no content, remote id or move action is created here.
+ */
+export function convergeReleasedFileAnchorPathsV2(
+  input: ReleasedFileAnchorPathConvergenceInputV2,
+): ReleasedFileAnchorPathConvergenceResultV2 {
+  validateEnvelope(input.envelope);
+  if (input.envelope.remoteIndex.complete !== true) {
+    return { status: "unchanged", envelope: input.envelope };
+  }
+  const releasedRemoteIds = new Set(input.releasedRemoteIds);
+  if (releasedRemoteIds.size === 0) {
+    return { status: "unchanged", envelope: input.envelope };
+  }
+
+  const state = canonicalPlannerStateFromEnvelopeV2(input.envelope);
+  const localPathKeys = new Set(
+    input.localFiles.map((entry) => identityPath(entry.path)),
+  );
+  const anchorPathKeys = new Set<string>();
+  for (const anchor of state.fileAnchors) {
+    anchorPathKeys.add(identityPath(anchor.lastPath));
+  }
+  for (const anchor of state.folderAnchors ?? []) {
+    anchorPathKeys.add(identityPath(anchor.lastPath));
+  }
+  const reboundPaths = new Set<string>();
+  const nextAnchors: Record<string, SyncAnchorV2> = {
+    ...input.envelope.anchors.byAnchorId,
+  };
+  let rebound = 0;
+  for (const anchor of state.fileAnchors) {
+    const remoteId = anchor.remoteId;
+    if (!remoteId || !releasedRemoteIds.has(remoteId)) continue;
+    if (state.remoteNodeById.get(remoteId)?.kind !== "file") continue;
+    const remotePath = state.remotePathById.get(remoteId);
+    if (remotePath === undefined || remotePath === anchor.lastPath) continue;
+    if (
+      !input.includeFilePath(anchor.lastPath)
+      || !input.includeFilePath(remotePath)
+    ) continue;
+    const oldPathKey = identityPath(anchor.lastPath);
+    const remotePathKey = identityPath(remotePath);
+    if (localPathKeys.has(oldPathKey) || localPathKeys.has(remotePathKey)) {
+      continue;
+    }
+    if (remotePathKey !== oldPathKey && anchorPathKeys.has(remotePathKey)) {
+      continue;
+    }
+    if (reboundPaths.has(remotePathKey)) continue;
+    nextAnchors[anchor.anchorId] = {
+      ...anchor,
+      lastPath: remotePath,
+      confirmedAt: input.committedAt,
+      confirmedBy: "released-file-path-convergence",
+    };
+    reboundPaths.add(remotePathKey);
+    rebound += 1;
+  }
+  if (rebound === 0) {
+    return { status: "unchanged", envelope: input.envelope };
+  }
+
+  const envelope: SyncStateEnvelopeV2 = {
+    ...input.envelope,
+    meta: {
+      ...input.envelope.meta,
+      commitSeq: input.envelope.meta.commitSeq + 1,
+      committedAt: input.committedAt,
+    },
+    anchors: {
+      schemaVersion: 2,
+      byAnchorId: Object.fromEntries(
+        Object.entries(nextAnchors).sort(([left], [right]) =>
+          left.localeCompare(right)),
+      ),
+    },
+  };
+  validateEnvelope(envelope);
+  return { status: "converged", rebound, envelope };
+}
 
 interface IdentityRenamePlanOptionsV2 {
   /**

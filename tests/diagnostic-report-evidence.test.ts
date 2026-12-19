@@ -488,8 +488,17 @@ describe("diagnostic report reset capture and reader note", () => {
   it("pins the reset dialog report copy verbatim in both locales", () => {
     const zh = new I18n("zh-cn");
     const en = new I18n("en");
+    expect(zh.t("settings.reset.desc")).toBe(
+      "清除本设备记录的同步状态，你的文件和设置都不受影响，下次同步会重新核对。",
+    );
     expect(zh.t("settings.reset.confirmMessage")).toBe(
-      "将清除这台设备记录的同步状态，并在下次同步时重新建立。重置会自动生成一份诊断报告保存在仓库根目录，之后如需反馈问题，可把报告发送给作者。",
+      "将清除本设备记录的同步状态，并在下次同步时重新建立。重置会自动生成一份诊断报告保存在仓库根目录，之后如需反馈问题，可把报告发送给作者。",
+    );
+    expect(zh.t("settings.reset.forceMessage")).toBe(
+      "有未完成的操作无法安全核对。强制重置将清除本设备的同步状态，并终止对这些操作的追踪。",
+    );
+    expect(zh.t("settings.reset.done")).toBe(
+      "本设备的同步状态已重置，诊断日志已保留",
     );
     expect(zh.t("settings.reset.forceWarning")).toBe(
       "云端与本机文件不受影响；之后需重新加入同步，未结算的删除或移动结果可能未在另一端落盘。重置会自动生成一份诊断报告，供之后反馈问题使用。",
@@ -498,6 +507,15 @@ describe("diagnostic report reset capture and reader note", () => {
     expect(zh.t("settings.reset.forceWarning")).not.toContain("建议先导出诊断报告");
     expect(en.t("settings.reset.confirmMessage")).toBe(
       "This clears the sync state recorded on this device and rebuilds it on the next sync. A diagnostic report is saved to the vault root automatically; send it to the author if you need to report a problem later.",
+    );
+    expect(en.t("settings.reset.done")).toBe(
+      "This device’s sync state was reset; diagnostic logs were kept",
+    );
+    expect(zh.t("settings.reset.failed")).toBe(
+      "重置未完成。本机和云端文件未被重置操作删除；请完全退出并重新打开 Obsidian 后再次重置，仍失败时生成诊断报告。",
+    );
+    expect(en.t("settings.reset.failed")).toBe(
+      "Reset did not finish. The reset did not delete local or cloud files. Fully quit and reopen Obsidian, then reset again; generate a diagnostic report if it still fails.",
     );
     expect(en.t("settings.reset.forceWarning")).toBe(
       "Cloud and local files are not affected. You will need to rejoin sync afterward; unsettled deletions or moves may not have landed on the other side. A diagnostic report is generated automatically for later feedback.",

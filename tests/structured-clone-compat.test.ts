@@ -11,14 +11,14 @@ describe("structuredClone compatibility", () => {
   it("keeps the native implementation when the host provides it", () => {
     const native = globalThis.structuredClone;
 
-    expect(installStructuredCloneCompatibility()).toBe("native");
+    expect(installStructuredCloneCompatibility(globalThis)).toBe("native");
     expect(globalThis.structuredClone).toBe(native);
   });
 
   it("installs a graph-preserving fallback on an older host", () => {
     vi.stubGlobal("structuredClone", undefined);
 
-    expect(installStructuredCloneCompatibility()).toBe("polyfill");
+    expect(installStructuredCloneCompatibility(globalThis)).toBe("polyfill");
     const shared = { value: 1 };
     const source: {
       shared: { value: number };
@@ -43,7 +43,7 @@ describe("structuredClone compatibility", () => {
 
   it("preserves an own __proto__ field without changing the clone prototype", () => {
     vi.stubGlobal("structuredClone", undefined);
-    installStructuredCloneCompatibility();
+    installStructuredCloneCompatibility(globalThis);
     const source = JSON.parse(
       '{"__proto__":{"polluted":true},"constructor":{"value":1}}',
     ) as Record<string, unknown>;

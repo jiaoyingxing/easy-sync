@@ -112,12 +112,12 @@ describe("login-page WebDAV entry", () => {
       t("settings.syncMode.name"),
     ]);
 
-    // 行名带「试验性」标注（逐字钉住）；说明只写「未登录」，不带上次测试时间，
+    // 行名带「实验性」标注（逐字钉住）；说明只写「未登录」，不带上次测试时间，
     // 也不带标注（2026-11-22 用户拍板：标注属行名，不属说明句）。
     const webdavRow = items[1];
-    expect(webdavRow.name).toContain("试验性");
+    expect(webdavRow.name).toContain("实验性");
     expect(webdavRow.desc).toBe(t("settings.webdav.connection.desc.unconfigured"));
-    expect(webdavRow.desc).not.toContain("试验性");
+    expect(webdavRow.desc).not.toContain("实验性");
 
     // 维护页不再出现 WebDAV 行；实验性组只剩局域网加速。
     const maintenanceNames = maintenanceItems(pluginWith())

@@ -388,6 +388,282 @@ describe("V2 folder anchors and pure planner", () => {
     expect(report.reviewImpact).toEqual({ actions: 1, files: 0, folders: 1, bytes: 0 });
   });
 
+  it("follows a cloud rename of a wholly released folder without downloading its files", () => {
+    const report = planFolderStateV2({
+      envelope: envelope({
+        folders: [{ id: "notes", name: "Archive" }],
+        files: [{ id: "file-a", name: "a.md", parentId: "notes" }],
+        folderAnchors: [folderAnchor("notes", "Notes")],
+        fileAnchors: [fileAnchor("file-a", "Notes/a.md")],
+      }),
+      localFiles: [],
+      localFolders: localFolders("Notes"),
+      localFolderScanComplete: true,
+      cloudOnlyPaths: ["Notes/a.md"],
+      cloudOnlyRemoteIds: ["file-a"],
+    });
+
+    expect(report.items).toEqual([expect.objectContaining({
+      type: "move-local",
+      sourcePath: "Notes",
+      targetPath: "Archive",
+      remoteId: "notes",
+    })]);
+    expect(report.counts).toMatchObject({ moveLocal: 1, conflicts: 0 });
+  });
+
+  it("keeps following the released descendant after its record path catches up with the cloud", () => {
+    const report = planFolderStateV2({
+      envelope: envelope({
+        folders: [{ id: "notes", name: "Archive" }],
+        files: [{ id: "file-a", name: "a.md", parentId: "notes" }],
+        folderAnchors: [folderAnchor("notes", "Notes")],
+        fileAnchors: [fileAnchor("file-a", "Notes/a.md")],
+      }),
+      localFiles: [],
+      localFolders: localFolders("Notes"),
+      localFolderScanComplete: true,
+      // The committed file anchor still names the old path; the record has
+      // already been reconciled to the cloud's new path. Identity, not path,
+      // is what proves the absence is expected.
+      cloudOnlyPaths: ["Archive/a.md"],
+      cloudOnlyRemoteIds: ["file-a"],
+    });
+
+    expect(report.items).toEqual([expect.objectContaining({
+      type: "move-local",
+      sourcePath: "Notes",
+      targetPath: "Archive",
+      remoteId: "notes",
+    })]);
+    expect(report.counts).toMatchObject({ moveLocal: 1, conflicts: 0 });
+  });
+
+  it("still follows a cloud folder move when the cloud also renamed a released child", () => {
+    const report = planFolderStateV2({
+      envelope: envelope({
+        folders: [{ id: "notes", name: "Archive" }],
+        files: [{ id: "file-a", name: "renamed.md", parentId: "notes" }],
+        folderAnchors: [folderAnchor("notes", "Notes")],
+        fileAnchors: [fileAnchor("file-a", "Notes/a.md")],
+      }),
+      localFiles: [],
+      localFolders: localFolders("Notes"),
+      localFolderScanComplete: true,
+      cloudOnlyPaths: ["Notes/a.md"],
+      cloudOnlyRemoteIds: ["file-a"],
+    });
+
+    expect(report.items).toEqual([expect.objectContaining({
+      type: "move-local",
+      sourcePath: "Notes",
+      targetPath: "Archive",
+      remoteId: "notes",
+    })]);
+    expect(report.counts).toMatchObject({ moveLocal: 1, conflicts: 0 });
+  });
+
+  it("keeps folder identity across a cloud rename with real and released descendants", () => {
+    const report = planFolderStateV2({
+      envelope: envelope({
+        folders: [{ id: "notes", name: "Archive" }],
+        files: [
+          { id: "file-a", name: "a.md", parentId: "notes" },
+          { id: "file-b", name: "b.md", parentId: "notes", hash: hashB },
+        ],
+        folderAnchors: [folderAnchor("notes", "Notes")],
+        fileAnchors: [
+          fileAnchor("file-a", "Notes/a.md"),
+          fileAnchor("file-b", "Notes/b.md", hashB),
+        ],
+      }),
+      localFiles: [localFile("Notes/b.md", hashB)],
+      localFolders: localFolders("Notes"),
+      localFolderScanComplete: true,
+      cloudOnlyPaths: ["Notes/a.md"],
+      cloudOnlyRemoteIds: ["file-a"],
+    });
+
+    expect(report.items).toEqual([expect.objectContaining({
+      type: "move-local",
+      sourcePath: "Notes",
+      targetPath: "Archive",
+      remoteId: "notes",
+    })]);
+    expect(report.counts).toMatchObject({ moveLocal: 1, conflicts: 0 });
+  });
+
+  it("still treats an unreleased missing local file as a changed folder subtree", () => {
+    const report = planFolderStateV2({
+      envelope: envelope({
+        folders: [{ id: "notes", name: "Archive" }],
+        files: [{ id: "file-a", name: "a.md", parentId: "notes" }],
+        folderAnchors: [folderAnchor("notes", "Notes")],
+        fileAnchors: [fileAnchor("file-a", "Notes/a.md")],
+      }),
+      localFiles: [],
+      localFolders: localFolders("Notes"),
+      localFolderScanComplete: true,
+    });
+
+    expect(report.items).toEqual([expect.objectContaining({
+      type: "conflict",
+      path: "Notes",
+      reason: "local-subtree-changed",
+      remoteId: "notes",
+    })]);
+  });
+
+  it("moves the outer folder once when nested released folders follow a cloud rename", () => {
+    const report = planFolderStateV2({
+      envelope: envelope({
+        folders: [
+          { id: "notes", name: "Archive" },
+          { id: "nested", name: "nested", parentId: "notes" },
+        ],
+        files: [{ id: "file-a", name: "a.md", parentId: "nested" }],
+        folderAnchors: [
+          folderAnchor("notes", "Notes"),
+          folderAnchor("nested", "Notes/nested", "notes"),
+        ],
+        fileAnchors: [fileAnchor("file-a", "Notes/nested/a.md")],
+      }),
+      localFiles: [],
+      localFolders: localFolders("Notes", "Notes/nested"),
+      localFolderScanComplete: true,
+      cloudOnlyPaths: ["Notes/nested/a.md"],
+      cloudOnlyRemoteIds: ["file-a"],
+    });
+
+    expect(report.items).toEqual([expect.objectContaining({
+      type: "move-local",
+      sourcePath: "Notes",
+      targetPath: "Archive",
+      remoteId: "notes",
+    })]);
+    expect(report.counts).toMatchObject({ moveLocal: 1, conflicts: 0 });
+  });
+
+  it("does not turn a cloud rename into deletion when the released shell is missing", () => {
+    const report = planFolderStateV2({
+      envelope: envelope({
+        folders: [{ id: "notes", name: "Archive" }],
+        files: [{ id: "file-a", name: "a.md", parentId: "notes" }],
+        folderAnchors: [folderAnchor("notes", "Notes")],
+        fileAnchors: [fileAnchor("file-a", "Notes/a.md")],
+      }),
+      localFiles: [],
+      localFolders: [],
+      localFolderScanComplete: true,
+      cloudOnlyPaths: ["Notes/a.md"],
+      cloudOnlyRemoteIds: ["file-a"],
+    });
+
+    expect(report.items).toEqual([expect.objectContaining({
+      type: "create-local",
+      path: "Archive",
+      remoteId: "notes",
+    })]);
+    expect(report.items.some((item) => item.type === "delete-remote")).toBe(false);
+  });
+
+  it("lets a mixed folder follow a local rename without treating released descendants as local changes", () => {
+    const report = planFolderStateV2({
+      envelope: envelope({
+        folders: [{ id: "notes", name: "Notes" }],
+        files: [
+          { id: "file-a", name: "a.md", parentId: "notes" },
+          { id: "file-b", name: "b.md", parentId: "notes", hash: hashB },
+        ],
+        folderAnchors: [folderAnchor("notes", "Notes")],
+        fileAnchors: [
+          fileAnchor("file-a", "Notes/a.md"),
+          fileAnchor("file-b", "Notes/b.md", hashB),
+        ],
+      }),
+      localFiles: [localFile("Archive/b.md", hashB)],
+      localFolders: localFolders("Archive"),
+      localFolderScanComplete: true,
+      cloudOnlyPaths: ["Notes/a.md"],
+      cloudOnlyRemoteIds: ["file-a"],
+      localMoveHints: [{
+        version: 1,
+        scope,
+        remoteId: "notes",
+        fromPath: "Notes",
+        toPath: "Archive",
+        observedAt: 10,
+      }],
+    });
+
+    expect(report.items).toEqual([expect.objectContaining({
+      type: "move-remote",
+      sourcePath: "Notes",
+      targetPath: "Archive",
+      remoteId: "notes",
+    })]);
+    expect(report.counts).toMatchObject({ moveRemote: 1, conflicts: 0 });
+  });
+
+  it("recreates the outer and nested released shells at their new cloud paths", () => {
+    const report = planFolderStateV2({
+      envelope: envelope({
+        folders: [
+          { id: "notes", name: "Archive" },
+          { id: "nested", name: "nested", parentId: "notes" },
+        ],
+        files: [{ id: "file-a", name: "a.md", parentId: "nested" }],
+        folderAnchors: [
+          folderAnchor("notes", "Notes"),
+          folderAnchor("nested", "Notes/nested", "notes"),
+        ],
+        fileAnchors: [fileAnchor("file-a", "Notes/nested/a.md")],
+      }),
+      localFiles: [],
+      localFolders: [],
+      localFolderScanComplete: true,
+      cloudOnlyPaths: ["Notes/nested/a.md"],
+      cloudOnlyRemoteIds: ["file-a"],
+    });
+
+    expect(report.items).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        type: "create-local",
+        path: "Archive",
+        remoteId: "notes",
+      }),
+      expect.objectContaining({
+        type: "create-local",
+        path: "Archive/nested",
+        remoteId: "nested",
+      }),
+    ]));
+    expect(report.items.some((item) => item.type === "delete-remote")).toBe(false);
+  });
+
+  it("recreates a missing released shell when the cloud changes only its folder-name case", () => {
+    const report = planFolderStateV2({
+      envelope: envelope({
+        folders: [{ id: "notes", name: "notes" }],
+        files: [{ id: "file-a", name: "a.md", parentId: "notes" }],
+        folderAnchors: [folderAnchor("notes", "Notes")],
+        fileAnchors: [fileAnchor("file-a", "Notes/a.md")],
+      }),
+      localFiles: [],
+      localFolders: [],
+      localFolderScanComplete: true,
+      cloudOnlyPaths: ["Notes/a.md"],
+      cloudOnlyRemoteIds: ["file-a"],
+    });
+
+    expect(report.items).toEqual([expect.objectContaining({
+      type: "create-local",
+      path: "notes",
+      remoteId: "notes",
+    })]);
+    expect(report.items.some((item) => item.type === "delete-remote")).toBe(false);
+  });
+
   it("plans the exact remote folder move before reconciling a changed remote child", () => {
     const report = planFolderStateV2({
       envelope: envelope({
@@ -966,6 +1242,67 @@ describe("V2 folder anchors and pure planner", () => {
       path: "Parent/Notes",
       sourcePath: "Notes",
     }));
+  });
+
+  it("keeps only the covering folder conflict; derived parent-chain rows and creates wait behind it (F68)", () => {
+    // The old "W/b" anchor infers its moved destination "W2" because its file
+    // now sits at W2/g.md. W2 also contains the anchored "W/a" subtree, so the
+    // old "W/a" move is covered by the W/b conflict: its
+    // parent-chain-incomplete conflict and the unanchored W2/newchild create
+    // are consequences of the same disputed destination, not extra decisions.
+    const report = planFolderStateV2({
+      envelope: envelope({
+        folders: [
+          { id: "w", name: "W" },
+          { id: "a", name: "a", parentId: "w" },
+          { id: "b", name: "b", parentId: "w" },
+        ],
+        files: [
+          { id: "fa", name: "f.md", parentId: "a", hash: hashA },
+          { id: "fb", name: "g.md", parentId: "b", hash: hashB },
+        ],
+        folderAnchors: [
+          folderAnchor("w", "W"),
+          folderAnchor("a", "W/a", "w"),
+          folderAnchor("b", "W/b", "w"),
+        ],
+        fileAnchors: [
+          fileAnchor("fa", "W/a/f.md", hashA),
+          fileAnchor("fb", "W/b/g.md", hashB),
+        ],
+      }),
+      localFiles: [
+        localFile("W2/a/f.md", hashA),
+        localFile("W2/g.md", hashB),
+      ],
+      localFolders: localFolders("W2", "W2/a", "W2/newchild"),
+      localFolderScanComplete: true,
+      localFolderDeleteHints: [{
+        version: 1,
+        scope,
+        remoteId: "w",
+        path: "W",
+        observedAt: 10,
+      }],
+    });
+
+    expect(report.items).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        type: "conflict",
+        path: "W/b",
+        reason: "local-subtree-changed",
+      }),
+      expect.objectContaining({ type: "delete-remote", path: "W" }),
+    ]));
+    expect(report.items).not.toContainEqual(expect.objectContaining({
+      type: "conflict",
+      reason: "parent-chain-incomplete",
+    }));
+    expect(report.items).not.toContainEqual(expect.objectContaining({
+      type: "create-remote",
+      path: "W2/newchild",
+    }));
+    expect(report.counts).toMatchObject({ conflicts: 1, createRemote: 0 });
   });
 
   it("does not guess the identity of an empty local rename", () => {
