@@ -6,7 +6,7 @@
   <a href="https://community.obsidian.md/plugins/easy-sync"><img alt="Obsidian Community Plugin" src="https://img.shields.io/badge/Obsidian-Community%20Plugin-7C3AED?style=flat-square&logo=obsidian&logoColor=white" height="24" /></a>
   <img alt="Obsidian version requirement" src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fjiaoyingxing%2Feasy-sync%2Fmain%2Fmanifest.json&query=%24.minAppVersion&label=Obsidian&suffix=%2B&color=7C3AED&logo=obsidian&logoColor=white&style=flat-square" height="24" />
   <a href="./LICENSE"><img alt="License" src="https://img.shields.io/github/license/jiaoyingxing/easy-sync?style=flat-square" height="24" /></a>
-  <a href="./README.md"><img alt="CN 中文版" src="https://img.shields.io/badge/CN-%E4%B8%AD%E6%96%87%E7%89%88-d32f2f?style=flat-square" height="24" /></a>
+  <a href="./README.md#易同步easysync"><img alt="CN 中文版" src="https://img.shields.io/badge/CN-%E4%B8%AD%E6%96%87%E7%89%88-d32f2f?style=flat-square" height="24" /></a>
 </p>
 
 EasySync keeps your Obsidian vault in sync across your computer, phone, and tablet.
@@ -17,7 +17,7 @@ Two-way and one-way sync modes are both supported.
 
 ## Table of contents
 
-- [1. Installation & first sync](#1-installation--first-sync)
+- [1. Installation and usage](#1-installation-and-usage)
 - [2. Data and privacy](#2-data-and-privacy)
 - [3. Configuration and sync scope](#3-configuration-and-sync-scope)
 - [4. How conflicts are handled](#4-how-conflicts-are-handled)
@@ -26,7 +26,7 @@ Two-way and one-way sync modes are both supported.
 - [7. FAQ](#7-faq)
 - [8. License and support](#8-license-and-support)
 
-## 1. Installation & first sync
+## 1. Installation and usage
 
 > [!WARNING]
 > **Read this first**
@@ -54,7 +54,7 @@ Then enable EasySync in Obsidian.
 
 ### 1.2 Prepare your vault
 
-Keep an independent backup of important vaults before you start. Where the vault should live and how to name it on each device: see items 1 and 4 of [**Read this first**](#1-installation--first-sync) at the top.
+Keep an independent backup of important vaults before you start. Where the vault should live and how to name it on each device: see items 1 and 4 of [**Read this first**](#1-installation-and-usage) at the top.
 
 ### 1.3 Sign in to OneDrive
 
@@ -80,6 +80,10 @@ If a new device has no content yet:
 If the cloud already contains EasySync state for a vault with the same name, the new device will be asked to join it; an upgrade from an older version may show a sync-method upgrade first — update EasySync on your other devices, then follow the on-screen confirmation.
 
 The first sync scans every file, computes fingerprints, and establishes a shared baseline, so it takes noticeably longer than later syncs on large vaults or slow networks. After that, syncs mainly check incremental changes, large files use chunked uploads, and mobile downloads are verified before replacing local files.
+
+### 1.5 Everyday usage
+
+After the first sync finishes, open the EasySync side panel from the ribbon or the command palette. It shows the current sync status, files waiting for a decision, and recent sync history; select **Sync now** there to run a manual sync at any time. Keep using each vault normally in Obsidian — EasySync detects local changes, and the enabled automatic sync channels can upload and download them without manual steps. If a device is offline, sync again once it is back online.
 
 ## 2. Data and privacy
 
@@ -253,7 +257,7 @@ Reopen Obsidian and verify that notes, attachments, and folders are complete bef
 
 EasySync is a cross-device file sync tool, not a real-time collaboration service; do not edit the same file on several devices at the same time either.
 
-The other two long-standing boundaries are not repeated here: do not mix EasySync with other sync tools (see item 1 of [**Read this first**](#1-installation--first-sync) at the top), and sync is not a substitute for an independent backup (see [section 2.3](#23-recovering-files-and-the-backup-boundary)).
+The other two long-standing boundaries are not repeated here: do not mix EasySync with other sync tools (see item 1 of [**Read this first**](#1-installation-and-usage) at the top), and sync is not a substitute for an independent backup (see [section 2.3](#23-recovering-files-and-the-backup-boundary)).
 
 ## 7. FAQ
 
