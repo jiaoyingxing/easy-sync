@@ -49,6 +49,10 @@ jobs:
     if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -90,3 +94,15 @@ jobs:
             fi
           done
           echo "all three assets match the build"
+
+      # Only a release event runs on the release tag, so this provenance is
+      # bound to the same commit that built the verified assets. Manual tag
+      # verification remains read-only.
+      - name: Attest release assets
+        if: github.event_name == 'release'
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            main.js
+            manifest.json
+            styles.css
