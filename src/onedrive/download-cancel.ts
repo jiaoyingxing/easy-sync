@@ -70,7 +70,10 @@ export function createDownloadSwitchControl(): DownloadSwitchControl {
  *
  * Returns the round signal unchanged when there is no per-download control, so
  * an ordinary download keeps the exact object it had before. The listener is
- * one-shot and never removed: both signals live only as long as this download.
+ * one-shot and never removed: this signature returns only the signal, so a
+ * long-lived round signal accumulates one listener per download. Callers that
+ * own a one-download lifetime should use {@link combineAbortSignalsDisposable}
+ * and dispose it when the download settles.
  */
 export function combineAbortSignals(
   round: AbortSignal | null,
@@ -85,6 +88,44 @@ export function combineAbortSignals(
   round.addEventListener("abort", abort, { once: true });
   local.addEventListener("abort", abort, { once: true });
   return controller.signal;
+}
+
+/** Combined signal plus the removal hook for the listeners it added. */
+interface DisposableAbortSignal {
+  readonly signal: AbortSignal;
+  /** Idempotent: removes the listeners from both source signals. */
+  dispose(): void;
+}
+
+/**
+ * Same combination as {@link combineAbortSignals}, but the caller can remove
+ * the listeners it added to the long-lived round signal once the per-download
+ * lifetime ends. Without this, every take-over-capable download left one
+ * `abort` listener on the round signal for the rest of the round.
+ */
+export function combineAbortSignalsDisposable(
+  round: AbortSignal | null,
+  local: AbortSignal | null,
+): DisposableAbortSignal {
+  const passthrough = (signal: AbortSignal | null): DisposableAbortSignal => ({
+    signal: signal as AbortSignal,
+    dispose: () => undefined,
+  });
+  if (local === null) return passthrough(round);
+  if (round === null || round === local) return passthrough(local);
+  if (round.aborted) return passthrough(round);
+  if (local.aborted) return passthrough(local);
+  const controller = new AbortController();
+  const abort = (): void => controller.abort();
+  round.addEventListener("abort", abort, { once: true });
+  local.addEventListener("abort", abort, { once: true });
+  return {
+    signal: controller.signal,
+    dispose: () => {
+      round.removeEventListener("abort", abort);
+      local.removeEventListener("abort", abort);
+    },
+  };
 }
 
 /**

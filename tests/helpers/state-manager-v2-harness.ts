@@ -172,6 +172,7 @@ export function makeHarness(input?: {
   readIndexedDbVaultInstanceId?: () => string | null;
   rotateIndexedDbVaultInstanceId?: () => string | null;
   diag?: PluginDataStore["diag"];
+  activeCloudBookDirectory?: string | null;
   createRemoteScopeRecoveryEvidenceStore?: NonNullable<
     PluginDataStore["createRemoteScopeRecoveryEvidenceStore"]
   >;
@@ -296,6 +297,9 @@ export function makeHarness(input?: {
     app: { vault: { adapter, configDir: ".obsidian" } },
     manifest: { id: "easy-sync", dir: paths.pluginDir },
     ...(input?.diag ? { diag: input.diag } : {}),
+    ...(input?.activeCloudBookDirectory !== undefined
+      ? { activeCloudBookDirectory: input.activeCloudBookDirectory }
+      : {}),
     ...(input?.indexedDbFactory || input?.indexedDbActive
       ? {
           indexedDbVaultInstanceId: vaultInstanceId.id,

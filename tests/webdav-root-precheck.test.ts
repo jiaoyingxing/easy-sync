@@ -105,7 +105,12 @@ function transport(remote: FakeRemote): WebDavTransport {
           status: 207,
           headers: { "content-type": "application/xml" },
           body: encode(multistatus(
-            (remote.rootEntries ?? []).map((entry) => ({ ...entry, size: 1 })),
+            [
+              // RFC 4918 §9.1：Depth 1 的 207 必须含被列举集合自身的响应；
+              // 客户端的 list() 以它作为「这是完整目录快照」的证据。
+              { path: ROOT, isFolder: true, size: 0 },
+              ...(remote.rootEntries ?? []).map((entry) => ({ ...entry, size: 1 })),
+            ],
           )),
         };
       }

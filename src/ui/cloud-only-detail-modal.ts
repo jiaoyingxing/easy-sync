@@ -79,6 +79,10 @@ export class CloudOnlyDetailModal extends EasySyncModal<CloudOnlyDetailChoice> {
   onOpen(): void {
     const { contentEl } = this;
     contentEl.empty();
+    // Compatibility marker for the Android 1.15.0 destructive-button fallback:
+    // the shared rule targets prompt modals, and this card's remove-record
+    // button is the tinted destructive tier when the cloud copy is missing.
+    this.modalEl.addClass("easy-sync-prompt-modal");
     this.setTitle(this.t("cloudOnly.detail.title"));
 
     const name = this.facts.path.slice(this.facts.path.lastIndexOf("/") + 1);

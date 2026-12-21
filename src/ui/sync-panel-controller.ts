@@ -335,6 +335,7 @@ export class SyncPanelController {
       mixedPending: "notice.sync.mixedPending",
       review: "notice.sync.review",
       cancelled: "notice.sync.cancelled",
+      paused: "result.v2RemoteRepositoryMissing",
       failed: "notice.sync.failed",
       authExpired: "notice.sync.authExpired",
     };
@@ -345,6 +346,7 @@ export class SyncPanelController {
       mixedPending: NOTICE_PRIORITY.attention,
       review: NOTICE_PRIORITY.attention,
       cancelled: NOTICE_PRIORITY.action,
+      paused: NOTICE_PRIORITY.attention,
       failed: NOTICE_PRIORITY.failure,
       authExpired: NOTICE_PRIORITY.critical,
     };

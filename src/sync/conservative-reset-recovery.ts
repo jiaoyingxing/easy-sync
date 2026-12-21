@@ -207,6 +207,50 @@ function conservativeResetReceiptMatchesIntent(
   }
 }
 
+type ReceiptBaseUpsert = NonNullable<
+  Readonly<MutationLedgerEntryV1>["receipt"]
+>["checkpoint"]["baseUpserts"][number];
+type ReceiptRemoteUpsert = NonNullable<
+  Readonly<MutationLedgerEntryV1>["receipt"]
+>["checkpoint"]["remoteUpserts"][number];
+
+interface HintProvenMoveShapeArgs {
+  intent: Extract<Readonly<MutationLedgerEntryV1>["intent"], { version: 1 }>;
+  base: ReceiptBaseUpsert;
+  remote: ReceiptRemoteUpsert;
+  hintRemovals: readonly string[];
+}
+
+/** Host-rename hint shape: base = pre-move common content (the anchor),
+ *  remote = moved identity with the same size. The hint names the identity. */
+function isHintProvenMoveShape(args: HintProvenMoveShapeArgs): boolean {
+  const { intent, base, remote, hintRemovals } = args;
+  if (!intent.expectedLocal.exists || !intent.expectedRemote.exists) return false;
+  return hintRemovals.includes(intent.expectedRemote.driveId)
+    && base.size === remote.size
+    && base.size === intent.expectedRemote.size
+    && (
+      intent.expectedRemote.sha256Hash === undefined
+      || base.hash.toLowerCase()
+        === intent.expectedRemote.sha256Hash.toLowerCase()
+    );
+}
+
+/** Same-round move + edited upload: base is the edited local bytes and the
+ *  remote read-back matches them; only the hint marker names the identity. */
+function isHintProvenCompositeShape(args: HintProvenMoveShapeArgs): boolean {
+  const { intent, base, remote, hintRemovals } = args;
+  if (!intent.expectedLocal.exists || !intent.expectedRemote.exists) return false;
+  return hintRemovals.includes(intent.expectedRemote.driveId)
+    && base.hash.toLowerCase() === intent.expectedLocal.hash.toLowerCase()
+    && base.size === intent.expectedLocal.size
+    && base.size === remote.size
+    && (
+      remote.sha256Hash === undefined
+      || remote.sha256Hash.toLowerCase() === base.hash.toLowerCase()
+    );
+}
+
 /**
  * Decide whether one rename/move receipt is an admissible settlement of its
  * intent: both sides must exist, the checkpoint must bind the moved identity
@@ -256,26 +300,22 @@ function conservativeResetRenameOrMoveReceiptMatchesIntent(args: {
   // preserved remote bytes still match the base size (and the planned remote
   // hash when Graph supplied one). Every other field stays exactly as the
   // pure-move shapes require.
-  const hintProvenMove = hintRemovals.includes(intent.expectedRemote.driveId)
-    && base.size === remote.size
-    && base.size === intent.expectedRemote.size
-    && (
-      intent.expectedRemote.sha256Hash === undefined
-      || base.hash.toLowerCase()
-        === intent.expectedRemote.sha256Hash.toLowerCase()
-    );
+  const hintProvenMove = isHintProvenMoveShape({
+    intent,
+    base,
+    remote,
+    hintRemovals,
+  });
   // Same-round composite (move + edited upload in one receipt): the base is
   // the edited local bytes (size may differ from the pre-move remote), the
   // upload read-back produced the remote entry, and the hint marker names the
   // moved identity. This shape is only admissible with the hint marker.
-  const hintProvenComposite = hintRemovals.includes(intent.expectedRemote.driveId)
-    && base.hash.toLowerCase() === intent.expectedLocal.hash.toLowerCase()
-    && base.size === intent.expectedLocal.size
-    && base.size === remote.size
-    && (
-      remote.sha256Hash === undefined
-      || remote.sha256Hash.toLowerCase() === base.hash.toLowerCase()
-    );
+  const hintProvenComposite = isHintProvenCompositeShape({
+    intent,
+    base,
+    remote,
+    hintRemovals,
+  });
   // A1 alignment proof from the execution chain: the local target was
   // rewritten with the exact remote bytes after a followed move (cTag
   // evidence path, Graph returned no SHA-256). The marker is the execution
@@ -358,6 +398,66 @@ function conservativeResetRenameOrMoveReceiptMatchesIntent(args: {
         === intent.expectedRemote.sha256Hash.toLowerCase()
     )
   ) || hintProvenMove || hintProvenComposite || remoteAlignedShape;
+}
+
+/**
+ * Bind a committed pre-move anchor to a hint-proven followed move/rename
+ * receipt. F46: the planner keeps the local edit in `expectedLocal` and the
+ * receipt records the anchor content as its base at the TARGET path, while
+ * the committed anchor still sits at `intent.sourcePath`. The generic
+ * same-path receipt match in the capsule cannot find that base; mirror the
+ * hint-proven shapes instead. The hint marker must name the identity and the
+ * anchor must be the one the receipt's move started from (source path +
+ * pre-move identity; the base content for a plain hint move, or the intent's
+ * pre-move remote version for the composite move+upload).
+ */
+export function conservativeResetAnchorMatchesHintProvenMove(
+  anchor: Readonly<SyncAnchorV2>,
+  record: Readonly<MutationLedgerEntryV1>,
+): boolean {
+  const intent = record.intent;
+  const checkpoint = record.receipt?.checkpoint;
+  if (
+    !checkpoint
+    || intent.version !== 1
+    || (intent.action !== "moveLocal" && intent.action !== "renameRemote")
+    || !intent.sourcePath
+    || !intent.expectedLocal.exists
+    || !intent.expectedRemote.exists
+  ) return false;
+  if (
+    normalizeRemotePathKey(anchor.lastPath)
+      !== normalizeRemotePathKey(intent.sourcePath)
+    || anchor.remoteId !== intent.expectedRemote.driveId
+  ) return false;
+  const targetKey = normalizeRemotePathKey(intent.path);
+  const base = checkpoint.baseUpserts.find(
+    (entry) => normalizeRemotePathKey(entry.path) === targetKey,
+  );
+  const remote = checkpoint.remoteUpserts.find(
+    (entry) => normalizeRemotePathKey(entry.path) === targetKey,
+  );
+  if (!base || !remote || base.eTag !== remote.eTag) return false;
+  const pathIdentity = intent.identityMode === "path";
+  if (
+    pathIdentity
+      ? remote.driveId !== intent.path
+      : remote.driveId !== intent.expectedRemote.driveId
+  ) return false;
+  const hintRemovals = checkpoint.fileMoveHintRemovals ?? [];
+  const shape = { intent, base, remote, hintRemovals };
+  if (isHintProvenMoveShape(shape)) {
+    return anchor.contentHash.toLowerCase() === base.hash.toLowerCase()
+      && anchor.size === base.size;
+  }
+  if (!isHintProvenCompositeShape(shape)) return false;
+  return anchor.remoteETag === intent.expectedRemote.eTag
+    && anchor.size === intent.expectedRemote.size
+    && (
+      intent.expectedRemote.sha256Hash === undefined
+      || anchor.contentHash.toLowerCase()
+        === intent.expectedRemote.sha256Hash.toLowerCase()
+    );
 }
 
 /**

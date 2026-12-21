@@ -9,9 +9,12 @@ import {
 import {
   sameSyncScope,
   type BaseFileEntry,
+  type FileConsolidationSettlementV2,
   type MutationAction,
   type MutationCheckpointV1,
+  type MutationIntentV1,
   type MutationLedgerEntryV1,
+  type MutationReceiptV1,
   type MutationStateEffectV1,
   type ReceiptedRenameAnchorCollisionEvidenceV1,
   type RemoteFileEntry,
@@ -592,6 +595,157 @@ function isFolderMutationIntentForReceiptValidation(
   intent: MutationLedgerEntryV1["intent"],
 ): intent is Extract<MutationLedgerEntryV1["intent"], { version: 2 }> {
   return intent.version === 2;
+}
+
+/**
+ * Synthesize the single converged-move commit for a two-step settlement:
+ * the winner's receipt proves the created side at its actual path, the
+ * loser's receipt proves the retired side at the other path, and the reducer
+ * sees one upload-with-source checkpoint. The orientation differs by record
+ * action (`renameRemote` keeps the local copy at `path`, `moveLocal` keeps
+ * it at `sourcePath`), so both paths come from the reviewed step intents.
+ *
+ * Pure over the read-only `envelope`; a missing envelope fails closed with the
+ * same authority error the state manager raised before this move.
+ */
+export function buildFileConsolidationCommitV1(
+  record: Readonly<MutationLedgerEntryV1>,
+  manual: Readonly<FileConsolidationSettlementV2>,
+  envelope: SyncStateEnvelopeV2 | null,
+): { intent: MutationIntentV1; receipt: MutationReceiptV1 } {
+  const [first, second] = manual.steps;
+  if (!first.receipt || !second.receipt) {
+    throw new Error(
+      `File consolidation steps are incomplete: ${record.intent.operationId}`,
+    );
+  }
+  const keepLocal = manual.choice === "keep-local";
+  const winnerPath = first.intent.path;
+  const loserPath = second.intent.path;
+  const recordPaths = [record.intent.path, record.intent.sourcePath];
+  if (
+    !winnerPath
+    || !loserPath
+    || winnerPath === loserPath
+    || !recordPaths.includes(winnerPath)
+    || !recordPaths.includes(loserPath)
+  ) {
+    throw new Error(
+      `File consolidation paths are incomplete: ${record.intent.operationId}`,
+    );
+  }
+  const winnerBase = first.receipt.checkpoint.baseUpserts[0];
+  if (!winnerBase || winnerBase.path !== winnerPath) {
+    throw new Error(
+      `File consolidation create receipt is missing: ${record.intent.operationId}`,
+    );
+  }
+  const checkpoint: MutationCheckpointV1 = {
+    baseUpserts: [winnerBase],
+    baseRemovals: keepLocal
+      ? [...second.receipt.checkpoint.baseRemovals]
+      : [loserPath],
+    remoteUpserts: [],
+    remoteDeletes: keepLocal
+      ? [...second.receipt.checkpoint.remoteDeletes]
+      : [loserPath],
+    pendingConflictRemovals: [
+      ...first.receipt.checkpoint.pendingConflictRemovals,
+      ...second.receipt.checkpoint.pendingConflictRemovals,
+    ],
+    pendingDeleteRemovals: [
+      ...first.receipt.checkpoint.pendingDeleteRemovals,
+      ...second.receipt.checkpoint.pendingDeleteRemovals,
+    ],
+  };
+  let expectedRemote: MutationIntentV1["expectedRemote"];
+  if (keepLocal) {
+    const winnerRemote = first.receipt.checkpoint.remoteUpserts[0];
+    if (!winnerRemote || winnerRemote.path !== winnerPath) {
+      throw new Error(
+        `File consolidation upload receipt is missing: ${record.intent.operationId}`,
+      );
+    }
+    checkpoint.remoteUpserts.push(winnerRemote);
+    expectedRemote = {
+      exists: true,
+      driveId: winnerRemote.driveId,
+      eTag: winnerRemote.eTag,
+      size: winnerRemote.size,
+      ...(winnerRemote.sha256Hash
+        ? { sha256Hash: winnerRemote.sha256Hash }
+        : {}),
+    };
+  } else {
+    if (!envelope) {
+      throw new Error("File consolidation requires active V2 authority");
+    }
+    const pathById = projectRemoteIndexV2(envelope.remoteIndex);
+    const remoteId = [...pathById.entries()].find(
+      ([, path]) => path === winnerPath,
+    )?.[0];
+    const node = remoteId
+      ? envelope.remoteIndex.itemsById[remoteId]
+      : undefined;
+    if (
+      !node
+      || node.kind !== "file"
+      || node.eTag === undefined
+      || node.cTag === undefined
+      || node.size === undefined
+      || node.mtime === undefined
+    ) {
+      throw new Error(
+        `File consolidation remote winner is missing: ${winnerPath}`,
+      );
+    }
+    checkpoint.remoteUpserts.push({
+      path: winnerPath,
+      driveId: node.id,
+      parentId: node.parentId,
+      size: node.size,
+      mtime: node.mtime,
+      eTag: node.eTag,
+      cTag: node.cTag,
+      ...(node.contentHash ? { sha256Hash: node.contentHash } : {}),
+      ...(node.quickXorHash ? { quickXorHash: node.quickXorHash } : {}),
+    });
+    expectedRemote = {
+      exists: true,
+      driveId: node.id,
+      eTag: node.eTag,
+      size: node.size,
+      ...(node.contentHash ? { sha256Hash: node.contentHash } : {}),
+    };
+  }
+  const intent: MutationIntentV1 = {
+    version: 1,
+    operationId: `${record.intent.operationId}-consolidation`,
+    planRevision: record.intent.planRevision,
+    scope: { ...record.intent.scope },
+    action: "upload",
+    path: winnerPath,
+    sourcePath: loserPath,
+    expectedLocal: {
+      exists: true,
+      hash: winnerBase.hash,
+      size: winnerBase.size,
+    },
+    expectedRemote,
+    createdAt: manual.selectedAt,
+  };
+  return {
+    intent,
+    receipt: {
+      version: 1,
+      operationId: intent.operationId,
+      completedAt: Math.max(
+        first.receipt.completedAt,
+        second.receipt.completedAt,
+      ),
+      checkpoint,
+    },
+  };
 }
 
 /**

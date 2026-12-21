@@ -578,11 +578,17 @@ function createController(
     parent: FolderLike | null,
   ): TFile | null => {
     const real = findAnyRealFile(app);
-    if (!real) return null;
+    // An empty vault has no real file to borrow a prototype from, but released
+    // rows must still render (all user files released + reload, or a restored
+    // session on an empty vault). Fall back to the host's own `TFile.prototype`
+    // so the stand-in keeps the same class identity and host field lookups.
+    const prototype: object = ((real
+      ? Object.getPrototypeOf(real)
+      : null) as object | null) ?? TFile.prototype;
     // `Object.create` is typed `any`; the cast happens once, here, so the rest
     // of the function works on a concrete shape.
     const next: Record<string, unknown> = Object.create(
-      Object.getPrototypeOf(real) as object,
+      prototype,
     ) as Record<string, unknown>;
     const name = record.path.slice(record.path.lastIndexOf("/") + 1);
     const dot = name.lastIndexOf(".");
@@ -1895,8 +1901,10 @@ function createController(
     // Reason only: the row title already carries the name.
     const tooltip = label;
     let current = scopeIconByRow.get(row);
-    if (current && current.host !== host) {
-      // The host rebuilt the row shell; the old badge went with the old DOM.
+    if (current && (current.host !== host || current.icon.parentNode !== host)) {
+      // The host rebuilt the row shell or cleared its children while keeping
+      // the same `selfEl`; the old badge is detached and must be re-created
+      // instead of reusing a node nobody can see.
       removeScopeIcon(row);
       current = undefined;
     }

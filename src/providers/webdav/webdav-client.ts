@@ -34,6 +34,7 @@ import {
   assertWebDavProbeSecurity,
   WEBDAV_MIN_TRANSFER_BYTES_PER_SECOND,
   WEBDAV_PROPFIND_BODY,
+  WebDavProtocolError,
   type WebDavHttpResponse,
   type WebDavMultiStatusEntry,
   type WebDavPlatform,
@@ -245,6 +246,9 @@ export interface WebDavListResult extends Array<WebDavResourceStat> {
    * 服务器用 `Link: rel="next"` 分页时，跟随到没有 next 的最后一页即为完整。
    * 总响应条目达到 `WEBDAV_LIST_RESPONSE_HARD_CAP` 时 false（内存护栏），
    * 调用方必须 fail-closed，不得据此推断删除。
+   *
+   * 207 中任一条目（含集合自身）不是 2xx 或缺状态时 `list()` 直接抛错，
+   * 不通过 `complete=false` 返回部分列表，因此这里只表示分页／上限完整性。
    */
   readonly complete: boolean;
   /** multistatus 的全部 response 条目数（含每页的集合自身）。 */
@@ -691,17 +695,56 @@ export class WebDavClient {
     }
   }
 
-  /** PROPFIND Depth 0；不存在返回 null。 */
-  async stat(relativePath = ""): Promise<WebDavResourceStat | null> {
+  /**
+   * PROPFIND Depth 0；不存在返回 null。
+   *
+   * `requireRootPresent` 供把「null＝对象不存在」当删前证据的元数据读使用：
+   * 目标路径缺席时再确认根集合仍在。根自身缺席（或不再是集合）抛
+   * `WebDavRootMissingError`，不把「根消失」折成 `null`；默认 false，保持既有
+   * `stat("")` 的「缺失可创建」语义不变。
+   */
+  async stat(
+    relativePath = "",
+    options: { readonly requireRootPresent?: boolean } = {},
+  ): Promise<WebDavResourceStat | null> {
     const absolute = this.resolve(relativePath);
     const result = await this.propfind(absolute, "0");
-    if (result.response.status === 404) return null;
+    if (result.response.status === 404) {
+      return await this.absentStatResult(relativePath, options);
+    }
     if (result.response.status !== 207) {
       this.throwFor(result.response);
     }
     const self = result.entries.find((entry) => entry.path === absolute) ?? result.entries[0];
-    if (!self || self.status === 404) return null;
+    if (!self || self.status === 404) {
+      return await this.absentStatResult(relativePath, options);
+    }
+    if (!isWebDavSuccessStatus(self.status)) {
+      // 207 包着非 2xx 条目（例如只有 403 propstat）时资源状态未知；
+      // 返回 stat 会把错误条目当成存在，返回 null 又会被当成已删除。
+      throw webDavRemoteError({
+        status: self.status,
+        headers: result.response.headers,
+        now: this.now(),
+      });
+    }
     return this.toStat(self);
+  }
+
+  /** Depth-0 缺席结果：默认就是「对象不存在」；元数据读要求根仍在时区分根缺失。 */
+  private async absentStatResult(
+    relativePath: string,
+    options: { readonly requireRootPresent?: boolean },
+  ): Promise<null> {
+    if (options.requireRootPresent !== true) return null;
+    if (this.resolve(relativePath) === this.rootPath) {
+      throw new WebDavRootMissingError(this.rootPath);
+    }
+    const root = await this.stat("");
+    if (!root || root.kind !== "collection") {
+      throw new WebDavRootMissingError(this.rootPath);
+    }
+    return null;
   }
 
   /**
@@ -710,6 +753,9 @@ export class WebDavClient {
    * 服务器显式给出 `Link: …; rel="next"` 时逐页跟随；只接受同 origin、
    * 同一集合路径的 next 链接；跨集合、循环、页数超限、同路径事实冲突都
    * 整轮失败（`WebDavPaginationError`），不把部分列表交给调用方推断删除。
+   * 任一响应条目（含集合自身）不是 2xx 时同样整轮失败（`RemoteError`，
+   * `webdav-listing-entry-error`），不静默丢弃后声称列表完整；缺状态条目
+   * 由解析器抛 `WebDavProtocolError`，在进入本循环前已失败。
    *
    * `complete` 的口径：无 `Link` 的单页按 RFC 4918 §9.1 视为完整（标准要求
    * Depth-1 返回集合的全部成员，没有分页/部分响应机制）；总响应条目达到
@@ -747,9 +793,42 @@ export class WebDavClient {
       pageCount += 1;
       responseEntryCount += result.entries.length;
 
+      // RFC 4918 §9.1：Depth 1 的 207 必须包含被列举集合自身的响应。缺了它，
+      // 空 207／只含一个文件条目的 207 会被下面的循环过滤成 `[] complete=true`，
+      // 调用方就会把「文件被当集合列」或「响应没有自身证据」当成空目录快照。
+      let sawCollectionSelf = false;
       for (const entry of result.entries) {
-        if (entry.path === absolute) continue;
-        if (entry.status !== 0 && !isWebDavSuccessStatus(entry.status)) continue;
+        if (!isWebDavSuccessStatus(entry.status)) {
+          if (entry.path === absolute) {
+            // 集合自身条目报错就是这次列表请求的结果（404 让根缺失／目录
+            // 消失走既有分支），不能被当成「空目录」。
+            throw webDavRemoteError({
+              status: entry.status,
+              headers: result.response.headers,
+              now: this.now(),
+            });
+          }
+          // 逐项 403/404/5xx 等都不能当作「该子项不存在」而丢弃：缺一项的
+          // 列表若返回给调用方，会被当成完整快照并据此推断远端删除。
+          // 统一按冲突式列表失败处理（不能是 NotFound：上游会把 NotFound
+          // 解释成目录已删除并丢弃缓存子树）。
+          throw new RemoteError(
+            RemoteErrorType.Conflict,
+            `WebDAV listing for ${absolute} contains an unusable response entry for ${entry.path} (HTTP ${entry.status})`,
+            409,
+            null,
+            "webdav-listing-entry-error",
+          );
+        }
+        if (entry.path === absolute) {
+          if (!entry.isCollection) {
+            throw new WebDavProtocolError(
+              `WebDAV Depth-1 listing for ${absolute} returned a non-collection self-entry; refusing to treat it as a directory listing`,
+            );
+          }
+          sawCollectionSelf = true;
+          continue;
+        }
         // Depth 1 只接受被列举集合的直接子项；越界或嵌套条目不能混进这一层。
         const childPrefix = absolute === "/" ? "/" : `${absolute}/`;
         if (!entry.path.startsWith(childPrefix)) continue;
@@ -771,6 +850,11 @@ export class WebDavClient {
         }
         seenAtPage.set(stat.path, { page: pageCount, stat });
         out.push(stat);
+      }
+      if (!sawCollectionSelf) {
+        throw new WebDavProtocolError(
+          `WebDAV Depth-1 listing for ${absolute} did not include the collection self-entry; refusing to treat it as a complete listing`,
+        );
       }
 
       // 硬上限是内存护栏：达到后不再跟随下一页，也不把已收集部分当完整。
@@ -1339,7 +1423,19 @@ export class WebDavClient {
     const response = await this.send("MKCOL", absolute);
     if (isWebDavCollectionExistsStatus(response.status)) {
       this.ensuredCollections.add(key);
-      if (response.status !== 405) this.createdCollections.add(key);
+      // A 201 only proves "newly created" when this server reports an existing
+      // collection as 405 (`mkcolSingleLevel`). Servers that answer 201 for an
+      // already-existing collection (`mkcol-existing-201`) make 201 ambiguous:
+      // recording that as "created this session" would let
+      // `cleanupStaleTemporaryFiles` skip listing `.easy-sync/tmp` and leave a
+      // previous session's staged temp files behind. When in doubt we do not
+      // claim creation and the cleanup lists the directory.
+      if (
+        response.status !== 405
+        && this.protocolFacts?.mkcolSingleLevel === true
+      ) {
+        this.createdCollections.add(key);
+      }
       return;
     }
     this.throwFor(response);
@@ -1443,8 +1539,10 @@ export class WebDavClient {
       ? (options.olderThanMs as number)
       : WEBDAV_TEMP_FILE_MAX_AGE_MS;
     if (this.createdCollections.has(directory)) {
-      // We created this directory in the current session, so it cannot hold a
-      // stale temporary file from an earlier run. Skip the listing.
+      // `createdCollections` only holds collections whose MKCOL 201/204 was
+      // proven to mean "newly created" (strict MKCOL answers 405 when it already
+      // exists), so this directory cannot hold a stale temp file from an earlier
+      // run. Skip the listing.
       return {
         directory,
         directoryPresent: true,

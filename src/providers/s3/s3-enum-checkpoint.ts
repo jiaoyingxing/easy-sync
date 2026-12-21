@@ -3,17 +3,19 @@
  *
  * 规则（设计 §5.3）：
  * - 每轮 LIST 有页数预算；超预算时写入 `{prefix, continuationToken, startedAt,
- *   pages}`，本轮 `complete=false`、**零删除**，下一轮从 token 继续；
+ *   pages, seenKeys}`，本轮 `complete=false`、**零删除**，下一轮从 token 继续；
  * - 同页重复 key 去重（last-wins）；跨页重复视为列举异常，`complete=false`、
  *   零删除；
  * - token 被服务端拒绝（`InvalidArgument`）或缓存损坏 ⇒ 从头重列，仍零删除；
+ * - 续点携带已见 key 集合；恢复时先灌入，恢复轮仍能发现跨页重复。缺少
+ *   `seenKeys` 的续点无法证明已见边界，视为损坏并从头上重列；
  * - 只有走到 `IsTruncated=false` 的那一轮才允许 `complete=true`。
  *
  * 本模块不写文件：调用方注入存储端口（S2 使用 `runtime/cache/s3-enum.json`）。
  * 缓存损坏不是同步权威，不得因为读失败就产生删除。
  */
 import { RemoteErrorType } from "../../remote/errors";
-import { S3Error } from "./s3-errors";
+import { S3Error, s3ProtocolError } from "./s3-errors";
 
 export interface S3ListedObject {
   readonly key: string;
@@ -43,6 +45,8 @@ export interface S3EnumCheckpointV1 {
   readonly continuationToken: string;
   readonly startedAt: string;
   readonly pages: number;
+  /** 本续点之前各页已见到的 key；恢复轮用它继续检测跨页重复。 */
+  readonly seenKeys: readonly string[];
 }
 
 export type S3EnumRestartReason = "none" | "corrupt" | "token-rejected";
@@ -88,6 +92,12 @@ export function parseS3EnumCheckpoint(
   if (typeof record.continuationToken !== "string" || record.continuationToken.length === 0) return null;
   if (typeof record.startedAt !== "string" || !Number.isFinite(Date.parse(record.startedAt))) return null;
   if (typeof record.pages !== "number" || !Number.isInteger(record.pages) || record.pages <= 0) return null;
+  if (
+    !Array.isArray(record.seenKeys)
+    || !record.seenKeys.every((key): key is string => typeof key === "string")
+  ) {
+    return null;
+  }
   return {
     schemaVersion: 1,
     providerKind: "s3",
@@ -96,6 +106,7 @@ export function parseS3EnumCheckpoint(
     continuationToken: record.continuationToken,
     startedAt: record.startedAt,
     pages: record.pages,
+    seenKeys: [...record.seenKeys],
   };
 }
 
@@ -108,6 +119,7 @@ export function serializeS3EnumCheckpoint(checkpoint: S3EnumCheckpointV1): strin
     continuationToken: checkpoint.continuationToken,
     startedAt: checkpoint.startedAt,
     pages: checkpoint.pages,
+    seenKeys: [...checkpoint.seenKeys],
   });
 }
 
@@ -118,9 +130,9 @@ function isInvalidTokenError(error: unknown): boolean {
 /**
  * 驱动一轮完整列举。调用方的 `listPage(undefined)` 必须从第一页开始。
  *
- * 注意：续点只保存 token（设计 §5.3 的固定载荷），不保存已经列出的对象；
- * 上一轮返回的对象由调用方负责并入索引。续点轮次的结果只包含从 token 之后
- * 的页，不能单独当作完整索引使用。
+ * 注意：续点只保存 token 与已见 key 集合（用于跨页重复检测），不保存对象
+ * 内容；上一轮返回的对象由调用方负责并入索引。续点轮次的结果只包含从 token
+ * 之后的页，不能单独当作完整索引使用。
  *
  * 任何异常路径都返回 `complete=false` 并保留已有对象快照；删除由上层按
  * `deletionPermitted` 决定，不能把「没列全」当「远端删了」。
@@ -144,6 +156,7 @@ export async function runS3Enumeration(
   let checkpointWritten = false;
   let restoredStartedAt: string | null = null;
   let restoredPages = 0;
+  let seenKeys = new Set<string>();
 
   if (options.store) {
     let raw: string | null = null;
@@ -162,6 +175,7 @@ export async function runS3Enumeration(
         resumed = true;
         restoredStartedAt = checkpoint.startedAt;
         restoredPages = checkpoint.pages;
+        seenKeys = new Set(checkpoint.seenKeys);
       } else {
         restartReason = "corrupt";
         await clearStore(options.store);
@@ -170,7 +184,6 @@ export async function runS3Enumeration(
   }
 
   const objects = new Map<string, S3ListedObject>();
-  let seenKeys = new Set<string>();
   let pages = 0;
   let crossPageDuplicate = false;
   let restartedAfterTokenRejection = false;
@@ -201,6 +214,9 @@ export async function runS3Enumeration(
       }
       throw error;
     }
+    if (typeof page.isTruncated !== "boolean") {
+      throw s3ProtocolError("S3 ListObjectsV2 page is missing a boolean IsTruncated");
+    }
     pages += 1;
     const pageKeys = new Set<string>();
     for (const object of page.objects) {
@@ -215,6 +231,11 @@ export async function runS3Enumeration(
       break;
     }
     if (!page.isTruncated) {
+      if ((page.nextContinuationToken?.trim().length ?? 0) > 0) {
+        throw s3ProtocolError(
+          "S3 ListObjectsV2 page has a continuation token with IsTruncated=false",
+        );
+      }
       complete = true;
       if (options.store) await clearStore(options.store);
       break;
@@ -236,6 +257,7 @@ export async function runS3Enumeration(
           continuationToken: nextToken,
           startedAt: restoredStartedAt ?? now().toISOString(),
           pages: totalPages,
+          seenKeys: [...seenKeys],
         };
         try {
           await options.store.write(serializeS3EnumCheckpoint(checkpoint));

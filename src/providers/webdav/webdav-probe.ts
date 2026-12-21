@@ -258,7 +258,10 @@ export interface WebDavMultiStatusEntry {
   readonly href: string;
   /** 解码后的绝对路径。 */
   readonly path: string;
-  /** `response/status` 或 `propstat/status` 的 HTTP 码；缺失为 0。 */
+  /**
+   * `response/status` 或 `propstat/status` 的 HTTP 码。只有 2xx `propstat`
+   * 才代表成功描述；错误 propstat-only 条目保留其错误码；缺状态不产出条目。
+   */
   readonly status: number;
   readonly isCollection: boolean;
   readonly eTag: string | null;
@@ -268,8 +271,15 @@ export interface WebDavMultiStatusEntry {
 }
 
 /**
- * 解析 `207 Multistatus`。根元素不是 `multistatus` 或条目缺 `href` 时抛
- * `WebDavProtocolError`——不返回半份结果。
+ * 解析 `207 Multistatus`。根元素不是 `multistatus`、条目缺 `href` 或缺状态
+ * （response/status 与 propstat/status 都缺失）时抛 `WebDavProtocolError`——
+ * 不返回半份结果，也不把缺状态条目当成正常资源。
+ *
+ * 只有 2xx `propstat` 才能提供属性与「资源存在」证据：混合 propstat 时不能被
+ * 另一个错误 propstat 覆盖成不存在，错误 propstat 的 `<prop>` 也不会被读取。
+ * 没有 2xx propstat 时按条目错误处理（response 的显式非 2xx 状态优先，否则取
+ * 首个 propstat 状态）；即使 response/status 写 200，错误 propstat-only 也
+ * 不算成功。
  */
 export function parseWebDavMultiStatus(
   xml: string,
@@ -296,21 +306,43 @@ export function parseWebDavMultiStatus(
       throw new WebDavProtocolError("WebDAV multistatus response is missing href");
     }
     const propstats = findChildren(response, "propstat");
-    let status = parseStatusLine(childText(response, "status"));
+    const responseStatus = parseStatusLine(childText(response, "status"));
+    let firstPropstatStatus: number | null = null;
+    let status: number | null = null;
     let props: XmlElement | null = null;
+    let hasSuccessPropstat = false;
     for (const propstat of propstats) {
       const propstatStatus = parseStatusLine(childText(propstat, "status"));
-      if (propstatStatus !== null && propstatStatus >= 200 && propstatStatus < 300) {
+      if (propstatStatus === null) continue;
+      if (firstPropstatStatus === null) firstPropstatStatus = propstatStatus;
+      if (
+        propstatStatus >= 200
+        && propstatStatus < 300
+        && !hasSuccessPropstat
+      ) {
         // 2xx propstat 是「资源存在」的直接证据；混合 propstat 时不能被
         // 另一个 404 propstat 覆盖成「不存在」。
-        if (props === null) props = findChild(propstat, "prop");
-        status = propstatStatus;
-      } else if (status === null && propstatStatus !== null) {
+        hasSuccessPropstat = true;
+        props = findChild(propstat, "prop");
         status = propstatStatus;
       }
     }
-    if (props === null && propstats.length > 0) {
-      props = findChild(propstats[0], "prop");
+    if (!hasSuccessPropstat) {
+      if (propstats.length > 0) {
+        // 只有错误 propstat：不读取错误 propstat 的 <prop>，也不让
+        // response/status 的 2xx 把错误 propstat-only 条目洗成成功。
+        status = responseStatus !== null
+          && !(responseStatus >= 200 && responseStatus < 300)
+          ? responseStatus
+          : firstPropstatStatus;
+      } else {
+        status = responseStatus;
+      }
+    }
+    if (status === null) {
+      throw new WebDavProtocolError(
+        `WebDAV multistatus response has no status: ${href}`,
+      );
     }
     const resourceType = props ? findChild(props, "resourcetype") : null;
     const rawLength = props ? childText(props, "getcontentlength") : null;
@@ -318,7 +350,7 @@ export function parseWebDavMultiStatus(
     entries.push({
       href,
       path: decodeWebDavHref(href, baseUrl),
-      status: status ?? 0,
+      status,
       isCollection: resourceType !== null && findChild(resourceType, "collection") !== null,
       eTag: props ? childText(props, "getetag") : null,
       contentLength: Number.isFinite(contentLength) ? contentLength : null,
@@ -957,7 +989,12 @@ export async function probeWebDavCapabilities(
       notifyStage(config, "reuse:done");
       return verified;
     }
-    // 复核失败 → 回落完整探针，阶段从这里重新按完整流程报。
+    // 复核失败 → 回落完整探针，阶段从这里重新按完整流程报。完整探针是一次
+    // 全新的证据采集：小探针的瞬态失败与观察记录不得泄漏进它的 uncertain /
+    // stale 判定（否则一次小探针抖动会让完整探针的成功结论也被标成待确认）。
+    ctx.transientFailure = false;
+    ctx.trackTransientFailures = true;
+    ctx.observations.length = 0;
   }
   return await probeFullCapabilities(ctx, config, {
     identity,
@@ -1135,8 +1172,10 @@ interface SafetyProbeState {
  *    目标字节未变（2026-11-29 补：这一项曾被误当观测事实）；
  * 5. 条件删除：DELETE 上的陈旧 `If-Match` 被拒（同样曾被误当观测事实）。
  *
- * 返回 null 表示「不能只靠画像」——复核跑不起来、或结果与画像冲突——调用方
- * 必须退回完整探针。任何分支都先清理探针对象并复扫残留。
+ * 返回 null 表示「不能只靠画像」——复核跑不起来、任一安全位未真正测到（例如
+ * 检查被瞬态失败打断）、或结果与画像冲突——调用方必须退回完整探针；未测出
+ * 的位不得在 cached 模式下被当成干净的 `false` 持久化。任何分支都先清理探针
+ * 对象并复扫残留。
  */
 async function probeSafetySubset(
   ctx: ProbeContext,
@@ -1156,9 +1195,15 @@ async function probeSafetySubset(
     moveChecked: false,
     deleteChecked: false,
   };
+  let transientDuringChecks = false;
   try {
     await runSafetyChecks(ctx, state);
   } finally {
+    // Cleanup and the residual scan run after every safety fact is fixed; their
+    // own transient failures must not mark the subset inconclusive. Snapshot the
+    // safety-phase flag before cleanup clears it.
+    ctx.trackTransientFailures = false;
+    transientDuringChecks = ctx.transientFailure;
     await cleanupProbeResources(ctx);
   }
   await recordResiduals(ctx);
@@ -1169,6 +1214,28 @@ async function probeSafetySubset(
       "profile:mini-probe",
       "safety subset re-verified against the cached profile",
       "could not run; falling back to the full probe",
+      false,
+    );
+    return null;
+  }
+  // A safety check that did not complete, or whose stage ended on a transient
+  // response, leaves its bit at the fail-closed default even though the server
+  // never said "unsupported". Never persist that as a clean `false` under
+  // cached-profile mode (`stale=false`, empty uncertain): the cached profile may
+  // have said `true`, and a healthy server would then reject every new file with
+  // `WebDavUnsafeCreateError`. Fall back to the full probe, which records the
+  // unproven bits as uncertain and the profile as `stale`.
+  if (!state.moveChecked || !state.deleteChecked || transientDuringChecks) {
+    record(
+      ctx,
+      "profile:mini-probe",
+      "every safety check completed without a transient failure",
+      [
+        state.moveChecked ? null : "move check did not complete",
+        state.deleteChecked ? null : "delete check did not complete",
+        transientDuringChecks ? "a safety-stage request failed transiently" : null,
+      ].filter((part): part is string => part !== null).join("; ")
+        + "; falling back to the full probe",
       false,
     );
     return null;
@@ -1229,7 +1296,12 @@ async function probeSafetySubset(
   };
 }
 
-/** 关键位与画像不一致时给出可诊断的原因；一致返回 null。 */
+/**
+ * 关键位与画像不一致时给出可诊断的原因；一致返回 null。
+ *
+ * 调用前 `probeSafetySubset` 已确保移动／删除检查真正跑完且安全阶段没有瞬态
+ * 失败，所以这里的 `moveChecked`／`deleteChecked` 条件只是防御性保留。
+ */
 function safetySubsetMismatch(
   cached: WebDavCapabilityProfile,
   state: SafetyProbeState,
@@ -1502,7 +1574,11 @@ async function runSafetyMoveCheck(
     removeCreated(ctx, sourcePath);
   }
   const oldGone = movedOk && await isResourceAbsent(ctx, sourcePath);
-  const newThere = movedOk && (await propfind(ctx, freshPath, "0")).response.status === 207;
+  const freshRead = movedOk ? await propfind(ctx, freshPath, "0") : null;
+  const newThere = freshRead !== null
+    && freshRead.response.status === 207
+    && freshRead.error === null
+    && findPresentEntry(freshRead, freshPath) !== undefined;
   state.moveSupported = movedOk && oldGone && newThere;
   state.moveChecked = true;
   record(
@@ -1610,7 +1686,9 @@ async function runRootChecks(ctx: ProbeContext, state: ProbeState): Promise<void
     return;
   }
   const rootEntry = root.entries.find((entry) => entry.path === ctx.rootPath) ?? root.entries[0];
-  state.rootReadable = rootEntry !== undefined && rootEntry.isCollection;
+  state.rootReadable = rootEntry !== undefined
+    && entryIsPresent(rootEntry)
+    && rootEntry.isCollection;
   record(
     ctx,
     "propfind:root",
@@ -1686,7 +1764,9 @@ async function runDepthChecks(ctx: ProbeContext, state: ProbeState): Promise<voi
   const zeroOk = zero.response.status === 207
     && zero.error === null
     && zero.entries.length === 1
-    && zeroEntry?.path === depthRoot
+    && zeroEntry !== undefined
+    && zeroEntry.path === depthRoot
+    && entryIsPresent(zeroEntry)
     && zeroEntry.isCollection;
   state.depthZero = zeroOk;
   record(
@@ -1702,6 +1782,7 @@ async function runDepthChecks(ctx: ProbeContext, state: ProbeState): Promise<voi
   const oneOk = one.response.status === 207
     && one.error === null
     && one.entries.length === 3
+    && one.entries.every(entryIsPresent)
     && onePaths.has(depthRoot)
     && onePaths.has(depthChild)
     && onePaths.has(depthFile)
@@ -1722,6 +1803,7 @@ async function runDepthChecks(ctx: ProbeContext, state: ProbeState): Promise<voi
   const infinityOk = infinity.response.status === 207
     && infinity.error === null
     && infinity.entries.length === 4
+    && infinity.entries.every(entryIsPresent)
     && infinityPaths.has(depthRoot)
     && infinityPaths.has(depthChild)
     && infinityPaths.has(depthFile)
@@ -1866,6 +1948,48 @@ async function runEtagChecks(ctx: ProbeContext, state: ProbeState): Promise<void
     }
   }
 
+  // A strong ETag is only a content version token if it actually changes when
+  // the content does. The mini-probe already checks this; the full probe must
+  // apply the same evidence (W2), otherwise a server that hands out one constant
+  // strong ETag forever would still be marked conditionalUpdate/Delete=true:
+  // stale If-Match would keep matching newer bytes and stale deletes would
+  // remove newer versions. When the post-update ETag did not change, reject
+  // both conditional capabilities and skip the delete probe.
+  let constantStrongETag: string | null = null;
+  if (state.conditionalUpdate) {
+    const updatedETag = await readETag(ctx, basePath);
+    const changed = updatedETag !== null
+      && updatedETag !== baseETag
+      && !isWeakETag(updatedETag);
+    record(
+      ctx,
+      "conditionalUpdate:etag-change",
+      "the strong ETag changes when the content changes",
+      changed
+        ? `ETag changed to ${updatedETag}`
+        : updatedETag === null
+          ? "no ETag after the update"
+          : `ETag still ${updatedETag}`,
+      changed,
+    );
+    if (!changed) {
+      state.conditionalUpdate = false;
+      constantStrongETag = updatedETag ?? baseETag;
+    }
+  }
+
+  if (constantStrongETag !== null) {
+    state.conditionalDelete = false;
+    record(
+      ctx,
+      "conditionalDelete:etag-change",
+      "the strong ETag changes when the content changes",
+      `ETag stayed ${constantStrongETag}; a stale If-Match could still match newer bytes, so conditional delete is unsafe`,
+      false,
+    );
+    return;
+  }
+
   const deleteETag = await readETag(ctx, basePath);
   if (deleteETag !== null) {
     const ifMatchDelete = await tryConditionalDelete(ctx, basePath, "If-Match", deleteETag);
@@ -2007,11 +2131,16 @@ function entryIsAbsent(entry: WebDavMultiStatusEntry): boolean {
   return entry.status === 404 || entry.status === 410;
 }
 
+/** 只有 2xx 条目能证明资源存在；错误 propstat-only / 401/403/5xx 都不是。 */
+function entryIsPresent(entry: WebDavMultiStatusEntry): boolean {
+  return entry.status >= 200 && entry.status < 300;
+}
+
 function findPresentEntry(
   result: PropfindResult,
   path: string,
 ): WebDavMultiStatusEntry | undefined {
-  return result.entries.find((entry) => entry.path === path && !entryIsAbsent(entry));
+  return result.entries.find((entry) => entry.path === path && entryIsPresent(entry));
 }
 
 /** 只有顶层 404／410 或 207 内同 path 的 404／410 才算「不存在」证据。 */
@@ -2025,7 +2154,7 @@ async function readETag(ctx: ProbeContext, path: string): Promise<string | null>
   const read = await propfind(ctx, path, "0");
   if (read.response.status !== 207 || read.error !== null) return null;
   const entry = findPresentEntry(read, path)
-    ?? (read.entries.length === 1 && !entryIsAbsent(read.entries[0]) ? read.entries[0] : undefined);
+    ?? (read.entries.length === 1 && entryIsPresent(read.entries[0]) ? read.entries[0] : undefined);
   return entry?.eTag ?? null;
 }
 
@@ -2237,7 +2366,7 @@ async function runEncodingChecks(ctx: ProbeContext, state: ProbeState): Promise<
     const read = await propfind(ctx, path, "0");
     const entry = read.response.status === 207
       ? findPresentEntry(read, path)
-        ?? (read.entries.length === 1 && !entryIsAbsent(read.entries[0]) ? read.entries[0] : undefined)
+        ?? (read.entries.length === 1 && entryIsPresent(read.entries[0]) ? read.entries[0] : undefined)
       : undefined;
     const matched = read.response.status === 207 && read.error === null && entry?.path === path;
     if (!matched) filesOk = false;
@@ -2253,7 +2382,7 @@ async function runEncodingChecks(ctx: ProbeContext, state: ProbeState): Promise<
   const listing = await propfind(ctx, ctx.rootPath, "1");
   const listed = new Set(
     listing.response.status === 207 && listing.error === null
-      ? listing.entries.filter((entry) => !entryIsAbsent(entry)).map((entry) => entry.path)
+      ? listing.entries.filter(entryIsPresent).map((entry) => entry.path)
       : [],
   );
   const missing = expectedPaths.filter((path) => !listed.has(path));

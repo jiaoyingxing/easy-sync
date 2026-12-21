@@ -698,7 +698,7 @@ describe("buildLoginPage", () => {
     const source = `${readFileSync("src/ui/settings/sync-mode.ts", "utf8")}\n${
       readFileSync("src/ui/settings/pages/login.ts", "utf8")
     }`;
-    // 定义一处＋声明式调用一处（<1.13 命令式轨道已随 minAppVersion 1.13.4 退场）。
+    // 定义一处＋声明式调用一处（旧命令式轨道已退场；1.11.4–1.12.x 回退渲染器复用定义与调用面）。
     expect(source.split("renderSyncModeRow(").length - 1).toBe(2);
     const row = source.slice(
       source.indexOf("export function renderSyncModeRow("),

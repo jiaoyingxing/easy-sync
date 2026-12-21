@@ -325,4 +325,72 @@ describe("OneDrive shared vault-name registry", () => {
       url: expect.stringContaining("/vaults:/children?$select=id,name,folder,eTag,parentReference&$top=200"),
     }));
   });
+
+  it("probes canonical and legacy-encoded same-name repositories without hiding unknown failures", async () => {
+    const canonicalPath = "/vaults/%E6%88%91%E7%9A%84%E5%BA%93/.easy-sync:/children";
+    const legacyPath = "/vaults/%25E6%2588%2591%25E7%259A%2584%25E5%25BA%2593/.easy-sync:/children";
+    const live = {
+      status: 200,
+      headers: {},
+      json: { value: [{ id: "slot", name: "protocol-v3.json" }] },
+    };
+    const noSlot = {
+      status: 200,
+      headers: {},
+      json: { value: [{ id: "ordinary", name: "readme.md" }] },
+    };
+    const notFound = {
+      status: 404,
+      headers: {},
+      json: { error: { code: "itemNotFound", message: "missing" } },
+    };
+    const serverError = {
+      status: 500,
+      headers: {},
+      json: { error: { code: "generalException", message: "failed" } },
+    };
+    const requests: string[] = [];
+    const respond = (
+      input: { url: string },
+      canonical: typeof live,
+      legacy: typeof live,
+    ) => {
+      requests.push(input.url);
+      return input.url.includes(legacyPath) ? legacy : canonical;
+    };
+    let canonical = live;
+    let legacy = live;
+    vi.spyOn(obsidian, "requestUrl").mockImplementation(async (input) =>
+      respond(input as { url: string }, canonical, legacy));
+    const client = new OneDriveClient(async () => "token");
+
+    await expect(client.vaultNaming.probeLiveRepositoryForVaultName("我的库"))
+      .resolves.toBe("live");
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toContain(canonicalPath);
+
+    requests.length = 0;
+    canonical = notFound;
+    legacy = live;
+    await expect(client.vaultNaming.probeLiveRepositoryForVaultName("我的库"))
+      .resolves.toBe("live");
+    expect(requests).toHaveLength(2);
+    expect(requests[0]).toContain(canonicalPath);
+    expect(requests[1]).toContain(legacyPath);
+
+    requests.length = 0;
+    canonical = noSlot;
+    legacy = notFound;
+    await expect(client.vaultNaming.probeLiveRepositoryForVaultName("我的库"))
+      .resolves.toBe("absent");
+    expect(requests).toHaveLength(2);
+
+    requests.length = 0;
+    canonical = serverError;
+    legacy = notFound;
+    await expect(client.vaultNaming.probeLiveRepositoryForVaultName("我的库"))
+      .resolves.toBe("unknown");
+    expect(requests.some((url) => url.includes(canonicalPath))).toBe(true);
+    expect(requests.some((url) => url.includes(legacyPath))).toBe(true);
+  });
 });

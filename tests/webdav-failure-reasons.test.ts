@@ -30,4 +30,10 @@ describe("WebDAV failure reason mapping", () => {
     expect(webDavFailureReasonKey("")).toBeNull();
     expect(webDavFailureReasonKey("not-a-webdav-code")).toBeNull();
   });
+
+  it("does not return prototype-chain members as locale keys", () => {
+    for (const code of ["toString", "constructor", "hasOwnProperty", "__proto__"]) {
+      expect(webDavFailureReasonKey(code)).toBeNull();
+    }
+  });
 });

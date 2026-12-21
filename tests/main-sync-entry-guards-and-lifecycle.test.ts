@@ -335,6 +335,97 @@ describe("main sync entry guards", () => {
     expect(setRemote).toHaveBeenCalledTimes(2);
   });
 
+  it("refreshes the WebDAV community catalog through the active WebDAV provider", async () => {
+    const plugin = makePlugin();
+    plugin.cloudSettings = {
+      provider: "webdav",
+      webdav: {
+        baseUrl: "https://dav.example.test",
+        username: "u",
+        credentialBindingId: "binding",
+      },
+    } as never;
+    const fullScan = vi.fn().mockResolvedValue([]);
+    const webdavDelta = vi.fn()
+      .mockRejectedValue(new Error("WebDAV catalog must use fullScan"));
+    const onedriveDelta = vi.fn()
+      .mockRejectedValue(new Error("OneDrive must not serve WebDAV catalog"));
+    plugin.webdavRuntime = {
+      peek: () => ({
+        provider: {
+          fullScan,
+          getDeltaByFolderId: webdavDelta,
+          downloadFile: vi.fn(),
+        },
+      }),
+    } as never;
+    plugin.onedrive = { getDeltaByFolderId: onedriveDelta } as never;
+    const setRemote = vi.fn().mockResolvedValue(undefined);
+    plugin.state = {
+      isV2StateActive: true,
+      remoteScope: COMMUNITY_PLUGIN_SCOPE,
+      getCommunityPluginManifestObservations: vi.fn(() => []),
+      getRemoteCommunityPluginCatalog: vi.fn(() => null),
+      setRemoteCommunityPluginCatalog: setRemote,
+    } as never;
+    const refresh = (plugin as never as {
+      refreshCommunityPluginRemoteCatalog(): Promise<unknown>;
+    }).refreshCommunityPluginRemoteCatalog.bind(plugin);
+
+    await expect(refresh()).resolves.toMatchObject({ stale: false });
+
+    expect(fullScan).toHaveBeenCalledWith(plugin.app.vault.getName());
+    expect(webdavDelta).not.toHaveBeenCalled();
+    expect(onedriveDelta).not.toHaveBeenCalled();
+    expect(setRemote).toHaveBeenCalledTimes(1);
+  });
+
+  it("bootstraps the WebDAV runtime before a manager-open catalog refresh", async () => {
+    const plugin = makePlugin();
+    plugin.cloudSettings = {
+      provider: "webdav",
+      webdav: {
+        baseUrl: "https://dav.example.test",
+        username: "u",
+        credentialBindingId: "binding",
+      },
+    } as never;
+    plugin.webdavRuntime = null;
+    const fullScan = vi.fn().mockResolvedValue([]);
+    const ensureReady = vi.spyOn(plugin as never, "ensureWebDavSyncReady")
+      .mockImplementation(async () => {
+        plugin.webdavRuntime = {
+          peek: () => ({
+            provider: {
+              fullScan,
+              getDeltaByFolderId: vi.fn(),
+              downloadFile: vi.fn(),
+            },
+          }),
+        } as never;
+        return true;
+      });
+    const onedriveDelta = vi.fn()
+      .mockRejectedValue(new Error("OneDrive must not serve WebDAV catalog"));
+    plugin.onedrive = { getDeltaByFolderId: onedriveDelta } as never;
+    plugin.state = {
+      isV2StateActive: true,
+      remoteScope: COMMUNITY_PLUGIN_SCOPE,
+      getCommunityPluginManifestObservations: vi.fn(() => []),
+      getRemoteCommunityPluginCatalog: vi.fn(() => null),
+      setRemoteCommunityPluginCatalog: vi.fn().mockResolvedValue(undefined),
+    } as never;
+    const refresh = (plugin as never as {
+      refreshCommunityPluginRemoteCatalog(): Promise<unknown>;
+    }).refreshCommunityPluginRemoteCatalog.bind(plugin);
+
+    await expect(refresh()).resolves.toMatchObject({ stale: false });
+
+    expect(ensureReady).toHaveBeenCalledTimes(1);
+    expect(fullScan).toHaveBeenCalledTimes(1);
+    expect(onedriveDelta).not.toHaveBeenCalled();
+  });
+
   it("delegates non-busy settings changes with pending file recovery to the state transaction", async () => {
     const plugin = makePlugin();
     const commitSyncPathSettingsChange = vi.fn().mockResolvedValue(undefined);
@@ -1742,15 +1833,12 @@ describe("main sync entry guards", () => {
           resolveFetch = resolve;
         }),
     );
-    const seams = plugin as never as {
-      runUpdateCheckFlow(): void;
-      updateCheckTimer: number | null;
-    };
-    seams.runUpdateCheckFlow();
+    const reminder = plugin.updateReminderController;
+    reminder.runUpdateCheckFlow();
     plugin.onunload();
     resolveFetch("9.9.9");
     await vi.advanceTimersByTimeAsync(0);
-    expect(seams.updateCheckTimer).toBeNull();
+    expect(reminder.updateCheckTimerHandle).toBeNull();
   });
 
   // R6（账本 §十三）：宿主缺 SecretStorage 时写入必须显式失败——静默成功

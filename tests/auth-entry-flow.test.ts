@@ -8,6 +8,7 @@ import {
 const modalState = vi.hoisted(() => ({
   action: "dismiss" as "reopen" | "cancel" | "dismiss",
   copy: false,
+  opened: 0,
 }));
 
 vi.mock("../src/ui/auth-pending-modal", () => ({
@@ -30,6 +31,7 @@ vi.mock("../src/ui/auth-pending-modal", () => ({
       this.onCopy = onCopy;
       this.onReopen = onReopen;
       this.deps = deps;
+      modalState.opened += 1;
     }
 
     async awaitAction(): Promise<{ action: typeof modalState.action }> {
@@ -112,6 +114,7 @@ function makeHost(input: {
   isInitializing?: boolean;
   isLoggedIn?: boolean;
   isPending?: boolean;
+  browserAttemptFailed?: boolean;
   pendingAuthUrl?: string | null;
   deviceAttempt?: Record<string, unknown> | null;
   checkAuthStatus?: boolean;
@@ -141,6 +144,7 @@ function makeHost(input: {
     },
     pendingAuthUrl: input.pendingAuthUrl ?? null,
     deviceAttempt: input.deviceAttempt ?? null,
+    browserAttemptFailed: input.browserAttemptFailed ?? false,
     authState: {
       isLoggedIn: input.isLoggedIn ?? false,
     },
@@ -214,6 +218,7 @@ describe("handleAuthEntryAction", () => {
   beforeEach(() => {
     modalState.action = "dismiss";
     modalState.copy = false;
+    modalState.opened = 0;
     methodModalState.action = "dismiss";
     methodModalState.deviceRejects = false;
     methodModalState.captured = null;
@@ -337,6 +342,38 @@ describe("handleAuthEntryAction", () => {
 
     expect(login).not.toHaveBeenCalled();
     expect(cancelPendingLogin).not.toHaveBeenCalled();
+  });
+
+  it("reopens the failed waiting room after /me failed instead of treating isLoggedIn as ready", async () => {
+    // The token is stored (`isLoggedIn` true) while `/me` never bound the
+    // account; re-entering must surface the failure and its retry/cancel exits.
+    modalState.action = "dismiss";
+    const { host, login } = makeHost({
+      isLoggedIn: true,
+      isPending: false,
+      browserAttemptFailed: true,
+    });
+
+    await handleAuthEntryAction(host);
+
+    expect(login).not.toHaveBeenCalled();
+    expect(methodModalState.captured).toBeNull();
+    expect(modalState.opened).toBe(1);
+  });
+
+  it("reopens the failed waiting room after a token-exchange failure instead of starting a chooser", async () => {
+    modalState.action = "dismiss";
+    const { host, login } = makeHost({
+      isLoggedIn: false,
+      isPending: false,
+      browserAttemptFailed: true,
+    });
+
+    await handleAuthEntryAction(host);
+
+    expect(login).not.toHaveBeenCalled();
+    expect(methodModalState.captured).toBeNull();
+    expect(modalState.opened).toBe(1);
   });
 
   it("reopens a pending login through the same synchronous login entry", async () => {

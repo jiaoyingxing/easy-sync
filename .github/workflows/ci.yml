@@ -9,8 +9,8 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to verify assets against (default: latest release)"
-        required: false
+        description: "Release tag to verify assets against (required for manual runs)"
+        required: true
         type: string
 
 permissions:

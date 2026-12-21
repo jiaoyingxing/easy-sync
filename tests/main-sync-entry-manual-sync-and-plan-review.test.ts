@@ -2481,11 +2481,14 @@ describe("main sync entry guards", () => {
     expect(plugin.autoSyncPaused).toBe(false);
     expect(stopAutoSync).not.toHaveBeenCalled();
     expect(saveSyncSettings).not.toHaveBeenCalled();
-    expect(addSyncHistory).not.toHaveBeenCalled();
+    // The history row flips from a retrying network wait to a stable block so
+    // it agrees with the status bar, Ribbon and report.
+    expect(addSyncHistory).toHaveBeenCalledTimes(1);
     expect(history[0]).toEqual(expect.objectContaining({
       id: "mutation-recovery-1",
       recovery: expect.objectContaining({
-        state: "waiting-network",
+        state: "blocked",
+        blockReason: "automatic-budget-exhausted",
         remaining: 1,
       }),
     }));

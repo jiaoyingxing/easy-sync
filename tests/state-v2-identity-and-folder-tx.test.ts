@@ -4220,6 +4220,47 @@ describe("V1 to V2 controlled production activation", () => {
     }
   }, 30_000);
 
+  it("rebuilds a rolled-back IndexedDB store when the witnessed journal was compacted to a checkpoint ahead", async () => {
+    const { harness, recoveries, activeStores } = makeJournalHarness();
+    let restarted: StateManager | null = null;
+    try {
+      await harness.state.load();
+      expect((await harness.executor.run(
+        "manual",
+        {},
+        false,
+        undefined,
+        { activateV2State: true },
+      )).success).toBe(true);
+      const selectedDatabaseId = harness.state
+        .activeV2StorageAuthorityEvidence!.databaseId!;
+      const recovery = recoveries.get(selectedDatabaseId)!;
+
+      await commitOneFileRevision(harness, "compacted-rollback revision A", 2);
+      const snapshot = await snapshotIndexedDbActiveStore(selectedDatabaseId);
+      const rollbackSeq = (snapshot.meta as {
+        header: { meta: { commitSeq: number } };
+      }).header.meta.commitSeq;
+      await commitOneFileRevision(harness, "compacted-rollback revision B", 3);
+      const head = await recovery.rebuild();
+      const headSeq = head.meta.commitSeq;
+      expect(headSeq).toBeGreaterThan(rollbackSeq);
+      await recovery.compact(head);
+
+      await restoreIndexedDbActiveStore(selectedDatabaseId, snapshot);
+      restarted = new StateManager(harness.plugin);
+      await restarted.load();
+      expect(restarted.v2StateLoadRecoveryBlock).toBeNull();
+      expect(restarted.getCommittedV2Envelope()!.meta.commitSeq).toBe(headSeq);
+    } finally {
+      await restarted?.close();
+      await harness.state.close();
+      for (const stores of activeStores.values()) {
+        for (const store of stores) await store.close();
+      }
+    }
+  }, 30_000);
+
   it("keeps the load blocked when the journal rebuild budget is exhausted", async () => {
     const { harness, recoveries, activeStores } = makeJournalHarness();
     const deviceStorage = new Map<string, string>();

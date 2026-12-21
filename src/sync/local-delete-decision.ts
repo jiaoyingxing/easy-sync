@@ -21,7 +21,10 @@ import {
  *
  * The record never authorizes a mutation by itself. The plan converts a row to
  * an executable delete only when the current row still has the same fact hash,
- * and the execution path re-runs every pre-delete guard.
+ * and it does so per path: one stale sibling never blocks a row that still
+ * matches what the user confirmed. The stale path stays as a confirmation row
+ * and remains in the record, so it is never hidden without being converted.
+ * The execution path still re-runs every pre-delete guard.
  */
 export type LocalDeleteDecisionKind = "file" | "folder";
 
@@ -336,7 +339,9 @@ export function readLocalDeleteDecisions(
  * its confirmation row. The UI must not hide that row, so the recorded hash is
  * compared against the row's own facts here. File records cover only
  * `ConfirmLocalDelete`; folder records cover only `DeleteLocalFolder` rows
- * still waiting for confirmation.
+ * still waiting for confirmation. Each path is judged on its own fact hash,
+ * exactly like {@link applyLocalDeleteDecisions}: a stale sibling neither
+ * covers nor blocks another recorded path.
  */
 export function collectLocalDeleteDecisionCoveredPaths(input: {
   decisions: readonly LocalDeleteDecisionV1[];
@@ -478,7 +483,6 @@ export function applyLocalDeleteDecisions(
     const matchedHashes: string[] = [];
     const retainedPaths: string[] = [];
     const retainedHashes: string[] = [];
-    let recordRejected = false;
 
     for (let index = 0; index < decision.paths.length; index++) {
       const path = decision.paths[index];
@@ -514,12 +518,16 @@ export function applyLocalDeleteDecisions(
         path,
         reason,
       });
-      recordRejected = true;
       retainedPaths.push(path);
       retainedHashes.push(recordedHash);
     }
 
-    if (!recordRejected && matchedPaths.length > 0) {
+    // Authorization is per path: every recorded path carries its own fact
+    // hash. A sibling whose facts changed stays in the record (and keeps its
+    // confirmation row) without withholding the paths that still match the
+    // user's confirmation — otherwise one invalid path hides a valid one
+    // forever while the plan never converts it.
+    if (matchedPaths.length > 0) {
       for (const path of matchedPaths) {
         if (decisionKind === "folder") {
           authorizedFolderPaths.add(path);

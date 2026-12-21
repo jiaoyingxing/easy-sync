@@ -193,7 +193,9 @@ describe("startup timing observation", () => {
     const emitter = functionBody(source, "private emitColdStartSummaryIfReady(): void");
     expect(emitter).toContain("if (!this.diagLogEnabled) return;");
     expect(emitter).toContain("appendStartupTimingObservation(");
-    expect(emitter).toContain("void ");
+    // 断言真正的 fire-and-forget 调用，而不是签名里的 `: void {`（旧写法
+    // `toContain("void ")` 被签名满足，删掉调用处的 void 也照样绿）。
+    expect(emitter).toContain("void appendStartupTimingObservation(");
     // 2026-12-11：报告头节只到「启动耗时观察」为止（环境与 Scope 恢复各自
     // 成节）。头节里含嵌套反引号的模板串，按节边界切片比按括号配对稳。
     const reportStart = source.indexOf(

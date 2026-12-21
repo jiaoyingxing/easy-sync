@@ -159,6 +159,7 @@ class FakePeerConnection {
   localDescription: { type: string; sdp: string } | null = null;
   remoteDescription: { type: string; sdp: string } | null = null;
   channel: FakeDataChannel | null = null;
+  closed = false;
   private candidateListeners: Array<(event: { candidate?: { candidate: string } }) => void> = [];
 
   createDataChannel(): FakeDataChannel {
@@ -217,6 +218,7 @@ class FakePeerConnection {
   async addIceCandidate(): Promise<void> {}
 
   close(): void {
+    this.closed = true;
     this.channel?.close();
   }
 
@@ -230,6 +232,7 @@ class FakeSignalTransport implements LanSignalTransport {
   readonly readPaths: string[] = [];
   readonly writePaths: string[] = [];
   readonly deletePaths: string[] = [];
+  listCalls = 0;
   private sequence = 0;
   failAllWrites = false;
 
@@ -273,6 +276,7 @@ class FakeSignalTransport implements LanSignalTransport {
   }
 
   async listPaths(): Promise<string[]> {
+    this.listCalls += 1;
     return [];
   }
 
@@ -805,6 +809,55 @@ describe("LAN auto connect watcher", () => {
     h.manager.stop();
   });
 
+  it("closes the peer connection and writes a failed close marker on answer timeout", async () => {
+    // P2 IO1/P3: the host published its offer and then timed out with no
+    // answer. The peer connection used to stay open (stop() could not reach it
+    // either), and no terminal marker or stale sweep ran because cleanupStale
+    // only hung off the success path.
+    const room = await pairing();
+    const h = harness();
+    await seedPairing(h.transport, room);
+    await seedPresence(h.transport, room, h.clock);
+    const nonce = JSON.parse(
+      h.transport.files.get(LAN_PRESENCE_REQUEST_PATH)!.text,
+    ).nonce as string;
+
+    h.manager.start();
+    await h.manager.pollOnce();
+
+    expect(h.manager.getState()).toMatchObject({
+      hostSessionActive: false,
+      lastStep: "answer-timeout",
+    });
+    expect(h.peerConnections).toHaveLength(1);
+    expect(h.peerConnections[0].closed).toBe(true);
+    await vi.waitFor(() => {
+      expect(h.transport.files.has(`.easy-sync/lan-signal/${nonce}/closed.json`)).toBe(true);
+      expect(h.transport.listCalls).toBeGreaterThan(0);
+    });
+    h.manager.stop();
+  });
+
+  it("closes an in-flight handshake peer connection when stop() is called", async () => {
+    // The pending connection is not owned by hostSession/acquirerSession yet,
+    // so stop() used to leave it (and its ICE/DTLS work) running.
+    const room = await pairing();
+    const h = harness();
+    await seedPairing(h.transport, room);
+    await seedPresence(h.transport, room, h.clock);
+
+    h.manager.start();
+    const polling = h.manager.pollOnce();
+    await vi.waitFor(() => {
+      expect(h.peerConnections).toHaveLength(1);
+    });
+    h.manager.stop();
+
+    expect(h.peerConnections[0].closed).toBe(true);
+    await polling;
+    expect(h.manager.getState().hostSessionActive).toBe(false);
+  });
+
   it("never logs the room secret or candidate text", async () => {
     const room = await pairing();
     const h = harness();
@@ -1124,6 +1177,103 @@ describe("LAN auto connect acquirer", () => {
     expect(h.manager.getState().acquirerSessionActive).toBe(false);
     // The open host channel is untouched: no new cloud writes from a joiner.
     expect(h.transport.writePaths.length).toBe(writesBefore);
+    h.manager.stop();
+  });
+
+  it("a queued abort drops only that request and leaves the in-flight transfer's session open", async () => {
+    // P2 IO2: a waiter queued behind the in-flight LAN file used to call
+    // closeAcquirerSession("aborted") unconditionally, rejecting the first
+    // file and pushing both to the cloud. Only the active owner may close the
+    // shared session; a queued waiter's abort just rejects its own request.
+    const room = await pairing();
+    const h = harness({ mobile: true });
+    await seedPairing(h.transport, room);
+    const host = publishOnce(h.transport, room, h.clock);
+    h.manager.start();
+    const acquired = await h.manager.acquire({
+      path: "a.bin",
+      eTag: "etag-1",
+      size: 8,
+    });
+    await host;
+    expect(acquired).not.toBeNull();
+    expect(h.manager.getState().acquirerSessionActive).toBe(true);
+
+    const source = h.injected[0];
+    const session = (h.manager as unknown as {
+      acquirerSession: { session: { requestBytes: (...args: unknown[]) => Promise<unknown> } };
+    }).acquirerSession.session;
+    let releaseFirst: ((value: { bytes: ArrayBuffer; sha256: string }) => void) | null = null;
+    const requestBytes = vi.fn(() => new Promise<{ bytes: ArrayBuffer; sha256: string }>(
+      (resolve) => {
+        releaseFirst = resolve;
+      },
+    ));
+    session.requestBytes = requestBytes;
+
+    const first = source.downloadFile({
+      path: "a.bin",
+      eTag: "etag-1",
+      size: 8,
+    });
+    const abortQueued = new AbortController();
+    const queued = source.downloadFile(
+      { path: "b.bin", eTag: "etag-2", size: 8 },
+      undefined,
+      abortQueued.signal,
+    );
+    // Only the first request is on the wire; the second is waiting in the
+    // manager's serial chain.
+    await vi.waitFor(() => {
+      expect(requestBytes).toHaveBeenCalledTimes(1);
+    });
+
+    abortQueued.abort();
+    await expect(queued).rejects.toThrow("LAN request aborted");
+    expect(h.manager.getState().acquirerSessionActive).toBe(true);
+    expect(h.clears()).toBe(0);
+
+    releaseFirst!({ bytes: new ArrayBuffer(8), sha256: "a".repeat(64) });
+    await expect(first).resolves.toMatchObject({ sha256: "a".repeat(64) });
+    // The queued-and-cancelled request never reached the wire.
+    expect(requestBytes).toHaveBeenCalledTimes(1);
+    expect(h.manager.getState().acquirerSessionActive).toBe(true);
+    h.manager.stop();
+  });
+
+  it("closes the acquirer peer connection on an early answer-sdp return", async () => {
+    // P2 IO1 acquirer half: the PC was created after the offer was seen, then
+    // the empty-SDP early return returned null without closing it (and stop()
+    // could not reach a connection that never became a session record). This
+    // path is an early `return null`, not the catch block.
+    const room = await pairing();
+    const h = harness({ mobile: true });
+    await seedPairing(h.transport, room);
+    const host = publishOnce(h.transport, room, h.clock);
+    (h.manager as unknown as {
+      deps: { createPeerConnection: () => RTCPeerConnection };
+    }).deps.createPeerConnection = () => {
+      const peer = new FakePeerConnection();
+      peer.createAnswer = async () => ({ type: "answer", sdp: "" });
+      h.peerConnections.push(peer);
+      return peer as unknown as RTCPeerConnection;
+    };
+
+    h.manager.start();
+    const acquired = await h.manager.acquire({
+      path: "note.bin",
+      eTag: "etag-1",
+      size: 11,
+    });
+    await host;
+
+    expect(acquired).toBeNull();
+    expect(h.manager.getState()).toMatchObject({
+      acquirerSessionActive: false,
+      lastStep: "acquire-answer-sdp",
+    });
+    expect(h.peerConnections).toHaveLength(1);
+    expect(h.peerConnections[0].closed).toBe(true);
     h.manager.stop();
   });
 });

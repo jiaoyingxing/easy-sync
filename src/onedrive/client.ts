@@ -9,7 +9,7 @@
  * (RateLimited, ServerError) from permanent ones (NotFound, Forbidden).
  */
 
-import { requestUrl, type DataAdapter, type RequestUrlResponse } from "obsidian";
+import { requestUrl, requireApiVersion, type DataAdapter, type RequestUrlResponse } from "obsidian";
 import { sha256Hex, StreamingSha256 } from "../crypto";
 import type { LanContentHint, LanContentSource, LanSourceProvider } from "../sync/lan-content-source";
 import { pickLanSourceForDownload, waitLanSourceForRetry } from "../sync/lan-content-source";
@@ -24,7 +24,7 @@ import {
   lanAccelerationThresholdBytes,
 } from "../sync/lan-acceleration";
 import {
-  combineAbortSignals,
+  combineAbortSignalsDisposable,
   createDownloadSwitchControl,
   isSwitchRequested,
   type DownloadSwitchControl,
@@ -77,7 +77,11 @@ import {
   type UploadMissingRange,
 } from "./upload-session-policy";
 import { ONEDRIVE_CAPABILITIES, ONEDRIVE_PROVIDER_PROFILE } from "./capabilities";
-import { OneDriveVaultNameRegistry } from "./vault-name-registry";
+import {
+  hasEasySyncControlSlot,
+  OneDriveVaultNameRegistry,
+  resolveVaultDirectoryNaming,
+} from "./vault-name-registry";
 import type { ProviderCapabilities } from "../sync/provider-capabilities";
 import type {
   ProviderBatchMetadataGroup,
@@ -92,13 +96,20 @@ import {
 } from "./cdn-download-failure";
 import type { SyncFileErrorTierV1 } from "../sync/types";
 import {
+  browserFetch,
+  contentRangeStart,
   createDownloadStallWatchdog,
   createSlowConnectionGate,
   createSlowLinkEvidence,
+  discardResponseBody,
+  fetchStreamedResumeResponse,
   isRequestTimeoutError,
   isUncancellableRequestTimeout,
+  readContentAsObject,
   requestErrorMessage,
   rethrowUncancellableRequestTimeout,
+  withAbortableTimeout,
+  withTimeout,
   type DownloadStallWatchdog,
   type SlowConnectionGate,
 } from "./download-stream-guards";
@@ -116,8 +127,14 @@ import {
   assertByteBudget,
   assertDeclaredRemoteSize,
   assertResponseByteBudget,
+  readResponseBuffer,
   remoteFileByteBudget,
+  responseContentLength,
   responsePayloadByteLength,
+  responseToText,
+  transferredBytesFromError,
+  withTransferredBytes,
+  type ResponseBufferSink,
 } from "./response-capacity";
 import {
   createRangeStreamAdaptation,
@@ -1554,27 +1571,31 @@ export class OneDriveClient {
     }
     const apiPath = `/me/drive/items/${encodeURIComponent(input.driveItemId)}`
       + `/versions/${encodeURIComponent(input.versionId)}/content`;
-    const response = await this.request("GET", apiPath, undefined, undefined, {
-      metadataReason: input.metadataReason ?? "other",
-      expectedNotFound: true,
-      maxAttempts: 2,
-      perRequestTimeoutMs: timeoutMs,
-    });
-    if (response.status >= 200 && response.status < 300) {
-      // 宿主若已自行跟随重定向，这一次响应就是内容本体。
-      return response.arrayBuffer;
-    }
-    if (response.status >= 300 && response.status < 400) {
-      const location = responseLocationHeader(response.headers);
-      if (!location) {
-        throw new OneDriveError(
-          OneDriveErrorType.Unknown,
-          `Version content redirect without a location: ${input.versionId}`,
-        );
+    // A version `/content` 401 is a content-endpoint refusal, not session
+    // expiry; keep it object-level so recovery previews do not pause sync.
+    return await readContentAsObject("Version content", async () => {
+      const response = await this.request("GET", apiPath, undefined, undefined, {
+        metadataReason: input.metadataReason ?? "other",
+        expectedNotFound: true,
+        maxAttempts: 2,
+        perRequestTimeoutMs: timeoutMs,
+      });
+      if (response.status >= 200 && response.status < 300) {
+        // 宿主若已自行跟随重定向，这一次响应就是内容本体。
+        return response.arrayBuffer;
       }
-      return this.fetchPreauthorizedVersionContent(location, timeoutMs);
-    }
-    throw this.classifyError(response);
+      if (response.status >= 300 && response.status < 400) {
+        const location = responseLocationHeader(response.headers);
+        if (!location) {
+          throw new OneDriveError(
+            OneDriveErrorType.Unknown,
+            `Version content redirect without a location: ${input.versionId}`,
+          );
+        }
+        return this.fetchPreauthorizedVersionContent(location, timeoutMs);
+      }
+      throw this.classifyError(response);
+    });
   }
 
   /** Fetch one pre-authorized version-content URL. The request must not carry
@@ -1647,7 +1668,10 @@ export class OneDriveClient {
       `/me/drive/items/${encodeURIComponent(driveItemId)}/restore`,
       undefined,
       undefined,
-      { maxAttempts: 1 },
+      // A missing recycled item is a normal restore outcome: the caller falls
+      // back to a fresh upload. Mark it expected so the 404 does not drop the
+      // bound storage vault name that upload must keep using.
+      { maxAttempts: 1, expectedNotFound: true },
     );
     if (response.status >= 200 && response.status < 300) return;
     throw this.classifyError(response);
@@ -1948,7 +1972,13 @@ export class OneDriveClient {
   async listFolderChildrenById(driveItemId: string): Promise<DriveItem[]> {
     const children: DriveItem[] = [];
     let url = `/me/drive/items/${encodeURIComponent(driveItemId)}/children`;
+    const seenPages = new Set<string>();
     while (url) {
+      const pageKey = paginationPageKey(url);
+      if (seenPages.has(pageKey)) {
+        throw new Error(`Folder child listing pagination repeated a page: ${driveItemId}`);
+      }
+      seenPages.add(pageKey);
       const response = await this.request("GET", url);
       const data = response.json as {
         value?: DriveItem[];
@@ -2237,22 +2267,44 @@ export class OneDriveClient {
       return { kind: "free", cloudName };
     }
 
-    // 本机当前名字下有没有别的目录在占位。404＝没人用；读到别的 id＝被占。
+    // 本机当前名字下有没有别的目录在占位。旧版本会把整个库名再编码一次存成
+    // 云端目录名，因此规范路径与旧 double-encoded 路径都要探测：只查后者会
+    // 漏掉中文/空格库名占用的规范目录，把被占误判成 free。404＝该形态没人用；
+    // 任一形态读到别的 id＝被占；探测失败不猜，交给原有 fail-closed 路径。
+    const occupancyPaths = new Set([
+      APP_FOLDER_PATHS.vaultDir(vaultName),
+      APP_FOLDER_PATHS.vaultDir(encodeURIComponent(vaultName)),
+    ]);
     let occupyingId: string | null = null;
-    try {
-      const response = await this.request(
-        "GET",
-        APP_FOLDER_PATHS.vaultDir(encodeURIComponent(vaultName)),
-      );
-      const occupying = response.json as DriveItem;
-      occupyingId = occupying.folder && occupying.id ? occupying.id : null;
-    } catch (error) {
-      if (!(error instanceof OneDriveError && error.type === OneDriveErrorType.NotFound)) {
-        // 探测本身失败时不猜：交给原有 fail-closed 路径。
+    for (const occupancyPath of occupancyPaths) {
+      let occupying: DriveItem;
+      try {
+        const response = await this.request(
+          "GET",
+          occupancyPath,
+          undefined,
+          undefined,
+          // Absence of a candidate occupying directory is the expected answer.
+          { expectedNotFound: true },
+        );
+        occupying = response.json as DriveItem;
+      } catch (error) {
+        if (error instanceof OneDriveError
+          && error.type === OneDriveErrorType.NotFound) {
+          continue;
+        }
         return { kind: "unreachable", reason: "vault-folder-invalid" };
       }
+      if (
+        occupying.folder
+        && occupying.id
+        && occupying.id !== scope.vaultFolderId
+      ) {
+        occupyingId = occupying.id;
+        break;
+      }
     }
-    if (occupyingId && occupyingId !== scope.vaultFolderId) {
+    if (occupyingId !== null) {
       return {
         kind: "occupied",
         cloudName,
@@ -2400,6 +2452,9 @@ export class OneDriveClient {
       const response = await this.request(
         "GET",
         "/me/drive/special/approot:/vaults:/children",
+        undefined,
+        undefined,
+        { expectedNotFound: true },
       );
       children = (response.json as { value?: DriveItem[] }).value ?? [];
     } catch (error) {
@@ -2448,7 +2503,13 @@ export class OneDriveClient {
     for (const level of levels) {
       let children: DriveItem[];
       try {
-        const response = await this.request("GET", `${level.path}:/children`);
+        const response = await this.request(
+          "GET",
+          `${level.path}:/children`,
+          undefined,
+          undefined,
+          { expectedNotFound: true },
+        );
         children = (response.json as { value?: DriveItem[] }).value ?? [];
       } catch (error) {
         if (error instanceof OneDriveError && error.type === OneDriveErrorType.NotFound) {
@@ -2471,7 +2532,13 @@ export class OneDriveClient {
   async vaultExists(vaultName: string): Promise<boolean> {
     try {
       const childrenPath = `${APP_FOLDER_PATHS.filesDir(this.getStorageVaultName(vaultName))}:/children`;
-      const response = await this.request("GET", childrenPath);
+      const response = await this.request(
+        "GET",
+        childrenPath,
+        undefined,
+        undefined,
+        { expectedNotFound: true },
+      );
       const data = response.json as { value: DriveItem[] };
       return data.value.length > 0;
     } catch (e) {
@@ -2965,10 +3032,16 @@ export class OneDriveClient {
     switchControl?: DownloadSwitchControl;
   }): Promise<T> {
     const switchControl = input.switchControl;
-    const downloadSignal = switchControl === undefined
+    // Disposable combine: every take-over-capable download used to leave one
+    // `abort` listener on the round signal for the rest of the round.
+    const combinedSignal = switchControl === undefined
+      ? null
+      : combineAbortSignalsDisposable(this.abortSignal, switchControl.signal);
+    const downloadSignal = combinedSignal === null
       ? this.abortSignal
-      : combineAbortSignals(this.abortSignal, switchControl.signal);
+      : combinedSignal.signal;
     throwIfAborted(downloadSignal);
+    try {
     // The one place a download's financials are decided (2026-10-27 ladder):
     // the log line below and every deadline in this waterfall read this value.
     // Priced before the gate so the slow-connection gate can judge a window
@@ -3164,7 +3237,14 @@ export class OneDriveClient {
         // this file onto /content, and /content cannot even authorize it — the
         // direction was wrong, so the next file must be allowed to try the CDN.
         this.releaseCdnCircuitAfterContentRejection(err, "content");
-        if (isAuthExpired(err)) throw err;
+        // A `/content` 401 is this file's content refusal, not an expired
+        // session. The shortcut follows the same file-level mapping as the
+        // path/ID `/content` fallbacks below; letting raw `AuthExpired` escape
+        // here would pause automatic sync for a healthy login.
+        if (isAuthExpired(err)) {
+          throw metadataAuthError
+            ?? asFileDownloadUnauthorized(err, input.filePath);
+        }
         this.diag?.warn(
           "onedrive",
           `${input.operationName} "${input.filePath}" — content shortcut failed, falling back to full waterfall`,
@@ -3329,6 +3409,9 @@ export class OneDriveClient {
       OneDriveErrorType.NotFound,
       `No download method available for: ${input.filePath}`,
     );
+    } finally {
+      combinedSignal?.dispose();
+    }
   }
 
   /** Download file content as ArrayBuffer.
@@ -3522,7 +3605,12 @@ export class OneDriveClient {
     } else {
       // S1 (2026-12-12): the download never waits for a handshake; see
       // `pickLanSource`. A channel that breaks mid-transfer still reconnects.
-      let source = this.pickLanSource(lanHint);
+      // 2026-12-13: a cached healthy source is still subject to the single
+      // channel gate — the busy check must cover it, not only a fresh acquire,
+      // or a second file would enter LAN and queue on the first one's wire.
+      let source = this.lanTransfersInFlight === 0
+        ? this.pickLanSource(lanHint)
+        : null;
       // 2026-12-13: the buffered lane also owns the single LAN channel, so a
       // concurrent temp-file download must not abort its cloud stream for it.
       const claimedChannel = source !== null;
@@ -3691,7 +3779,14 @@ export class OneDriveClient {
       // S1 (2026-12-12): an already-open channel serves this file directly; the
       // skip record is written after the attempt so a mid-file take-over does
       // not count as "no source" as well.
-      let source = this.pickLanSource(lanHint, false);
+      // 2026-12-13: the cached-source shortcut is an attempt to own the single
+      // channel, so it must honour the busy gate too. While another file owns
+      // (or claimed) the channel this one starts on the cloud and never queues
+      // a second payload behind the first; once the channel frees up, the
+      // takeover path below may still claim it.
+      let source = this.lanTransfersInFlight === 0
+        ? this.pickLanSource(lanHint, false)
+        : null;
       if (source === null) {
         // S2 (2026-12-12): the cloud starts now and a channel that opens while
         // less than SWITCH_MAX_PROGRESS_RATIO is done takes the rest.
@@ -4132,7 +4227,9 @@ export class OneDriveClient {
       }
       let response;
       try {
-        response = await this.request("GET", url);
+        response = await this.request("GET", url, undefined, undefined, {
+          expectedNotFound: true,
+        });
       } catch (error) {
         if (
           error instanceof OneDriveError
@@ -4195,6 +4292,9 @@ export class OneDriveClient {
             const response = await this.request(
               "GET",
               `/me/drive/special/approot:/vaults/${naming.storage}/.easy-sync:/children?$select=id,name`,
+              undefined,
+              undefined,
+              { expectedNotFound: true },
             );
             children = (response.json as { value?: DriveItem[] }).value ?? [];
           } catch (error) {
@@ -4218,23 +4318,10 @@ export class OneDriveClient {
     return { kind: "others", repositories };
   }
 
-  /** 同名快通道探针（只读）：按本条库名做一次控制目录直探，命名约定与全量枚举
-   *  共用 `resolveVaultDirectoryNaming`。**只做加速**——任何失败（含非 404 的真实
-   *  故障）都算未命中并回落全量路径，不新增失败面；legacy 编码目录名不在快通道
-   *  覆盖内（回落全量后由现役解码逻辑识别，语义不变）。 */
+  /** 同名快通道探针（只读）：只有活协议槽才算命中；缺目录、无槽与未知失败
+   *  都回落全量枚举，主入口另行按三态区分未知与占用。 */
   private async probeLiveRepositoryForVaultName(vaultName: string): Promise<boolean> {
-    const naming = resolveVaultDirectoryNaming(vaultName);
-    try {
-      const response = await this.request(
-        "GET",
-        `/me/drive/special/approot:/vaults/${naming.storage}/.easy-sync:/children?$select=id,name`,
-      );
-      return hasEasySyncControlSlot(
-        (response.json as { value?: DriveItem[] }).value ?? [],
-      );
-    } catch {
-      return false;
-    }
+    return (await this.vaultNaming.probeLiveRepositoryForVaultName(vaultName)) === "live";
   }
 
   /** Copy one driveItem subtree into a same-drive destination folder.
@@ -4346,6 +4433,11 @@ export class OneDriveClient {
       const childrenResp = await this.request(
         "GET",
         `${APP_FOLDER_PATHS.pluginDir(storageVaultName)}:/children`,
+        undefined,
+        undefined,
+        // Missing `.easy-sync` means "no old baseline", a normal first-sync
+        // answer. Do not let that expected absence clear the storage binding.
+        { expectedNotFound: true },
       );
       const children = (childrenResp.json as { value?: DriveItem[] }).value ?? [];
       const baseline = children.find((item) => item.name === "baseline.json" && item.file);
@@ -4387,6 +4479,9 @@ export class OneDriveClient {
           const metaResp = await this.request(
             "GET",
             `/me/drive/items/${baseline.id}?select=id,name,size,file,@microsoft.graph.downloadUrl`,
+            undefined,
+            undefined,
+            { expectedNotFound: true },
           );
           const meta = metaResp.json as {
             size?: number;
@@ -4423,7 +4518,7 @@ export class OneDriveClient {
         return null;
       }
 
-      const response = await this.request(
+      const response = await readContentAsObject("Cloud baseline", () => this.request(
         "GET",
         `/me/drive/items/${baseline.id}/content`,
         undefined,
@@ -4431,8 +4526,12 @@ export class OneDriveClient {
         {
           maxResponseBytes: MAX_LEGACY_BASELINE_BYTES,
           responseLabel: "Cloud baseline",
+          // The baseline object vanishing between listing and read is the
+          // normal "no legacy baseline" answer, not evidence against the
+          // resolved storage directory binding.
+          expectedNotFound: true,
         },
-      );
+      ));
       this.diag?.log("onedrive", "cloud baseline downloaded via direct item /content fallback");
       return responseToText(
         response,
@@ -4456,6 +4555,11 @@ export class OneDriveClient {
     const childrenResp = await this.request(
       "GET",
       `${APP_FOLDER_PATHS.pluginDir(storageVaultName)}:/children`,
+      undefined,
+      undefined,
+      // A vault without a `.easy-sync` directory yet is a normal first-sync
+      // state; its 404 must not clear the resolved storage name binding.
+      { expectedNotFound: true },
     );
     const children = (childrenResp.json as { value?: DriveItem[] }).value ?? [];
     const item = children.find((entry) => entry.name === "bootstrap-v2.json" && entry.file);
@@ -4552,7 +4656,7 @@ export class OneDriveClient {
         // Fall through to the authenticated ID /content path.
       }
     }
-    const response = await this.request(
+    const response = await readContentAsObject(label, () => this.request(
       "GET",
       `/me/drive/items/${encodeURIComponent(item.id)}/content`,
       undefined,
@@ -4561,8 +4665,11 @@ export class OneDriveClient {
         maxResponseBytes: maxBytes,
         responseLabel: label,
         suppressMetrics: true,
+        // The exact control item may be gone while the vault directory is
+        // still exactly the resolved one; absence is not a binding failure.
+        expectedNotFound: true,
       },
-    );
+    ));
     return {
       id: item.id,
       eTag: item.eTag,
@@ -4674,19 +4781,28 @@ export class OneDriveClient {
   }
 
   /** Ensure one plugin-control folder path exists, creating shallower levels
-   *  first. Control-plane metrics are suppressed. */
+   *  first. Control-plane metrics are suppressed.
+   *
+   *  `ensured` is an optional caller-owned per-directory cache: a directory
+   *  that has already been created (or whose ancestor is cached) is skipped,
+   *  while a sibling/deeper path that is absent from it is still created.
+   *  Callers must key it by exact directory path, never by "some folder was
+   *  ensured". */
   async ensurePluginControlFolder(
     vaultName: string,
     relativePath: string,
+    ensured?: Set<string>,
   ): Promise<void> {
     const segments = relativePath.split("/").filter((segment) => segment.length > 0);
     const storageVaultName = this.getStorageVaultName(vaultName);
     for (let index = 1; index <= segments.length; index += 1) {
       const path = segments.slice(0, index).join("/");
+      if (ensured?.has(path) === true) continue;
       await this.createFolder(
         APP_FOLDER_PATHS.pluginItem(storageVaultName, path),
         true,
       );
+      ensured?.add(path);
     }
   }
 
@@ -4825,7 +4941,10 @@ export class OneDriveClient {
         url,
         undefined,
         undefined,
-        { sharedSyncProtocolRequestKey: requestKey },
+        {
+          sharedSyncProtocolRequestKey: requestKey,
+          expectedNotFound: true,
+        },
       );
       const data = response.json as {
         value?: DriveItem[];
@@ -5045,6 +5164,9 @@ export class OneDriveClient {
     const childrenResp = await this.request(
       "GET",
       `${APP_FOLDER_PATHS.pluginDir(storageVaultName)}:/children`,
+      undefined,
+      undefined,
+      { expectedNotFound: true },
     );
     const children = (childrenResp.json as { value?: DriveItem[] }).value ?? [];
     const item = children.find(
@@ -5112,6 +5234,9 @@ export class OneDriveClient {
     const childrenResp = await this.request(
       "GET",
       `${APP_FOLDER_PATHS.pluginDir(storageVaultName)}:/children`,
+      undefined,
+      undefined,
+      { expectedNotFound: true },
     );
     const children = (childrenResp.json as { value?: DriveItem[] }).value ?? [];
     const item = children.find(
@@ -5194,13 +5319,13 @@ export class OneDriveClient {
         // Fall through to the authenticated ID /content path.
       }
     }
-    const response = await this.request(
+    const response = await readContentAsObject(label, () => this.request(
       "GET",
       `/me/drive/items/${encodeURIComponent(item.id)}/content`,
       undefined,
       undefined,
       { maxResponseBytes, responseLabel: label },
-    );
+    ));
     return {
       id: item.id,
       eTag: item.eTag,
@@ -5221,8 +5346,14 @@ export class OneDriveClient {
     const apiPath = `${dirPath}:/children?$select=${DELTA_SELECT}`;
     const result: DriveItem[] = [];
     let url: string | null = apiPath;
+    const seenPages = new Set<string>();
 
     while (url) {
+      const pageKey = paginationPageKey(url);
+      if (seenPages.has(pageKey)) {
+        throw new Error(`Folder listing pagination repeated a page: ${dirPath}`);
+      }
+      seenPages.add(pageKey);
       const response = await this.request("GET", url);
       const data = response.json as { value: DriveItem[]; "@odata.nextLink"?: string };
       for (const item of data.value) {
@@ -5292,11 +5423,19 @@ export class OneDriveClient {
     onPage?: DeltaPageCallback,
   ): Promise<DeltaResponse> {
     let url = initialUrl;
+    const seenPages = new Set<string>();
     const allValues: DriveItem[] = [];
     let deltaLink: string | undefined;
     let nextLink: string | undefined;
 
     while (url) {
+      // A server-issued continuation that repeats an already-requested page
+      // can never make progress; stop instead of looping forever.
+      const pageKey = paginationPageKey(url);
+      if (seenPages.has(pageKey)) {
+        throw new Error("Delta pagination repeated a page");
+      }
+      seenPages.add(pageKey);
       const response = await this.request("GET", url);
       const data = response.json as DeltaResponse;
       // A proxied/garbled page can answer 200 with a non-array body; let it
@@ -5686,13 +5825,20 @@ export class OneDriveClient {
           );
         }
         if (expectedNotFound) throw error;
-        // A 404 the caller did not expect may mean the resolved storage
-        // directory went away (vault recreated under another name), so the
-        // scope cache is dropped for re-resolution. An expected-absence probe
-        // is a normal answer: clearing here would drop a legacy
+        // Only a path-addressed vault request can show that the resolved
+        // storage directory went away (vault recreated under another name), so
+        // only that shape drops the scope/path caches for re-resolution.
+        // A 404 from an ID-addressed route (`/me/drive/items/{id}`) proves that
+        // item is absent, not that the bound cloud name changed; clearing here
+        // would drop a legacy/renamed binding and send a later fallback upload
+        // to a directory named after the local vault. An expected-absence probe
+        // is likewise a normal answer: clearing would drop a legacy
         // percent-encoded name and silently retarget the rest of the round at
         // the canonical directory.
-        if (error.type === OneDriveErrorType.NotFound) {
+        if (
+          error.type === OneDriveErrorType.NotFound
+          && isPathAddressedVaultRequest(url)
+        ) {
           this.initializedVaults.clear();
           this.storageVaultNames.clear();
           this.vaultScopes.clear();
@@ -5859,6 +6005,14 @@ export class OneDriveClient {
 function isAuthExpired(error: unknown): error is OneDriveError {
   return error instanceof OneDriveError
     && error.type === OneDriveErrorType.AuthExpired;
+}
+
+/** Path-addressed vault storage request (`.../special/approot:/vaults...`),
+ *  the only request shape whose 404 can mean the resolved storage directory
+ *  (and therefore its name binding) is gone. ID-addressed requests resolve an
+ *  identity, never a storage vault name. */
+function isPathAddressedVaultRequest(url: string): boolean {
+  return url.toLowerCase().includes("/special/approot:/vaults");
 }
 
 function createEndpointRunMetrics(): MutableEndpointRunMetrics {
@@ -6254,15 +6408,6 @@ const REMOTELY_SAVE_MAX_ROOT_PAGES = 25;
 const EASYSYNC_VAULTS_MAX_PAGES = 5;
 /** Path probes in flight at a time during EasySync repository detection. */
 const EASYSYNC_VAULTS_PROBE_CONCURRENCY = 4;
-/** Control-directory slots that mark a live EasySync repository (协议 v2/v3 任一
- *  存在即活仓）；全量枚举与同名快通道共用同一判据。 */
-const EASYSYNC_CONTROL_SLOT_NAMES = ["protocol-v2.json", "protocol-v3.json"] as const;
-
-function hasEasySyncControlSlot(children: readonly DriveItem[]): boolean {
-  return children.some((item) =>
-    (EASYSYNC_CONTROL_SLOT_NAMES as readonly string[]).includes(item.name));
-}
-
 /** 加入仓库检测的结果。`none` 包括"vaults 列举重试一次仍 404"（2026-12-09
  *  拍板按无仓库处理）；`same-name` 由同名快通道给出（名单未列举，调用方在该
  *  分支不弹框、不提示，不需要数量）；`others` 的名单完整，用于弹框与计数。 */
@@ -6273,25 +6418,6 @@ export type EasySyncRepositoryDetection =
 /** Filename shapes produced by rclone-crypt-style name encryption (research
  *  doc §124): a long unrecognisable token with no extension. */
 const REMOTELY_SAVE_CIPHER_NAME_PATTERN = /^[A-Za-z0-9_-]{16,}$/;
-
-/** Resolve a listed vault directory name into its request-path form and its
- *  display form. Legacy storage directories are percent-encoded on the wire
- *  and must be probed verbatim; canonical names are encoded for the request
- *  path and displayed as-is. */
-function resolveVaultDirectoryNaming(name: string): {
-  storage: string;
-  display: string;
-} {
-  try {
-    const decoded = decodeURIComponent(name);
-    if (decoded !== name && encodeURIComponent(decoded) === name) {
-      return { storage: name, display: decoded };
-    }
-  } catch {
-    // Not a percent-encoded name; treat it as canonical.
-  }
-  return { storage: encodeURIComponent(name), display: name };
-}
 
 /** Decide whether a Remotely Save vault directory holds plaintext content or
  *  end-to-end encrypted ciphertext. Encrypted remotes encrypt every file
@@ -6364,6 +6490,15 @@ function resolveAuthenticatedGraphUrl(apiPath: string): string {
   return absoluteUrl;
 }
 
+/** Stable loop-guard key for one pagination URL. The first page is often a
+ *  relative Graph path while server-issued continuations are absolute; both
+ *  must compare as the same page. Does not validate trust (the caller does). */
+function paginationPageKey(url: string): string {
+  return /^[a-z][a-z\d+.-]*:/i.test(url)
+    ? url
+    : `${GRAPH_BASE_URL}${url.startsWith("/") ? "" : "/"}${url}`;
+}
+
 function validateGraphContinuationUrl(url: string): void {
   resolveAuthenticatedGraphUrl(url);
 }
@@ -6411,105 +6546,6 @@ function sanitizeUrl(url: string): string {
   } catch {
     return "[invalid-url]";
   }
-}
-
-/**
- * Request-deadline wrapper for Graph calls. A timeout rejects with
- * `SyntheticRequestTimeoutError`; that type plus its `source`/`timeoutMs`
- * fields are a contract upper layers branch on, so they must never degrade to
- * a generic `Error`. Every other rejection is normalized through `toErrorLike`
- * because `requestUrl` can reject with plain Graph error records whose status
- * fields downstream classification reads. `compatSetTimeout` keeps the timer
- * on the same active-window source as the rest of the plugin. The wrapped
- * promise is never cancelled: its handlers stay attached, so a late
- * settlement is ignored once this outer promise has settled and cannot become
- * an unhandled rejection.
- *
- * Intentionally not merged with `withTimeout` in `src/update-check.ts`: that
- * copy rejects with `Error("update-check-timeout")`, passes rejection reasons
- * through untouched and uses `window.setTimeout`; its only caller swallows
- * every failure, so it has no error-identity or normalization contract. A
- * shared shell would need an injected error factory, rejection normalizer and
- * timer provider just to reproduce two unrelated contracts, while risking
- * that one caller silently inherits the other's semantics.
- */
-function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = compatSetTimeout(
-      () => reject(new SyntheticRequestTimeoutError(ms)),
-      ms,
-    );
-    promise.then(
-      (value) => {
-        compatClearTimeout(timer);
-        resolve(value);
-      },
-      (error) => {
-        compatClearTimeout(timer);
-        reject(toErrorLike(error));
-      },
-    );
-  });
-}
-
-function withAbortableTimeout<T>(
-  run: (signal: AbortSignal) => Promise<T>,
-  ms: number,
-  outerSignal: AbortSignal | null | undefined,
-): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const controller = new AbortController();
-    let timedOut = false;
-    const onAbort = () => controller.abort();
-    if (outerSignal) {
-      if (outerSignal.aborted) {
-        controller.abort();
-      } else {
-        outerSignal.addEventListener("abort", onAbort, { once: true });
-      }
-    }
-    const timer = compatSetTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, ms);
-    run(controller.signal).then(
-      (value) => {
-        compatClearTimeout(timer);
-        outerSignal?.removeEventListener("abort", onAbort);
-        resolve(value);
-      },
-      (error) => {
-        compatClearTimeout(timer);
-        outerSignal?.removeEventListener("abort", onAbort);
-        if (timedOut && isAbortError(error)) {
-          // 刀 2：客户端 deadline 到点＝SyntheticRequestTimeoutError（消息
-          // 逐字节不变；此前是裸 Error，只能靠文本前缀识别）。
-          reject(new SyntheticRequestTimeoutError(ms));
-          return;
-        }
-        reject(toErrorLike(error));
-      },
-    );
-  });
-}
-
-/** Linked-signal zero-progress watchdog and per-download slow-connection
- *  gate live in download-stream-guards.ts (verbatim move, 2026-09-14) so the
- *  Node-https multi-range streams share the exact stall/slow semantics. */
-
-function browserFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
-  const currentWindow = typeof window !== "undefined" ? (window.activeWindow ?? window) : null;
-  if (currentWindow && typeof currentWindow.fetch === "function") {
-    return currentWindow.fetch(input, init);
-  }
-  throw new TypeError("fetch unavailable");
-}
-
-function toErrorLike(error: unknown): Error {
-  if (error instanceof Error) return error;
-  const wrapped = new Error(String(error));
-  if (isRecord(error)) Object.assign(wrapped, error);
-  return wrapped;
 }
 
 function isTransientRequestError(error: OneDriveError): boolean {
@@ -6651,21 +6687,6 @@ function detectImageContentType(bytes: ArrayBuffer): string {
   return "";
 }
 
-function responseToText(
-  response: RequestUrlResponse,
-  maxBytes: number,
-  label: string,
-): string {
-  assertResponseByteBudget(response, maxBytes, label);
-  if (typeof response.text === "string") {
-    return response.text;
-  }
-  if (response.arrayBuffer instanceof ArrayBuffer) {
-    return new TextDecoder().decode(response.arrayBuffer);
-  }
-  return JSON.stringify(response.json ?? null);
-}
-
 /** Extract structured error data for diag logging. */
 function downloadErrorData(err: unknown): Record<string, unknown> {
   const message = describeError(err);
@@ -6771,22 +6792,6 @@ async function fetchResponseError(response: Response): Promise<Error> {
   });
 }
 
-function responseContentLength(response: Response): number {
-  const raw = response.headers.get("Content-Length");
-  if (!raw) return 0;
-  const value = Number(raw);
-  return Number.isFinite(value) && value > 0 ? value : 0;
-}
-
-/** Where a resumed single-stream body has to land: the failed multi-range
- *  attempt's own assembly buffer (2026-10-28). `offset` is the first hole, so
- *  the expected body length is `assembly.byteLength - offset` — the buffer is
- *  always exactly the declared file size. */
-interface ResponseBufferSink {
-  assembly: Uint8Array;
-  offset: number;
-}
-
 /** Why a resume request was not stitched: the CDN ignored the Range (200), or
  *  answered a different start. The caller logs the safe retreat; byte 0 is
  *  used instead. */
@@ -6807,119 +6812,6 @@ interface DownloadUrlResume extends ResponseBufferSink {
    *  the same contract the on-disk resume path uses. Log evidence only. */
   onRangeAccepted: (evidence: { contentRange: string | null }) => void;
   onRangeRejected: (rejection: DownloadRangeRejection) => void;
-}
-
-/** Shared helper: read a fetch Response as ArrayBuffer, optionally reporting
- *  byte-level progress via streaming read.  Falls back to simple arrayBuffer()
- *  when no progress callback is provided.
- *
- *  With a `sink` the body is the tail of a resumed download: it is written
- *  into the caller's existing buffer at `sink.offset`, the sink's own
- *  remainder (not the whole-file budget) bounds both byte checks, and a short
- *  body fails closed — a hole here must never reach the caller as a
- *  plausibly-sized buffer. */
-async function readResponseBuffer(
-  res: Response,
-  maxBytes: number,
-  label: string,
-  watchdog: DownloadStallWatchdog,
-  onProgress?: (downloaded: number, total: number) => void,
-  declaredKind: ResponseByteBudgetKind = "standing",
-  sink?: ResponseBufferSink,
-): Promise<ArrayBuffer> {
-  if (!res.ok) {
-    const err = new Error(`HTTP ${res.status}`) as Error & { status: number };
-    err.status = res.status;
-    throw err;
-  }
-  const budgetBytes = sink
-    ? sink.assembly.byteLength - sink.offset
-    : maxBytes;
-  const contentLength = responseContentLength(res);
-  assertDeclaredRemoteSize(contentLength, budgetBytes, label, declaredKind);
-  if (!res.body) {
-    const data = await watchdog.guard(res.arrayBuffer());
-    assertByteBudget(data.byteLength, budgetBytes, label, declaredKind);
-    if (sink) {
-      if (data.byteLength !== budgetBytes) {
-        throw resumeShortBodyError(label, data.byteLength, budgetBytes);
-      }
-      sink.assembly.set(new Uint8Array(data), sink.offset);
-      onProgress?.(sink.offset + data.byteLength, sink.assembly.byteLength);
-      // The producer's assembly buffer is a plain ArrayBuffer; the caller
-      // never passes a SharedArrayBuffer view.
-      return sink.assembly.buffer as ArrayBuffer;
-    }
-    return data;
-  }
-  const reader = res.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let downloaded = 0;
-  try {
-    while (true) {
-      throwIfAborted(watchdog.signal);
-      const { done, value } = await watchdog.guard(reader.read());
-      if (done) break;
-      assertByteBudget(downloaded + value.length, budgetBytes, label, declaredKind);
-      if (sink) sink.assembly.set(value, sink.offset + downloaded);
-      else chunks.push(value);
-      downloaded += value.length;
-      watchdog.slowGate?.evaluate(downloaded);
-      if (sink) onProgress?.(sink.offset + downloaded, sink.assembly.byteLength);
-      else onProgress?.(downloaded, contentLength || downloaded);
-    }
-  } catch (error) {
-    throw withTransferredBytes(error, downloaded);
-  } finally {
-    try { reader.releaseLock(); } catch { /* noop */ }
-  }
-  if (sink) {
-    if (downloaded !== budgetBytes) {
-      throw resumeShortBodyError(label, downloaded, budgetBytes);
-    }
-    return sink.assembly.buffer as ArrayBuffer;
-  }
-  const buf = new Uint8Array(downloaded);
-  let pos = 0;
-  for (const chunk of chunks) {
-    buf.set(chunk, pos);
-    pos += chunk.length;
-  }
-  return buf.buffer;
-}
-
-/** Fail closed on a resumed body that did not fill the rest of the buffer.
- *  Network error type keeps the retry/fallback classification unchanged; the
- *  terminal size + sha256 check stays the last word either way. */
-function resumeShortBodyError(
-  label: string,
-  received: number,
-  expected: number,
-): OneDriveError {
-  return new OneDriveError(
-    OneDriveErrorType.NetworkError,
-    `${label} resume ended early (${received}/${expected})`,
-  );
-}
-
-/** `Content-Range: bytes <start>-<end>/<total>` → its start; null when the
- *  header is absent or not a byte range (a CDN that ignores the Range request
- *  answers 200 without one, and a cross-origin renderer response may not
- *  expose the header at all). */
-function contentRangeStart(raw: string | null): number | null {
-  if (!raw) return null;
-  const match = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(raw.trim());
-  if (!match) return null;
-  const start = Number(match[1]);
-  const end = Number(match[2]);
-  return Number.isSafeInteger(start) && end >= start ? start : null;
-}
-
-/** Release a response body we are not going to read (the range answer that
- *  cannot be stitched). Cancelling frees the connection instead of leaving a
- *  whole-file body streaming behind the fresh request. */
-async function discardResponseBody(res: Response): Promise<void> {
-  try { await res.body?.cancel(); } catch { /* body already closed */ }
 }
 
 async function writeArrayBufferToBinaryFile(
@@ -6958,7 +6850,6 @@ async function writeArrayBufferToBinaryFile(
 interface DownloadResumeState {
   offset: number;
 }
-
 async function streamResponseToBinaryFile(
   res: Response,
   adapter: DataAdapter,
@@ -6971,6 +6862,7 @@ async function streamResponseToBinaryFile(
   resumeState?: DownloadResumeState,
   declaredKind: ResponseByteBudgetKind = "standing",
 ): Promise<DownloadToPathResult> {
+  if (!requireApiVersion("1.12.3")) throw new Error("Streamed OneDrive downloads require Obsidian 1.12.3 or newer");
   if (!res.ok) {
     const err = new Error(`HTTP ${res.status}`) as Error & { status: number };
     err.status = res.status;
@@ -6997,6 +6889,22 @@ async function streamResponseToBinaryFile(
   // terminal sha256 always covers the whole assembled file either way.
   let resumePrefix: ArrayBuffer | null = null;
   if (resumeState && resumeState.offset > 0 && res.status === 206) {
+    const visibleStart = contentRangeStart(res.headers.get("Content-Range"));
+    if (visibleStart !== null && visibleStart !== resumeState.offset) {
+      // Defense in depth: the wrappers discard and re-fetch a visible
+      // wrong-start 206 before this writer runs. If any caller still reaches
+      // here, never append a body that did not start at the on-disk prefix:
+      // that could produce a same-size corrupt file a hash-less plan would
+      // commit. Drop both the response and the prefix, then fail closed.
+      await discardResponseBody(res);
+      const expectedStart = resumeState.offset;
+      resumeState.offset = 0;
+      await safeRemove(adapter, path);
+      throw new OneDriveError(
+        OneDriveErrorType.NetworkError,
+        `${label} resume 206 started at byte ${visibleStart}; expected ${expectedStart}`,
+      );
+    }
     try {
       const prefix = await adapter.readBinary(path);
       if (prefix.byteLength === resumeState.offset) resumePrefix = prefix;
@@ -7056,24 +6964,6 @@ async function streamResponseToBinaryFile(
   } finally {
     try { reader.releaseLock(); } catch { /* noop */ }
   }
-}
-
-function withTransferredBytes(error: unknown, transferredBytes: number): unknown {
-  if (transferredBytes <= 0) return error;
-  if ((typeof error === "object" && error !== null) || typeof error === "function") {
-    try {
-      const target = error as { transferredBytes?: number };
-      target.transferredBytes = Math.max(target.transferredBytes ?? 0, transferredBytes);
-    } catch { /* Preserve the original error even when it is not extensible. */ }
-    return error;
-  }
-  return Object.assign(new Error(String(error)), { transferredBytes });
-}
-
-function transferredBytesFromError(error: unknown): number {
-  if ((typeof error !== "object" || error === null) && typeof error !== "function") return 0;
-  const value = (error as { transferredBytes?: unknown }).transferredBytes;
-  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
 }
 
 /** A3 (2026-10-26): stamp the waterfall tier that raised this failure onto the
@@ -7164,15 +7054,12 @@ async function contentUrlFetchToBinaryFile(
   const watchdog = createDownloadStallWatchdog(signal, label, slowGate);
   try {
     const resumeOffset = resumeState?.offset ?? 0;
-    const res = await watchdog.guard(browserFetch(url, {
-      method: "GET",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        ...(resumeOffset > 0 ? { Range: `bytes=${resumeOffset}-` } : {}),
-      },
-      cache: "no-store",
-      signal: watchdog.signal,
-    }));
+    const res = await fetchStreamedResumeResponse(
+      url,
+      { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" },
+      resumeOffset,
+      watchdog,
+    );
     return await streamResponseToBinaryFile(
       res,
       adapter,
@@ -7279,13 +7166,12 @@ async function downloadUrlFetchToBinaryFile(
   const watchdog = createDownloadStallWatchdog(signal, label, slowGate);
   try {
     const resumeOffset = resumeState?.offset ?? 0;
-    const res = await watchdog.guard(browserFetch(url, {
-      cache: "no-store",
-      signal: watchdog.signal,
-      ...(resumeOffset > 0
-        ? { headers: { Range: `bytes=${resumeOffset}-` } }
-        : {}),
-    }));
+    const res = await fetchStreamedResumeResponse(
+      url,
+      { cache: "no-store" },
+      resumeOffset,
+      watchdog,
+    );
     return await streamResponseToBinaryFile(
       res,
       adapter,

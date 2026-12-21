@@ -129,6 +129,23 @@ import {
   formatUserDateTime,
   formatUserDateTimeFull,
 } from "./user-time-format";
+import {
+  buildSyncPlanMeasuredVirtualOffsets,
+  buildSyncPlanVirtualOffsets,
+  buildSyncPlanVirtualWindow,
+  expandSyncPlanVirtualWindow,
+  mountSyncPlanFlowWindow,
+  SYNC_PLAN_VIRTUAL_OVERSCAN,
+  type SyncPlanVirtualRange,
+} from "./sync-plan-virtual-window";
+
+export {
+  buildSyncPlanMeasuredVirtualOffsets,
+  buildSyncPlanVirtualOffsets,
+  buildSyncPlanVirtualWindow,
+  expandSyncPlanVirtualWindow,
+  SYNC_PLAN_VIRTUAL_OVERSCAN,
+};
 
 interface StatusPanelState {
   isLoggedIn: boolean;
@@ -1165,8 +1182,6 @@ export function isPlanReviewRefreshedSinceShown(input: {
     && input.currentRevision > input.baselineRevision;
 }
 
-export const SYNC_PLAN_VIRTUAL_OVERSCAN = 6;
-
 /** How many adaptive-path rows one pass plans before the list is scrolled.
  *  The completed list is newest-first and only ~200px tall, so the newest
  *  chunk is all that is visible; the rest is planned in chunks on scroll. This
@@ -1179,105 +1194,6 @@ const ADAPTIVE_PATH_PLAN_CHUNK = 300;
  * call sites as a literal so the sentence-case UI lint cannot read it as copy.
  */
 const PLAN_ROW_PROBE_TEXT = "measure";
-
-export function buildSyncPlanVirtualOffsets(
-  items: readonly Pick<PlanReviewItem, "reason">[],
-  rowHeight: number,
-  reasonRowHeight: number,
-  /** Per-row extra height (windowed gray-directory owner rows). */
-  extraHeights?: readonly number[],
-): number[] {
-  const safeRowHeight = Math.max(1, rowHeight);
-  const safeReasonRowHeight = Math.max(safeRowHeight, reasonRowHeight);
-  const offsets = [0];
-  for (let index = 0; index < items.length; index++) {
-    const item = items[index];
-    offsets.push(
-      offsets[offsets.length - 1]
-      + (item.reason ? safeReasonRowHeight : safeRowHeight)
-      + Math.max(0, extraHeights?.[index] ?? 0),
-    );
-  }
-  return offsets;
-}
-
-export function buildSyncPlanVirtualWindow(input: Readonly<{
-  offsets: readonly number[];
-  listTop: number;
-  viewportTop: number;
-  viewportBottom: number;
-  overscan?: number;
-}>): { start: number; end: number; offset: number; totalHeight: number } {
-  const itemCount = Math.max(0, input.offsets.length - 1);
-  const overscan = Math.max(0, Math.trunc(input.overscan ?? SYNC_PLAN_VIRTUAL_OVERSCAN));
-  const totalHeight = input.offsets[itemCount] ?? 0;
-  const visibleTop = Math.max(0, input.viewportTop - input.listTop);
-  const visibleBottom = Math.min(totalHeight, input.viewportBottom - input.listTop);
-  if (itemCount === 0 || visibleBottom <= 0 || visibleTop >= totalHeight) {
-    return { start: 0, end: 0, offset: 0, totalHeight };
-  }
-  let start = 0;
-  let startUpper = itemCount;
-  while (start < startUpper) {
-    const middle = Math.floor((start + startUpper) / 2);
-    if ((input.offsets[middle + 1] ?? totalHeight) <= visibleTop) {
-      start = middle + 1;
-    } else {
-      startUpper = middle;
-    }
-  }
-  let end = start;
-  let endUpper = itemCount;
-  while (end < endUpper) {
-    const middle = Math.floor((end + endUpper) / 2);
-    if ((input.offsets[middle] ?? 0) < visibleBottom) {
-      end = middle + 1;
-    } else {
-      endUpper = middle;
-    }
-  }
-  start = Math.max(0, start - overscan);
-  end = Math.min(itemCount, end + overscan);
-  return {
-    start,
-    end,
-    offset: input.offsets[start] ?? 0,
-    totalHeight,
-  };
-}
-
-/**
- * Expand a virtual window so every pinned row stays mounted. Pinning is what
- * keeps a settling decision row on screen while the viewport moves; on a full
- * rebuild it is also what makes the first mount contain that row instead of
- * freezing an empty list (the old rows are gone with `container.empty()`).
- * An empty window (the list itself is out of view) mounts just the pinned
- * rows, so a rebuild never has to mount the whole list to keep one row alive.
- */
-export function expandSyncPlanVirtualWindow(input: Readonly<{
-  window: { start: number; end: number; offset: number };
-  rowKeys: readonly string[];
-  pinnedKeys: ReadonlySet<string>;
-  offsets: readonly number[];
-}>): { start: number; end: number; offset: number } {
-  if (input.pinnedKeys.size === 0) return input.window;
-  let firstPinned = -1;
-  let lastPinned = -1;
-  for (let index = 0; index < input.rowKeys.length; index += 1) {
-    if (!input.pinnedKeys.has(input.rowKeys[index])) continue;
-    if (firstPinned < 0) firstPinned = index;
-    lastPinned = index;
-  }
-  if (firstPinned < 0) return input.window;
-  const emptyWindow = input.window.start === input.window.end;
-  const start = emptyWindow
-    ? firstPinned
-    : Math.min(input.window.start, firstPinned);
-  const end = emptyWindow
-    ? lastPinned + 1
-    : Math.max(input.window.end, lastPinned + 1);
-  return { start, end, offset: input.offsets[start] ?? 0 };
-}
 
 interface SyncPlanDisplayRow {
   /** Stable identity for the mounted row; also the key for its open state. */
@@ -1458,18 +1374,6 @@ export function resolveDecisionRowDefaultOpen(
   if (key.startsWith("delete:")) return options.deleteRowsBatched !== true;
   if (key.startsWith("localOnly:")) return options.localOnlyRowsBatched !== true;
   return true;
-}
-
-/** Offsets for rows whose height is not uniform (a decision row grows when its
- *  body is expanded), so every slot has to carry its own measured height. */
-export function buildSyncPlanMeasuredVirtualOffsets(
-  heights: readonly number[],
-): number[] {
-  const offsets = [0];
-  for (const height of heights) {
-    offsets.push(offsets[offsets.length - 1] + Math.max(1, height));
-  }
-  return offsets;
 }
 
 export function buildSyncPlanDisplayGroups(
@@ -2034,6 +1938,10 @@ export class EasySyncSyncView extends ItemView {
    *  the same recovery item is shown, resets when the item/state changes. */
   private recoveryDetailsKey: string | null = null;
   private recoveryDetailsOpen = false;
+  /** True once the user toggled the recovery disclosure for the current key.
+   *  From then on their gesture beats the session-wide expand/collapse
+   *  override (row gesture > session override), matching the other folds. */
+  private recoveryDetailsUserSet = false;
   // Cached DOM refs for direct progress-bar updates
   private progressPanelEl: HTMLElement | null = null;
   private progressFillEl: HTMLElement | null = null;
@@ -2785,6 +2693,7 @@ export class EasySyncSyncView extends ItemView {
     if (!mutationRecovery) {
       this.recoveryDetailsKey = null;
       this.recoveryDetailsOpen = false;
+      this.recoveryDetailsUserSet = false;
     }
     // A running full sync owns the surface: the update row would invite a
     // manual host update while EasySync may be writing the very same bundle.
@@ -3250,7 +3159,15 @@ export class EasySyncSyncView extends ItemView {
     text: string,
   ): number {
     const advance = this.resolveAdaptiveMonospaceAdvance(source, font);
-    if (advance !== null) return Math.ceil(advance * text.length);
+    // The character-count shortcut is only truthful for printable ASCII,
+    // where a monospace face really advances every glyph by one cell. CJK,
+    // full-width punctuation and other fallback glyphs are wider than the
+    // ASCII advance, so counting them as one cell under-estimates the string
+    // and makes `fitDirectoryTail` keep a directory that CSS then clips at
+    // the tail (losing the deepest, most useful segments).
+    if (advance !== null && /^[\x20-\x7E]*$/.test(text)) {
+      return Math.ceil(advance * text.length);
+    }
     return this.measureAdaptivePathText(source, font, text);
   }
 
@@ -3823,6 +3740,11 @@ export class EasySyncSyncView extends ItemView {
       // 工具栏是全局手势：行级记忆也一并清空。否则行级选择会压过这次显式
       // 选择，换窗重挂后部分行回到旧状态，按钮看起来失灵／混合（2026-10-29 现场）。
       this.planRowExpandedState.clear();
+      // The recovery-file disclosure is a row-level gesture too: an explicit
+      // bulk expand/collapse overrides it, so drop the old gesture memory and
+      // let the new session override decide on the next rebuild.
+      this.recoveryDetailsUserSet = false;
+      this.recoveryDetailsOpen = false;
       this.toggleAllDetails();
       this.updateCollapseTogglePresentation();
     });
@@ -3870,7 +3792,17 @@ export class EasySyncSyncView extends ItemView {
           .filter(([, open]) => open)
           .map(([group]) => group),
       );
-      for (const d of details) d.removeAttribute("open");
+      for (const d of details) {
+        // A recovery-file fold the user opened in this item is a row-level
+        // gesture: the collapse override must not close it. Toolbar clicks
+        // clear this memory first, so a new bulk collapse still wins.
+        if (this.recoveryDetailsUserSet && d.dataset.easySyncRecoveryDetails === "1") {
+          if (this.recoveryDetailsOpen) d.setAttribute("open", "");
+          else d.removeAttribute("open");
+          continue;
+        }
+        d.removeAttribute("open");
+      }
       if (this.renderedBodyMode === "plan") {
         for (const d of details) {
           const group = d.dataset.easySyncPlanGroup as SyncActionGroup | undefined;
@@ -3878,7 +3810,28 @@ export class EasySyncSyncView extends ItemView {
         }
       }
     } else {
-      for (const d of details) d.setAttribute("open", "");
+      for (const d of details) {
+        // A full rebuild re-applies the toolbar override, but a plan group the
+        // user collapsed after the bulk expand keeps its own group gesture
+        // (row/group gesture > session override). The toolbar's own expand
+        // click clears this map before calling here, so an explicit
+        // "expand all" still opens every group.
+        // A recovery-file fold the user collapsed is likewise a row gesture.
+        if (this.recoveryDetailsUserSet && d.dataset.easySyncRecoveryDetails === "1") {
+          if (!this.recoveryDetailsOpen) d.removeAttribute("open");
+          continue;
+        }
+        if (this.renderedBodyMode === "plan") {
+          const group = d.dataset.easySyncPlanGroup as
+            | SyncActionGroup
+            | undefined;
+          if (group && this.planGroupExpandedState.get(group) === false) {
+            d.removeAttribute("open");
+            continue;
+          }
+        }
+        d.setAttribute("open", "");
+      }
     }
     // 程序化批量开合改变了每行的真实高度，但窗口化列表的高度模型不知道：
     // 行内量高缓存与偏移估算仍按旧的开合态记账，挂载窗口会按旧容器高度
@@ -4643,12 +4596,23 @@ export class EasySyncSyncView extends ItemView {
         if (this.recoveryDetailsKey !== detailsKey) {
           this.recoveryDetailsKey = detailsKey;
           this.recoveryDetailsOpen = false;
+          this.recoveryDetailsUserSet = false;
         }
-        details.open = this.sessionOverride === "expanded"
-          || (this.sessionOverride === "default" && this.recoveryDetailsOpen);
+        // Same precedence as decision rows: a gesture the user made on this
+        // recovery item wins over a non-default session override; before any
+        // gesture the override (or the closing default) decides.
+        details.open = this.recoveryDetailsUserSet
+          ? this.recoveryDetailsOpen
+          : this.sessionOverride === "expanded";
         if (details.open) this.applyAdaptivePathLayoutScope(list);
+        // `toggle` also fires for our programmatic write above, so record the
+        // memory from the summary click only (same contract as decision rows
+        // and history rounds); keep the lazy layout on the toggle itself.
+        summary.addEventListener("click", () => {
+          this.recoveryDetailsOpen = !details.open;
+          this.recoveryDetailsUserSet = true;
+        });
         details.addEventListener("toggle", () => {
-          this.recoveryDetailsOpen = details.open;
           if (details.open) this.applyAdaptivePathLayoutWithin(details);
         });
       }
@@ -4707,25 +4671,14 @@ export class EasySyncSyncView extends ItemView {
     return this.nonRetryableTerminationKeys;
   }
 
-  /** 流内窗口壳（方案单 20260924-0001）：上占位、流内窗口、下占位。窗口
-   *  参与文档流，行内容只会把下占位连同下方区域一起推开——溢出叠压在构
-   *  造上不可能；估算误差降级为滚动长度短暂不准，由量实高收敛机制自纠。
-   *  空窗口返回 null，但上下占位照常挂载，滚动长度不塌。 */
+  /** 流内窗口壳：转给 `sync-plan-virtual-window` 主题模块挂载保序、不相交的
+   *  ranges（可见窗口＋被钉住的行），远距离固定行只多挂它自己那一行。 */
   private mountPlanFlowWindow(
     virtualList: HTMLElement,
-    windowState: { start: number; end: number; offset: number },
+    ranges: readonly SyncPlanVirtualRange[],
     offsets: readonly number[],
-  ): HTMLElement | null {
-    const totalHeight = offsets[offsets.length - 1] ?? 0;
-    const endOffset = offsets[windowState.end] ?? totalHeight;
-    const topSpacer = virtualList.createDiv("easy-sync-plan-virtual-spacer");
-    topSpacer.style.height = `${Math.max(0, windowState.offset)}px`;
-    const visible = windowState.end <= windowState.start
-      ? null
-      : virtualList.createDiv("easy-sync-plan-virtual-window");
-    const bottomSpacer = virtualList.createDiv("easy-sync-plan-virtual-spacer");
-    bottomSpacer.style.height = `${Math.max(0, totalHeight - endOffset)}px`;
-    return visible;
+  ): Array<{ range: SyncPlanVirtualRange; container: HTMLElement }> {
+    return mountSyncPlanFlowWindow(virtualList, ranges, offsets);
   }
 
   private renderPendingSection(
@@ -4826,37 +4779,39 @@ export class EasySyncSyncView extends ItemView {
         pinnedKeys: this.planDecisionRowsInFlight,
         offsets,
       });
-      const nextKey =
-        `${windowState.start}:${windowState.end}:${windowState.offset}`;
+      const nextKey = `r:${windowState.ranges
+        .map((range) => `${range.start}:${range.end}`)
+        .join("|")}`;
       // 行高缓存被清空后，占位与槽位会退回探针估算；窗口键未变时早退会
       // 把这套估算冻结住（流内窗口下表现为滚动长度与行位不准）。键未变
       // 也要重挂量一次实高——本窗口每行都有实测高度后才允许提前返回。
-      const mountedMeasured = rows
-        .slice(windowState.start, windowState.end)
+      const mountedMeasured = windowState.ranges
+        .flatMap((range) => rows.slice(range.start, range.end))
         .every((row) => this.planRowHeights.has(row.key));
       if (nextKey === renderedKey && mountedMeasured) return;
       renderedKey = nextKey;
       virtualList.empty();
-      const visible = this.mountPlanFlowWindow(
+      const mounted = this.mountPlanFlowWindow(
         virtualList,
-        windowState,
+        windowState.ranges,
         offsets,
       );
-      if (!visible) return;
+      if (mounted.length === 0) return;
       const slots: HTMLElement[] = [];
-      for (let index = windowState.start; index < windowState.end; index++) {
-        const slot = this.createWindowRowSlot(visible, rows[index].key);
-        this.renderPendingRow(slot, rows[index]);
-        slots.push(slot);
+      const entries: WindowedPathPlanEntry[] = [];
+      for (const { range, container } of mounted) {
+        for (let index = range.start; index < range.end; index++) {
+          const slot = this.createWindowRowSlot(container, rows[index].key);
+          this.renderPendingRow(slot, rows[index]);
+          slots.push(slot);
+          entries.push(pathPlan[index]);
+        }
       }
-      this.applyWindowedPathPlan(
-        slots,
-        pathPlan.slice(windowState.start, windowState.end),
-      );
+      this.applyWindowedPathPlan(slots, entries);
       // Restore the per-row open state before measuring: a row remounted by a
       // window shift has to answer to the same rule as its first mount.
-      this.applyPlanRowExpansionIn(visible, this.renderedBatchedRows);
-      if (this.rememberPlanRowHeights(visible) && renderDepth === 0) {
+      this.applyPlanRowExpansionIn(virtualList, this.renderedBatchedRows);
+      if (this.rememberPlanRowHeights(virtualList) && renderDepth === 0) {
         renderDepth += 1;
         virtualOffsets = null;
         renderPendingWindow();
@@ -5021,8 +4976,8 @@ export class EasySyncSyncView extends ItemView {
       },
     );
     // 片⑤：留在本机、不再提醒。点击即写入忽略记忆并刷新（行消失即反馈，
-    // 不加 Notice）。逐条反悔入口未建：设置页整体清空是现役唯一出口
-    // （`tests/sync-view.test.ts` 钉住侧栏不得引用移除 API）。
+    // 成功不加 Notice；写入失败则提示并保留行）。逐条反悔入口未建：设置页
+    // 整体清空是现役唯一出口（`tests/sync-view.test.ts` 钉住侧栏不得引用移除 API）。
     this.createActionChip(
       actions,
       t("syncView.localOnly.keep"),
@@ -5031,6 +4986,7 @@ export class EasySyncSyncView extends ItemView {
         void this.runItemAction(
           actions,
           () => this.plugin.ignoreLocalOnlyEntry(entry.targetPath),
+          () => new Notice(t("notice.localOnly.keepFailed")),
         );
       },
     );
@@ -5108,6 +5064,7 @@ export class EasySyncSyncView extends ItemView {
         void this.runItemAction(
           actions,
           () => this.plugin.ignoreLocalOnlyEntries(targetPaths),
+          () => new Notice(t("notice.localOnly.keepFailed")),
         );
       });
   }
@@ -6760,44 +6717,45 @@ export class EasySyncSyncView extends ItemView {
           pinnedKeys: this.planDecisionRowsInFlight,
           offsets,
         });
-        const nextKey =
-          `${windowState.start}:${windowState.end}:${windowState.offset}`;
+        const nextKey = `r:${windowState.ranges
+          .map((range) => `${range.start}:${range.end}`)
+          .join("|")}`;
         // 与待处理窗口同一规则：行高缓存被清空后窗口键可能不变，早退会把
         // 占位与槽位冻结在估算值上。键未变也要重挂量一次实高。只读组不用
         // 行高缓存（两档探针高度即模型本身），保持原早退。
-        const mountedMeasured = !hasInlineDecisions
-          || rows
-            .slice(windowState.start, windowState.end)
-            .every((row) => this.planRowHeights.has(row.key));
+        const mountedMeasured = !hasInlineDecisions || windowState.ranges
+          .flatMap((range) => rows.slice(range.start, range.end))
+          .every((row) => this.planRowHeights.has(row.key));
         if (nextKey === renderedKey && mountedMeasured) return;
         renderedKey = nextKey;
         virtualList.empty();
-        const visible = this.mountPlanFlowWindow(
+        const mounted = this.mountPlanFlowWindow(
           virtualList,
-          windowState,
+          windowState.ranges,
           offsets,
         );
-        if (!visible) return;
+        if (mounted.length === 0) return;
         const plan = resolvePathPlan();
         const slots: HTMLElement[] = [];
-        for (let index = windowState.start; index < windowState.end; index++) {
-          const slot = this.createWindowRowSlot(visible, rows[index].key);
-          this.renderPlanReviewRow(
-            slot,
-            rows[index],
-            conflictByPath,
-            deleteByPath,
-          );
-          slots.push(slot);
+        const entries: WindowedPathPlanEntry[] = [];
+        for (const { range, container } of mounted) {
+          for (let index = range.start; index < range.end; index++) {
+            const slot = this.createWindowRowSlot(container, rows[index].key);
+            this.renderPlanReviewRow(
+              slot,
+              rows[index],
+              conflictByPath,
+              deleteByPath,
+            );
+            slots.push(slot);
+            entries.push(plan[index]);
+          }
         }
-        this.applyWindowedPathPlan(
-          slots,
-          plan.slice(windowState.start, windowState.end),
-        );
+        this.applyWindowedPathPlan(slots, entries);
         // Restore the per-row open state before measuring: a row remounted by a
         // window shift has to answer to the same rule as its first mount.
-        this.applyPlanRowExpansionIn(visible, this.renderedBatchedRows);
-        if (hasInlineDecisions && this.rememberPlanRowHeights(visible) && renderDepth === 0) {
+        this.applyPlanRowExpansionIn(virtualList, this.renderedBatchedRows);
+        if (hasInlineDecisions && this.rememberPlanRowHeights(virtualList) && renderDepth === 0) {
           // The estimates only place the first window; as soon as the real
           // heights are known the window has to be resolved against them.
           renderDepth += 1;
@@ -7189,12 +7147,24 @@ export class EasySyncSyncView extends ItemView {
     if (item.local || item.remote) {
       if (item.local) {
         body.createDiv("easy-sync-conflict-meta").setText(
-          `${t("conflictDetail.localLabel")}：${item.local.mtime ? formatUserDateTimeFull(item.local.mtime, this.plugin.i18n.language) : "-"} (${item.local.size != null ? formatSize(item.local.size) : "-"})`,
+          t("syncView.conflict.metaLine", {
+            label: t("conflictDetail.localLabel"),
+            time: item.local.mtime
+              ? formatUserDateTimeFull(item.local.mtime, this.plugin.i18n.language)
+              : "-",
+            size: item.local.size != null ? formatSize(item.local.size) : "-",
+          }),
         );
       }
       if (item.remote) {
         body.createDiv("easy-sync-conflict-meta").setText(
-          `${t("conflictDetail.remoteLabel")}：${item.remote.mtime ? formatUserDateTimeFull(item.remote.mtime, this.plugin.i18n.language) : "-"} (${item.remote.size != null ? formatSize(item.remote.size) : "-"})`,
+          t("syncView.conflict.metaLine", {
+            label: t("conflictDetail.remoteLabel"),
+            time: item.remote.mtime
+              ? formatUserDateTimeFull(item.remote.mtime, this.plugin.i18n.language)
+              : "-",
+            size: item.remote.size != null ? formatSize(item.remote.size) : "-",
+          }),
         );
       }
     }
@@ -7545,6 +7515,7 @@ export class EasySyncSyncView extends ItemView {
   private async runItemAction(
     actionsEl: HTMLElement,
     action: () => Promise<unknown>,
+    onFailure?: (error: unknown) => void,
   ): Promise<void> {
     this.disableActionButtons(actionsEl);
     // A windowed decision row is pinned while its action settles: scrolling the
@@ -7554,6 +7525,15 @@ export class EasySyncSyncView extends ItemView {
     if (rowKey) this.planDecisionRowsInFlight.add(rowKey);
     try {
       await action();
+    } catch (error) {
+      if (onFailure) {
+        // Persisting "keep on this device" is a silent-memory write: without
+        // this feedback a failed save became an unhandled rejection and the
+        // row simply stayed, looking as if the click was ignored.
+        onFailure(error);
+        return;
+      }
+      throw error;
     } finally {
       if (rowKey) this.planDecisionRowsInFlight.delete(rowKey);
       // The row is usually still mounted — the window was frozen — so restore

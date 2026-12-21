@@ -396,6 +396,10 @@ export interface LocaleStrings {
   "settings.hostRequirement.title": string;
   "settings.hostRequirement.desc": string;
   "settings.hostRequirement.download": string;
+  // ---- 旧宿主设置页回退（1.11.4–1.12.x） ----
+  "settings.legacy.back": string;
+  "settings.legacy.renderFailed.title": string;
+  "settings.legacy.renderFailed.desc": string;
 
   // ---- Sync View ----
   "syncView.title": string;
@@ -406,6 +410,7 @@ export interface LocaleStrings {
   "syncView.conflict.keepBoth": string;
   "syncView.conflict.cloudCopyLabel": string;
   "syncView.conflict.defaultReason": string;
+  "syncView.conflict.metaLine": string;
   "syncView.conflict.batchNote": string;
   "syncView.conflict.batchExcludedNote": string;
   "syncView.conflict.batchKeepLocal": string;
@@ -435,6 +440,8 @@ export interface LocaleStrings {
   "syncView.localOnly.batchConfirmUpload": string;
   "notice.localOnly.uploaded": string;
   "notice.localOnly.reminded": string;
+  "notice.localOnly.keepFailed": string;
+  "notice.localOnly.clearFailed": string;
   "syncView.delete.confirm": string;
   "syncView.delete.confirmAll": string;
   "syncView.delete.confirmAllTitle": string;
@@ -446,7 +453,6 @@ export interface LocaleStrings {
   "delete.subject.folder": string;
   "delete.subject.localFiles": string;
   "delete.subject.cloudFile": string;
-  "delete.subject.cloudFolder": string;
   "delete.destination.local.systemTrash": string;
   "delete.destination.local.obsidianTrash": string;
   "delete.destination.local.permanent": string;
@@ -733,6 +739,7 @@ export interface LocaleStrings {
   "reason.fileExceedsSizeLimit": string;
   "reason.providerUploadLimit": string;
   "reason.fileNameNotSyncable": string;
+  "reason.localFileNameTooLong": string;
   "reason.newFileBothSides": string;
   "reason.localDeletedRemoteModified": string;
   "reason.fileDeletedLocally": string;
@@ -797,7 +804,6 @@ export interface LocaleStrings {
   "cloudOnly.notice.releaseFailed": string;
   "cloudOnly.notice.notEligible": string;
   "cloudOnly.notice.releasedMoveBlocked": string;
-  "cloudOnly.notice.downloadConfirm": string;
   "cloudOnly.command.download": string;
   "cloudOnly.command.downloadAll": string;
   "cloudOnly.notice.downloaded": string;
@@ -815,6 +821,7 @@ export interface LocaleStrings {
   "cloudOnly.notice.cloudMissing": string;
   "cloudOnly.notice.stillInCloud": string;
   "cloudOnly.notice.recordRemoved": string;
+  "cloudOnly.notice.removeRecordFailed": string;
   "cloudOnly.status.released": string;
   /** 释放行所在文件夹已被排除时的状态气泡。 */
   "cloudOnly.status.releasedScopeExcluded": string;
@@ -932,7 +939,6 @@ export interface LocaleStrings {
   "conflictDetail.remoteLabel": string;
   "conflictDetail.file": string;
   "conflictDetail.newer": string;
-  "conflictDetail.larger": string;
   "conflictDetail.keepConsequence": string;
   "conflictDetail.keepBothConfirmTitle": string;
   "conflictDetail.keepBothConfirmMessage": string;
@@ -940,7 +946,6 @@ export interface LocaleStrings {
   /** Cross-path identity conflict: positions differ, content may differ too. */
   "conflictDetail.identityMovedTo": string;
   "conflictDetail.identityMovedConsequence": string;
-  "conflictDetail.identityKeepBothConfirmMessage": string;
   "conflictDetail.localPreview": string;
   "conflictDetail.diffTitle": string;
   "conflictDetail.diffAdded": string;
@@ -1102,6 +1107,8 @@ export interface LocaleStrings {
   "error.present.plugin.incompatibleMinAppVersion": string;
   "error.present.plugin.localTargetChanged": string;
   "error.present.storage.indexedDbConnectionLost": string;
+  "error.present.migrationInputChanged": string;
+  "error.present.mutationRecoveryUnresolved": string;
   "error.present.file.downloadHashMismatch": string;
   "error.present.file.downloadSizeMismatch": string;
   "error.present.file.downloadTargetVerification": string;
@@ -1194,7 +1201,6 @@ export interface LocaleStrings {
   "syncView.recovery.detailsOmitted": string;
   "syncView.recovery.retry": string;
   "syncView.recovery.openAccountSettings": string;
-  "syncView.recovery.remainingAria": string;
   "syncView.recovery.progressAria": string;
   "syncView.recovery.retryScopeRecovery": string;
   "syncView.recovery.reviewDetails": string;
@@ -1234,6 +1240,7 @@ export interface LocaleStrings {
   "syncView.history.status.authExpired": string;
   "syncView.history.status.failed": string;
   "syncView.history.status.retry-pending": string;
+  "syncView.history.status.paused": string;
   "syncView.history.recovery.waitingNetwork": string;
   "syncView.history.recovery.recovered": string;
   "syncView.history.recovery.blocked": string;

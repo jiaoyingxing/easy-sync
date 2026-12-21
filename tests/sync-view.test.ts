@@ -534,7 +534,7 @@ describe("shared sidebar detail controls", () => {
     expect(section).toContain("expandSyncPlanVirtualWindow(");
     expect(section).toContain("pinnedKeys: this.planDecisionRowsInFlight");
     expect(section).toContain("this.planVirtualRenderers.add(renderPendingWindow)");
-    expect(section).toContain("applyPlanRowExpansionIn(visible, this.renderedBatchedRows)");
+    expect(section).toContain("applyPlanRowExpansionIn(virtualList, this.renderedBatchedRows)");
     expect(section).toContain("isBatchedDeleteSet(rows.map((row) => row.key))");
     // 件②：本机独有条目族走同一判据（成批时逐条行默认收起，出口是批量行）。
     expect(section).toContain("isBatchedLocalOnlySet(");
@@ -4057,7 +4057,7 @@ describe("buildSyncViewContentKey", () => {
     expect(source).toContain(
       "buildWindowedPathPlan(rows.map(planDisplayRowPath))",
     );
-    expect(source).toContain("this.createWindowRowSlot(visible, rows[index].key)");
+    expect(source).toContain("this.createWindowRowSlot(container, rows[index].key)");
     expect(source).toContain("this.applyWindowedPathPlan(");
     expect(source).toContain('"[data-easy-sync-plan-slot]"');
     expect(source).toContain('root.querySelectorAll<HTMLElement>("[data-easy-sync-plan-row]")');
@@ -4137,7 +4137,7 @@ describe("buildSyncViewContentKey", () => {
     expect(window.totalHeight).toBe(offsets[offsets.length - 1]);
   });
 
-  it("pins an in-flight decision row into the window instead of freezing the whole list", () => {
+  it("pins an in-flight decision row as its own range instead of mounting the span to it", () => {
     const offsets = [0, 10, 20, 30, 40, 50];
     const rowKeys = ["a", "b", "c", "d", "e"];
     const expand = (window: { start: number; end: number; offset: number }, pinned: string[]) =>
@@ -4150,26 +4150,51 @@ describe("buildSyncViewContentKey", () => {
 
     // 没有在飞行行：窗口原样返回。
     expect(expand({ start: 1, end: 3, offset: 10 }, []))
-      .toEqual({ start: 1, end: 3, offset: 10 });
-    // 视口已滚过在飞行行：起点扩回该行（钉住，不被换窗带走）。
+      .toEqual({ ranges: [{ start: 1, end: 3 }] });
+    // 视口已滚过在飞行行：只把那一行另挂成一段，不把中间整段拉进 DOM。
     expect(expand({ start: 3, end: 5, offset: 30 }, ["a"]))
-      .toEqual({ start: 0, end: 5, offset: 0 });
-    // 在飞行行在窗口下方：终点扩到该行。
+      .toEqual({ ranges: [{ start: 0, end: 1 }, { start: 3, end: 5 }] });
+    // 在飞行行在窗口下方：同理只多挂该行，不扩成连续区间。
     expect(expand({ start: 0, end: 1, offset: 0 }, ["d"]))
-      .toEqual({ start: 0, end: 4, offset: 0 });
+      .toEqual({ ranges: [{ start: 0, end: 1 }, { start: 3, end: 4 }] });
     // 列表整屏滚出视口（空窗口）：只挂钉住的行，不从 0 铺到该行。
     expect(expand({ start: 2, end: 2, offset: 20 }, ["d"]))
-      .toEqual({ start: 3, end: 4, offset: 30 });
+      .toEqual({ ranges: [{ start: 3, end: 4 }] });
     // 钉住的 key 不在本列表（已被 isSideActionQueued 过滤）：窗口原样。
     expect(expand({ start: 1, end: 2, offset: 10 }, ["batch-delete"]))
-      .toEqual({ start: 1, end: 2, offset: 10 });
+      .toEqual({ ranges: [{ start: 1, end: 2 }] });
     // 整屏重建：新建列表、窗口为空，在飞行行仍要随首次挂载出现。
     expect(expandSyncPlanVirtualWindow({
       window: { start: 0, end: 0, offset: 0 },
       rowKeys: ["batch-delete", "delete:a.md", "delete:b.md"],
       pinnedKeys: new Set(["batch-delete"]),
       offsets: [0, 10, 20, 30],
-    })).toEqual({ start: 0, end: 1, offset: 0 });
+    })).toEqual({ ranges: [{ start: 0, end: 1 }] });
+
+    // Far pinned row: mount the visible range plus that one row. The old
+    // min→max span mounted every row in between (5,000 rows here).
+    const farOffsets = buildSyncPlanVirtualOffsets(
+      Array.from({ length: 5_000 }, () => ({ reason: undefined })),
+      20,
+      42,
+    );
+    const farWindow = buildSyncPlanVirtualWindow({
+      offsets: farOffsets,
+      listTop: 100,
+      viewportTop: 90_100,
+      viewportBottom: 90_820,
+    });
+    const farPinned = expandSyncPlanVirtualWindow({
+      window: farWindow,
+      rowKeys: Array.from({ length: 5_000 }, (_, index) => `row-${index}`),
+      pinnedKeys: new Set(["row-5"]),
+      offsets: farOffsets,
+    });
+    expect(farPinned.ranges).toHaveLength(2);
+    expect(farPinned.ranges).toContainEqual({ start: 5, end: 6 });
+    expect(
+      farPinned.ranges.reduce((total, range) => total + range.end - range.start, 0),
+    ).toBeLessThanOrEqual(farWindow.end - farWindow.start + 1);
   });
 
   it("automatically rebuilds only a legacy plan that has counts but no details", () => {
@@ -4718,9 +4743,12 @@ describe("buildSyncViewContentKey", () => {
     const helperStart = source.indexOf("private mountPlanFlowWindow(");
     const helperEnd = source.indexOf("private renderPendingSection(", helperStart);
     const helper = source.slice(helperStart, helperEnd);
-    expect(helper).toContain('createDiv("easy-sync-plan-virtual-spacer")');
-    expect(helper).toContain("windowState.end <= windowState.start");
-    expect(helper).toContain("totalHeight - endOffset");
+    expect(helper).toContain("mountSyncPlanFlowWindow(virtualList, ranges, offsets)");
+    const windowShell = readSourceFile("src/ui/sync-plan-virtual-window.ts");
+    expect(windowShell).toContain('createDiv("easy-sync-plan-virtual-spacer")');
+    expect(windowShell).toContain("range.end <= range.start");
+    expect(windowShell).toContain("totalHeight - cursor");
+    expect(windowShell).toContain('createDiv("easy-sync-plan-virtual-window")');
     const pendingWindow = source.slice(
       source.indexOf("private renderPendingSection("),
       source.indexOf("private renderPendingRow("),

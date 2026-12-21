@@ -306,4 +306,74 @@ describe("buildRemoteScopeRecoveryCandidateV2", () => {
       envelope: null,
     });
   });
+
+  it("refreshes a preserved file anchor when its live identity has moved off a path now occupied by another identity", () => {
+    const prior: SyncAnchorV2 = {
+      anchorId: "anchor:r1",
+      remoteId: "r1",
+      lastPath: "same.md",
+      contentHash: HASH_A,
+      size: 3,
+      remoteETag: "old-etag",
+      confirmedAt: 10,
+      confirmedBy: "equal-read",
+    };
+    const result = build({
+      source: sourceEnvelope({ anchors: { [prior.anchorId]: prior } }),
+      files: [local("same.md", HASH_B)],
+      remote: [
+        file("r1", "moved.md", undefined, HASH_C),
+        file("r2", "same.md", undefined, HASH_B),
+      ],
+    });
+
+    expect(result.status).toBe("ready");
+    expect(result.envelope?.anchors.byAnchorId[prior.anchorId])
+      .toEqual(expect.objectContaining({ remoteId: "r1", lastPath: "moved.md" }));
+    expect(Object.values(result.envelope!.anchors.byAnchorId))
+      .toContainEqual(expect.objectContaining({
+        remoteId: "r2",
+        lastPath: "same.md",
+        contentHash: HASH_B,
+      }));
+    expect(result.facts.fileAnchorsPreservedById).toBe(1);
+    expect(result.facts.fileAnchorsCreatedEqual).toBe(1);
+  });
+
+  it("refreshes a preserved folder anchor when its live identity has moved off a path now occupied by another folder", () => {
+    const result = build({
+      source: sourceEnvelope({
+        folderAnchors: {
+          "folder:r1": {
+            anchorId: "folder:r1",
+            remoteId: "r1",
+            lastPath: "same",
+            parentRemoteId: OLD_SCOPE.filesRootId,
+            confirmedGeneration: 3,
+            confirmedAt: 10,
+          },
+        },
+      }),
+      folders: [{ path: "same" }],
+      remote: [
+        folder("r1", "moved"),
+        folder("r2", "same"),
+      ],
+    });
+
+    expect(result.status).toBe("ready");
+    expect(result.envelope?.folderAnchors?.byAnchorId["folder:r1"])
+      .toEqual(expect.objectContaining({
+        remoteId: "r1",
+        lastPath: "moved",
+        parentRemoteId: NEW_SCOPE.filesRootId,
+      }));
+    expect(Object.values(result.envelope!.folderAnchors!.byAnchorId))
+      .toContainEqual(expect.objectContaining({
+        remoteId: "r2",
+        lastPath: "same",
+      }));
+    expect(result.facts.folderAnchorsPreservedById).toBe(1);
+    expect(result.facts.folderAnchorsCreatedEqual).toBe(1);
+  });
 });

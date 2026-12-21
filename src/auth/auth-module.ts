@@ -81,12 +81,32 @@ interface AccountVerificationFailure {
   at: number;
 }
 
+/** One in-flight refresh attempt, shared by every waiter in its generation.
+ *  `backoffRecorded` makes the transient failure advance the backoff once. */
+interface RefreshAttempt {
+  generation: number;
+  promise: Promise<string>;
+  backoffRecorded: boolean;
+}
+
 /** Verified-account retry cadence while the session is present but unverified.
  *  Starts after a short grace window and caps at five minutes; a focus/online
  *  event restarts the chain immediately. */
 const ACCOUNT_VERIFY_RETRY_DELAYS_MS = [5_000, 15_000, 30_000, 60_000, 120_000, 300_000];
 const ACCOUNT_VERIFY_RETRY_MAX_DELAY_MS = 300_000;
 const ACCOUNT_VERIFY_MIN_GAP_MS = 5_000;
+
+/** Lifetime of one browser redirect attempt. The `isPending` getter and the
+ *  callback path share this rule: an expired attempt never exchanges a code,
+ *  even when a throttled WebView timer never let the getter clean it up. */
+const BROWSER_AUTH_PENDING_TTL_MS = 5 * 60 * 1000;
+
+function isBrowserPendingExpired(
+  pending: PendingBrowserAuth,
+  now = Date.now(),
+): boolean {
+  return now - pending.createdAt > BROWSER_AUTH_PENDING_TTL_MS;
+}
 
 /** Race a request against a timeout timer so the await always settles.
  *  requestUrl cannot be aborted (official API), so a hung request stays in
@@ -253,10 +273,7 @@ export class AuthModule {
   private pendingGeneration: number | null = null;
 
   /** One refresh request per auth generation. */
-  private refreshInFlight: {
-    generation: number;
-    promise: Promise<string>;
-  } | null = null;
+  private refreshInFlight: RefreshAttempt | null = null;
 
   /** One Graph /me verification per generation + access token. initialize(),
    *  a connectivity refresh and the sync path can all ask in the same tick;
@@ -278,6 +295,18 @@ export class AuthModule {
   /** What the last /me attempt learned. Drives credential adoption, the retry
    *  cadence and the honest "provider unavailable" presentation. */
   private lastVerificationFailure: AccountVerificationFailure | null = null;
+
+  /** Success signal for the browser waiting modal. `state.isLoggedIn` turns
+   *  true as soon as the token is stored (before `/me`), so only this flag —
+   *  set once the whole fresh-login tail settled with the account bound —
+   *  may dismiss the modal with "login successful". */
+  private browserLoginCompleted = false;
+
+  /** Credential lineages of bindings adopted into the current session. The
+   *  token-identity pairing may authorize a binding whose lineage differs from
+   *  the local label; logout compare-and-clears these too so the binding
+   *  cannot outlive the credential it verified. */
+  private adoptedBindingCredentialIds = new Set<string>();
 
   /** How accountId was established (diagnostics/tests only). `id-token` = the
    *  refresh response's own identity token matched the recorded pairing. */
@@ -394,7 +423,7 @@ export class AuthModule {
     }
     // A failed browser attempt is terminal — no longer "waiting".
     if (this.pending.phase !== undefined) return false;
-    if (Date.now() - this.pending.createdAt > 5 * 60 * 1000) {
+    if (isBrowserPendingExpired(this.pending)) {
       this.diag?.warn("auth", "OAuth pending auth expired after 5 minutes — no callback received");
       this.pending = null;
       this.pendingGeneration = null;
@@ -427,10 +456,18 @@ export class AuthModule {
 
   /** Whether the current browser attempt has terminally failed — waiting
    *  modal parity with deviceAttempt.phase. The attempt stays until the
-   *  user reopens (fresh attempt), cancels, or logs out. */
+   *  user reopens (fresh attempt), cancels, logs out, or a later verification
+   *  success settles the same login. */
   get browserAttemptFailed(): boolean {
     const pending = this.pending;
     return pending?.kind === "browser" && pending.phase === "failed";
+  }
+
+  /** Whether the current browser attempt finished its whole fresh-login tail
+   *  with the account bound. Never true while `/me` is still in flight or
+   *  after a failure; see `browserLoginCompleted`. */
+  get browserAttemptSucceeded(): boolean {
+    return this.browserLoginCompleted;
   }
 
   /** True while initialize() is restoring a session from SecretStorage.
@@ -620,6 +657,7 @@ export class AuthModule {
     // No await is allowed here. Mobile WebViews require window.open() to stay
     // on the same synchronous chain as the user tap.
     const generation = ++this.authGeneration;
+    this.browserLoginCompleted = false;
     const codeVerifier = generateCodeVerifier();
     const codeChallenge = generateCodeChallengeSync(codeVerifier);
     const state = generateState();
@@ -682,6 +720,7 @@ export class AuthModule {
     }
 
     const generation = ++this.authGeneration;
+    this.browserLoginCompleted = false;
     // Replace any previous attempt of either kind.
     this.pending = null;
     this.pendingGeneration = null;
@@ -782,6 +821,7 @@ export class AuthModule {
    *  request cannot commit a dangling attempt after cancellation. */
   cancelPendingLogin(): void {
     ++this.authGeneration;
+    this.browserLoginCompleted = false;
     const hadAttempt = this.pending !== null;
     if (hadAttempt) this.diag?.log("auth", "pending login cancelled by user");
     this.pending = null;
@@ -1001,6 +1041,22 @@ export class AuthModule {
       return;
     }
 
+    // The five-minute lifetime is enforced here, not only by the `isPending`
+    // getter: a throttled WebView timer or an old link must never reach the
+    // token endpoint. Reject before any exchange and surface the failure
+    // through the same waiting-modal path as the other callback failures.
+    if (isBrowserPendingExpired(pending)) {
+      this.diag?.warn("auth", "OAuth callback rejected: pending browser auth expired after 5 minutes");
+      this.markBrowserAttemptFailed(pending);
+      throw new AuthError(
+        AuthErrorType.ProviderError,
+        this.tr(
+          "settings.account.pendingFailed",
+          "Sign-in couldn’t complete — reopen the sign-in page to try again, or cancel and pick another method.",
+        ),
+      );
+    }
+
     // Validate state for CSRF protection
     if (state !== pending.state) {
       this.markBrowserAttemptFailed(pending);
@@ -1030,11 +1086,15 @@ export class AuthModule {
       this.assertGeneration(generation);
 
       await this.completeFreshLogin(tokenResponse, generation);
+      this.assertGeneration(generation);
       if (this.pending === pending) {
         this.pending = null;
         this.pendingGeneration = null;
         this.stopPolling();
       }
+      // Only now is a browser login a success: the fresh-login tail (token,
+      // `/me`, account binding) settled and the waiting modal may confirm it.
+      this.browserLoginCompleted = true;
     } catch (e) {
       this.markBrowserAttemptFailed(pending);
       throw e;
@@ -1043,10 +1103,11 @@ export class AuthModule {
     if (generation === this.authGeneration) this.notifyChange();
   }
 
-  /** Terminal-failure parity with the device flow: keep the attempt so the
-   *  waiting modal can surface the failure; stop polling (isPending reads
-   *  the terminal phase). A newer attempt (generation moved on) is never
-   *  touched by an older attempt's failure. */
+  /** Failure parity with the device flow: keep the attempt so the waiting
+   *  modal can surface the failure; stop polling (isPending reads the terminal
+   *  phase). A later verification success settles the same attempt
+   *  (`settleFailedLoginAttemptAfterVerification`). A newer attempt
+   *  (generation moved on) is never touched by an older attempt's failure. */
   private markBrowserAttemptFailed(pending: PendingBrowserAuth): void {
     if (this.pending !== pending || pending.phase !== undefined) return;
     pending.phase = "failed";
@@ -1056,7 +1117,10 @@ export class AuthModule {
 
   /** Shared completion tail for every fresh login path (browser callback and
    *  device code success): persist the refresh token, activate the access
-   *  token, bind /me identity, and let listeners reset dependent state. */
+   *  token, bind /me identity, and let listeners reset dependent state.
+   *  Throws when the tail settles without a bound account so both waiting
+   *  views surface a failure instead of reporting a login that cannot
+   *  authorize sync. */
   private async completeFreshLogin(
     tokenResponse: TokenResponse,
     generation: number,
@@ -1096,6 +1160,23 @@ export class AuthModule {
       readTokenIdentity(tokenResponse.id_token) ?? undefined,
     );
     this.assertGeneration(generation);
+    if (!this.state.accountId) {
+      // A fresh login only succeeds once `/me` (or a matching credential
+      // binding) established the account; storing a token alone is not a
+      // completed login. The session stays present (`isLoggedIn` true, queued
+      // for the foreground verification retry), while the attempt fails so
+      // the waiting modal shows failure + retry instead of "login successful".
+      const failure = this.lastVerificationFailure;
+      throw new AuthError(
+        AuthErrorType.ProviderError,
+        this.tr(
+          "auth.error.providerError",
+          "Microsoft sign-in error: {details}",
+          { details: "account verification did not complete" },
+        ),
+        failure?.status !== undefined ? { status: failure.status } : undefined,
+      );
+    }
 
     this.diag?.log("auth", "OAuth login successful");
     // Fresh auth may have new scope — let listeners reset dependent state
@@ -1130,22 +1211,36 @@ export class AuthModule {
     refreshToken: string | undefined,
     generation: number,
   ): Promise<string> {
+    const attempt = this.beginRefreshAccessToken(refreshToken, generation);
+    try {
+      return await attempt.promise;
+    } finally {
+      if (this.refreshInFlight === attempt) {
+        this.refreshInFlight = null;
+      }
+    }
+  }
+
+  /** Join or start the one refresh request for this generation. Every waiter
+   *  receives the same attempt object, so the transient-failure bookkeeping
+   *  attached to it is recorded once per attempt rather than once per waiter. */
+  private beginRefreshAccessToken(
+    refreshToken: string | undefined,
+    generation: number,
+  ): RefreshAttempt {
     if (
       this.refreshInFlight
       && this.refreshInFlight.generation === generation
     ) {
-      return this.refreshInFlight.promise;
+      return this.refreshInFlight;
     }
-
-    const promise = this.performRefreshAccessToken(refreshToken, generation);
-    this.refreshInFlight = { generation, promise };
-    try {
-      return await promise;
-    } finally {
-      if (this.refreshInFlight?.promise === promise) {
-        this.refreshInFlight = null;
-      }
-    }
+    const attempt = {
+      generation,
+      promise: this.performRefreshAccessToken(refreshToken, generation),
+      backoffRecorded: false,
+    };
+    this.refreshInFlight = attempt;
+    return attempt;
   }
 
   private async performRefreshAccessToken(
@@ -1254,6 +1349,10 @@ export class AuthModule {
       return;
     }
     const wasUnverified = this.state.accountId === "";
+    // Remember which lineage this binding belongs to: it may differ from the
+    // local label (the pairing, not the label, authorized this session), and
+    // logout must still compare-and-clear it.
+    this.adoptedBindingCredentialIds.add(binding.credentialId);
     this.state.accountId = binding.accountId;
     this.state.userType = binding.userType ?? "";
     this.accountIdSource = "id-token";
@@ -1269,6 +1368,31 @@ export class AuthModule {
       await this.applyCachedProfile();
       if (!this._initializing) this.notifyChange();
     }
+    this.settleFailedLoginAttemptAfterVerification();
+  }
+
+  /** A failed attempt whose tail (`/me` or binding) had not yet established
+   *  the account is not the last word: when a later verification succeeds,
+   *  settle that same attempt as a success so the waiting view confirms the
+   *  real outcome instead of keeping a stale failure — and so re-entering the
+   *  entry shows the account, not failure. */
+  private settleFailedLoginAttemptAfterVerification(): void {
+    const pending = this.pending;
+    if (
+      !pending
+      || pending.phase !== "failed"
+      || this.state.accountId === ""
+    ) {
+      return;
+    }
+    const kind = pending.kind;
+    this.pending = null;
+    this.pendingGeneration = null;
+    this.stopPolling();
+    if (kind === "browser") {
+      this.browserLoginCompleted = true;
+    }
+    if (!this._initializing) this.notifyChange();
   }
 
   /**
@@ -1328,8 +1452,9 @@ export class AuthModule {
     }
 
     this.diag?.log("auth", "access token expired, refreshing silently");
+    const attempt = this.beginRefreshAccessToken(undefined, this.authGeneration);
     try {
-      const token = await this.refreshAccessToken();
+      const token = await attempt.promise;
       this.resetRefreshBackoff();
       return token;
     } catch (e) {
@@ -1345,8 +1470,17 @@ export class AuthModule {
         throw e;
       }
       this.diag?.warn("auth", `token refresh failed transiently, staying logged in: ${describeError(e)}`);
-      this.recordRefreshFailure();
+      // One failed shared attempt advances the backoff once, however many
+      // callers awaited it. A later attempt is a new object and records again.
+      if (!attempt.backoffRecorded) {
+        attempt.backoffRecorded = true;
+        this.recordRefreshFailure();
+      }
       throw e;
+    } finally {
+      if (this.refreshInFlight === attempt) {
+        this.refreshInFlight = null;
+      }
     }
   }
 
@@ -1415,13 +1549,17 @@ export class AuthModule {
   /** Log out only after SecretStorage confirms the refresh token is absent. */
   async logout(): Promise<boolean> {
     const generation = ++this.authGeneration;
+    this.browserLoginCompleted = false;
     this.pending = null;
     this.pendingGeneration = null;
     this.stopPolling();
     this.stopDevicePolling();
-    // Capture the lineage before any await: a later fresh login may rotate it,
-    // and this logout must never remove the new lineage's label or binding.
+    // Capture the lineages before any await: a later fresh login may rotate the
+    // label, and this logout must never remove the new lineage's label or
+    // binding. A binding adopted through the token-identity pairing may carry
+    // a different lineage than the local label, so both are candidates.
     const credentialIdAtStart = this.credentialId;
+    const adoptedBindingLineages = [...this.adoptedBindingCredentialIds];
     const refreshTokenRemoved = await this.enqueueSecretStorage(async () => {
       try {
         await this.ctx.secretStorage.remove(SS_REFRESH_TOKEN);
@@ -1454,15 +1592,18 @@ export class AuthModule {
     }
     this.clearVerificationFailure();
     this.accountIdSource = "none";
-    if (credentialIdAtStart) {
+    const bindingLineages = new Set<string>(adoptedBindingLineages);
+    if (credentialIdAtStart) bindingLineages.add(credentialIdAtStart);
+    for (const lineage of bindingLineages) {
       try {
         // Compare-and-clear: a newer login's binding must survive this logout.
-        await this.ctx.accountBinding?.clear(credentialIdAtStart);
+        await this.ctx.accountBinding?.clear(lineage);
       } catch (error) {
         this.diag?.warn("auth", "failed to clear the verified account binding", error);
       }
       if (generation !== this.authGeneration) return false;
     }
+    this.adoptedBindingCredentialIds.clear();
 
     // Clear cached user profile so next login fetches fresh data
     try {
@@ -1721,6 +1862,7 @@ export class AuthModule {
           if (wasUnverified && !this._initializing) {
             this.notifyChange();
           }
+          this.settleFailedLoginAttemptAfterVerification();
         } else {
           // A 200 without an id cannot authorize anything; treat it as a
           // provider anomaly so a matching binding can still carry the
@@ -1862,6 +2004,7 @@ export class AuthModule {
     this.clearVerificationFailure();
     this.diag?.log("auth", "adopted verified account from the local credential binding");
     if (!this._initializing) this.notifyChange();
+    this.settleFailedLoginAttemptAfterVerification();
     return true;
   }
 
@@ -1936,6 +2079,7 @@ export class AuthModule {
         "bootstrapped verified account from cached account and bound drive",
       );
       this.notifyChange();
+      this.settleFailedLoginAttemptAfterVerification();
       return true;
     } catch (error) {
       if (error instanceof AuthOperationInvalidatedError) return false;
@@ -2063,6 +2207,7 @@ export class AuthModule {
     // disposal, so `disposed` is needed only where no generation is in scope.
     ++this.authGeneration;
     this.disposed = true;
+    this.browserLoginCompleted = false;
     this.verificationRetryActive = false;
     this.stopVerificationRetry();
     this.stopPolling();
@@ -2076,21 +2221,34 @@ export class AuthModule {
       this.stopVerificationRetry();
       return;
     }
-    if (this.verificationRetryTimer) return;
     const index = Math.min(
       this.verificationRetryAttempt,
       ACCOUNT_VERIFY_RETRY_DELAYS_MS.length - 1,
     );
     const baseDelay = delayOverride ?? ACCOUNT_VERIFY_RETRY_DELAYS_MS[index];
-    const retryAfter = this.lastVerificationFailure?.retryAfterMs ?? 0;
     const delay = Math.min(
-      Math.max(baseDelay, retryAfter),
+      Math.max(baseDelay, this.verificationRetryAfterRemainingMs()),
       ACCOUNT_VERIFY_RETRY_MAX_DELAY_MS,
     );
+    // Reschedule instead of keeping an existing timer: it may be due inside
+    // the window a newly recorded Retry-After just opened, and the next `/me`
+    // must not fire before that window ends.
+    if (this.verificationRetryTimer) {
+      compatClearTimeout(this.verificationRetryTimer);
+      this.verificationRetryTimer = null;
+    }
     this.verificationRetryTimer = compatSetTimeout(() => {
       this.verificationRetryTimer = null;
       void this.runScheduledVerificationRetry();
     }, delay);
+  }
+
+  /** Remaining provider Retry-After window, measured from the failure instant
+   *  (not from when a timer happens to be scheduled). */
+  private verificationRetryAfterRemainingMs(now = Date.now()): number {
+    const failure = this.lastVerificationFailure;
+    if (failure?.retryAfterMs === undefined) return 0;
+    return Math.max(0, failure.at + failure.retryAfterMs - now);
   }
 
   private async runScheduledVerificationRetry(): Promise<void> {
@@ -2102,9 +2260,16 @@ export class AuthModule {
       this.stopVerificationRetry();
       return;
     }
-    const sinceLast = Date.now() - this.lastVerificationAttemptAt;
-    if (sinceLast < ACCOUNT_VERIFY_MIN_GAP_MS) {
-      this.scheduleVerificationRetry(ACCOUNT_VERIFY_MIN_GAP_MS - sinceLast);
+    const now = Date.now();
+    const sinceLast = now - this.lastVerificationAttemptAt;
+    const wait = Math.max(
+      ACCOUNT_VERIFY_MIN_GAP_MS - sinceLast,
+      this.verificationRetryAfterRemainingMs(now),
+    );
+    // Also guard at the firing point: even if a timer was armed before the
+    // newest Retry-After arrived, skip the request and wait out the window.
+    if (wait > 0) {
+      this.scheduleVerificationRetry(wait);
       return;
     }
     this.verificationRetryAttempt += 1;

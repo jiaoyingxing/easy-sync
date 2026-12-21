@@ -4962,6 +4962,30 @@ describe("Conflict resolution actions report standalone transfer progress", () =
     notice.center.dispose();
   });
 
+  it("does not select the appendBinary stream lane on hosts below 1.12.3", () => {
+    const executor = makeProgressAwareExecutor({
+      platform: {
+        isDesktopApp: false,
+        isMobileApp: true,
+        isIosApp: true,
+        isAndroidApp: false,
+        isDesktop: false,
+        isMobile: true,
+      },
+    });
+    const internals = executor as unknown as {
+      getStreamDownloadAdapter: (fileSize: number) => unknown;
+    };
+    const size = 2 * 1024 * 1024 + 1;
+    vi.mocked(obsidian.requireApiVersion).mockReturnValue(false);
+    try {
+      expect(internals.getStreamDownloadAdapter(size)).toBeNull();
+    } finally {
+      vi.mocked(obsidian.requireApiVersion).mockReturnValue(true);
+    }
+    expect(internals.getStreamDownloadAdapter(size)).not.toBeNull();
+  });
+
   it("streams a large mobile fetch to the temp file instead of buffering it", async () => {
     // 手机取回大附件必须走和普通下载同一条流式通道：整包进 WebView 堆会把
     // 一段录音/视频变成一次内存尖峰，失败时用户只看到「下载没有完成」。

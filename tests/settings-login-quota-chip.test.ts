@@ -158,6 +158,7 @@ function renderRow(
   name: ReturnType<typeof fakeNameEl>,
 ): void {
   render({
+    controlEl: { empty: () => undefined },
     nameEl: name.nameEl,
     // 宿主 setName 会重写 nameEl 内容；chip 必须每次 render 重新挂。
     setName: () => name.resetContent(),

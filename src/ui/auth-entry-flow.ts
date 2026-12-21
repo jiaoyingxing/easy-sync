@@ -101,7 +101,13 @@ export async function handleSidebarAuthEntry(
 ): Promise<void> {
   const auth = host.auth;
   // 等待中的登录沿用现役续接路径；未建好／已登录时该函数本身即空操作。
-  if (!auth || auth.isInitializing || auth.authState.isLoggedIn || auth.isPending) {
+  if (
+    !auth
+    || auth.isInitializing
+    || auth.authState.isLoggedIn
+    || auth.isPending
+    || auth.browserAttemptFailed
+  ) {
     return handleAuthEntryAction(host);
   }
   const t = host.i18n.t.bind(host.i18n);
@@ -137,10 +143,18 @@ export async function handleAuthEntryAction(
   host: AuthEntryFlowHost,
 ): Promise<void> {
   const auth = host.auth;
-  if (!auth || auth.isInitializing || auth.authState.isLoggedIn) {
+  if (!auth || auth.isInitializing) {
     return;
   }
-  if (!auth.isPending) {
+  // A failed browser attempt is a waiting-room state of its own: the token may
+  // already be stored (`isLoggedIn` true) while `/me` never bound the account.
+  // Re-entering must surface that failure with its retry / cancel exits
+  // instead of treating the account as ready or silently starting over.
+  const browserAttemptFailed = auth.browserAttemptFailed;
+  if (auth.authState.isLoggedIn && !browserAttemptFailed) {
+    return;
+  }
+  if (!auth.isPending && !browserAttemptFailed) {
     // A8：另一个云端正活动时，先手输确认「要切过去」再开始登录；取消＝
     // 什么都没发生（不发起浏览器弹窗、不申请设备码）。没有切换时插件那边
     // 直接返回 true，这一步对普通登录是透明的。
@@ -156,7 +170,7 @@ export async function handleAuthEntryAction(
     openDeviceCodeModal(host, auth);
     return Promise.resolve();
   }
-  if (auth.checkAuthStatus()) {
+  if (!browserAttemptFailed && auth.checkAuthStatus()) {
     return Promise.resolve();
   }
   return handlePendingAuth(host, auth);

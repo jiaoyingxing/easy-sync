@@ -93,5 +93,6 @@ export function isPendingIssueAction(type: SyncActionType): boolean {
     || type === SyncActionType.DeleteLocal
     || type === SyncActionType.RenameRemote
     || type === SyncActionType.SkipLargeFile
+    || type === SyncActionType.SkipOneDriveInvalidName
     || type === SyncActionType.RetryLater;
 }

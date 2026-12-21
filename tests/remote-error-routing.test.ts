@@ -188,7 +188,7 @@ const MATRIX: MatrixRow[] = [
       auth: false,
       net: true,
       throttle: null,
-      retryMut: false,
+      retryMut: true,
       conflict: false,
       absent: false,
       delta: false,

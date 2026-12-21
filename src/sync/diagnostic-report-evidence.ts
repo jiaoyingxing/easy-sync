@@ -1,5 +1,5 @@
 import { sha256Hex } from "../crypto";
-import type { DiagEntry } from "./diagnostic-logger";
+import { projectDiagnosticData, type DiagEntry } from "./diagnostic-logger";
 import {
   diagRunSummarySegmentOf,
   type DiagRunSummarySegment,
@@ -27,14 +27,19 @@ import {
 import type {
   BaseFileEntry,
   FolderMutationActionV2,
+  ManualMutationResolutionAuditV1,
   MutationAction,
   MutationIntentV1,
   MutationLedgerEntryV1,
+  RemoteFileEntry,
+  RemoteFolderEntry,
   SyncFileErrorFactV1,
   SyncPlanItem,
 } from "./types";
 import type { RemoteNodeV2 } from "./remote-index-v2";
 import { buildBlockedUploadRemoteFacts } from "./blocked-upload-version-history";
+import type { PendingIssue, SyncHistoryEntry } from "./state-manager";
+import type { RemoteScopeRecoveryVerificationProgress } from "./sync-progress";
 
 const shortHash = (value?: string): string => value
   ? value.toLowerCase().slice(0, 12)
@@ -385,6 +390,137 @@ export function summarizeMutationRecovery(
   };
 }
 
+/**
+ * D3：报告开始那一刻冻结的 StateManager 事实。账本 getter 读的是活的 `data`；
+ * 报告在 `diag.snapshot()` 等 await 之后才渲染各节，若那时再读 remoteGeneration／
+ * baseSnapshot／mutationLedger 等，后台轮次刚落的账会把两轮混进同一份报告。
+ * 这里只留报告真正用到的字段，值在首次 await 之前已经拷成普通数组／对象。
+ */
+export interface DiagnosticReportStateSnapshot {
+  planReviewActive: boolean;
+  planReviewRevision: number;
+  remoteGeneration: number;
+  baseSnapshot: readonly BaseFileEntry[];
+  remoteSnapshot: readonly RemoteFileEntry[];
+  remoteFolders: readonly RemoteFolderEntry[];
+  remoteDeltaLink: string | null;
+  isV2AuthoritySelected: boolean;
+  isV2StateActive: boolean;
+  hasV2StateLoadRecoveryBlock: boolean;
+  hasV2RemoteScopeRecovery: boolean;
+  mutationLedger: readonly MutationLedgerEntryV1[];
+  mutationRecoveryQuarantine: readonly unknown[];
+  hasMutationRecoveryQuarantineCorruption: boolean;
+  manualMutationResolutionAudit: readonly ManualMutationResolutionAuditV1[];
+  /** 冻结时刻的基线条目查询（只收待处理冲突涉及的路径）。 */
+  getBaseEntry(path: string): BaseFileEntry | undefined;
+}
+
+/**
+ * 报告要冻结的 StateManager 形状（结构化类型：真实 manager 的 getter 直接满足）。
+ * `state-manager.ts` 不反向依赖本模块，类型导入只用于静态核对。
+ */
+interface DiagnosticReportStateSource {
+  readonly planReviewActive: boolean;
+  readonly planReviewRevision: number;
+  readonly remoteGeneration: number;
+  readonly baseSnapshot: readonly BaseFileEntry[];
+  readonly remoteSnapshot: readonly RemoteFileEntry[];
+  readonly remoteFolders: readonly RemoteFolderEntry[];
+  readonly remoteDeltaLink: string | null;
+  readonly isV2AuthoritySelected: boolean;
+  readonly isV2StateActive: boolean;
+  readonly hasV2StateLoadRecoveryBlock: boolean;
+  readonly hasV2RemoteScopeRecovery: boolean;
+  readonly mutationLedger: readonly MutationLedgerEntryV1[];
+  readonly mutationRecoveryQuarantine: readonly unknown[];
+  readonly hasMutationRecoveryQuarantineCorruption: boolean;
+  readonly manualMutationResolutionAudit: readonly ManualMutationResolutionAuditV1[];
+  readonly syncHistory: readonly SyncHistoryEntry[];
+  readonly lastSyncTime: number;
+  readonly pendingIssues: readonly PendingIssue[];
+  readonly pendingConflicts: readonly SyncPlanItem[];
+  readonly pendingRemoteDeletes: readonly SyncPlanItem[];
+  getBaseEntry(path: string): BaseFileEntry | undefined;
+}
+
+/** D3：报告开始时冻结的整轮事实：账本字段 + 历史/待处理 + 进度核验。 */
+interface DiagnosticReportFrozenFacts {
+  history: SyncHistoryEntry[];
+  lastSyncTime: number;
+  pendingIssues: PendingIssue[];
+  pendingConflicts: SyncPlanItem[];
+  pendingRemoteDeletes: SyncPlanItem[];
+  state: DiagnosticReportStateSnapshot;
+  remoteScopeRecoverySummary:
+    | RemoteScopeRecoveryVerificationProgress
+    | undefined;
+}
+
+/**
+ * D3：在报告首次 await 之前，把本轮要展示的全部事实冻结下来。
+ * 只冻结报告真正会读的字段；基线只深拷待处理冲突涉及的条目，避免为一份报告
+ * 拷贝整本账的基线。进度核验也在这里并入，免得它在 await 之后读活状态。
+ */
+export function freezeDiagnosticReportFacts(
+  source: DiagnosticReportStateSource | null | undefined,
+  progressRecoveryVerification:
+    | RemoteScopeRecoveryVerificationProgress
+    | null
+    | undefined,
+): DiagnosticReportFrozenFacts {
+  const history = [...(source?.syncHistory ?? [])];
+  const pendingIssues = [...(source?.pendingIssues ?? [])];
+  const pendingConflicts = (source?.pendingConflicts ?? [])
+    .map((item) => structuredClone(item));
+  const pendingRemoteDeletes = [...(source?.pendingRemoteDeletes ?? [])];
+  const baseSnapshot = [...(source?.baseSnapshot ?? [])];
+  const conflictPaths = new Set(pendingConflicts.map((item) => item.path));
+  const baseEntryByPath = new Map(
+    baseSnapshot
+      .filter((entry) => conflictPaths.has(entry.path))
+      .map((entry) => [entry.path, structuredClone(entry)] as const),
+  );
+  const progressScopeRecovery = structuredClone(
+    progressRecoveryVerification ?? null,
+  );
+  return {
+    history,
+    lastSyncTime: source?.lastSyncTime ?? 0,
+    pendingIssues,
+    pendingConflicts,
+    pendingRemoteDeletes,
+    state: {
+      planReviewActive: source?.planReviewActive ?? false,
+      planReviewRevision: source?.planReviewRevision ?? 0,
+      remoteGeneration: source?.remoteGeneration ?? 0,
+      baseSnapshot,
+      remoteSnapshot: [...(source?.remoteSnapshot ?? [])],
+      remoteFolders: [...(source?.remoteFolders ?? [])],
+      remoteDeltaLink: source?.remoteDeltaLink ?? null,
+      isV2AuthoritySelected: source?.isV2AuthoritySelected ?? false,
+      isV2StateActive: source?.isV2StateActive ?? false,
+      hasV2StateLoadRecoveryBlock:
+        source?.hasV2StateLoadRecoveryBlock ?? false,
+      hasV2RemoteScopeRecovery: source?.hasV2RemoteScopeRecovery ?? false,
+      mutationLedger: structuredClone(source?.mutationLedger ?? []),
+      mutationRecoveryQuarantine: structuredClone(
+        source?.mutationRecoveryQuarantine ?? [],
+      ),
+      hasMutationRecoveryQuarantineCorruption:
+        source?.hasMutationRecoveryQuarantineCorruption ?? false,
+      manualMutationResolutionAudit: structuredClone(
+        source?.manualMutationResolutionAudit ?? [],
+      ),
+      getBaseEntry: (path) => baseEntryByPath.get(path),
+    },
+    remoteScopeRecoverySummary:
+      progressScopeRecovery
+      ?? history.find((entry) => entry.remoteScopeRecovery !== undefined)
+        ?.remoteScopeRecovery,
+  };
+}
+
 interface CommunityPluginSyncDiagnosticSummary {
   files: {
     mode: CommunityPluginSyncPolicyV1["files"]["mode"];
@@ -580,7 +716,9 @@ export function countJournalAndLockErrors(
     if (
       lockErrorPattern.test(entry.msg)
       || (entry.data !== undefined
-        && lockErrorPattern.test(JSON.stringify(entry.data)))
+        && lockErrorPattern.test(
+          JSON.stringify(projectDiagnosticData(entry.data)),
+        ))
     ) {
       lockErrors++;
     }
@@ -639,22 +777,35 @@ export function formatCloudClientEnvironmentSection(input: {
 }
 
 /** Format diag entry data for human-readable report output.
- *  Strings are returned as-is; objects/arrays are JSON-stringified. */
+ *  Strings are returned as-is; objects/arrays are JSON-stringified after the
+ *  shared safe projection, so a raw `Error` (whose own JSON form is `{}`)
+ *  still shows its name/message/stack instead of empty evidence. */
 export function formatDiagData(data: unknown): string {
   if (data === undefined || data === null) return "";
   if (typeof data === "string") return data;
   try {
-    return JSON.stringify(data, null, 2);
+    const serialized = JSON.stringify(projectDiagnosticData(data), null, 2);
+    // Functions/symbols have no JSON form; keep a stable marker rather than
+    // falling back to the default `[object Object]` stringification.
+    return serialized === undefined
+      ? "[Unserializable diagnostic data]"
+      : serialized;
   } catch {
-    // Circular/exotic structures keep a deterministic, readable form.
-    return Object.prototype.toString.call(data);
+    // Exotic structures keep a deterministic, readable form.
+    try {
+      return Object.prototype.toString.call(data);
+    } catch {
+      return "[Unreadable]";
+    }
   }
 }
 
 /** 最近几轮的阶段、请求与传输摘要（「最近 5 轮」整节）。
  *
  *  全部来自诊断日志；关闭日志且没有窗口外轮次时整节压成一行，不留四段
- *  「暂无」。最新一轮的三段详情与汇总表同样只投影已采到的摘要。 */
+ *  「暂无」。最新一轮的三段详情只投影**同一轮**自己的摘要：该轮缺哪段就
+ *  写哪段「暂无」，不回退到更早轮次（否则表格标 `missing`、详情却借前几轮
+ *  的数据，读者会把两轮拼成一轮）。 */
 export function formatRunSummarySection(input: {
   runSummaries: readonly DiagRunSummary[];
   entries: readonly DiagEntry[];
@@ -671,12 +822,13 @@ export function formatRunSummarySection(input: {
     return lines;
   }
   const latestRunSummary = runSummaries[runSummaries.length - 1];
-  const latestPhaseSummary = latestRunSummary?.phase
-    ?? findLatestPhaseSummary(entries);
-  const latestNetworkSummary = latestRunSummary?.network
-    ?? findLatestNetworkSummary(entries);
-  const latestTransferSummary = latestRunSummary?.transfer
-    ?? findLatestTransferSummary(entries);
+  // The detail block must stay on the newest round. Falling back to
+  // `findLatest*Summary(entries)` pulled an earlier round's phase/transfer in
+  // while the network segment could be the newest round's — a mixed round
+  // labeled as "最新一轮详情". A missing segment is rendered as missing.
+  const latestPhaseSummary = latestRunSummary?.phase;
+  const latestNetworkSummary = latestRunSummary?.network;
+  const latestTransferSummary = latestRunSummary?.transfer;
   lines.push(`**最近 5 轮汇总**（新→旧，最多 ${DIAG_RUN_SUMMARY_LIMIT} 轮）:`);
   lines.push("");
   const missingSummaryNote = describeMissingRunSummaries({
@@ -849,6 +1001,23 @@ export function extractPreResetReportCore(
     joined = `${joined.slice(0, maxChars).replace(/\n[^\n]*$/, "")}\n\n*（超过嵌入上限，已截断）*`;
   }
   return joined;
+}
+
+/**
+ * Read the pre-reset report through the caller-supplied reader instead of the
+ * Obsidian file index. The reset snapshot is written with `adapter.write`, so
+ * on mobile it may not be a registered `TFile` yet when the next report is
+ * generated; a missing/unreadable file still degrades to an empty excerpt.
+ */
+export async function readPreResetReportExcerpt(
+  readReport: () => Promise<string>,
+  maxChars: number,
+): Promise<string> {
+  try {
+    return extractPreResetReportCore(await readReport(), maxChars);
+  } catch {
+    return "";
+  }
 }
 
 interface BlockedUploadEvidenceInput {

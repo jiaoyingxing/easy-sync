@@ -1096,8 +1096,11 @@ export function makeActiveV2State(
         throw new Error(`Manual mutation receipt missing: ${sourceOperationId}`);
       }
       const keepLocal = settlement.choice === "keep-local";
-      const winnerPath = keepLocal ? record.intent.path : record.intent.sourcePath!;
-      const loserPath = keepLocal ? record.intent.sourcePath! : record.intent.path;
+      // Mirrors buildFileConsolidationCommit: each reviewed step names its
+      // actual path, so renameRemote and moveLocal orientations both derive
+      // winner/loser from the steps rather than fixed record-path roles.
+      const winnerPath = first.intent.path;
+      const loserPath = second.intent.path;
       const winnerBase = first.receipt.checkpoint.baseUpserts[0];
       const winnerRemote = keepLocal
         ? first.receipt.checkpoint.remoteUpserts[0]

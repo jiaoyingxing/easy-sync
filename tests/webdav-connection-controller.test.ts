@@ -42,6 +42,7 @@ function makeController(overrides: Partial<WebDavConnectionControllerPorts> = {}
     getHasSavedPassword: () => false,
     setHasSavedPassword: vi.fn(),
     applyWebDavConnection: vi.fn(),
+    restoreCloudSettings: vi.fn(),
     saveSyncSettings: vi.fn(async () => undefined),
     invalidateRuntime: vi.fn(),
     shouldConfirmActivation: vi.fn(async () => false),
@@ -111,5 +112,81 @@ describe("WebDavConnectionController", () => {
       key: "webdav-sync-unavailable",
       message: expect.stringContaining("storageFull"),
     }));
+  });
+
+  it("rolls in-memory settings back and keeps the runtime when saving the connection fails (C3)", async () => {
+    const original = connection();
+    let settings: {
+      provider: "onedrive" | "webdav";
+      webdav: WebDavCloudConnectionV1 | null;
+    } = { provider: "webdav", webdav: original };
+    const saveSyncSettings = vi.fn(async () => {
+      throw new Error("disk full");
+    });
+    const invalidateRuntime = vi.fn();
+    const ports: WebDavConnectionControllerPorts = {
+      getApp: () => ({
+        vault: {
+          configDir: ".obsidian",
+          getName: () => "vault",
+          adapter: {},
+        },
+      } as unknown as App),
+      getPluginId: () => "easy-sync",
+      getPluginVersion: () => "1.7.4",
+      getI18n: () => ({ t: ((key: string) => key) as never }),
+      getDiag: () => ({ warn: vi.fn() }),
+      getNoticeCenter: () => ({ show: vi.fn() }),
+      getWebDavConnection: () => settings.webdav,
+      isWebDavProviderActive: () => settings.provider === "webdav",
+      getHasSavedPassword: () => true,
+      setHasSavedPassword: vi.fn(),
+      applyWebDavConnection: (next) => {
+        settings = {
+          provider: next === null ? "onedrive" : settings.provider,
+          webdav: next,
+        };
+      },
+      restoreCloudSettings: (previous) => {
+        settings = { provider: previous.provider, webdav: previous.webdav };
+      },
+      saveSyncSettings,
+      invalidateRuntime,
+      shouldConfirmActivation: vi.fn(async () => false),
+      confirmActivation: vi.fn(async () => true),
+      switchActiveCloud: vi.fn(async () => true),
+      isSyncPathBusy: vi.fn(() => false),
+      showSyncModeBusyNotice: vi.fn(),
+      refreshSettings: vi.fn(),
+      refreshStatusBar: vi.fn(),
+    };
+    const controller = new WebDavConnectionController(ports);
+    const next = {
+      ...original,
+      coordinates: {
+        endpoint: "https://new.example.com",
+        rootPath: "/new",
+        username: "alice",
+      },
+    } as unknown as WebDavCloudConnectionV1;
+
+    await expect(controller.persistWebDavConnection(next))
+      .rejects.toThrow("disk full");
+    // Failed save: the unsaved coordinates must not stay in memory, and the
+    // still-working runtime must not have been invalidated.
+    expect(settings).toEqual({ provider: "webdav", webdav: original });
+    expect(invalidateRuntime).not.toHaveBeenCalled();
+
+    // Clearing the connection fails to persist too: the previous provider and
+    // coordinates survive instead of flipping the in-memory cloud to OneDrive.
+    await expect(controller.persistWebDavConnection(null))
+      .rejects.toThrow("disk full");
+    expect(settings).toEqual({ provider: "webdav", webdav: original });
+    expect(invalidateRuntime).not.toHaveBeenCalled();
+
+    saveSyncSettings.mockImplementation(async () => undefined);
+    await controller.persistWebDavConnection(next);
+    expect(settings).toEqual({ provider: "webdav", webdav: next });
+    expect(invalidateRuntime).toHaveBeenCalledOnce();
   });
 });

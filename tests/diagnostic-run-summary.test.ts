@@ -156,9 +156,19 @@ describe("diagnostic run summaries", () => {
       diagnosticsEnabled: false,
       hasLogEntries: true,
     })).toContain("诊断日志未开启");
-    expect(describeMissingRunSummaries({
+    // D5: enabled with an empty log window is not "logging disabled" — the
+    // report's environment section already calls this an empty window.
+    const enabledEmpty = describeMissingRunSummaries({
       roundCount: 0,
       diagnosticsEnabled: true,
+      hasLogEntries: false,
+    });
+    expect(enabledEmpty).toContain("诊断日志已开启");
+    expect(enabledEmpty).toContain("日志窗口为空");
+    expect(enabledEmpty).not.toContain("诊断日志未开启");
+    expect(describeMissingRunSummaries({
+      roundCount: 0,
+      diagnosticsEnabled: false,
       hasLogEntries: false,
     })).toContain("诊断日志未开启");
     expect(describeMissingRunSummaries({

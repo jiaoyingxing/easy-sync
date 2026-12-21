@@ -1,8 +1,12 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ButtonComponent,
+  ExtraButtonComponent,
+  FuzzySuggestModal,
   Setting,
+  SettingGroup,
   ToggleComponent,
+  type SettingDefinitionItem,
   requireApiVersion,
 } from "obsidian";
 import {
@@ -19,6 +23,7 @@ import {
   EasySyncSettingTab,
   createEasySyncSettingTab,
 } from "../src/ui/settings-tab";
+import { applyExcludedFoldersRow } from "../src/ui/settings-page-rows";
 import { I18n } from "../src/i18n";
 import en from "../src/i18n/en";
 import zhCN from "../src/i18n/zh-cn";
@@ -65,8 +70,8 @@ describe("settings tab", () => {
   });
 
   it("keeps notification pop-ups progressive disclosure in the page rows module", () => {
-    // 1.13+ 起通知行实现住在设置页行模块（2026-10-12 重构）；<1.13 命令式
-    // 轨道已随 minAppVersion 1.13.4 退场。
+    // 1.13+ 起通知行实现住在设置页行模块（2026-10-12 重构）；旧命令式轨道
+    // 已退场，1.11.4–1.12.x 由回退渲染器复用同一行模块。
     const declarative = readSourceFile("src/ui/settings-page-rows.ts");
     expect(declarative).toContain('"easy-sync-notification-popups-hint"');
     expect(declarative).toContain(
@@ -76,7 +81,8 @@ describe("settings tab", () => {
   });
 
   it("keeps the automatic-sync page sliders off-stopped at zero with master routing", () => {
-    // 两条滑条与启动开关的现役唯一实现在设置页行模块（<1.13 弹框轨道已退场）。
+    // 两条滑条与启动开关的现役唯一实现在设置页行模块（旧弹框轨道已退场，
+    // 旧宿主回退渲染器复用同一行模块）。
     // 收窄到各自函数体：restartAutoSync 与 setter 只在该处接线，文件级断言会被
     // 同文件别处的同名调用蒙过（同规则见《测试与检查规范》§3）。
     const source = readSourceFile("src/ui/settings-page-rows.ts");
@@ -139,9 +145,9 @@ describe("settings tab", () => {
     );
   });
 
-  it("shows an upgrade guide on hosts before 1.13 instead of a blank settings tab", () => {
-    // 1.13 前的宿主不认 getSettingDefinitions()，而主类不再实现 display()；
-    // 手动强装会得到空白页。工厂按宿主能力切到只渲染升级指引的子类。
+  it("shows an upgrade guide on hosts below the 1.11.4 floor instead of a blank settings tab", () => {
+    // 1.13 前走回退渲染器；低于 1.11.4 的目标底线仍只显示升级指引，
+    // 不在更老宿主上承诺设置页功能。
     const plugin = {
       app: {},
       register: vi.fn(),
@@ -151,7 +157,7 @@ describe("settings tab", () => {
     const setName = vi.spyOn(Setting.prototype, "setName");
     const setDesc = vi.spyOn(Setting.prototype, "setDesc");
     const setButtonText = vi.spyOn(ButtonComponent.prototype, "setButtonText");
-    vi.mocked(requireApiVersion).mockReturnValueOnce(false);
+    vi.mocked(requireApiVersion).mockReturnValue(false);
 
     try {
       const tab = createEasySyncSettingTab(plugin);
@@ -179,6 +185,55 @@ describe("settings tab", () => {
       setName.mockRestore();
       setDesc.mockRestore();
       setButtonText.mockRestore();
+      vi.mocked(requireApiVersion).mockReturnValue(true);
+    }
+  });
+
+  it("mounts the definition tree on 1.11.4–1.12.x and redraws on refresh", async () => {
+    const plugin = {
+      app: {},
+      register: vi.fn(),
+      i18n: new I18n("zh-cn"),
+      manifest: { minAppVersion: "1.11.4" },
+    } as unknown as EasySyncPlugin;
+    const definitions: SettingDefinitionItem[] = [
+      {
+        type: "group",
+        cls: "mod-list",
+        items: [
+          {
+            type: "page",
+            name: "登录",
+            displayValue: "未登录",
+            items: [{ name: "账号" }],
+          },
+        ],
+      },
+    ];
+    vi.mocked(requireApiVersion).mockImplementation((version) =>
+      version !== "1.13.0"
+    );
+    SettingGroup.instances.length = 0;
+    try {
+      const tab = createEasySyncSettingTab(plugin);
+      const definitionsSpy = vi
+        .spyOn(tab, "getSettingDefinitions")
+        .mockReturnValue(definitions);
+      tab.display();
+      await vi.waitFor(() => {
+        expect(SettingGroup.instances.length).toBeGreaterThan(0);
+      });
+      expect(SettingGroup.instances[0].settings[0].name).toBe("登录");
+
+      const callsBeforeRefresh = definitionsSpy.mock.calls.length;
+      SettingGroup.instances.length = 0;
+      tab.refreshSyncState();
+      await vi.waitFor(() => {
+        expect(definitionsSpy.mock.calls.length).toBe(callsBeforeRefresh + 1);
+        expect(SettingGroup.instances.length).toBeGreaterThan(0);
+      });
+    } finally {
+      vi.mocked(requireApiVersion).mockReset();
       vi.mocked(requireApiVersion).mockReturnValue(true);
     }
   });
@@ -281,6 +336,115 @@ describe("settings tab", () => {
     expect(foldersRow).toContain(
       'setDesc(t("settings.syncExclusion.folders.desc"))',
     );
+  });
+
+  describe("excluded folder row refresh (F-F)", () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    async function addFolderThroughRow(
+      folderPath: string,
+      snapshotImpl: () => Promise<{ remoteFolderPaths: string[] }>,
+    ) {
+      const i18n = new I18n("zh-cn");
+      const t = i18n.t.bind(i18n);
+      const plugin = {
+        app: { vault: { configDir: ".obsidian", getAllLoadedFiles: () => [] } },
+        i18n,
+        excludedFolders: ["Existing"],
+        updateExcludedFolders: vi.fn(async (paths: string[]) => {
+          plugin.excludedFolders = [...paths];
+        }),
+        createSyncExclusionFolderSnapshot: vi.fn(snapshotImpl),
+        diag: { warn: vi.fn() },
+      } as unknown as EasySyncPlugin;
+      const host = {
+        plugin,
+        t,
+        refresh: vi.fn(),
+        noteExclusionChange: vi.fn(),
+      };
+      let addClick: (() => void | Promise<void>) | null = null;
+      vi.spyOn(ButtonComponent.prototype, "onClick").mockImplementation(
+        function (this: ButtonComponent, callback: () => void | Promise<void>) {
+          addClick = callback;
+          return this;
+        },
+      );
+      let capturedPicker: {
+        onChooseItem(item: { path: string }): void;
+      } | null = null;
+      let openedWith: unknown;
+      vi.spyOn(FuzzySuggestModal.prototype, "open").mockImplementation(
+        function (this: unknown) {
+          capturedPicker = this as {
+            onChooseItem(item: { path: string }): void;
+          };
+          openedWith = (this as { remoteFolderPaths?: unknown }).remoteFolderPaths;
+        },
+      );
+      const setting = new Setting(createMockElement());
+      // 宿主 mock 的 ExtraButtonComponent 未实现 setDisabled；行内 chips
+      // 渲染会调用它，本测试只验证刷新接线，临时补齐最小返回 this。
+      const extraProto = ExtraButtonComponent.prototype as unknown as
+        Record<string, unknown>;
+      const hadSetDisabled = Object.prototype.hasOwnProperty.call(
+        extraProto,
+        "setDisabled",
+      );
+      const previousSetDisabled = extraProto.setDisabled;
+      if (!hadSetDisabled) {
+        extraProto.setDisabled = function (this: unknown) {
+          return this;
+        };
+      }
+      try {
+        applyExcludedFoldersRow(setting, host as never);
+        expect(addClick).not.toBeNull();
+        addClick!();
+        await vi.waitFor(() => expect(capturedPicker).not.toBeNull());
+        capturedPicker!.onChooseItem({ path: folderPath });
+        await vi.waitFor(() => expect(host.refresh).toHaveBeenCalledOnce());
+
+        expect(plugin.updateExcludedFolders).toHaveBeenCalledOnce();
+        expect(plugin.updateExcludedFolders).toHaveBeenCalledWith([
+          "Existing",
+          folderPath,
+        ]);
+        expect(plugin.excludedFolders).toEqual(["Existing", folderPath]);
+        expect(host.noteExclusionChange).toHaveBeenCalledOnce();
+        return { plugin, warn: vi.mocked(plugin.diag.warn), openedWith };
+      } finally {
+        if (hadSetDisabled) extraProto.setDisabled = previousSetDisabled;
+        else delete extraProto.setDisabled;
+      }
+    }
+
+    it("refreshes the root summary after adding from the cloud folder picker", async () => {
+      const { openedWith } = await addFolderThroughRow(
+        "Added",
+        async () => ({ remoteFolderPaths: ["Remote"] }),
+      );
+
+      expect(openedWith).toEqual(["Remote"]);
+    });
+
+    it("refreshes the root summary after adding through the local fallback picker", async () => {
+      const { warn, openedWith } = await addFolderThroughRow(
+        "Fallback",
+        async () => {
+          throw new Error("snapshot failed");
+        },
+      );
+
+      expect(openedWith).toEqual([]);
+      expect(warn).toHaveBeenCalledWith(
+        "state",
+        "failed to prepare cloud folder exclusion candidates",
+        expect.any(Error),
+      );
+    });
   });
   it("mirrors the official hotkey chip geometry without depending on internal host classes", () => {
     const source = readSourceFile("src/ui/settings-page-rows.ts");
@@ -438,8 +602,8 @@ describe("settings tab", () => {
   });
 
   it("mounts the settings-page community scope rows with the modal chip layout", () => {
-    // 1.13+ 页面行与弹框同口径（settings-page-rows 模块头：单一实现，
-    // <1.13 弹框轨道已随 minAppVersion 1.13.4 退场）：
+    // 1.13+ 页面行与弹框同口径（settings-page-rows 模块头：单一实现；旧弹框
+    // 轨道已退场，1.11.4–1.12.x 回退渲染器复用同一行模块）：
     // ① 行类触发 nameEl 的 flex+gap（styles.css），缺了 chip 会紧贴行名；
     // ② chip 挂点必须在最后一次 setName 之后——setName 会重写 nameEl 内容，
     //    先挂上去的 chip 会被冲掉（真机 1.13：同步 chip 消失）。
@@ -1897,7 +2061,7 @@ describe("settings save call sites", () => {
     // 现役拆三处承接（2026-12-12 按页拆分后）：模式行在 settings/sync-mode.ts，
     // 规则行在 settings/rule-row.ts，诊断开关在 settings/pages/maintenance.ts；
     // 页面行（通知／滑条×2／启动后立即同步／自动处理×2／大文件排除／移动端状态图标）
-    // 在 settings-page-rows.ts。<1.13 命令式轨道已随 minAppVersion 1.13.4 退场。
+    // 在 settings-page-rows.ts。旧命令式轨道已退场；1.11.4–1.12.x 由回退渲染器复用定义树与行模块。
     const writeSourceFiles = [
       "src/ui/settings/sync-mode.ts",
       "src/ui/settings/rule-row.ts",
@@ -1937,5 +2101,168 @@ describe("settings save call sites", () => {
     expect(persist).toContain("notice.settingsSaveFailed");
     expect(persist).toContain("plugin.syncMaxFileSizeMb = previous");
     expect(persist).toContain("plugin.applyMaxFileSize()");
+  });
+});
+
+describe("legacy host settings refresh and fallback", () => {
+  function legacyPlugin(): EasySyncPlugin {
+    return {
+      app: {},
+      register: vi.fn(),
+      i18n: new I18n("zh-cn"),
+      manifest: { minAppVersion: "1.11.4" },
+      diag: { warn: vi.fn() },
+    } as unknown as EasySyncPlugin;
+  }
+
+  function useLegacyHost(): void {
+    vi.mocked(requireApiVersion).mockImplementation(
+      (version) => version !== "1.13.0",
+    );
+  }
+
+  afterEach(() => {
+    vi.mocked(requireApiVersion).mockReset();
+    vi.mocked(requireApiVersion).mockReturnValue(true);
+    vi.restoreAllMocks();
+  });
+
+  it("keeps the translated fallback copy paired across locales", () => {
+    expect(zhCN["settings.legacy.renderFailed.title"]).toBe("设置页未能显示");
+    expect(zhCN["settings.legacy.renderFailed.desc"]).toContain("重启 Obsidian");
+    expect(en["settings.legacy.renderFailed.title"]).toBe(
+      "Settings page could not load",
+    );
+    expect(en["settings.legacy.renderFailed.desc"]).toContain("restart Obsidian");
+  });
+
+  it("shows a visible localized fallback when mounting the legacy settings tree fails", async () => {
+    useLegacyHost();
+    const plugin = legacyPlugin();
+    const setName = vi.spyOn(Setting.prototype, "setName");
+    const setDesc = vi.spyOn(Setting.prototype, "setDesc");
+    const tab = createEasySyncSettingTab(plugin);
+    vi.spyOn(tab, "getSettingDefinitions").mockImplementation(() => {
+      throw new Error("legacy tree failed");
+    });
+
+    tab.display();
+
+    await vi.waitFor(() => {
+      expect(setName).toHaveBeenCalledWith(zhCN["settings.legacy.renderFailed.title"]);
+      expect(setDesc).toHaveBeenCalledWith(zhCN["settings.legacy.renderFailed.desc"]);
+    });
+    expect(plugin.diag.warn).toHaveBeenCalledWith(
+      "lifecycle",
+      "failed to mount the legacy settings page",
+      expect.any(Error),
+    );
+  });
+
+  it("defers a legacy refresh from a focused text input until focus leaves", async () => {
+    useLegacyHost();
+    const plugin = legacyPlugin();
+    const tab = createEasySyncSettingTab(plugin);
+    const definitionsSpy = vi
+      .spyOn(tab, "getSettingDefinitions")
+      .mockReturnValue([]);
+    const listeners = new Map<string, Set<(event: unknown) => void>>();
+    const input = {
+      tagName: "INPUT",
+      type: "text",
+      addEventListener(type: string, handler: (event: unknown) => void) {
+        const handlers = listeners.get(type) ?? new Set();
+        handlers.add(handler);
+        listeners.set(type, handlers);
+      },
+      removeEventListener(type: string, handler: (event: unknown) => void) {
+        listeners.get(type)?.delete(handler);
+      },
+    };
+    let activeElement: unknown = input;
+    const doc = {
+      get activeElement() { return activeElement; },
+      body: {},
+    };
+    Object.assign(tab.containerEl as unknown as Record<string, unknown>, {
+      ownerDocument: doc,
+      contains: (node: unknown) => node === activeElement,
+    });
+
+    tab.refreshSyncState();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect(definitionsSpy).not.toHaveBeenCalled();
+    expect(listeners.get("focusout")?.size ?? 0).toBe(1);
+
+    activeElement = null;
+    for (const handler of [...(listeners.get("focusout") ?? [])]) handler({});
+    await vi.waitFor(() => {
+      expect(definitionsSpy).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("redraws after a non-text control refresh and keeps scroll and control focus", async () => {
+    useLegacyHost();
+    const plugin = legacyPlugin();
+    const tab = createEasySyncSettingTab(plugin);
+    const definitionsSpy = vi
+      .spyOn(tab, "getSettingDefinitions")
+      .mockReturnValue([]);
+
+    const oldButton = {
+      tagName: "BUTTON",
+      type: "button",
+      focus: vi.fn(),
+    } as unknown as HTMLElement & { focus: ReturnType<typeof vi.fn> };
+    const oldRowName = { textContent: "局域网加速" };
+    const oldRow = {
+      querySelector: (selector: string) =>
+        selector === ".setting-item-name" ? oldRowName : null,
+      querySelectorAll: () => [oldButton],
+    };
+    Object.assign(oldButton as unknown as Record<string, unknown>, {
+      closest: (selector: string) =>
+        selector === ".setting-item" ? oldRow : null,
+    });
+
+    const nextButton = {
+      tagName: "BUTTON",
+      focus: vi.fn(),
+    } as unknown as HTMLElement & { focus: ReturnType<typeof vi.fn> };
+    const nextRowName = { textContent: "局域网加速" };
+    const nextRow = {
+      querySelector: (selector: string) =>
+        selector === ".setting-item-name" ? nextRowName : null,
+      querySelectorAll: () => [nextButton],
+    };
+
+    const container = tab.containerEl as unknown as Record<string, unknown>;
+    const doc = { activeElement: oldButton, body: {} };
+    let scrollTop = 420;
+    Object.assign(container, {
+      ownerDocument: doc,
+      contains: (node: unknown) => node === oldButton,
+      querySelectorAll: (selector: string) =>
+        selector === ".setting-item" ? [nextRow] : [],
+    });
+    Object.defineProperty(container, "scrollTop", {
+      configurable: true,
+      get: () => scrollTop,
+      set: (value: number) => { scrollTop = value; },
+    });
+    container.empty = () => {
+      scrollTop = 0;
+      return tab.containerEl;
+    };
+
+    tab.refreshSyncState();
+    expect(definitionsSpy).not.toHaveBeenCalled();
+
+    await vi.waitFor(() => {
+      expect(definitionsSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(scrollTop).toBe(420);
+    expect(nextButton.focus).toHaveBeenCalledWith({ preventScroll: true });
   });
 });

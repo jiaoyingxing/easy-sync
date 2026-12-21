@@ -4,7 +4,7 @@
  * 每个函数把一行设置装配到一个宿主 `Setting` 上，供 `settings-tab.ts` 的
  * 声明式页面调用；写入一律走现役 plugin API，文案一律复用现役 i18n 键。
  * 本模块是设置页行与排除/大文件工具的单一实现（<1.13 弹框轨道已随
- * minAppVersion 1.13.4 退场，2026-11-07）。
+ * 1.6.8 的 1.13.4 门槛退场，2026-11-07）。
  *
  * 宿主边界：`update()` 会重跑行渲染回调但不重建行节点（Resojot 1.13.7 实测），
  * 因此每个 applier 先把本行自己拥有的槽位复位（控件槽 `controlEl` 与自绘
@@ -619,6 +619,8 @@ export function applyExcludedFoldersRow(
                   if (saved) {
                     host.noteExclusionChange();
                     renderChips();
+                    // 根级入口的「排除 {n} 项」现值随之重估（声明式＝update()）。
+                    host.refresh();
                   }
                 })();
               },
@@ -639,6 +641,8 @@ export function applyExcludedFoldersRow(
                 if (saved) {
                   host.noteExclusionChange();
                   renderChips();
+                  // 根级入口的「排除 {n} 项」现值随之重估（声明式＝update()）。
+                  host.refresh();
                 }
               })();
             });
@@ -1122,9 +1126,19 @@ export function applyLocalOnlyIgnoredRow(
     .addButton((button) => {
       button.setButtonText(t("settings.localOnlyIgnored.button")).onClick(() => {
         void (async () => {
-          await plugin.clearLocalOnlyIgnores();
-          // 清空后这一行按条件自己退场（说明里的计数也随宿主重画重估）。
-          host.refresh();
+          try {
+            await plugin.clearLocalOnlyIgnores();
+            // 清空后这一行按条件自己退场（说明里的计数也随宿主重画重估）。
+            host.refresh();
+          } catch (error) {
+            // 写入失败时忽略记忆仍在：必须说一声，否则按钮看起来毫无反应。
+            plugin.diag?.warn?.("state", "clear local-only ignores failed", {
+              error: error instanceof Error
+                ? `${error.name}: ${error.message}`
+                : String(error),
+            });
+            new Notice(t("notice.localOnly.clearFailed"));
+          }
         })();
       });
     });

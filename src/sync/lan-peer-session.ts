@@ -10,6 +10,7 @@
  * manager's dynamic import so WebRTC and the session code stay out of the
  * startup closure; this module has no UI.
  */
+import { requireApiVersion } from "obsidian";
 import { sha256Hex, StreamingSha256 } from "../crypto";
 import type {
   LanContentHint,
@@ -1003,6 +1004,21 @@ export function createLanContentSource(
     ),
     getRouteType: () => session.getRouteType(),
     downloadFileToPath: async (hint, localPath, adapter, progress, signal) => {
+      if (!requireApiVersion("1.12.3")) {
+        // 1.11.4–1.12.2 has no DataAdapter.appendBinary. Keep the LAN path
+        // useful by assembling the already-supported whole-buffer result, then
+        // writing it once; 1.12.3+ retains the partition sink below.
+        const result = await session.requestBytes(
+          hint,
+          (downloaded, total) => {
+            onProgress?.(downloaded, total);
+            progress?.(downloaded, total);
+          },
+          signal,
+        );
+        await adapter.writeBinary(localPath, result.bytes);
+        return { size: result.bytes.byteLength, hash: result.sha256 };
+      }
       let wrote = false;
       const sink: LanPartitionSink = {
         write: async (bytes) => {

@@ -219,12 +219,14 @@ describe("cloud-only sidecar carriers", () => {
     expect(files.has(PATHS.file)).toBe(false);
   });
 
-  it("removes both committed and staged files without failing on absence", async () => {
+  it("removes committed, staged and previous files without failing on absence", async () => {
     const { adapter, files } = memoryAdapter();
     files.set(PATHS.file, JSON.stringify(family("a.pdf")));
+    files.set(PATHS.previousFile, JSON.stringify(family("old.pdf")));
     await removeCloudOnlyRecordsSidecarV1({ adapter, paths: PATHS });
     expect(files.has(PATHS.file)).toBe(false);
     expect(files.has(PATHS.nextFile)).toBe(false);
+    expect(files.has(PATHS.previousFile)).toBe(false);
   });
 
   it("classifies payload shapes identically through both entry points", () => {

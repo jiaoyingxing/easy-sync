@@ -68,4 +68,16 @@ describe("community-plugin host enablement probe", () => {
     await expect(tryEnableDownloadedCommunityPlugin(syncThrowing, "beta"))
       .resolves.toEqual({ kind: "fallback", reason: "sync throw" });
   });
+
+  it("treats a resolved false from enablePluginAndSave as a fallback (P3)", async () => {
+    const app = appWithPlugins({
+      loadManifests: vi.fn().mockResolvedValue(undefined),
+      enablePluginAndSave: vi.fn().mockResolvedValue(false),
+    });
+    await expect(tryEnableDownloadedCommunityPlugin(app, "calendar"))
+      .resolves.toEqual({
+        kind: "fallback",
+        reason: "host-enable-returned-false",
+      });
+  });
 });

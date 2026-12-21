@@ -22,6 +22,15 @@ import {
  */
 export const COMMUNITY_PLUGIN_DISPLAY_FACTS_PROBE_LIMIT = 10;
 
+/**
+ * M2: 恒失败的候选不能永久占满每批预算。同一份内容（scope + sourceDigest +
+ * revision）的连续调用从上一次停下的位置继续轮转，所以前 10 个失败项不会
+ * 饿死后面的候选；catalog 内容一变（或某一批把候选全部处理完）就回到开头。
+ * 纯内存、只有一个槽：它只影响本设备本轮先试谁，不参与同步或持久化。
+ */
+let displayFactsRotationKey: string | null = null;
+let displayFactsRotationOffset = 0;
+
 interface CommunityPluginDisplayFactsResult {
   /** Bundles whose manifest text was downloaded, parsed, and persisted. */
   probed: number;
@@ -141,13 +150,33 @@ export async function ensureCommunityPluginDisplayFacts(
     }
     return compareText(left.entry.pluginId, right.entry.pluginId);
   });
+  const rotationKey = [
+    scope.accountId,
+    scope.driveId,
+    scope.vaultFolderId,
+    scope.filesRootId,
+    input.catalog.sourceDigest,
+    String(input.catalog.revision),
+  ].join("\u0000");
+  const rotationOffset = considered.length === 0
+    ? 0
+    : (displayFactsRotationKey === rotationKey
+      ? displayFactsRotationOffset % considered.length
+      : 0);
+  const ordered = rotationOffset === 0
+    ? considered
+    : [
+      ...considered.slice(rotationOffset),
+      ...considered.slice(0, rotationOffset),
+    ];
 
   let probed = 0;
   let skipped = 0;
   let failed = 0;
   let attempts = 0;
+  let budgetExhausted = false;
   const added: CommunityPluginManifestObservationV1[] = [];
-  for (const { entry, member } of considered) {
+  for (const { entry, member } of ordered) {
     if (
       (observationsByPlugin.get(entry.pluginId) ?? []).some((observation) =>
         communityPluginManifestObservationMatchesRemote(
@@ -159,7 +188,10 @@ export async function ensureCommunityPluginDisplayFacts(
       skipped++;
       continue;
     }
-    if (attempts >= COMMUNITY_PLUGIN_DISPLAY_FACTS_PROBE_LIMIT) break;
+    if (attempts >= COMMUNITY_PLUGIN_DISPLAY_FACTS_PROBE_LIMIT) {
+      budgetExhausted = true;
+      break;
+    }
     attempts++;
     let text: string | null;
     try {
@@ -195,6 +227,13 @@ export async function ensureCommunityPluginDisplayFacts(
     } catch {
       failed++;
     }
+  }
+  if (budgetExhausted && considered.length > 0) {
+    displayFactsRotationKey = rotationKey;
+    displayFactsRotationOffset = (rotationOffset + attempts) % considered.length;
+  } else if (displayFactsRotationKey === rotationKey) {
+    displayFactsRotationKey = null;
+    displayFactsRotationOffset = 0;
   }
 
   if (added.length > 0) {

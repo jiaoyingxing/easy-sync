@@ -41,7 +41,7 @@ interface LocalRecoveryBundleMemberInput {
   downloaded: RecoveryVersion | null;
 }
 
-type RecoveryOutcome = "none" | "restored" | "preserved-newer";
+type RecoveryOutcome = "none" | "restored" | "preserved-newer" | "already-completed";
 
 interface LocalRecoveryOptions {
   /**
@@ -186,11 +186,16 @@ export class LocalRecoveryJournal {
 
   async complete(intent?: LocalRecoveryIntent): Promise<void> {
     const current = intent ?? await this.readIntent();
-    // The intent is authoritative. Clear it first and fail loudly if that is
-    // impossible. An orphaned recovery copy is harmless; an intent whose
-    // recovery copy was already deleted is not recoverable.
-    if (await this.adapter.exists(this.intentPath)) {
-      await this.adapter.remove(this.intentPath);
+    // The intent is authoritative and both slots can carry it: writeIntent's
+    // direct-write fallback leaves `.next` behind. Clear every intent slot
+    // before the recovery copies and fail loudly if that is impossible, so a
+    // later readIntent can never revive an intent that already completed. An
+    // orphaned recovery copy is harmless; an intent whose recovery copy was
+    // already deleted is not recoverable.
+    for (const path of [`${this.intentPath}.next`, this.intentPath]) {
+      if (await this.adapter.exists(path)) {
+        await this.adapter.remove(path);
+      }
     }
     if (!current) return;
     if (current.version === 1) {
@@ -259,6 +264,10 @@ export class LocalRecoveryJournal {
   async recover(options: LocalRecoveryOptions = {}): Promise<RecoveryOutcome> {
     const intent = await this.readIntent();
     if (!intent) return "none";
+    if (await this.isCompletedReplacement(intent)) {
+      await this.complete(intent);
+      return "already-completed";
+    }
     if (intent.version === 2) return this.recoverBundle(intent);
 
     const current = await this.readCurrentVersion(intent.targetPath);
@@ -300,6 +309,32 @@ export class LocalRecoveryJournal {
 
     await this.complete(intent);
     return "restored";
+  }
+
+  /**
+   * A pre-fix cleanup could delete the recovery copies and canonical intent
+   * while leaving `.next` behind. Once the target already equals the complete
+   * downloaded version, the old copy is gone and treating the target as a
+   * failed write would either loop forever or delete a completed new file.
+   * Bundles stay all-or-nothing: a rollback still runs while any required
+   * recovery copy exists, so only a bundle with every old copy gone can settle
+   * as completed.
+   */
+  private async isCompletedReplacement(intent: LocalRecoveryIntent): Promise<boolean> {
+    if (intent.version === 1) {
+      if (!versionsEqual(await this.readCurrentVersion(intent.targetPath), intent.downloaded)) return false;
+      return intent.expected === null || !await this.adapter.exists(intent.recoveryPath);
+    }
+    let hasExpectedVersion = false;
+    let hasExpectedCopy = false;
+    for (const member of intent.members) {
+      if (!versionsEqual(await this.readCurrentVersion(member.targetPath), member.downloaded)) return false;
+      if (member.expected !== null) {
+        hasExpectedVersion = true;
+        if (await this.adapter.exists(member.recoveryPath)) hasExpectedCopy = true;
+      }
+    }
+    return !hasExpectedVersion || !hasExpectedCopy;
   }
 
   /**
@@ -357,6 +392,12 @@ export class LocalRecoveryJournal {
     intent: LocalRecoveryBundleIntentV2,
   ): Promise<RecoveryOutcome> {
     let preservedNewer = false;
+    const actions: Array<{
+      member: LocalRecoveryBundleMemberV2;
+      recovery: ArrayBuffer | null;
+    }> = [];
+    // Validate every required copy before touching any target, so a later
+    // missing or invalid copy cannot leave a half-rolled-back bundle.
     for (const member of intent.members) {
       const current = await this.readCurrentVersion(member.targetPath);
       if (versionsEqual(current, member.expected)) continue;
@@ -377,8 +418,15 @@ export class LocalRecoveryJournal {
           member.expected,
           "Recovery copy is invalid",
         );
-        await this.adapter.writeBinary(member.targetPath, recovery);
+        actions.push({ member, recovery });
       } else if (current) {
+        actions.push({ member, recovery: null });
+      }
+    }
+    for (const { member, recovery } of actions) {
+      if (recovery) {
+        await this.adapter.writeBinary(member.targetPath, recovery);
+      } else {
         await this.adapter.remove(member.targetPath);
       }
       const restored = await this.readCurrentVersion(member.targetPath);
@@ -464,6 +512,27 @@ export class LocalRecoveryJournal {
       if (await this.adapter.exists(path)) await this.adapter.remove(path);
     } catch { /* cleanup is retried by the next recovery pass */ }
   }
+}
+
+/**
+ * Maintenance admission gate for the local recovery journal.
+ *
+ * The executor always journals under the shared runtime tmpDir, while the
+ * active book's `bookPaths().tmpDir` moves for a WebDAV book. Reset, ancestor
+ * cleanup and any other destructive maintenance must see a pending replacement
+ * in either slot.
+ */
+export async function hasPendingLocalRecoveryJournal(
+  adapter: DataAdapter,
+  sharedTmpDir: string,
+  bookTmpDir: string,
+): Promise<boolean> {
+  for (const tmpDir of new Set([sharedTmpDir, bookTmpDir])) {
+    if (await new LocalRecoveryJournal(adapter, tmpDir).hasPendingRecovery()) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function versionsEqual(a: RecoveryVersion | null, b: RecoveryVersion | null): boolean {

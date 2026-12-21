@@ -44,7 +44,9 @@ interface BlockedUploadVersionHistoryEvidence {
   retainedCount: number;
   /** Newest first, capped at EVIDENCE_VERSION_LIMIT. */
   newest: DriveItemVersionFacts[];
-  /** A retained version carries exactly the byte size we tried to upload. */
+  /** A retained version written at/after the intent carries exactly the byte
+   *  size we tried to upload. An older same-size version is not evidence that
+   *  this intent's write landed. */
   intendedSizeSeen: boolean;
   intendedSizeVersionId: string | null;
   intendedSizeVersionAtMs: number | null;
@@ -159,9 +161,15 @@ export function buildVersionHistoryEvidence(
   const intendedSize = intent.expectedLocal.exists
     ? intent.expectedLocal.size
     : null;
+  // Only a version written inside the intent's window (at/after it was
+  // recorded) may be attributed to this upload. The same byte size from an
+  // earlier write says nothing about whether our write landed.
   const intended = intendedSize === null
     ? undefined
-    : facts.find((entry) => entry.size === intendedSize);
+    : facts.find((entry) =>
+      entry.size === intendedSize
+      && entry.mtimeMs !== null
+      && entry.mtimeMs >= intent.createdAt);
   return {
     retainedCount: facts.length,
     newest: facts.slice(0, EVIDENCE_VERSION_LIMIT),

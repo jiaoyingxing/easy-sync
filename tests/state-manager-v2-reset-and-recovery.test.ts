@@ -3,6 +3,7 @@
 // 保留同名容器 describe，用例全名与拆分前一致。
 import "fake-indexeddb/auto";
 import { describe, expect, it, vi } from "vitest";
+import { getEasySyncPaths } from "../src/obsidian-compat";
 import {
   paths,
   scope,
@@ -871,6 +872,104 @@ describe("StateManager V2 production controller", () => {
     }
   });
 
+  it("preserves the pre-move anchor of an F46 hint-proven receipted moveLocal record", async () => {
+    const makeF46 = (anchorHash: string) => {
+      const committed = envelope();
+      const sourcePath = remoteA.path;
+      const targetPath = "Notes/renamed.md";
+      const anchor = committed.anchors.byAnchorId["file:file-a"]!;
+      anchor.lastPath = sourcePath;
+      anchor.contentHash = anchorHash;
+      anchor.size = remoteA.size;
+      anchor.remoteETag = remoteA.eTag;
+      const retained: MutationLedgerEntryV1 = {
+        intent: {
+          version: 1,
+          operationId: "r3-f46-hint-move",
+          planRevision: 1,
+          scope,
+          action: "moveLocal",
+          path: targetPath,
+          sourcePath,
+          expectedLocal: {
+            exists: true,
+            hash: hashB,
+            size: remoteA.size + 2,
+          },
+          expectedRemote: {
+            exists: true,
+            driveId: remoteA.driveId,
+            eTag: "etag-moved",
+            size: remoteA.size,
+            sha256Hash: undefined,
+          },
+          createdAt: 1,
+        },
+        receipt: {
+          version: 1,
+          operationId: "r3-f46-hint-move",
+          completedAt: 2,
+          checkpoint: {
+            baseUpserts: [{
+              path: targetPath,
+              hash: hashA,
+              size: remoteA.size,
+              eTag: "etag-moved",
+            }],
+            baseRemovals: [sourcePath],
+            remoteUpserts: [{
+              path: targetPath,
+              driveId: remoteA.driveId,
+              parentId: folder.driveId,
+              size: remoteA.size,
+              mtime: remoteA.mtime,
+              eTag: "etag-moved",
+              cTag: remoteA.cTag,
+              sha256Hash: hashA,
+            }],
+            remoteDeletes: [sourcePath],
+            pendingConflictRemovals: [],
+            pendingDeleteRemovals: [],
+            fileMoveHintRemovals: [remoteA.driveId],
+          },
+        },
+      };
+      const harness = makeHarness({
+        committed,
+        pluginData: {
+          "easy-sync-bound-account": scope.accountId,
+          "easy-sync-v2-mutation-ledger": [retained],
+        },
+      });
+      return { harness, retained, anchor };
+    };
+
+    // A mismatched anchor still fails closed: the hint proof binds content.
+    const stale = makeF46(hashB);
+    const staleState = new StateManager(stale.harness.plugin);
+    try {
+      await staleState.load();
+      await expect(
+        staleState.resetPreservingIsolatedMutationRecovery([stale.retained]),
+      ).rejects.toThrow(/capsule/);
+      expect(staleState.mutationLedger).toEqual([stale.retained]);
+    } finally {
+      await staleState.close();
+    }
+
+    const valid = makeF46(hashA);
+    const state = new StateManager(valid.harness.plugin);
+    try {
+      await state.load();
+      await state.resetPreservingIsolatedMutationRecovery([valid.retained]);
+      expect(state.mutationLedger).toEqual([valid.retained]);
+      expect(state.getCommittedV2Envelope()!.anchors.byAnchorId["file:file-a"])
+        .toEqual(valid.anchor);
+    } finally {
+      await state.close();
+    }
+  });
+
   it("keeps reset read-only while a local replacement journal is pending", async () => {
     const retained: MutationLedgerEntryV1 = {
       intent: {
@@ -898,6 +997,100 @@ describe("StateManager V2 production controller", () => {
         "easy-sync-v2-mutation-ledger": [retained],
       },
     });
+    const journalPath = `${paths.tmpDir}/recovery/intent.json`;
+    harness.files.set(journalPath, "pending");
+    const state = new StateManager(harness.plugin);
+    try {
+      await state.load();
+      const before = structuredClone(state.getCommittedV2Envelope()!);
+
+      await expect(
+        state.resetPreservingIsolatedMutationRecovery([retained]),
+      ).rejects.toThrow(/local file recovery/i);
+
+      expect(harness.files.get(journalPath)).toBe("pending");
+      expect(state.getCommittedV2Envelope()).toEqual(before);
+      expect(state.mutationLedger).toEqual([retained]);
+    } finally {
+      await state.close();
+    }
+  });
+
+  it("refuses full reset while a local replacement journal is pending in the shared runtime of an active WebDAV book", async () => {
+    const bookDirectory = "state/profiles/webdav-active";
+    const harness = makeHarness({ activeCloudBookDirectory: bookDirectory });
+    const bookPaths = getEasySyncPaths(
+      harness.plugin.app.vault,
+      harness.plugin.manifest.id,
+      bookDirectory,
+    );
+    harness.files.set(
+      bookPaths.stateV2ManifestFile,
+      harness.files.get(paths.stateV2ManifestFile)!,
+    );
+    harness.files.set(
+      bookPaths.stateV2File,
+      harness.files.get(paths.stateV2File)!,
+    );
+    const journalPath = `${paths.tmpDir}/recovery/intent.json`;
+    harness.files.set(journalPath, "pending");
+    const state = new StateManager(harness.plugin);
+    try {
+      await state.load();
+      expect(state.getCommittedV2Envelope()).not.toBeNull();
+
+      await expect(state.reset()).rejects.toThrow(/local file recovery/i);
+
+      expect(harness.files.get(journalPath)).toBe("pending");
+      expect(harness.files.has(bookPaths.stateV2ManifestFile)).toBe(true);
+      expect(state.getCommittedV2Envelope()).not.toBeNull();
+    } finally {
+      await state.close();
+    }
+  });
+
+  it("keeps conservative reset read-only while the shared runtime journal is pending in an active WebDAV book", async () => {
+    const bookDirectory = "state/profiles/webdav-active";
+    const retained: MutationLedgerEntryV1 = {
+      intent: {
+        version: 1,
+        operationId: "r3-pending-shared-local-journal",
+        planRevision: 1,
+        scope,
+        action: "upload",
+        path: remoteA.path,
+        expectedLocal: { exists: true, hash: hashB, size: remoteA.size },
+        expectedRemote: {
+          exists: true,
+          driveId: remoteA.driveId,
+          eTag: remoteA.eTag,
+          size: remoteA.size,
+          sha256Hash: hashA,
+        },
+        createdAt: 1,
+      },
+      receipt: null,
+    };
+    const harness = makeHarness({
+      activeCloudBookDirectory: bookDirectory,
+      pluginData: {
+        "easy-sync-bound-account": scope.accountId,
+        "easy-sync-v2-mutation-ledger": [retained],
+      },
+    });
+    const bookPaths = getEasySyncPaths(
+      harness.plugin.app.vault,
+      harness.plugin.manifest.id,
+      bookDirectory,
+    );
+    harness.files.set(
+      bookPaths.stateV2ManifestFile,
+      harness.files.get(paths.stateV2ManifestFile)!,
+    );
+    harness.files.set(
+      bookPaths.stateV2File,
+      harness.files.get(paths.stateV2File)!,
+    );
     const journalPath = `${paths.tmpDir}/recovery/intent.json`;
     harness.files.set(journalPath, "pending");
     const state = new StateManager(harness.plugin);

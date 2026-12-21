@@ -169,7 +169,7 @@ describe("AuthModule.login", () => {
     expect(callback).toBeTypeOf("function");
 
     callback?.({ code: "manual-auth-code", state: "state-fixed" });
-    await vi.waitFor(() => expect(auth.authState.isLoggedIn).toBe(true));
+    await vi.waitFor(() => expect(auth.browserAttemptSucceeded).toBe(true));
 
     const tokenRequest = request.mock.calls.find(([options]) =>
       options.url.includes("/oauth2/v2.0/token"),
@@ -1670,7 +1670,7 @@ describe("AuthModule login persistence (transient refresh failures)", () => {
     expect(tokenCalls).toBe(2);
   });
 
-  it("settles concurrent refresh waiters with one timeout and clears the in-flight refresh", async () => {
+  it("settles concurrent refresh waiters with one timeout and records one backoff step", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-08-01T00:00:00Z"));
     let tokenCalls = 0;
@@ -1719,10 +1719,14 @@ describe("AuthModule login persistence (transient refresh failures)", () => {
     expect(settled.map((entry) => entry.status)).toEqual(["rejected", "rejected"]);
     expect(tokenCalls).toBe(2);
 
-    // The finally branch cleared refreshInFlight: after the backoff window a
-    // new attempt must reach the network instead of reusing the dead promise.
-    // Each waiter records the failure, so two waiters escalate the backoff to 30s.
-    await vi.advanceTimersByTimeAsync(30_000);
+    // The finally branch cleared refreshInFlight, and the shared attempt
+    // recorded ONE 15s backoff step — not one per waiter (which escalated two
+    // waiters to 30s and six to the five-minute ceiling). At 14.999s the new
+    // attempt is still blocked; at 15s it reaches the network again.
+    await vi.advanceTimersByTimeAsync(14_999);
+    await expect(auth.getAccessToken()).rejects.toMatchObject({ type: "NetworkError" });
+    expect(tokenCalls).toBe(2);
+    await vi.advanceTimersByTimeAsync(1);
     const third = auth.getAccessToken();
     const thirdSettled = third.then(() => null, (error) => error);
     await vi.advanceTimersByTimeAsync(30_000);
@@ -2146,10 +2150,11 @@ describe("AuthModule browser callback failure parity", () => {
     const auth = await startBrowserLogin(diag, callbackSlot);
 
     callbackSlot.current?.({ code: "auth-code", state: "state-fixed" });
-    await vi.waitFor(() => expect(auth.authState.isLoggedIn).toBe(true));
+    await vi.waitFor(() => expect(auth.browserAttemptSucceeded).toBe(true));
 
     expect(readFailedView(auth)).toBe(false);
     expect(auth.isPending).toBe(false);
+    expect(auth.authState.accountId).not.toBe("");
   });
 });
 

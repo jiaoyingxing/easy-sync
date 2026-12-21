@@ -567,10 +567,12 @@ describe("main sync entry guards", () => {
       "calendar",
       { entries: [expect.objectContaining({ driveId: "id:main" })] },
     );
-    expect(commitParticipation).toHaveBeenCalledWith({
-      type: "confirm-excluded",
-      pluginId: "calendar",
-    });
+    expect(commitParticipation).toHaveBeenCalledWith(
+      { type: "confirm-excluded", pluginId: "calendar" },
+      expect.objectContaining({
+        allowedLockHolder: "community-plugin-participation",
+      }),
+    );
     expect(persistAdoption).toHaveBeenCalledWith({
       type: "remove-pending",
       pluginId: "calendar",

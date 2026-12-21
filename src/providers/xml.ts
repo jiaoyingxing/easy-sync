@@ -6,7 +6,8 @@
  *
  * - 只接受良构 XML：单个根元素、属性必须带引号、标签必须配对；
  * - 支持命名空间前缀（按 `localName` 查找即可）、五个预定义实体、十进制／
- *   十六进制数字实体、CDATA、自闭合标签、注释与处理指令；
+ *   十六进制数字实体（整串数字匹配且必须落在 XML 1.0 Char 范围）、CDATA、
+ *   自闭合标签、注释与处理指令；
  * - 不支持 DTD（遇到 `<!DOCTYPE` 直接报错），不展开外部实体；
  * - 截断、非法实体、标签不配对、尾部多余内容一律抛错，**不返回半份结果**。
  *
@@ -304,14 +305,24 @@ function decodeEntities(raw: string): string {
       throw new XmlParseError("Unterminated entity reference");
     }
     const body = raw.slice(ampersand + 1, semicolon);
-    if (body.startsWith("#x") || body.startsWith("#X")) {
-      const codePoint = Number.parseInt(body.slice(2), 16);
+    if (body.startsWith("#x")) {
+      const digits = body.slice(2);
+      if (!/^[0-9a-fA-F]+$/.test(digits)) {
+        throw new XmlParseError(`Invalid hexadecimal character reference &${body};`);
+      }
+      const codePoint = Number.parseInt(digits, 16);
       result += String.fromCodePoint(assertCodePoint(codePoint, body));
     } else if (body.startsWith("#")) {
-      const codePoint = Number.parseInt(body.slice(1), 10);
+      const digits = body.slice(1);
+      if (!/^[0-9]+$/.test(digits)) {
+        throw new XmlParseError(`Invalid decimal character reference &${body};`);
+      }
+      const codePoint = Number.parseInt(digits, 10);
       result += String.fromCodePoint(assertCodePoint(codePoint, body));
     } else {
-      const replacement = PREDEFINED_ENTITIES[body];
+      const replacement = Object.prototype.hasOwnProperty.call(PREDEFINED_ENTITIES, body)
+        ? PREDEFINED_ENTITIES[body]
+        : undefined;
       if (replacement === undefined) {
         throw new XmlParseError(`Unknown entity &${body};`);
       }
@@ -322,12 +333,20 @@ function decodeEntities(raw: string): string {
   return result;
 }
 
+/**
+ * XML 1.0 Char 生产式：`#x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] |
+ * [#x10000-#x10FFFF]`。数字引用必须落在这个范围内；C0 控制字符、代理项与
+ * `#xFFFE/#xFFFF` 都不是合法 XML 字符。
+ */
 function assertCodePoint(codePoint: number, raw: string): number {
-  if (!Number.isInteger(codePoint) || codePoint <= 0 || codePoint > 0x10ffff) {
+  const isXmlChar = codePoint === 0x9
+    || codePoint === 0xa
+    || codePoint === 0xd
+    || (codePoint >= 0x20 && codePoint <= 0xd7ff)
+    || (codePoint >= 0xe000 && codePoint <= 0xfffd)
+    || (codePoint >= 0x10000 && codePoint <= 0x10ffff);
+  if (!Number.isInteger(codePoint) || !isXmlChar) {
     throw new XmlParseError(`Invalid character reference &${raw};`);
-  }
-  if (codePoint >= 0xd800 && codePoint <= 0xdfff) {
-    throw new XmlParseError(`Surrogate character reference &${raw}; is not allowed`);
   }
   return codePoint;
 }

@@ -171,7 +171,17 @@ export function buildRemoteScopeRecoveryCandidateV2(
         );
         facts.fileAnchorsRefreshedEqual++;
       } else {
-        fileAnchors[prior.anchorId] = structuredClone(prior);
+        const preserved = structuredClone(prior);
+        // The same live identity moved on the cloud while local evidence for
+        // the new path is absent or differs. Keep the identity, but point the
+        // locator at the observed remote path only when another live file
+        // occupies the stale lastPath: that collision would otherwise make the
+        // fresh anchor below reuse the same path.
+        const oldOccupant = remoteFilesByPath.get(identityPath(prior.lastPath));
+        if (remotePath && oldOccupant && oldOccupant.id !== sameId.id) {
+          preserved.lastPath = remotePath;
+        }
+        fileAnchors[prior.anchorId] = preserved;
         facts.fileAnchorsPreservedById++;
       }
       boundRemoteIds.add(sameId.id);
@@ -202,12 +212,15 @@ export function buildRemoteScopeRecoveryCandidateV2(
   // A newly observed common version is safe base state even when no historical
   // association survived. It is a fresh anchor, never a path-based inheritance
   // of the old logical identity.
+  const claimedFilePaths = new Set(
+    Object.values(fileAnchors).map((anchor) => identityPath(anchor.lastPath)),
+  );
   for (const [pathKey, remote] of remoteFilesByPath) {
     if (boundRemoteIds.has(remote.id)) continue;
     const local = localByPath.get(pathKey);
     if (!local || !exactFileEquality(local, remote)) continue;
     const path = projection.pathById.get(remote.id);
-    if (!path) continue;
+    if (!path || claimedFilePaths.has(identityPath(path))) continue;
     const anchorId = uniqueAnchorId(
       `scope-recovered:${remote.id}`,
       fileAnchors,
@@ -223,6 +236,7 @@ export function buildRemoteScopeRecoveryCandidateV2(
       confirmedAt: now,
       confirmedBy: "equal-read",
     };
+    claimedFilePaths.add(identityPath(path));
     boundRemoteIds.add(remote.id);
     facts.fileAnchorsCreatedEqual++;
   }
@@ -273,6 +287,12 @@ function rebuildFolderAnchors(
   const localFolderPaths = new Set(
     input.localFolders.map((entry) => identityPath(entry.path)),
   );
+  const remoteFoldersByPath = new Map<string, RemoteNodeV2>();
+  for (const node of Object.values(projection.index.itemsById)) {
+    if (node.kind !== "folder") continue;
+    const path = projection.pathById.get(node.id);
+    if (path) remoteFoldersByPath.set(identityPath(path), node);
+  }
   const anchors: Record<string, FolderAnchorV2> = {};
   const boundRemoteIds = new Set<string>();
   for (const prior of Object.values(
@@ -295,7 +315,18 @@ function rebuildFolderAnchors(
       };
       facts.folderAnchorsRefreshedEqual++;
     } else {
-      anchors[prior.anchorId] = structuredClone(prior);
+      const preserved = structuredClone(prior);
+      const oldOccupant = remoteFoldersByPath.get(identityPath(prior.lastPath));
+      if (
+        remotePath
+        && oldOccupant
+        && oldOccupant.id !== remote.id
+      ) {
+        preserved.lastPath = remotePath;
+        preserved.parentRemoteId = remote.parentId;
+        preserved.remoteETag = remote.eTag;
+      }
+      anchors[prior.anchorId] = preserved;
       facts.folderAnchorsPreservedById++;
     }
     boundRemoteIds.add(remote.id);
@@ -308,13 +339,18 @@ function rebuildFolderAnchors(
     confirmedGeneration: input.sourceEnvelope.meta.commitSeq + 1,
     confirmedAt: now,
   });
+  const claimedFolderPaths = new Set(
+    Object.values(anchors).map((anchor) => identityPath(anchor.lastPath)),
+  );
   for (const fresh of Object.values(shared)) {
     if (boundRemoteIds.has(fresh.remoteId)) continue;
+    if (claimedFolderPaths.has(identityPath(fresh.lastPath))) continue;
     const anchorId = uniqueAnchorId(
       `scope-recovered-folder:${fresh.remoteId}`,
       anchors,
     );
     anchors[anchorId] = { ...fresh, anchorId };
+    claimedFolderPaths.add(identityPath(fresh.lastPath));
     boundRemoteIds.add(fresh.remoteId);
     facts.folderAnchorsCreatedEqual++;
   }

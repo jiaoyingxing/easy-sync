@@ -416,18 +416,26 @@ describe("diagnostic report evidence", () => {
       .toBeGreaterThan(technicalStart);
     expect(source.indexOf("**同步范围指纹**")).toBeGreaterThan(technicalStart);
     expect(source.indexOf("**云端快照**")).toBeGreaterThan(technicalStart);
-    expect(evidenceSource).toContain("findLatestPhaseSummary(entries)");
-    expect(evidenceSource).toContain("findLatestNetworkSummary(entries)");
-    expect(evidenceSource).toContain("findLatestTransferSummary(entries)");
+    // P3 (2026-12-20): 最新一轮详情只投影同一轮自己的摘要段，不再回退到
+    // `findLatest*Summary(entries)` 借用更早轮次（表格 missing、详情混轮）。
+    expect(evidenceSource).toContain(
+      "const latestPhaseSummary = latestRunSummary?.phase;",
+    );
+    expect(evidenceSource).toContain(
+      "const latestNetworkSummary = latestRunSummary?.network;",
+    );
+    expect(evidenceSource).toContain(
+      "const latestTransferSummary = latestRunSummary?.transfer;",
+    );
+    expect(evidenceSource).not.toContain("?? findLatestPhaseSummary(entries)");
+    expect(evidenceSource).not.toContain("?? findLatestNetworkSummary(entries)");
+    expect(evidenceSource).not.toContain("?? findLatestTransferSummary(entries)");
     expect(source).toContain("findLatestAutomaticHandlingSummary(diagAll)");
     expect(source).toContain("findLatestSharedProtocolProfileSummary(diagAll)");
     // A1 (2026-10-26): the 5-round table and its missing reason come from the
     // pre-window bypass, and the latest JSON prefers that same newest round.
     expect(evidenceSource).toContain("formatDiagRunSummaryTable(runSummaries");
     expect(evidenceSource).toContain("describeMissingRunSummaries(");
-    expect(evidenceSource).toContain(
-      "latestRunSummary?.phase\n    ?? findLatestPhaseSummary(entries)",
-    );
     expect(evidenceSource).toContain("**文件传输与本机处理**");
     expect(source).toContain("summarizeMutationRecovery(");
     expect(source).toContain("automaticRecoverySchedulerState");

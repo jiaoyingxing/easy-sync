@@ -2534,6 +2534,101 @@ describe("deletion ledger 30-day prune in the healthy round", () => {
     );
   });
 
+  it("recovers the complete .next snapshot after a fallback overwrite tears the main log", async () => {
+    const { state, plugin, files, ledgerPath, adapter } = ledgerState({
+      refuseOverwriteRename: true,
+    });
+    const warn = vi.fn();
+    plugin.diag = { warn, log: vi.fn() };
+    const now = Date.now();
+    const dead = Array.from({ length: 200 }, (_, index) =>
+      ledgerEntry(`torn-dead-${index}`, now - 31 * DAY));
+    const fresh = [
+      ledgerEntry("torn-fresh-a", now - 2 * DAY),
+      ledgerEntry("torn-fresh-b", now - DAY),
+    ];
+    files.set(ledgerPath, serializeDeletionLedgerLogV1({
+      schemaVersion: 1,
+      kind: "easy-sync-deletion-ledger",
+      entries: [...dead, ...fresh],
+    }));
+    const nextPath = `${ledgerPath}.next`;
+    adapter.write.mockImplementation(async (target: string, data: string) => {
+      if (target === ledgerPath) {
+        // Simulate a disk-full fallback overwrite: only a prefix lands.
+        files.set(target, data.slice(0, 12));
+        throw new Error("disk full");
+      }
+      files.set(target, data);
+    });
+
+    await state.noteHealthySync();
+
+    // The main log is torn and holds no complete entry; the staged snapshot
+    // is still the complete durable copy.
+    expect(files.get(ledgerPath)).toHaveLength(12);
+    expect(files.has(nextPath)).toBe(true);
+    expect(parseDeletionLedgerLogV1(files.get(ledgerPath)!).entries).toEqual([]);
+
+    const reopened = new StateManager(plugin);
+    await reopened.load();
+    await reopened.ensureDeletionLedgerLoaded();
+    expect(reopened.deletionLedgerEntries.map((entry) => entry.remoteId).sort())
+      .toEqual(["torn-fresh-a", "torn-fresh-b"]);
+  });
+
+  it("merges a stale .next snapshot without rolling back newer main-log records", async () => {
+    const { state, files, ledgerPath } = ledgerState();
+    const now = Date.now();
+    const nextPath = `${ledgerPath}.next`;
+    files.set(ledgerPath, serializeDeletionLedgerLogV1({
+      schemaVersion: 1,
+      kind: "easy-sync-deletion-ledger",
+      entries: [
+        ledgerEntry("shared", now - DAY),
+        ledgerEntry("main-only", now - DAY),
+      ],
+    }));
+    files.set(nextPath, serializeDeletionLedgerLogV1({
+      schemaVersion: 1,
+      kind: "easy-sync-deletion-ledger",
+      entries: [
+        ledgerEntry("shared", now - 3 * DAY),
+        ledgerEntry("next-only", now - 2 * DAY),
+      ],
+    }));
+
+    await state.ensureDeletionLedgerLoaded();
+
+    const entries = state.deletionLedgerEntries;
+    expect(entries.map((entry) => entry.remoteId).sort()).toEqual([
+      "main-only",
+      "next-only",
+      "shared",
+    ]);
+    expect(entries.find((entry) => entry.remoteId === "shared")!.deletedAt)
+      .toBe(now - DAY);
+  });
+
+  it("ignores a torn or malformed .next snapshot and keeps the main log", async () => {
+    const { state, files, ledgerPath } = ledgerState();
+    const now = Date.now();
+    files.set(ledgerPath, serializeDeletionLedgerLogV1({
+      schemaVersion: 1,
+      kind: "easy-sync-deletion-ledger",
+      entries: [ledgerEntry("kept", now - DAY)],
+    }));
+    files.set(
+      `${ledgerPath}.next`,
+      `${deletionLedgerLogHeaderLineV1()}\nnot-json\n`,
+    );
+
+    await state.ensureDeletionLedgerLoaded();
+
+    expect(state.deletionLedgerEntries.map((entry) => entry.remoteId))
+      .toEqual(["kept"]);
+  });
+
   it("merges the legacy key into an existing sidecar without losing the newer record", async () => {
     const { state, plugin, files, ledgerPath, saveData } = ledgerState({
       refuseOverwriteRename: true,
@@ -2651,6 +2746,30 @@ describe("deletion ledger 30-day prune in the healthy round", () => {
     const parsed = parseDeletionLedgerLogV1(files.get(ledgerPath)!);
     expect(parsed.entries.map((entry) => entry.remoteId)).toEqual(["fresh"]);
     expect(files.get(ledgerPath)!.endsWith("\n")).toBe(true);
+  });
+
+  it("starts a new line after an append failure that tore the tail", async () => {
+    const { state, files, ledgerPath, adapter } = ledgerState();
+    const now = Date.now();
+    const append = vi.fn(async (target: string, data: string) => {
+      const existing = files.get(target) ?? "";
+      // Persist only a prefix of the batch, then fail like a full disk.
+      files.set(target, `${existing}${data.slice(0, 24)}`);
+      throw new Error("disk full");
+    });
+    (adapter as unknown as { append: typeof append }).append = append;
+
+    await expect(state.recordCloudDeletion(ledgerEntry("lost", now)))
+      .rejects.toThrow("disk full");
+    expect(state.deletionLedgerEntries).toEqual([]);
+
+    append.mockImplementation(async (target: string, data: string) => {
+      files.set(target, `${files.get(target) ?? ""}${data}`);
+    });
+    await state.recordCloudDeletion(ledgerEntry("fresh", now));
+
+    const parsed = parseDeletionLedgerLogV1(files.get(ledgerPath)!);
+    expect(parsed.entries.map((entry) => entry.remoteId)).toEqual(["fresh"]);
   });
 
   it("keeps memory unchanged when the append fails", async () => {

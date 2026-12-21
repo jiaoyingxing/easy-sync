@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { ButtonComponent } from "./__mocks__/obsidian";
+import { ButtonComponent, requireApiVersion } from "./__mocks__/obsidian";
 import {
   applyDestructiveButton,
   applyDestructivePrimaryButton,
@@ -37,5 +37,46 @@ describe("applyDestructivePrimaryButton", () => {
     expect(setCta).toHaveBeenCalledTimes(1);
     expect(setWarning).not.toHaveBeenCalled();
     expect(result).toBe(button);
+  });
+});
+
+describe("destructive buttons on hosts without setDestructive", () => {
+  it("uses the EasySync tinted class for the tinted tier", () => {
+    vi.mocked(requireApiVersion).mockReturnValue(false);
+    try {
+      const button = new ButtonComponent({} as HTMLElement);
+      const setDestructive = vi.spyOn(button, "setDestructive");
+      const setCta = vi.spyOn(button, "setCta");
+
+      const result = applyDestructiveButton(button);
+
+      expect(setDestructive).not.toHaveBeenCalled();
+      expect(setCta).not.toHaveBeenCalled();
+      expect(
+        button.buttonEl.classList.contains("easy-sync-destructive-legacy"),
+      ).toBe(true);
+      expect(result).toBe(button);
+    } finally {
+      vi.mocked(requireApiVersion).mockReturnValue(true);
+    }
+  });
+
+  it("keeps the CTA layer on the legacy solid tier", () => {
+    vi.mocked(requireApiVersion).mockReturnValue(false);
+    try {
+      const button = new ButtonComponent({} as HTMLElement);
+      const setDestructive = vi.spyOn(button, "setDestructive");
+      const setCta = vi.spyOn(button, "setCta");
+
+      applyDestructivePrimaryButton(button);
+
+      expect(setDestructive).not.toHaveBeenCalled();
+      expect(setCta).toHaveBeenCalledTimes(1);
+      expect(
+        button.buttonEl.classList.contains("easy-sync-destructive-legacy"),
+      ).toBe(true);
+    } finally {
+      vi.mocked(requireApiVersion).mockReturnValue(true);
+    }
   });
 });

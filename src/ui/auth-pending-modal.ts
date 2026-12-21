@@ -7,8 +7,10 @@
  *
  * Completion needs no click: a 1s tick watches the auth state (same pattern
  * as AuthDeviceCodeModal) and auto-closes with a success notice once the
- * redirect lands. Closing or dismissing the modal never cancels the attempt
- * — only the "取消登录" button does.
+ * redirect lands and the account is bound (`/me` finished). A login whose
+ * `/me` fails stays in this waiting room with its failure shown, so the
+ * reopen / cancel exits remain available. Closing or dismissing the modal
+ * never cancels the attempt — only the "取消登录" button does.
  */
 
 import { type App } from "obsidian";
@@ -106,7 +108,9 @@ export class AuthPendingModal extends EasySyncModal<PendingModalResult> {
     }
   }
 
-  /** Success closes the modal on its own — nothing for the user to press.
+  /** Success closes the modal on its own — nothing for the user to press —
+   *  but only once the fresh-login tail settled with the account bound
+   *  (`browserAttemptSucceeded`), never on the early `isLoggedIn` flag.
    *  A failed attempt (device-flow parity) surfaces once: failure notice
    *  plus the waiting text rewritten in place; the modal stays open so the
    *  existing "重新打开登录页面" button is the retry and "取消登录" the exit. */
@@ -116,7 +120,7 @@ export class AuthPendingModal extends EasySyncModal<PendingModalResult> {
       this.showFailure();
       return;
     }
-    if (!this.deps.auth.authState.isLoggedIn) return;
+    if (!this.deps.auth.browserAttemptSucceeded) return;
     this.closed = true;
     this.deps.noticeCenter.show({
       key: "settings-login-success",

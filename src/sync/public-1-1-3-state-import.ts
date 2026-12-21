@@ -149,6 +149,15 @@ export async function public113MigrationInputDigest(
  * aborted the round with "before IndexedDB planner preparation". No cutover,
  * ledger takeover or adoption path reads it, and `reset()` clears it, so it
  * cannot speak for migration semantics.
+ *
+ * `easy-sync-vault-name-following-v1` (2026-12-20 field incident, iOS 1.8.4
+ * reset/first sync): when the round starts without a committed scope, the
+ * vault-name following gate writes this device's confirmed-name/notice
+ * memory before the round re-reads the migration source, so the drift guard
+ * aborted the whole round with "before IndexedDB planner preparation" and
+ * left auto sync paused. It is device-local rename-following UI memory read
+ * only by that controller (never by cutover, ledger takeover or adoption),
+ * and reset clears it, so it cannot speak for migration semantics.
  */
 const PUBLIC_113_SELF_CHURNING_PLUGIN_DATA_KEYS = [
   "easy-sync-history",
@@ -156,6 +165,7 @@ const PUBLIC_113_SELF_CHURNING_PLUGIN_DATA_KEYS = [
   "easy-sync-transfer-rates-window",
   "auto-sync-paused",
   "acknowledged-rules",
+  "easy-sync-vault-name-following-v1",
   "easy-sync-plan-review-active",
   "easy-sync-plan-review-counts",
   "easy-sync-plan-review-items",

@@ -43,6 +43,7 @@ export const PLAN_REASON = {
   folderAnchoredFolderMissingRemote:
     "reason.folder.anchored-folder-missing-remote",
   fileNameNotSyncable: "reason.fileNameNotSyncable",
+  localFileNameTooLong: "reason.localFileNameTooLong",
   fileExceedsSizeLimit: "reason.fileExceedsSizeLimit",
   providerUploadLimit: "reason.providerUploadLimit",
   remoteScopeRecreate: "reason.remoteScopeRecreate",

@@ -10,12 +10,13 @@ import {
 } from "./canonical-planner-state-v2";
 import { planIdentityRenamesFromStateV2 } from "./identity-rename-v2";
 import { identityPath } from "./recovery-anchor-v2";
-import type {
-  LocalFileEntry,
-  LocalFolderEntry,
-  LocalFolderDeleteHintV1,
-  LocalFolderMoveHintV1,
-  RemoteFolderEntry,
+import {
+  sameSyncScope,
+  type LocalFileEntry,
+  type LocalFolderEntry,
+  type LocalFolderDeleteHintV1,
+  type LocalFolderMoveHintV1,
+  type RemoteFolderEntry,
 } from "./types";
 
 type FolderPlanActionV2 =
@@ -345,13 +346,13 @@ export function planFolderStateFromViewV2(
   const validLocalMoveHints = (input.localMoveHints ?? []).filter((hint) => {
     const hintedAnchor = anchorByRemoteId.get(hint.remoteId);
     return hintedAnchor
-      && sameScopeIdentity(hint.scope, input.state.scope)
+      && sameSyncScope(hint.scope, input.state.scope)
       && nfcPath(hintedAnchor.lastPath) === nfcPath(hint.fromPath);
   });
   const validLocalDeleteHints = (input.localFolderDeleteHints ?? []).filter((hint) => {
     const hintedAnchor = anchorByRemoteId.get(hint.remoteId);
     return hintedAnchor
-      && sameScopeIdentity(hint.scope, input.state.scope)
+      && sameSyncScope(hint.scope, input.state.scope)
       && nfcPath(hintedAnchor.lastPath) === nfcPath(hint.path);
   });
   const deleteHintRemoteIds = new Set(
@@ -2358,16 +2359,6 @@ function pathDepth(path: string): number {
 
 function nfcPath(path: string): string {
   return path.normalize("NFC");
-}
-
-function sameScopeIdentity(
-  left: LocalFolderMoveHintV1["scope"],
-  right: LocalFolderMoveHintV1["scope"],
-): boolean {
-  return left.accountId === right.accountId
-    && left.driveId === right.driveId
-    && left.vaultFolderId === right.vaultFolderId
-    && left.filesRootId === right.filesRootId;
 }
 
 function sortRecord<T>(record: Record<string, T>): Record<string, T> {

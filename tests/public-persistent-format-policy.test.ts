@@ -117,8 +117,8 @@ describe("public persistent-format compatibility policy", () => {
     expect(fixture.schemaVersion).toBe(1);
     expect(fixture.releases.map((entry) => entry.version)).toEqual(supportedReleases);
     expect(fixture.policy).toMatchObject({
-      currentPublicRelease: "1.6.9",
-      directUpgradeBaseline: "1.6.9",
+      currentPublicRelease: "1.8.4",
+      directUpgradeBaseline: "1.8.4",
       historicalMigrationFloor: "1.1.3",
       unpublishedBuildsArePermanentInputs: false,
       breakingChangesRequireAdjacentMigration: true,
@@ -260,13 +260,24 @@ describe("public persistent-format compatibility policy", () => {
     const fixture = readFixture();
     const newestFrozenRelease = fixture.releases.at(-1)!;
     const newestFrozenProfile = fixture.profiles[newestFrozenRelease.profile]!;
+    // release-records.json 只在源码仓维护、不投影到公开仓；公开仓 CI 仍由前一条
+    // 用例守住冻结版本与运行时版本向量，这里只在源码仓对照最新发布记录。
+    if (!existsSync("release-records.json")) return;
+    const releaseRecords = JSON.parse(
+      readFileSync("release-records.json", "utf8"),
+    ) as { releases: Array<{ version: string; releasedOn: string }> };
+    const newestReleaseRecord = releaseRecords.releases.reduce(
+      (newest, entry) => (isVersionAtLeast(entry.version, newest.version) ? entry : newest),
+    );
 
     expect(packageJson.version).toBe(manifestJson.version);
-    // Since 2026-10-17 the published-baseline pointer (now 1.6.9) is aligned
-    // to the actual last public release while the frozen source-blob evidence
-    // ends at 1.2.7: releases after 1.2.7 kept the same persistent version
-    // vector, so the pointer may run ahead of the evidence list but must never
-    // regress behind it.
+    // `release-records.json` is the single source for released versions, so the
+    // direct-upgrade pointers must equal its newest entry (not merely sit above
+    // the oldest frozen evidence). The frozen source-blob evidence list ends at
+    // 1.2.7: releases after 1.2.7 kept the same persistent version vector, so
+    // the pointer runs ahead of that evidence but must never regress behind it.
+    expect(fixture.policy.currentPublicRelease).toBe(newestReleaseRecord.version);
+    expect(fixture.policy.directUpgradeBaseline).toBe(newestReleaseRecord.version);
     expect(isVersionAtLeast(
       fixture.policy.currentPublicRelease,
       newestFrozenRelease.version,

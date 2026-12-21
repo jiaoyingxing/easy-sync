@@ -185,7 +185,17 @@ export async function buildCorruptStateRecoveryCandidateV2(
         );
         facts.fileAnchorsRefreshedEqual++;
       } else {
-        fileAnchors[safePrior.anchorId] = safePrior;
+        // Keep the live identity but not a stale locator that now belongs to
+        // another observed object; otherwise the fresh common anchor below
+        // collides with this preserved path and recovery aborts forever.
+        const preserved = structuredClone(safePrior);
+        const oldOccupant = remoteFilesByPath.get(
+          identityPath(safePrior.lastPath),
+        );
+        if (remotePath && oldOccupant && oldOccupant.id !== sameId.id) {
+          preserved.lastPath = remotePath;
+        }
+        fileAnchors[safePrior.anchorId] = preserved;
         facts.fileAnchorsPreservedById++;
       }
       boundRemoteIds.add(sameId.id);
@@ -219,12 +229,15 @@ export async function buildCorruptStateRecoveryCandidateV2(
     facts.fileAnchorsRetired++;
   }
 
+  const claimedFilePaths = new Set(
+    Object.values(fileAnchors).map((anchor) => identityPath(anchor.lastPath)),
+  );
   for (const [pathKey, remote] of remoteFilesByPath) {
     if (boundRemoteIds.has(remote.id)) continue;
     const local = localByPath.get(pathKey);
     if (!local || !exactFileEquality(local, remote)) continue;
     const path = projection.pathById.get(remote.id);
-    if (!path) continue;
+    if (!path || claimedFilePaths.has(identityPath(path))) continue;
     const anchorId = uniqueAnchorId(
       `corrupt-recovered:${remote.id}`,
       fileAnchors,
@@ -240,6 +253,7 @@ export async function buildCorruptStateRecoveryCandidateV2(
       confirmedAt: now,
       confirmedBy: "equal-read",
     };
+    claimedFilePaths.add(identityPath(path));
     boundRemoteIds.add(remote.id);
     facts.fileAnchorsCreatedEqual++;
   }
@@ -324,6 +338,12 @@ function rebuildFolderAnchors(
   const localFolderPaths = new Set(
     input.localFolders.map((entry) => identityPath(entry.path)),
   );
+  const remoteFoldersByPath = new Map<string, RemoteNodeV2>();
+  for (const node of Object.values(projection.index.itemsById)) {
+    if (node.kind !== "folder") continue;
+    const path = projection.pathById.get(node.id);
+    if (path) remoteFoldersByPath.set(identityPath(path), node);
+  }
   const anchors: Record<string, FolderAnchorV2> = {};
   const boundRemoteIds = new Set<string>();
   for (const prior of Object.values(
@@ -346,7 +366,18 @@ function rebuildFolderAnchors(
       };
       facts.folderAnchorsRefreshedEqual++;
     } else {
-      anchors[prior.anchorId] = structuredClone(prior);
+      const preserved = structuredClone(prior);
+      const oldOccupant = remoteFoldersByPath.get(identityPath(prior.lastPath));
+      if (
+        remotePath
+        && oldOccupant
+        && oldOccupant.id !== remote.id
+      ) {
+        preserved.lastPath = remotePath;
+        preserved.parentRemoteId = remote.parentId;
+        preserved.remoteETag = remote.eTag;
+      }
+      anchors[prior.anchorId] = preserved;
       facts.folderAnchorsPreservedById++;
     }
     boundRemoteIds.add(remote.id);
@@ -359,13 +390,18 @@ function rebuildFolderAnchors(
     confirmedGeneration: input.source.sourceCommitSeq + 1,
     confirmedAt: now,
   });
+  const claimedFolderPaths = new Set(
+    Object.values(anchors).map((anchor) => identityPath(anchor.lastPath)),
+  );
   for (const fresh of Object.values(shared)) {
     if (boundRemoteIds.has(fresh.remoteId)) continue;
+    if (claimedFolderPaths.has(identityPath(fresh.lastPath))) continue;
     const anchorId = uniqueAnchorId(
       `corrupt-recovered-folder:${fresh.remoteId}`,
       anchors,
     );
     anchors[anchorId] = { ...fresh, anchorId };
+    claimedFolderPaths.add(identityPath(fresh.lastPath));
     boundRemoteIds.add(fresh.remoteId);
     facts.folderAnchorsCreatedEqual++;
   }

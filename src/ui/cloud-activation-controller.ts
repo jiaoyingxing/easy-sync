@@ -18,12 +18,20 @@ import type { OneDriveClient } from "../onedrive/client";
 import type { StateManager } from "../sync/state-manager";
 import type { SyncExecutor } from "../sync/sync-executor";
 import type { I18n } from "../i18n/index";
-import { describeError } from "../obsidian-compat";
+import {
+  compatClearTimeout,
+  compatSetTimeout,
+  describeError,
+  type TimeoutHandle,
+} from "../obsidian-compat";
 import type { WebDavCapabilityProfile } from "../providers/webdav/webdav-probe";
 
 type WebDavRuntime = ReturnType<
   typeof import("../cloud/webdav-runtime").createWebDavRuntime
 >;
+
+/** 登录成功后切回 OneDrive 遇忙时的安静重试节奏；与自动同步的默认防抖同档。 */
+const ONE_DRIVE_ACTIVATION_RETRY_MS = 7_000;
 
 /** 控制器与装配根之间的 28 个活读取闭包。 */
 export interface CloudActivationControllerPorts {
@@ -55,6 +63,8 @@ export interface CloudActivationControllerPorts {
   // 界面出口（5）
   showSyncBusyHint(): void;
   showSyncModeBusyNotice(): void;
+  /** 登录成功后的自动切换失败（保存出错等）时给出一次失败提示。 */
+  notifyOneDriveActivationFailed(): void;
   getApp(): App;
   getI18n(): Pick<I18n, "t">;
   getDiag(): Pick<DiagnosticLogger, "warn" | "log">;
@@ -73,6 +83,22 @@ export class CloudActivationController {
   private activeSyncProviderKind: "onedrive" | "webdav" | null = null;
   /** 已确认“登录 OneDrive 后切回”，等登录成功兑换。 */
   private pendingOneDriveActivation = false;
+  /**
+   * P1-7 的 `/me` 瞬态失败会把登录尝试标成 failed → `isPending` 变 false，
+   * 但会话仍是可恢复的待校验态（`isSessionPending`）。记住“我们等的失败尝试
+   * 仍然开着”，才能把稍后的显式取消（尝试被移除）与仍在等待重试区分开。
+   */
+  private oneDriveActivationWaitingOnFailedAttempt = false;
+  /**
+   * 当前 WebDAV runtime 上成功写入账本的账号 id（`scope.accountId`）；未绑定
+   * 或绑定失败时为 null。必须按**真实账号**核对而不是只看布尔值：
+   * resetSyncState／StateManager.reset 会清空 `boundAccountId`，若 latch 仍
+   * 视为已绑定就会跳过重绑，后续提交拿空账号撞上 scope 完整性闸（C4）。
+   */
+  private webDavIdentityBoundAccountId: string | null = null;
+  /** 登录意图正在兑换成切换：防止登录状态回调重入同一个切换。 */
+  private oneDriveActivationInFlight = false;
+  private oneDriveActivationRetryTimer: TimeoutHandle | null = null;
 
   constructor(private readonly ports: CloudActivationControllerPorts) {}
 
@@ -204,11 +230,12 @@ export class CloudActivationController {
    *
    * 只管「写进去」：冲突判据与未结恢复的拦截都在 `checkAccountBinding`。
    */
-  private async bindActiveCloudIdentity(accountId: string): Promise<void> {
+  private async bindActiveCloudIdentity(accountId: string): Promise<boolean> {
     const state = this.state;
-    if (!state || accountId.length === 0) return;
+    if (!state || accountId.length === 0) return false;
     try {
       await state.bindAccount(accountId);
+      return true;
     } catch (error) {
       // 登记失败不阻断本轮：账本身份是「下一次提交能用」的前提，不是同步
       // 本身的前提，而且下一轮会重试。
@@ -217,7 +244,18 @@ export class CloudActivationController {
         "cloud identity binding failed; the next round retries",
         describeError(error),
       );
+      return false;
     }
+  }
+
+  /**
+   * 绑定是否仍然成立（C4）：上次成功写入的账号与本次 scope 一致，且账本当前
+   * 的 `boundAccountId` 仍是它。`resetSyncState`／`StateManager.reset` 清空
+   * 账本身份后，这里返回 false，下一轮 `ensureWebDavSyncReady` 会重新登记。
+   */
+  private webDavIdentityIsBound(accountId: string): boolean {
+    return this.webDavIdentityBoundAccountId === accountId
+      && this.state?.boundAccountId === accountId;
   }
 
   /**
@@ -319,7 +357,21 @@ export class CloudActivationController {
       return false;
     }
 
-    if (this.activeSyncProviderKind === "webdav") return true;
+    if (this.activeSyncProviderKind === "webdav") {
+      // C4：首次绑定失败后，早退分支仍要每轮重试把身份写进账本；否则
+      // `boundAccountId` 永远为空，每一轮都被自己的绑定闸拒绝直到重启。
+      // 账本被重置清空 `boundAccountId` 后同样要重绑：latch 记的是上次成功
+      // 写入的账号，必须与账本当前值一致才算绑定仍在。
+      if (!this.webDavIdentityIsBound(connection.scope.accountId)) {
+        const bound = await this.bindActiveCloudIdentity(
+          connection.scope.accountId,
+        );
+        this.webDavIdentityBoundAccountId = bound
+          ? connection.scope.accountId
+          : null;
+      }
+      return true;
+    }
     if (!executor.setProvider(connection.provider, connection.scope)) {
       // 有轮次在跑：不硬切，也不静默继续（那会用 OneDrive 引擎跑 WebDAV 配置）。
       this.showSyncBusyHint();
@@ -335,7 +387,12 @@ export class CloudActivationController {
     //
     // 登记点刻意放在「引导成功、执行器已挂好 provider」之后：此刻 scope 是
     // 真实探测出来的，不是配置里推的，登记失败也只是下一轮重试，不会挡住同步。
-    await this.bindActiveCloudIdentity(connection.scope.accountId);
+    const bound = await this.bindActiveCloudIdentity(
+      connection.scope.accountId,
+    );
+    this.webDavIdentityBoundAccountId = bound
+      ? connection.scope.accountId
+      : null;
     this.activeSyncProviderKind = "webdav";
     this.diag.log("execute", "sync provider switched to webdav", {
       root: connection.rootLabel,
@@ -349,6 +406,7 @@ export class CloudActivationController {
 
   /** 丢弃 WebDAV 运行时与执行器上的 provider（改配置／切回 OneDrive 时）。 */
   invalidateWebDavRuntime(): void {
+    this.webDavIdentityBoundAccountId = null;
     this.webdavRuntime?.invalidate();
     this.webdavRuntime = null;
     if (this.activeSyncProviderKind === "webdav") {
@@ -362,6 +420,7 @@ export class CloudActivationController {
     const onedrive = this.onedrive;
     if (!executor || !onedrive) return;
     if (!executor.setProvider(onedrive, undefined)) return;
+    this.webDavIdentityBoundAccountId = null;
     this.activeSyncProviderKind = "onedrive";
     this.diag.log("execute", "sync provider restored to onedrive");
     // S2（2026-11-29）：LAN 加速装回 OneDrive，并清掉 WebDAV 侧的源。
@@ -412,10 +471,11 @@ export class CloudActivationController {
    */
   async switchActiveCloud(
     provider: "onedrive" | "webdav",
+    options: Readonly<{ silentBusy?: boolean }> = {},
   ): Promise<boolean> {
     if (this.cloudSettings.provider === provider) return true;
     if (this.isSyncPathBusy()) {
-      this.showSyncModeBusyNotice();
+      if (options.silentBusy !== true) this.showSyncModeBusyNotice();
       return false;
     }
     const previous = this.cloudSettings;
@@ -442,6 +502,9 @@ export class CloudActivationController {
         describeError(error),
       );
     }
+    // 切换已落定：此前积压的「登录后切回 OneDrive」意图不再需要重试或
+    // 在后续登录回调里把用户刚切到的云端又切回去。
+    this.clearPendingOneDriveActivation();
     try {
       this.settingsTab?.refreshSyncState();
     } catch (error) {
@@ -503,30 +566,147 @@ export class CloudActivationController {
   async confirmOneDriveActivation(): Promise<boolean> {
     if (!this.isWebDavSyncActive()) return true;
     const confirmed = await this.confirmCloudActivation({ toWebDav: false });
-    if (confirmed) this.pendingOneDriveActivation = true;
+    if (confirmed) {
+      this.pendingOneDriveActivation = true;
+      this.oneDriveActivationWaitingOnFailedAttempt = false;
+    }
     return confirmed;
   }
 
   /**
    * 登录 OneDrive 成功后完成激活（`confirmCloudActivation` 已点过「切换」）。
    *
-   * 取消／失败时清掉意图：下一次恢复出来的会话不该替用户做切换决定。
+   * 意图必须保留到登录尝试真正有结果：
+   * - 成功（已登录且会话校验完成）→ 兑换成切换；
+   * - 仍在等（等待回调／设备码，或 P1-7 的 `/me` 瞬态失败：尝试已标 failed、
+   *   `isPending` 已 false，但会话仍可恢复且失败尝试还开着）→ 保留；
+   * - 登出、登录前即失败/取消、或失败尝试被用户显式取消 → 清掉意图，
+   *   下一次恢复出来的会话不该替用户做切换决定。
    */
   handleOneDriveActivationProgress(): void {
     if (!this.pendingOneDriveActivation) return;
     const auth = this.auth;
     if (!auth) return;
-    if (auth.authState.isLoggedIn && !auth.isSessionPending) {
-      void this.completeOneDriveActivation();
+    if (auth.authState.isLoggedIn) {
+      if (auth.isInitializing) return;
+      if (!auth.isSessionPending) {
+        this.oneDriveActivationWaitingOnFailedAttempt = false;
+        void this.completeOneDriveActivation();
+        return;
+      }
+      // P1-7：`/me` 瞬态失败后 isPending=false、isSessionPending=true。失败的
+      // 登录尝试仍开着（等待重试或身份恢复）就保留确认意图；稍后 /me 或凭据
+      // 绑定成功会再次回调这里，届时 `isSessionPending` 为 false 并完成切换。
+      if (this.hasOpenLoginAttempt(auth)) {
+        this.oneDriveActivationWaitingOnFailedAttempt = true;
+        return;
+      }
+      // 上一拍还在等那个失败尝试、这一拍它消失了而会话依旧未校验：用户显式
+      // 取消了尝试（取消会移除 pending 而不清除已存 token 的会话）。
+      if (this.oneDriveActivationWaitingOnFailedAttempt) {
+        this.clearPendingOneDriveActivation();
+      }
       return;
     }
-    if (!auth.isPending) this.pendingOneDriveActivation = false;
+    if (!auth.isPending) {
+      // 登出，或登录在拿到 token 之前就终态失败／取消。
+      this.clearPendingOneDriveActivation();
+    }
   }
 
-  private async completeOneDriveActivation(): Promise<void> {
-    if (!this.pendingOneDriveActivation) return;
+  /** 是否仍有一个可恢复的登录尝试开着（等待中／失败待重试）。 */
+  private hasOpenLoginAttempt(auth: AuthModule): boolean {
+    return auth.isPending
+      || auth.browserAttemptFailed
+      || auth.deviceAttempt?.phase === "failed";
+  }
+
+  /** 卸载时丢弃尚未落定的登录意图与重试定时器。 */
+  dispose(): void {
+    this.clearPendingOneDriveActivation();
+  }
+
+  private clearOneDriveActivationRetryTimer(): void {
+    if (this.oneDriveActivationRetryTimer === null) return;
+    compatClearTimeout(this.oneDriveActivationRetryTimer);
+    this.oneDriveActivationRetryTimer = null;
+  }
+
+  private clearPendingOneDriveActivation(): void {
     this.pendingOneDriveActivation = false;
-    if (!this.isWebDavSyncActive()) return;
-    await this.switchActiveCloud("onedrive");
+    this.oneDriveActivationWaitingOnFailedAttempt = false;
+    this.clearOneDriveActivationRetryTimer();
+  }
+
+  /**
+   * C5：登录意图的兑换必须保留到切换真正落定。同步路径忙时不能丢掉意图，
+   * 也不能让 `void` 调用把保存失败变成未处理拒绝：遇忙安静重排，保存出错
+   * 则捕获、告知失败并清掉意图（避免无限重试）。
+   *
+   * 排队重试期间会话退回待校验（P1-7）或 auth 暂不可读时不消费意图：等下一次
+   * 认证状态回调重新进入这里；只有登出才清掉它。
+   */
+  private async completeOneDriveActivation(
+    silentBusy = false,
+  ): Promise<void> {
+    if (!this.pendingOneDriveActivation || this.oneDriveActivationInFlight) {
+      return;
+    }
+    const auth = this.auth;
+    if (!auth) return;
+    if (!auth.authState.isLoggedIn) {
+      // 排队重试期间用户登出：意图作废。
+      this.clearPendingOneDriveActivation();
+      return;
+    }
+    if (auth.isSessionPending) {
+      // 会话退回待校验（P1-7 的 /me 瞬态失败）：保留意图，等校验成功的回调。
+      return;
+    }
+    this.clearOneDriveActivationRetryTimer();
+    if (!this.isWebDavSyncActive()) {
+      this.clearPendingOneDriveActivation();
+      return;
+    }
+    this.oneDriveActivationInFlight = true;
+    try {
+      let switched = false;
+      try {
+        switched = await this.switchActiveCloud("onedrive", { silentBusy });
+      } catch (error) {
+        this.clearPendingOneDriveActivation();
+        this.diag.warn(
+          "state",
+          "OneDrive activation switch after login failed",
+          describeError(error),
+        );
+        try {
+          this.ports.notifyOneDriveActivationFailed();
+        } catch {
+          // 提示面异常不能反过来逃逸成未处理拒绝。
+        }
+        return;
+      }
+      if (switched) {
+        this.clearPendingOneDriveActivation();
+        return;
+      }
+      // 同步路径被占用：保留意图，空闲后再试。首次尝试已由 switch 给出
+      // 忙碌提示，后续重试保持安静，避免定时重复弹同一句。
+      this.scheduleOneDriveActivationRetry();
+    } finally {
+      this.oneDriveActivationInFlight = false;
+    }
+  }
+
+  private scheduleOneDriveActivationRetry(): void {
+    if (
+      !this.pendingOneDriveActivation
+      || this.oneDriveActivationRetryTimer !== null
+    ) return;
+    this.oneDriveActivationRetryTimer = compatSetTimeout(() => {
+      this.oneDriveActivationRetryTimer = null;
+      void this.completeOneDriveActivation(true);
+    }, ONE_DRIVE_ACTIVATION_RETRY_MS);
   }
 }

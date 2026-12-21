@@ -1,7 +1,7 @@
 /**
- * 排除与大型文件工具的行为测试（原 sync-exclusion-modal.test.ts；<1.13 弹框
- * 轨道随 minAppVersion 1.13.4 退场后，幸存工具迁入 settings-page-rows.ts，
- * 编辑会话迁入 settings-tab.ts，本文件随之改名指向新落点）。
+ * 排除与大型文件工具的行为测试（原 sync-exclusion-modal.test.ts；旧命令式
+ * 弹框轨道退场后，幸存工具迁入 settings-page-rows.ts，编辑会话迁入
+ * settings-tab.ts；1.11.4–1.12.x 回退渲染器复用同一行模块，本文件指向新落点）。
  */
 import { describe, expect, it, vi } from "vitest";
 import { FuzzySuggestModal, TFile, TFolder } from "./__mocks__/obsidian";

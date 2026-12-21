@@ -167,8 +167,15 @@ export async function writeLocalArchiveCopyV1(
       archivedAt: input.archivedAt,
       attempt,
     });
-    // 撞名：换名落位，绝不覆盖已有留档。
-    if (await input.adapter.exists(archivePath)) continue;
+    // 撞名：已有同字节留档直接复用（同一版本被多轮/多阶段重申时不再
+    // 累积 `(2)`/`(3)` 副本）；内容不同则换名落位，绝不覆盖已有留档。
+    if (await input.adapter.exists(archivePath)) {
+      const existing = await readIfExists(input.adapter, archivePath);
+      if (existing && await matchesExpected(existing, input.expected)) {
+        return { archivePath };
+      }
+      continue;
+    }
     const stagingPath = `${input.tmpDir}/local-archive/${input.path}.part`;
     await ensureParentDirs(input.adapter, stagingPath);
     await removeIfExists(input.adapter, stagingPath);

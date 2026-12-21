@@ -149,8 +149,15 @@ export function describeMissingRunSummaries(input: {
     return "只列出日志里现存的这些轮次：更早轮次的摘要已滚出日志窗口"
       + "（报告只读取最近 3 个日志分段），或发生在诊断日志开启之前。";
   }
-  if (!input.diagnosticsEnabled || !input.hasLogEntries) {
+  if (!input.diagnosticsEnabled) {
     return "诊断日志未开启，轮次摘要不会写入；开启后完成一轮同步再生成报告。";
+  }
+  // Enabled but nothing has been logged yet is NOT "logging disabled": the
+  // same report's environment section already calls this an empty window.
+  // Saying "未开启" here contradicted the user's actual setting and hid that
+  // no round had run since logging was turned on.
+  if (!input.hasLogEntries) {
+    return "诊断日志已开启，但日志窗口为空：还没有产生日志；完成一轮同步后再生成报告。";
   }
   return "最近 5 轮摘要已滚出日志窗口（报告只读取最近 3 个日志分段），"
     + "或诊断日志开启后尚未完成一轮同步。";

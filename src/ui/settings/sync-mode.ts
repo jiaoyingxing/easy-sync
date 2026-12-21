@@ -22,6 +22,15 @@ export function renderSyncModeRow(
   // （计划层把「改名＝删除+新建」里的删除挡在确认前）。说明句按云端分档；
   // 「为什么以前只有双向」的长句随支持落地退场。
   const pathIdentity = isPathIdentitySyncActive(plugin);
+  // update() re-runs this callback on the same Setting node: reset our own
+  // slots first (control slot and the self-drawn desc hint) so controls and
+  // hints are not appended a second time.
+  setting.controlEl.empty();
+  for (const stale of Array.from(
+    setting.descEl.querySelectorAll(".easy-sync-sync-mode-hint"),
+  )) {
+    stale.remove();
+  }
   const hintEl = setting.descEl.createDiv({
     cls: "easy-sync-sync-mode-hint",
   });

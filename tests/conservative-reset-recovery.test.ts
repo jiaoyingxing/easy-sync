@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   areIndependentConservativeResetRecords,
+  conservativeResetAnchorMatchesHintProvenMove,
   conservativeResetRecordPaths,
   isConservativeResetOrdinaryRecord,
   isOrdinaryFileRecoveryRecord,
@@ -419,6 +420,160 @@ describe("conservative reset ordinary-file recovery contract", () => {
       },
     };
     expect(isOrdinaryFileRecoveryRecord(withoutHint, scope)).toBe(false);
+  });
+
+  it("binds the pre-move anchor to an F46 hint-proven moveLocal receipt", () => {
+    // F46: the planner keeps the local edit in expectedLocal while the
+    // receipt records the pre-move anchor bytes as its base at the TARGET
+    // path. The committed anchor still sits at sourcePath, so the capsule
+    // must bind it by the hint-proven move proof instead of a same-path base.
+    const path = "sub/moved.md";
+    const sourcePath = "note.md";
+    const driveId = "id-f46-anchor";
+    const editedHash = "d".repeat(64);
+    const checkpoint = emptyCheckpoint();
+    checkpoint.baseUpserts.push({
+      path,
+      hash: local.hash,
+      size: local.size,
+      eTag: "etag-moved",
+    });
+    checkpoint.baseRemovals.push(sourcePath);
+    checkpoint.remoteUpserts.push({
+      ...remoteEntry(path, driveId),
+      size: local.size,
+      eTag: "etag-moved",
+      sha256Hash: local.hash,
+    });
+    checkpoint.remoteDeletes.push(sourcePath);
+    checkpoint.fileMoveHintRemovals = [driveId];
+    const intent = {
+      version: 1 as const,
+      operationId: "op-f46-anchor",
+      planRevision: 1,
+      scope,
+      action: "moveLocal" as const,
+      path,
+      sourcePath,
+      expectedLocal: { exists: true as const, hash: editedHash, size: 12 },
+      expectedRemote: {
+        exists: true as const,
+        driveId,
+        eTag: "etag-moved",
+        size: local.size,
+        sha256Hash: undefined,
+      },
+      createdAt: 1,
+    };
+    const receipted = {
+      intent,
+      receipt: {
+        version: 1 as const,
+        operationId: intent.operationId,
+        completedAt: 2,
+        checkpoint,
+      },
+    };
+    const anchor: SyncAnchorV2 = {
+      anchorId: `file:${driveId}`,
+      remoteId: driveId,
+      lastPath: sourcePath,
+      contentHash: local.hash,
+      size: local.size,
+      remoteETag: "etag-old",
+      confirmedAt: 1,
+      confirmedBy: "equal-read",
+    };
+    expect(isConservativeResetOrdinaryRecord(receipted, scope)).toBe(true);
+    expect(conservativeResetAnchorMatchesHintProvenMove(anchor, receipted))
+      .toBe(true);
+
+    expect(conservativeResetAnchorMatchesHintProvenMove(
+      { ...anchor, contentHash: "c".repeat(64) },
+      receipted,
+    )).toBe(false);
+    expect(conservativeResetAnchorMatchesHintProvenMove(
+      { ...anchor, lastPath: "other.md" },
+      receipted,
+    )).toBe(false);
+    expect(conservativeResetAnchorMatchesHintProvenMove(anchor, {
+      intent,
+      receipt: {
+        ...receipted.receipt,
+        checkpoint: { ...checkpoint, fileMoveHintRemovals: undefined },
+      },
+    })).toBe(false);
+  });
+
+  it("binds the pre-move anchor to a hint-proven composite move+upload receipt", () => {
+    const path = "sub/composite.md";
+    const sourcePath = "composite.md";
+    const driveId = "id-hint-composite-anchor";
+    const newHash = "c".repeat(64);
+    const newSize = 14;
+    const checkpoint = emptyCheckpoint();
+    checkpoint.baseUpserts.push({
+      path,
+      hash: newHash,
+      size: newSize,
+      eTag: "etag-moved",
+    });
+    checkpoint.baseRemovals.push(sourcePath);
+    checkpoint.remoteUpserts.push({
+      ...remoteEntry(path, driveId, newHash),
+      size: newSize,
+      eTag: "etag-moved",
+    });
+    checkpoint.remoteDeletes.push(sourcePath);
+    checkpoint.fileMoveHintRemovals = [driveId];
+    const intent = {
+      version: 1 as const,
+      operationId: "op-hint-composite-anchor",
+      planRevision: 1,
+      scope,
+      action: "renameRemote" as const,
+      path,
+      sourcePath,
+      expectedLocal: { exists: true as const, hash: newHash, size: newSize },
+      expectedRemote: {
+        exists: true as const,
+        driveId,
+        eTag: "etag-old",
+        size: local.size,
+        sha256Hash: undefined,
+      },
+      createdAt: 1,
+    };
+    const receipted = {
+      intent,
+      receipt: {
+        version: 1 as const,
+        operationId: intent.operationId,
+        completedAt: 2,
+        checkpoint,
+      },
+    };
+    const anchor: SyncAnchorV2 = {
+      anchorId: `file:${driveId}`,
+      remoteId: driveId,
+      lastPath: sourcePath,
+      contentHash: local.hash,
+      size: local.size,
+      remoteETag: "etag-old",
+      confirmedAt: 1,
+      confirmedBy: "equal-read",
+    };
+    expect(isConservativeResetOrdinaryRecord(receipted, scope)).toBe(true);
+    expect(conservativeResetAnchorMatchesHintProvenMove(anchor, receipted))
+      .toBe(true);
+    expect(conservativeResetAnchorMatchesHintProvenMove(
+      { ...anchor, remoteETag: "etag-other" },
+      receipted,
+    )).toBe(false);
+    expect(conservativeResetAnchorMatchesHintProvenMove(
+      { ...anchor, lastPath: "other.md" },
+      receipted,
+    )).toBe(false);
   });
 
   it("admits a cTag-aligned moveLocal receipt with the execution marker", () => {

@@ -504,8 +504,16 @@ function hasAnimationMethods(value: unknown): value is AnimationWindow {
 }
 
 function getTimerWindow(): TimerWindow {
-  const currentWindow = getCurrentWindow();
-  if (hasTimerMethods(currentWindow)) return currentWindow;
+  // M2: timers always live on the main `window`, never on `activeWindow`.
+  // Resolving `activeWindow` separately at set and clear time let window A
+  // create a timer that window B's clear could not remove (the handle then
+  // fires on a dead owner or is mis-cleared), and mixed literal `window`
+  // call sites could not pair with the compat clear at all. Official 1.15.1+
+  // guidance is also explicit: a timer set on a pop-out's `activeWindow` never
+  // fires once that window closes, so use `window.setTimeout`. rAF stays on
+  // the active window (animation is owned by the visible document).
+  const mainWindow = typeof window !== "undefined" ? window : null;
+  if (hasTimerMethods(mainWindow)) return mainWindow;
   if (hasTimerMethods(fallbackWindow)) return fallbackWindow;
   throw new Error("Timer APIs unavailable");
 }

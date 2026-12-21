@@ -166,6 +166,7 @@ describe("损坏与失效续点", () => {
       continuationToken: "stale-token",
       startedAt: "2026-11-17T11:00:00.000Z",
       pages: 3,
+      seenKeys: ["notes/file-0000.md"],
     });
     const result = await enumerate(store, 10);
     expect(result.restartReason).toBe("corrupt");
@@ -184,6 +185,7 @@ describe("损坏与失效续点", () => {
       continuationToken: "token-rejected-by-server",
       startedAt: "2026-11-17T11:00:00.000Z",
       pages: 1,
+      seenKeys: ["notes/file-0000.md"],
     });
     const result = await enumerate(store, 10);
     expect(result.restartReason).toBe("token-rejected");

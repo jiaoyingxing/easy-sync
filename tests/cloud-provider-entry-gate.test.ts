@@ -190,6 +190,7 @@ function renderRowButton(
   if (!row?.render) return null;
   const button = fakeButton();
   const setting = {
+    controlEl: { empty: () => undefined },
     // 账号行 render 还会复位行名并追加容量 chip；本替身没有账号绑定态，
     // `setName` 之后即从 chip 分支早退。chip 行为由
     // tests/settings-login-quota-chip.test.ts 覆盖。
@@ -265,12 +266,14 @@ function fakeSetting(): {
   };
   let hint = "";
   const setting = {
+    controlEl: { empty: () => undefined },
     setName: () => setting,
     addDropdown: (configure: (d: FakeDropdown) => void) => {
       configure(dropdown);
       return setting;
     },
     descEl: {
+      querySelectorAll: () => [],
       createDiv: () => ({
         setText: (text: string) => {
           hint = text;

@@ -281,14 +281,34 @@ export class SelfSyncBundleOrdering {
       if (!item.local) return false;
       try {
         // A pending review can regenerate the same plan before execution;
-        // the same local version must not accumulate copy after copy. The
-        // helper would otherwise bump the collision suffix on every pass.
+        // the same local version must not accumulate copy after copy. Only
+        // skip when the existing archive really holds the reviewed bytes;
+        // another build produced in the same minute must get its own copy.
         const archivePath = localArchiveFilePathV1({
           pluginDir: ownDir,
           path: item.path,
           archivedAt,
         });
-        if (await this.scanner.vault.adapter.exists(archivePath)) continue;
+        if (await this.scanner.vault.adapter.exists(archivePath)) {
+          try {
+            const existing = await this.scanner.vault.adapter.readBinary(
+              archivePath,
+            );
+            if (
+              existing.byteLength === item.local.size
+              && await sha256Hex(existing) === item.local.hash.toLowerCase()
+            ) {
+              continue;
+            }
+          } catch (error) {
+            this.diag?.warn(
+              "plan",
+              `EasySync self-sync archive could not be re-read: ${archivePath}`,
+              describeError(error),
+            );
+            return false;
+          }
+        }
         const archived = await writeLocalArchiveCopyV1({
           adapter: this.scanner.vault.adapter,
           path: item.path,

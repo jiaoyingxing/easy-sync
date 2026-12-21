@@ -6,6 +6,8 @@ import type { FileProgress } from "../sync/sync-progress";
 import type { SyncHistoryEntry, SyncHistoryStatus } from "../sync/state-manager";
 import { SyncActionType, type SyncRunFacts } from "../sync/types";
 import type { LocaleStrings } from "../i18n/types";
+import en from "../i18n/en";
+import zhCN from "../i18n/zh-cn";
 
 interface SyncPendingAttentionCounts {
   conflicts: number;
@@ -16,6 +18,65 @@ type SyncResultTranslator = (
   key: keyof LocaleStrings,
   params?: Record<string, string | number>,
 ) => string;
+
+const MISSING_CLOUD_REPOSITORY_MESSAGE_KEY = "result.v2RemoteRepositoryMissing" as const;
+
+/**
+ * The known "committed cloud repository is unreachable, waiting for the user's
+ * retry or new-repository decision" hold. The executor reports it as
+ * `success: false, errors: 0, deferred >= 1` with the missing-repository
+ * message and (because it stops before planning) no file actions at all, so
+ * every existing `!success -> failed` consumer misread it as a failure.
+ *
+ * This is deliberately narrower than "any deferred round": genuine errors,
+ * partial action results and ordinary deferred/partial rounds must keep their
+ * existing failed/partial classification. The message is compared against both
+ * locales as well as the raw key so persisted history stays recognizable after
+ * a language switch and existing test doubles that return translation keys
+ * keep working.
+ */
+export function isMissingCloudRepositoryPausedResult(
+  result: Pick<
+    SyncResult,
+    | "success"
+    | "errors"
+    | "deferred"
+    | "authExpired"
+    | "message"
+    | "uploaded"
+    | "downloaded"
+    | "deleted"
+    | "conflicts"
+    | "foldersCreated"
+    | "foldersMoved"
+    | "foldersDeleted"
+    | "filesMoved"
+    | "runFacts"
+  >,
+): boolean {
+  if (
+    result.success
+    || result.authExpired
+    || result.errors !== 0
+    || result.deferred < 1
+  ) return false;
+  if (
+    result.uploaded !== 0
+    || result.downloaded !== 0
+    || result.deleted !== 0
+    || result.conflicts !== 0
+    || (result.foldersCreated ?? 0) !== 0
+    || (result.foldersMoved ?? 0) !== 0
+    || (result.foldersDeleted ?? 0) !== 0
+    || (result.filesMoved ?? 0) !== 0
+  ) return false;
+  if (result.runFacts && result.runFacts.ordinaryPlanning !== "not-entered") {
+    return false;
+  }
+  return result.message === MISSING_CLOUD_REPOSITORY_MESSAGE_KEY
+    || result.message === en[MISSING_CLOUD_REPOSITORY_MESSAGE_KEY]
+    || result.message === zhCN[MISSING_CLOUD_REPOSITORY_MESSAGE_KEY];
+}
 
 /**
  * The executor intentionally keeps ConfirmLocalDelete in the historical
@@ -128,6 +189,9 @@ export function resolveSyncHistoryStatus(
       + (result.filesMoved ?? 0)
       + (context.completedFileCount ?? 0);
     return completedActions > 0 ? "partial" : "failed";
+  }
+  if (isMissingCloudRepositoryPausedResult(result)) {
+    return "paused";
   }
   if (!result.success) return "failed";
   return isSyncResultFullyComplete(result) ? "success" : "partial";

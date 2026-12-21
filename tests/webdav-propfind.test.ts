@@ -89,6 +89,59 @@ describe("207 multistatus 解析", () => {
     expect(entries[0]).toMatchObject({ path: "/vault/mixed.md", status: 200 });
   });
 
+  it("error-only propstat 保留错误状态且不读取错误 propstat 的属性", () => {
+    const xml = `<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:">
+  <d:response>
+    <d:href>/vault/denied.md</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:resourcetype><d:collection/></d:resourcetype>
+        <d:getetag>&quot;wrong&quot;</d:getetag>
+        <d:getcontentlength>99</d:getcontentlength>
+      </d:prop>
+      <d:status>HTTP/1.1 403 Forbidden</d:status>
+    </d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/vault/masked.md</d:href>
+    <d:status>HTTP/1.1 200 OK</d:status>
+    <d:propstat>
+      <d:prop><d:displayname>masked.md</d:displayname></d:prop>
+      <d:status>HTTP/1.1 403 Forbidden</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>`;
+    const entries = parseWebDavMultiStatus(xml, WEBDAV_TEST_ENDPOINT);
+    expect(entries).toHaveLength(2);
+    expect(entries[0]).toMatchObject({
+      path: "/vault/denied.md",
+      status: 403,
+      isCollection: false,
+      eTag: null,
+      contentLength: null,
+      displayName: null,
+    });
+    // response/status 写 200 也不能把只有错误 propstat 的条目洗成成功。
+    expect(entries[1]).toMatchObject({ path: "/vault/masked.md", status: 403 });
+  });
+
+  it("条目缺状态（response/status 与 propstat/status 都缺失）时抛协议错误", () => {
+    const withoutPropstat = `<d:multistatus xmlns:d="DAV:">
+  <d:response><d:href>/vault/ghost.md</d:href></d:response>
+</d:multistatus>`;
+    const propstatWithoutStatus = `<d:multistatus xmlns:d="DAV:">
+  <d:response>
+    <d:href>/vault/ghost.md</d:href>
+    <d:propstat><d:prop><d:resourcetype/></d:prop></d:propstat>
+  </d:response>
+</d:multistatus>`;
+    expect(() => parseWebDavMultiStatus(withoutPropstat, WEBDAV_TEST_ENDPOINT))
+      .toThrow(WebDavProtocolError);
+    expect(() => parseWebDavMultiStatus(propstatWithoutStatus, WEBDAV_TEST_ENDPOINT))
+      .toThrow(WebDavProtocolError);
+  });
+
   it("根元素不是 multistatus（HTTP 200 风格）或 XML 截断时抛协议错误", () => {
     expect(() => parseWebDavMultiStatus(`<d:propfind xmlns:d="DAV:"/>`, WEBDAV_TEST_ENDPOINT)).toThrow(
       WebDavProtocolError,

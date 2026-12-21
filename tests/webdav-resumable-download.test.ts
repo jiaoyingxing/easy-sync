@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { requireApiVersion } from "obsidian";
+import { describe, expect, it, vi } from "vitest";
 import { RemoteErrorType } from "../src/remote/errors";
 import { webdavCapabilities } from "../src/providers/webdav/webdav-probe";
 import { WebDavClient, WebDavRangeMismatchError } from "../src/providers/webdav/webdav-client";
@@ -80,6 +81,40 @@ describe("WebDAV 可续传下载（W6 C2）", () => {
     expect(requests[0].ifRange).toBe('"v1"');
     expect(progress[0]).toEqual([0, 10]);
     expect(progress.at(-1)).toEqual([10, 10]);
+  });
+
+  it("1.11.4–1.12.2 没有 appendBinary：不走 Range 续写，改整包一次写完", async () => {
+    vi.mocked(requireApiVersion).mockReturnValue(false);
+    try {
+      const server = new FakeRangeWebDavServer();
+      const remote = bytesOf("0123456789abcdefghij");
+      server.setFile(REMOTE_PATH, remote, '"v2"');
+      const provider = makeProvider(server);
+      const { adapter, files, operations } = createMemoryAdapter();
+      seedResume(files, "0123456789", {
+        eTag: '"v2"',
+        remoteSize: 20,
+        received: 10,
+      });
+
+      const result = await provider.downloadFileResumableToPath(
+        "vault",
+        "big.bin",
+        LOCAL_PATH,
+        adapter,
+        undefined,
+        undefined,
+        20,
+      );
+
+      expect(result).toEqual({ size: 20, hash: sha256(remote) });
+      expect(fileText(files, LOCAL_PATH)).toBe("0123456789abcdefghij");
+      expect(files.has(SIDECAR_PATH)).toBe(false);
+      expect(operations.filter((entry) => entry.op === "appendBinary")).toHaveLength(0);
+      expect(operations.filter((entry) => entry.op === "writeBinary")).toHaveLength(1);
+    } finally {
+      vi.mocked(requireApiVersion).mockReturnValue(true);
+    }
   });
 
   it("有效侧车从 .part 实际大小续传，append 而不是整包重写", async () => {

@@ -88,10 +88,14 @@ class FakeLanSignalClient {
   async ensurePluginControlFolder(
     vault: string,
     relativePath: string,
+    ensured?: Set<string>,
   ): Promise<void> {
     const segments = relativePath.split("/").filter((segment) => segment.length > 0);
     for (let index = 1; index <= segments.length; index += 1) {
-      this.ensuredFolders.push(`${vault}:${segments.slice(0, index).join("/")}`);
+      const path = segments.slice(0, index).join("/");
+      if (ensured?.has(path) === true) continue;
+      this.ensuredFolders.push(`${vault}:${path}`);
+      ensured?.add(path);
     }
   }
 
@@ -249,6 +253,52 @@ describe("OneDrive LAN signal transport wrapper", () => {
       ifMatch: "etag-1",
     })).toThrow("cannot be both create-only and If-Match");
     expect(client.writes).toHaveLength(3);
+  });
+
+  it("re-ensures each needed parent chain after a top-level pairing write", async () => {
+    // P1: a top-level pairing write has no parent. It used to flip one
+    // transport-wide `ensured=true`, so the fresh room's `lan-presence` folder
+    // and every later `lan-signal/<session>` folder were never created and the
+    // writes 404ed. Pairing first, then presence, then two sessions.
+    const client = new FakeLanSignalClient();
+    const transport = transportFor(client);
+    const secondSession = "b".repeat(32);
+
+    await transport.writeText(LAN_PAIRING_PATH, "pairing");
+    expect(client.ensuredFolders).toEqual([]);
+
+    await transport.writeText(LAN_PRESENCE_REQUEST_PATH, "request");
+    expect(client.ensuredFolders).toEqual(["TestVault:lan-presence"]);
+
+    await transport.writeText(OFFER_PATH, "offer");
+    expect(client.ensuredFolders).toEqual([
+      "TestVault:lan-presence",
+      "TestVault:lan-signal",
+      `TestVault:lan-signal/${SESSION_ID}`,
+    ]);
+
+    // A second room/session gets its own directory; the already-created
+    // `lan-signal` root is not created again.
+    await transport.writeText(
+      `${LAN_SIGNAL_ROOT}/${secondSession}/offer.json`,
+      "offer-2",
+    );
+    expect(client.ensuredFolders).toEqual([
+      "TestVault:lan-presence",
+      "TestVault:lan-signal",
+      `TestVault:lan-signal/${SESSION_ID}`,
+      `TestVault:lan-signal/${secondSession}`,
+    ]);
+
+    // Follow-up writes in either session create nothing new.
+    await transport.writeText(ANSWER_PATH, "answer");
+    await transport.writeText(
+      `${LAN_SIGNAL_ROOT}/${secondSession}/answer.json`,
+      "answer-2",
+    );
+    await transport.writeText(LAN_SIGNAL_ACTIVE_PATH, "active");
+    await transport.writeText(LAN_PAIRING_PATH, "pairing-2");
+    expect(client.ensuredFolders).toHaveLength(4);
   });
 
   it("maps Graph conflict and precondition failures to the transport error", async () => {
@@ -500,6 +550,39 @@ describe("OneDrive client LAN signal control methods", () => {
     });
     expect(summary?.endpoints).toEqual({});
     expect(summary?.tokenAcquisition.attempts).toBe(0);
+  });
+
+  it("skips cached directory levels but still creates a later sibling session folder", async () => {
+    const requestSpy = vi.spyOn(obsidian, "requestUrl").mockResolvedValue({
+      status: 200,
+      headers: {},
+      json: { id: "folder-id", name: "session", folder: {} },
+    } as never);
+    const client = new OneDriveClient(async () => "token");
+    const ensured = new Set<string>();
+
+    await client.ensurePluginControlFolder(
+      "TestVault",
+      `lan-signal/${SESSION_ID}`,
+      ensured,
+    );
+    expect([...ensured]).toEqual(["lan-signal", `lan-signal/${SESSION_ID}`]);
+    expect(requestSpy).toHaveBeenCalledTimes(2);
+
+    requestSpy.mockClear();
+    await client.ensurePluginControlFolder(
+      "TestVault",
+      `lan-signal/${"b".repeat(32)}`,
+      ensured,
+    );
+    // The cached `lan-signal` root is skipped; only the new session folder is
+    // created (paired with the transport test above, which proves the leading
+    // pairing write leaves the cache empty).
+    expect(requestSpy).toHaveBeenCalledTimes(1);
+    expect(requestSpy.mock.calls[0][0]).toMatchObject({
+      method: "PUT",
+      url: expect.stringContaining(`.easy-sync/lan-signal/${"b".repeat(32)}`),
+    });
   });
 
   it("confirms the LAN path by stable vault folder id before exposing its cloud name", async () => {

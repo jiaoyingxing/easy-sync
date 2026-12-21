@@ -101,13 +101,16 @@ interface Scenario {
   itemTypes?: Partial<Record<keyof typeof paths, SyncActionType>>;
 }
 
-async function runScenario(scenario: Scenario) {
+async function runScenario(
+  scenario: Scenario,
+  existingAdapter?: MemoryAdapter,
+) {
   const localText = (path: string): string =>
     scenario.localFiles[path] ?? "missing";
   const remoteText = (path: string): string =>
     scenario.remoteFiles[path] ?? "missing";
 
-  const adapter = new MemoryAdapter();
+  const adapter = existingAdapter ?? new MemoryAdapter();
   for (const [path, text] of Object.entries(scenario.localFiles)) {
     adapter.files.set(path, bytes(text));
   }
@@ -280,6 +283,75 @@ describe("EasySync self-sync bundle ordering I/O", () => {
       path.startsWith(`${pluginDir}/archive/`));
     expect(archived).toHaveLength(3);
     expect(archived.some((path) => path.endsWith(`/${paths.main}`))).toBe(true);
+  });
+
+  it("archives a later same-minute local build separately instead of skipping on the old path", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-21T00:30:00+08:00"));
+    try {
+      const first = await runScenario({
+        localFiles: {
+          [paths.manifest]: manifest("1.7.3"),
+          [paths.main]: `${stampText(1000)}\n/*A*/`,
+          [paths.styles]: "local styles A",
+        },
+        remoteFiles: {
+          [paths.manifest]: manifest("1.7.3"),
+          [paths.main]: stampText(2000),
+          [paths.styles]: "remote styles",
+        },
+      });
+      expect(first.result?.direction).toBe("remote");
+
+      const second = await runScenario({
+        localFiles: {
+          [paths.manifest]: manifest("1.7.3"),
+          [paths.main]: `${stampText(1000)}\n/*B*/`,
+          [paths.styles]: "local styles B",
+        },
+        remoteFiles: {
+          [paths.manifest]: manifest("1.7.3"),
+          [paths.main]: stampText(2000),
+          [paths.styles]: "remote styles",
+        },
+      }, first.adapter);
+      expect(second.result?.direction).toBe("remote");
+
+      const archivedMain = [...second.adapter.files.entries()]
+        .filter(([path]) =>
+          path.includes("/archive/") && /\/main(?: \(\d+\))?\.js$/.test(path))
+        .map(([path, content]) => [path, new TextDecoder().decode(content)])
+        .sort(([left], [right]) => left.localeCompare(right));
+      expect(archivedMain).toHaveLength(2);
+      expect(archivedMain.map(([, text]) => text)).toEqual(
+        expect.arrayContaining([
+          expect.stringContaining("/*A*/"),
+          expect.stringContaining("/*B*/"),
+        ]),
+      );
+
+      // Re-archiving the same later build (pending review regenerates or
+      // finalize runs again) must reuse the existing `(2)` copy instead of
+      // minting `(3)`/`(4)` duplicates forever.
+      const repeated = await runScenario({
+        localFiles: {
+          [paths.manifest]: manifest("1.7.3"),
+          [paths.main]: `${stampText(1000)}\n/*B*/`,
+          [paths.styles]: "local styles B",
+        },
+        remoteFiles: {
+          [paths.manifest]: manifest("1.7.3"),
+          [paths.main]: stampText(2000),
+          [paths.styles]: "remote styles",
+        },
+      }, second.adapter);
+      expect(repeated.result?.direction).toBe("remote");
+      const repeatedMain = [...repeated.adapter.files.keys()].filter((path) =>
+        path.includes("/archive/") && /\/main(?: \(\d+\))?\.js$/.test(path));
+      expect(repeatedMain).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("keeps the conflict when neither side carries a build stamp", async () => {

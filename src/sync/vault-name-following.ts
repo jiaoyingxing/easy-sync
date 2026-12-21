@@ -20,6 +20,7 @@ import {
   RemoteErrorType,
 } from "../remote/errors";
 import type { LocaleStrings } from "../i18n/types";
+import { resolveVaultDirectoryNaming } from "./provider-naming-policy";
 import type { DriveItem } from "./provider-types";
 import type { SyncProviderV2 } from "./sync-provider";
 import type { SyncScope } from "./types";
@@ -158,13 +159,22 @@ function vaultNameKey(name: string): string {
   return name.toLowerCase();
 }
 
+/**
+ * Logical vault name used by the registry and local comparison. Legacy
+ * OneDrive storage directories carry a literal percent-encoded folder name;
+ * they represent the decoded display name everywhere outside URL building.
+ */
+function vaultDisplayName(name: string): string {
+  return resolveVaultDirectoryNaming(name).display;
+}
+
 export function createVaultNameRegistry(): VaultNameRegistryV1 {
   return { version: VAULT_NAME_REGISTRY_VERSION, vaults: {} };
 }
 
 export function createVaultNameEntry(name: string): VaultNameEntryV1 {
   return {
-    canonicalName: name,
+    canonicalName: vaultDisplayName(name),
     revision: 1,
     previousName: null,
     retainedNames: [],
@@ -192,16 +202,18 @@ export function serializeVaultNameRegistry(
       devices[deviceId] = entry.devices[deviceId];
     }
     vaults[vaultId] = {
-      canonicalName: entry.canonicalName,
+      canonicalName: vaultDisplayName(entry.canonicalName),
       revision: entry.revision,
-      previousName: entry.previousName,
-      retainedNames: [...entry.retainedNames],
+      previousName: entry.previousName === null
+        ? null
+        : vaultDisplayName(entry.previousName),
+      retainedNames: entry.retainedNames.map(vaultDisplayName),
       devices,
       intent: entry.intent
         ? {
             revision: entry.intent.revision,
-            fromName: entry.intent.fromName,
-            toName: entry.intent.toName,
+            fromName: vaultDisplayName(entry.intent.fromName),
+            toName: vaultDisplayName(entry.intent.toName),
             undo: entry.intent.undo,
             initiatedBy: entry.intent.initiatedBy,
             ...(entry.intent.expectedFolderETag !== undefined
@@ -284,8 +296,8 @@ export function parseVaultNameRegistry(content: string): VaultNameRegistryV1 {
       }
       parsedIntent = {
         revision: intent.revision,
-        fromName: intent.fromName,
-        toName: intent.toName,
+        fromName: vaultDisplayName(intent.fromName),
+        toName: vaultDisplayName(intent.toName),
         undo: intent.undo,
         initiatedBy: intent.initiatedBy,
         ...(expectedFolderETag !== undefined
@@ -304,12 +316,12 @@ export function parseVaultNameRegistry(content: string): VaultNameRegistryV1 {
       if (typeof retained !== "string" || retained.length === 0) {
         throw new Error("Vault name registry retained name is invalid");
       }
-      normalizedRetainedNames.push(retained);
+      normalizedRetainedNames.push(vaultDisplayName(retained));
     }
     vaults[vaultId] = {
-      canonicalName,
+      canonicalName: vaultDisplayName(canonicalName),
       revision,
-      previousName,
+      previousName: previousName === null ? null : vaultDisplayName(previousName),
       retainedNames: normalizedRetainedNames,
       devices: normalizedDevices,
       intent: parsedIntent,
@@ -327,7 +339,7 @@ export function parseVaultNameRegistry(content: string): VaultNameRegistryV1 {
 function assertNoCrossVaultNameCollisions(registry: VaultNameRegistryV1): void {
   const claimed = new Map<string, string>();
   const claim = (name: string, vaultId: string) => {
-    const key = vaultNameKey(name);
+    const key = vaultNameKey(vaultDisplayName(name));
     const owner = claimed.get(key);
     if (owner !== undefined && owner !== vaultId) {
       throw new Error("Vault name registry contains a duplicate name claim");
@@ -352,35 +364,63 @@ function isVaultNameOccupied(
   targetName: string,
   liveDirectories: readonly Pick<DriveItem, "id" | "name">[] = [],
 ): boolean {
-  const targetKey = vaultNameKey(targetName);
+  const targetKey = vaultNameKey(vaultDisplayName(targetName));
   for (const [vaultId, entry] of Object.entries(registry.vaults)) {
     if (vaultId === selfVaultId) continue;
-    if (vaultNameKey(entry.canonicalName) === targetKey) return true;
-    if (entry.retainedNames.some((name) => vaultNameKey(name) === targetKey)) {
+    if (vaultNameKey(vaultDisplayName(entry.canonicalName)) === targetKey) {
       return true;
     }
-    if (entry.intent && vaultNameKey(entry.intent.toName) === targetKey) {
+    if (entry.retainedNames.some(
+      (name) => vaultNameKey(vaultDisplayName(name)) === targetKey,
+    )) {
+      return true;
+    }
+    if (
+      entry.intent
+      && vaultNameKey(vaultDisplayName(entry.intent.toName)) === targetKey
+    ) {
       return true;
     }
   }
   for (const directory of liveDirectories) {
     if (directory.id === selfVaultId) continue;
-    if (typeof directory.name === "string" && vaultNameKey(directory.name) === targetKey) {
+    if (
+      typeof directory.name === "string"
+      && vaultNameKey(vaultDisplayName(directory.name)) === targetKey
+    ) {
       return true;
     }
   }
   return false;
 }
 
+function vaultNameEntryClaimsKey(entry: VaultNameEntryV1, key: string): boolean {
+  return vaultNameKey(vaultDisplayName(entry.canonicalName)) === key
+    || entry.retainedNames.some(
+      (name) => vaultNameKey(vaultDisplayName(name)) === key,
+    )
+    || (
+      entry.intent !== null
+      && vaultNameKey(vaultDisplayName(entry.intent.toName)) === key
+    );
+}
+
 function registryClaimsVaultName(
   registry: VaultNameRegistryV1,
   key: string,
 ): boolean {
-  return Object.values(registry.vaults).some((entry) =>
-    vaultNameKey(entry.canonicalName) === key
-    || entry.retainedNames.some((name) => vaultNameKey(name) === key)
-    || (entry.intent !== null && vaultNameKey(entry.intent.toName) === key)
+  return Object.values(registry.vaults).some(
+    (entry) => vaultNameEntryClaimsKey(entry, key),
   );
+}
+
+/** The entry a first sync wrote before its protocol or any user file existed. */
+function isInitialFirstSyncEntry(entry: VaultNameEntryV1, key: string): boolean {
+  return vaultNameKey(vaultDisplayName(entry.canonicalName)) === key
+    && entry.revision === 1
+    && entry.previousName === null
+    && entry.retainedNames.length === 0
+    && entry.intent === null;
 }
 
 function allRegisteredDevicesConfirmed(entry: VaultNameEntryV1): boolean {
@@ -447,12 +487,18 @@ function normalizeLocalState(
     version: 1,
     deviceId,
     scopeKey,
-    confirmedName: candidate.confirmedName,
+    confirmedName: vaultDisplayName(candidate.confirmedName),
     confirmedRevision: candidate.confirmedRevision,
     waitNoticeActive: candidate.waitNoticeActive,
-    occupiedNoticeFor: candidate.occupiedNoticeFor,
-    initiatedTarget: candidate.initiatedTarget,
-    externalNoticeFor,
+    occupiedNoticeFor: candidate.occupiedNoticeFor === null
+      ? null
+      : vaultDisplayName(candidate.occupiedNoticeFor),
+    initiatedTarget: candidate.initiatedTarget === null
+      ? null
+      : vaultDisplayName(candidate.initiatedTarget),
+    externalNoticeFor: externalNoticeFor === null
+      ? null
+      : vaultDisplayName(externalNoticeFor),
   };
 }
 
@@ -495,6 +541,17 @@ function isCasConflict(error: unknown): boolean {
   );
 }
 
+/** Result of classifying the current vault name before a first-sync fallback
+ *  or fresh/join offer. `resume-incomplete` reuses the same-name directory of
+ *  an unfinished first sync; only explicit fresh creation may treat
+ *  `join-existing` as occupied; `unverified` stops without claiming either. */
+export type FirstSyncVaultNameDecision =
+  | "join-existing"
+  | "create-fresh"
+  | "resume-incomplete"
+  | "unavailable"
+  | "unverified";
+
 /**
  * Evaluates and persists the cloud-name gate before a sync round scans or
  * plans anything. The first outcome that needs user action is durable in the
@@ -526,6 +583,9 @@ export class VaultNameFollowingController {
       if (!liveFolder || liveFolder.id !== vaultId || !liveFolder.folder || !liveFolder.name) {
         return { kind: "fallback-existing-recovery", reason: "vault-folder-unavailable" };
       }
+      // Legacy storage directories keep a literal percent-encoded folder name;
+      // every registry/local comparison uses the decoded display name.
+      const liveName = vaultDisplayName(liveFolder.name);
       // Our own successful writes already carry the new eTag/registry; only a
       // CAS conflict discards that snapshot and forces a remote re-read.
       const reusableSnapshot = currentCachedSnapshot();
@@ -535,7 +595,7 @@ export class VaultNameFollowingController {
       cachedSnapshot = snapshot;
       if (!snapshot) {
         const registry = createVaultNameRegistry();
-        registry.vaults[vaultId] = createVaultNameEntry(liveFolder.name);
+        registry.vaults[vaultId] = createVaultNameEntry(liveName);
         const content = serializeVaultNameRegistry(registry);
         let created: { id: string; eTag: string };
         try {
@@ -552,11 +612,11 @@ export class VaultNameFollowingController {
       const entry = registry.vaults[vaultId];
       if (!entry) {
         const liveDirs = await naming.listVaultDirectories();
-        if (isVaultNameOccupied(registry, vaultId, liveFolder.name, liveDirs)) {
+        if (isVaultNameOccupied(registry, vaultId, liveName, liveDirs)) {
           return { kind: "fallback-existing-recovery", reason: "baseline-name-occupied" };
         }
         const next = cloneVaultNameRegistry(registry);
-        next.vaults[vaultId] = createVaultNameEntry(liveFolder.name);
+        next.vaults[vaultId] = createVaultNameEntry(liveName);
         const write = await this.writeRegistry(naming, snapshot, next);
         if (write === "conflict") continue;
         continue;
@@ -564,7 +624,7 @@ export class VaultNameFollowingController {
 
       if (entry.intent) {
         const intent = entry.intent;
-        if (liveFolder.name === intent.toName) {
+        if (liveName === intent.toName) {
           const next = cloneVaultNameRegistry(registry);
           const nextEntry = next.vaults[vaultId];
           nextEntry.canonicalName = intent.toName;
@@ -606,7 +666,7 @@ export class VaultNameFollowingController {
           if (write === "conflict") continue;
           continue;
         }
-        if (liveFolder.name === intent.fromName) {
+        if (liveName === intent.fromName) {
           const liveDirs = await naming.listVaultDirectories();
           if (isVaultNameOccupied(registry, vaultId, intent.toName, liveDirs)) {
             const next = cloneVaultNameRegistry(registry);
@@ -632,14 +692,14 @@ export class VaultNameFollowingController {
         return { kind: "fallback-existing-recovery", reason: "external-cloud-rename" };
       }
 
-      if (liveFolder.name !== entry.canonicalName) {
-        const shouldNotify = local.externalNoticeFor !== liveFolder.name;
+      if (liveName !== entry.canonicalName) {
+        const shouldNotify = local.externalNoticeFor !== liveName;
         const nextLocal: VaultNameLocalStateV1 = {
           ...local,
           waitNoticeActive: false,
           occupiedNoticeFor: null,
           initiatedTarget: null,
-          externalNoticeFor: liveFolder.name,
+          externalNoticeFor: liveName,
         };
         if (!sameLocalState(local, nextLocal)) {
           await this.localStore.write(nextLocal);
@@ -648,12 +708,12 @@ export class VaultNameFollowingController {
         return {
           kind: "external-cloud-rename",
           canonicalName: entry.canonicalName,
-          liveName: liveFolder.name,
+          liveName,
           shouldNotify,
         };
       }
       const canonical = entry.canonicalName;
-      const localName = this.getLocalName();
+      const localName = vaultDisplayName(this.getLocalName());
 
       if (!(local.deviceId in entry.devices)) {
         const next = cloneVaultNameRegistry(registry);
@@ -793,16 +853,100 @@ export class VaultNameFollowingController {
     return { kind: "fallback-existing-recovery", reason: "registry-did-not-converge" };
   }
 
+  /** Resolve a never-synced vault's name from live facts before offering or
+   *  falling back to creation. A joinable same-name repository wins over the
+   *  fresh-name claims. When it is not live but names a recorded, unfinished
+   *  first-sync directory, reuse that directory instead of reporting its name
+   *  as occupied. An unknown probe or scaffold read stays unverified. */
+  async classifyFirstSyncVaultName(
+    name: string,
+  ): Promise<FirstSyncVaultNameDecision> {
+    const naming = this.provider.vaultNaming;
+    if (!naming) return "create-fresh";
+    const displayName = vaultDisplayName(name);
+    const live = await naming.probeLiveRepositoryForVaultName(displayName);
+    if (live === "live") return "join-existing";
+    if (live === "unknown") return "unverified";
+    const key = vaultNameKey(displayName);
+    const sameNameDirectories = (await naming.listVaultDirectories()).filter(
+      (directory) => typeof directory.name === "string"
+        && vaultNameKey(vaultDisplayName(directory.name)) === key,
+    );
+    if (sameNameDirectories.length === 0) {
+      const snapshot = await this.readRegistrySnapshot(naming);
+      return !snapshot || !registryClaimsVaultName(snapshot.registry, key)
+        ? "create-fresh"
+        : "unavailable";
+    }
+    if (sameNameDirectories.length > 1) return "unavailable";
+    const directory = sameNameDirectories[0];
+    const snapshot = await this.readRegistrySnapshot(naming);
+    const ownEntry = snapshot?.registry.vaults[directory.id];
+    if (ownEntry && !isInitialFirstSyncEntry(ownEntry, key)) return "unavailable";
+    if (
+      snapshot
+      && Object.entries(snapshot.registry.vaults).some(
+        ([vaultId, entry]) => vaultId !== directory.id
+          && vaultNameEntryClaimsKey(entry, key),
+      )
+    ) {
+      return "unavailable";
+    }
+    const scaffold = await this.inspectFirstSyncScaffold(directory.id);
+    if (scaffold === "unknown") return "unverified";
+    if (scaffold === "blocked") return "unavailable";
+    if (scaffold === "empty" || ownEntry !== undefined) return "resume-incomplete";
+    return "unavailable";
+  }
+
+  /** A same-name directory is reusable only as a pristine first-sync scaffold:
+   *  either empty, or files already written there are covered by its initial
+   *  name-registry entry. Any other root entry or non-empty control dir is
+   *  historical/unknown state and stays fail-closed. */
+  private async inspectFirstSyncScaffold(
+    directoryId: string,
+  ): Promise<"empty" | "files-only" | "blocked" | "unknown"> {
+    let root: DriveItem[];
+    try {
+      root = await this.provider.listFolderChildrenById(directoryId);
+    } catch {
+      return "unknown";
+    }
+    let hasFiles = false;
+    for (const child of root) {
+      if (child.name === "files" && child.folder) {
+        let files: DriveItem[];
+        try {
+          files = await this.provider.listFolderChildrenById(child.id);
+        } catch {
+          return "unknown";
+        }
+        if (files.length > 0) hasFiles = true;
+      } else if (child.name === ".easy-sync" && child.folder) {
+        let control: DriveItem[];
+        try {
+          control = await this.provider.listFolderChildrenById(child.id);
+        } catch {
+          return "unknown";
+        }
+        if (control.length > 0) return "blocked";
+      } else {
+        return "blocked";
+      }
+    }
+    return hasFiles ? "files-only" : "empty";
+  }
+
   /** Fresh vault creation admission: no live directory, canonical name,
    *  reserved old name or in-flight target may already occupy the name. */
   async isNewVaultNameAvailable(name: string): Promise<boolean> {
     const naming = this.provider.vaultNaming;
     if (!naming) return true;
-    const key = vaultNameKey(name);
+    const key = vaultNameKey(vaultDisplayName(name));
     const liveDirs = await naming.listVaultDirectories();
     if (liveDirs.some(
       (directory) => typeof directory.name === "string"
-        && vaultNameKey(directory.name) === key,
+        && vaultNameKey(vaultDisplayName(directory.name)) === key,
     )) {
       return false;
     }
@@ -817,11 +961,11 @@ export class VaultNameFollowingController {
   async allowsFirstRemoteScope(name: string): Promise<boolean> {
     const naming = this.provider.vaultNaming;
     if (!naming) return true;
-    const key = vaultNameKey(name);
+    const key = vaultNameKey(vaultDisplayName(name));
     const liveDirs = await naming.listVaultDirectories();
     if (liveDirs.some(
       (directory) => typeof directory.name === "string"
-        && vaultNameKey(directory.name) === key,
+        && vaultNameKey(vaultDisplayName(directory.name)) === key,
     )) {
       return true;
     }
@@ -851,15 +995,16 @@ export class VaultNameFollowingController {
       if (!liveFolder || liveFolder.id !== vaultId || !liveFolder.folder || !liveFolder.name) {
         return "changed";
       }
+      const liveName = vaultDisplayName(liveFolder.name);
       const snapshot = await this.readRegistrySnapshot(naming);
       if (!snapshot) return "changed";
       const registry = snapshot.registry;
       const entry = registry.vaults[vaultId];
       if (!entry) return "changed";
-      if (liveFolder.name === entry.canonicalName) return "resolved";
+      if (liveName === entry.canonicalName) return "resolved";
       if (entry.intent) {
-        if (entry.intent.toName === liveFolder.name) return "resolved";
-        if (entry.intent.fromName === liveFolder.name) return "changed";
+        if (entry.intent.toName === liveName) return "resolved";
+        if (entry.intent.fromName === liveName) return "changed";
       }
       if (choice === "restore") {
         const liveDirs = await naming.listVaultDirectories();
@@ -880,7 +1025,7 @@ export class VaultNameFollowingController {
         }
         continue;
       }
-      const targetName = liveFolder.name;
+      const targetName = liveName;
       const liveDirs = await naming.listVaultDirectories();
       if (isVaultNameOccupied(registry, vaultId, targetName, liveDirs)) {
         return "adopt-occupied";
@@ -981,7 +1126,8 @@ export class VaultNameFollowingController {
   }): Promise<void> {
     const naming = this.provider.vaultNaming;
     if (!naming) return;
-    const { previousVaultId, nextVaultId, nextName } = input;
+    const { previousVaultId, nextVaultId } = input;
+    const nextName = vaultDisplayName(input.nextName);
     if (!previousVaultId || !nextVaultId || previousVaultId === nextVaultId) {
       return;
     }

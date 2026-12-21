@@ -25,10 +25,14 @@ const SCOPE_A: SyncScope = {
 class FakeNaming {
   registry: { id: string; eTag: string; content: string } | null = null;
   readonly folders = new Map<string, { name: string; eTag: string }>();
+  readonly children = new Map<string, DriveItem[]>();
+  readonly childReadFailures = new Set<string>();
   revisions = 0;
   readCalls = 0;
   updateCalls = 0;
   renameCalls = 0;
+  probeCalls = 0;
+  probeStatus: "live" | "absent" | "unknown" = "absent";
 
   seedRegistry(registry: VaultNameRegistryV1): void {
     this.registry = {
@@ -40,6 +44,24 @@ class FakeNaming {
 
   seedFolder(id: string, name: string): void {
     this.folders.set(id, { name, eTag: `folder-${id}-1` });
+  }
+
+  seedChildren(
+    parentId: string,
+    children: Array<{ name: string; folder?: boolean }>,
+  ): void {
+    this.children.set(parentId, children.map((child) => ({
+      id: `${parentId}/${child.name}`,
+      name: child.name,
+      ...(child.folder ? { folder: {} } : { file: {} }),
+    })));
+  }
+
+  async listFolderChildrenById(id: string): Promise<DriveItem[]> {
+    if (this.childReadFailures.has(id)) {
+      throw new Error(`cannot list ${id}`);
+    }
+    return this.children.get(id) ?? [];
   }
 
   async readVaultNameRegistry() {
@@ -88,6 +110,11 @@ class FakeNaming {
     }));
   }
 
+  async probeLiveRepositoryForVaultName(_name: string) {
+    this.probeCalls += 1;
+    return this.probeStatus;
+  }
+
   async readFolder(id: string): Promise<DriveItem | null> {
     const folder = this.folders.get(id);
     if (!folder) return null;
@@ -128,8 +155,11 @@ function fakeProvider(naming: FakeNaming): SyncProviderV2 {
       createVaultNameRegistry: (content) => naming.createVaultNameRegistry(content),
       updateVaultNameRegistry: (id, eTag, content) =>
         naming.updateVaultNameRegistry(id, eTag, content),
-      listVaultDirectories: () => naming.listVaultDirectories(),
+    listVaultDirectories: () => naming.listVaultDirectories(),
+    probeLiveRepositoryForVaultName: (name: string) =>
+      naming.probeLiveRepositoryForVaultName(name),
     },
+    listFolderChildrenById: (id: string) => naming.listFolderChildrenById(id),
     getDriveItemMetadataById: (id: string) => naming.readFolder(id),
     renameItem: (
       vaultName: string,
@@ -692,6 +722,197 @@ describe("vault name following", () => {
     await expect(controller.allowsFirstRemoteScope("old beta")).resolves.toBe(false);
   });
 
+  it("classifies first-sync names by live repository, empty scaffold, then fresh-name claims", async () => {
+    const naming = new FakeNaming();
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => "Fresh",
+      makeStore(null).store,
+    );
+
+    naming.probeStatus = "live";
+    naming.seedFolder("vault-a", "Fresh");
+    await expect(controller.classifyFirstSyncVaultName("Fresh")).resolves.toBe("join-existing");
+
+    naming.probeStatus = "unknown";
+    const before = naming.readCalls;
+    await expect(controller.classifyFirstSyncVaultName("Fresh")).resolves.toBe("unverified");
+    expect(naming.readCalls).toBe(before);
+
+    naming.probeStatus = "absent";
+    await expect(controller.classifyFirstSyncVaultName("Fresh")).resolves.toBe("resume-incomplete");
+
+    naming.folders.clear();
+    await expect(controller.classifyFirstSyncVaultName("Fresh")).resolves.toBe("create-fresh");
+    expect(naming.probeCalls).toBe(4);
+  });
+
+  it("classifies a registered unfinished repository with partial files as resumable", async () => {
+    const naming = new FakeNaming();
+    const registry = createVaultNameRegistry();
+    registry.vaults["vault-a"] = entry("Fresh", {});
+    naming.seedRegistry(registry);
+    naming.seedFolder("vault-a", "Fresh");
+    naming.seedChildren("vault-a", [
+      { name: "files", folder: true },
+      { name: ".easy-sync", folder: true },
+    ]);
+    naming.seedChildren("vault-a/files", [{ name: "note.md" }]);
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => "Fresh",
+      makeStore(null).store,
+    );
+
+    await expect(controller.classifyFirstSyncVaultName("Fresh"))
+      .resolves.toBe("resume-incomplete");
+  });
+
+  it("does not claim an unregistered same-name directory that already holds files", async () => {
+    const naming = new FakeNaming();
+    naming.seedFolder("vault-a", "Fresh");
+    naming.seedChildren("vault-a", [
+      { name: "files", folder: true },
+      { name: ".easy-sync", folder: true },
+    ]);
+    naming.seedChildren("vault-a/files", [{ name: "note.md" }]);
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => "Fresh",
+      makeStore(null).store,
+    );
+
+    await expect(controller.classifyFirstSyncVaultName("Fresh"))
+      .resolves.toBe("unavailable");
+  });
+
+  it("resumes a pristine same-name scaffold even when only its files folder exists", async () => {
+    const naming = new FakeNaming();
+    naming.seedFolder("vault-a", "Fresh");
+    naming.seedChildren("vault-a", [{ name: "files", folder: true }]);
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => "Fresh",
+      makeStore(null).store,
+    );
+
+    await expect(controller.classifyFirstSyncVaultName("Fresh"))
+      .resolves.toBe("resume-incomplete");
+  });
+
+  it("does not claim a same-name directory with an unexpected root entry", async () => {
+    const naming = new FakeNaming();
+    const registry = createVaultNameRegistry();
+    registry.vaults["vault-a"] = entry("Fresh", {});
+    naming.seedRegistry(registry);
+    naming.seedFolder("vault-a", "Fresh");
+    naming.seedChildren("vault-a", [
+      { name: "files", folder: true },
+      { name: "notes.md" },
+    ]);
+    naming.seedChildren("vault-a/files", [{ name: "note.md" }]);
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => "Fresh",
+      makeStore(null).store,
+    );
+
+    await expect(controller.classifyFirstSyncVaultName("Fresh"))
+      .resolves.toBe("unavailable");
+  });
+
+  it("refuses to resume a registered unfinished repository carrying old control state", async () => {
+    const naming = new FakeNaming();
+    const registry = createVaultNameRegistry();
+    registry.vaults["vault-a"] = entry("Fresh", {});
+    naming.seedRegistry(registry);
+    naming.seedFolder("vault-a", "Fresh");
+    naming.seedChildren("vault-a", [
+      { name: "files", folder: true },
+      { name: ".easy-sync", folder: true },
+    ]);
+    naming.seedChildren("vault-a/files", [{ name: "note.md" }]);
+    naming.seedChildren("vault-a/.easy-sync", [{ name: "baseline.json" }]);
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => "Fresh",
+      makeStore(null).store,
+    );
+
+    await expect(controller.classifyFirstSyncVaultName("Fresh"))
+      .resolves.toBe("unavailable");
+  });
+
+  it("refuses to resume a registered directory whose name record is no longer initial", async () => {
+    const naming = new FakeNaming();
+    const registry = createVaultNameRegistry();
+    registry.vaults["vault-a"] = entry("Fresh", { "device-a": 2 }, {
+      revision: 2,
+      previousName: "Old",
+      retainedNames: ["Old"],
+    });
+    naming.seedRegistry(registry);
+    naming.seedFolder("vault-a", "Fresh");
+    naming.seedChildren("vault-a", [
+      { name: "files", folder: true },
+      { name: ".easy-sync", folder: true },
+    ]);
+    naming.seedChildren("vault-a/files", [{ name: "note.md" }]);
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => "Fresh",
+      makeStore(null).store,
+    );
+
+    await expect(controller.classifyFirstSyncVaultName("Fresh"))
+      .resolves.toBe("unavailable");
+  });
+
+  it("treats a failed same-name scaffold read as unverified, not empty", async () => {
+    const naming = new FakeNaming();
+    naming.seedFolder("vault-a", "Fresh");
+    naming.seedChildren("vault-a", [{ name: "files", folder: true }]);
+    naming.childReadFailures.add("vault-a/files");
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => "Fresh",
+      makeStore(null).store,
+    );
+
+    await expect(controller.classifyFirstSyncVaultName("Fresh"))
+      .resolves.toBe("unverified");
+  });
+
+  it("keeps a name reserved by another vault unavailable even when an empty folder exists", async () => {
+    const naming = new FakeNaming();
+    const registry = createVaultNameRegistry();
+    registry.vaults["other-vault"] = entry("Fresh", { "device-b": 1 });
+    naming.seedRegistry(registry);
+    naming.seedFolder("vault-a", "Fresh");
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => "Fresh",
+      makeStore(null).store,
+    );
+
+    await expect(controller.classifyFirstSyncVaultName("Fresh"))
+      .resolves.toBe("unavailable");
+  });
+
+  it("keeps a reserved-only first-sync name unavailable when the live name probe is absent", async () => {
+    const naming = new FakeNaming();
+    const registry = createVaultNameRegistry();
+    registry.vaults["vault-a"] = entry("Fresh", { "device-a": 1 });
+    naming.seedRegistry(registry);
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => "Fresh",
+      makeStore(null).store,
+    );
+
+    await expect(controller.classifyFirstSyncVaultName("Fresh")).resolves.toBe("unavailable");
+  });
+
   it("removes a reset device from the waiting set and releases confirmed old names", async () => {
     const naming = new FakeNaming();
     const registry = createVaultNameRegistry();
@@ -872,5 +1093,107 @@ describe("vault name following — confirmation and undo guards", () => {
     await expect(controller.evaluate(newScope)).resolves.toEqual({
       kind: "proceed",
     });
+  });
+
+  it("treats a legacy percent-encoded folder as its display name at the rename gate", async () => {
+    const legacyRaw = encodeURIComponent("中文库");
+    const naming = new FakeNaming();
+    naming.seedFolder(SCOPE_A.vaultFolderId, legacyRaw);
+    const local = makeStore(null);
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => "中文库",
+      local.store,
+    );
+
+    await expect(controller.evaluate(SCOPE_A)).resolves.toEqual({ kind: "proceed" });
+
+    const saved = naming.decoded().vaults[SCOPE_A.vaultFolderId];
+    expect(saved.canonicalName).toBe("中文库");
+    expect(naming.folders.get(SCOPE_A.vaultFolderId)?.name).toBe(legacyRaw);
+    expect(naming.renameCalls).toBe(0);
+    expect(local.state).toMatchObject({
+      confirmedName: "中文库",
+      confirmedRevision: 1,
+      waitNoticeActive: false,
+    });
+  });
+
+  it("normalizes a previously written legacy registry record instead of blocking the gate", async () => {
+    const legacyRaw = encodeURIComponent("中文库");
+    const naming = new FakeNaming();
+    naming.registry = {
+      id: "registry-id",
+      eTag: "reg-legacy",
+      content: JSON.stringify({
+        version: 1,
+        vaults: {
+          [SCOPE_A.vaultFolderId]: {
+            canonicalName: legacyRaw,
+            revision: 1,
+            previousName: null,
+            retainedNames: [],
+            devices: { "device-a": 1 },
+            intent: null,
+            lastChangeWasUndo: false,
+          },
+        },
+      }),
+    };
+    naming.seedFolder(SCOPE_A.vaultFolderId, legacyRaw);
+    const local = makeStore(localState({
+      confirmedName: "中文库",
+      confirmedRevision: 1,
+    }));
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => "中文库",
+      local.store,
+    );
+
+    await expect(controller.evaluate(SCOPE_A)).resolves.toEqual({ kind: "proceed" });
+    expect(naming.decoded().vaults[SCOPE_A.vaultFolderId].canonicalName).toBe("中文库");
+    expect(naming.renameCalls).toBe(0);
+  });
+
+  it("counts another vault's legacy-encoded folder as occupying the rename target", async () => {
+    const naming = new FakeNaming();
+    const registry = createVaultNameRegistry();
+    registry.vaults[SCOPE_A.vaultFolderId] = entry("old", { "device-a": 1 });
+    naming.seedRegistry(registry);
+    naming.seedFolder(SCOPE_A.vaultFolderId, "old");
+    naming.seedFolder("legacy-other", encodeURIComponent("新名"));
+    const local = makeStore(localState({
+      deviceId: "device-a",
+      confirmedName: "old",
+      confirmedRevision: 1,
+    }));
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => "新名",
+      local.store,
+    );
+
+    await expect(controller.evaluate(SCOPE_A)).resolves.toEqual({
+      kind: "rename-occupied",
+      targetName: "新名",
+      originalName: "old",
+      shouldNotify: true,
+    });
+    expect(naming.renameCalls).toBe(0);
+    expect(naming.folders.get(SCOPE_A.vaultFolderId)?.name).toBe("old");
+  });
+
+  it("rejects fresh creation when only a legacy-encoded live folder owns the name", async () => {
+    const naming = new FakeNaming();
+    naming.seedFolder("legacy-other", encodeURIComponent("新名字"));
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => "任何库",
+      makeStore(null).store,
+    );
+
+    await expect(controller.isNewVaultNameAvailable("新名字")).resolves.toBe(false);
+    await expect(controller.allowsFirstRemoteScope("新名字")).resolves.toBe(true);
   });
 });

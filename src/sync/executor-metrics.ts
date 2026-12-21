@@ -361,3 +361,73 @@ export function recordAutomaticMergeManual(
     (metrics.textMerge.manualReasons[reason] ?? 0) + 1;
   return null;
 }
+
+/** The result counters a single plan item may own (structural subset of
+ *  `SyncResult`). */
+export interface PlanItemProgressCounters {
+  uploaded: number;
+  downloaded: number;
+  deleted: number;
+  foldersCreated?: number;
+  foldersMoved?: number;
+  foldersDeleted?: number;
+  filesMoved?: number;
+}
+
+/** One result counter a single plan item owns. The counter and its per-item
+ *  "already counted" mark are written together, so recovery never infers
+ *  ownership from a shared counter another concurrent worker may have bumped
+ *  (2026-12-21 review E3; moved from `sync-executor.ts`). */
+export type PlanItemProgressCounter =
+  | "uploaded"
+  | "downloaded"
+  | "deleted"
+  | "foldersCreated"
+  | "foldersMoved"
+  | "foldersDeleted"
+  | "filesMoved";
+
+/**
+ * Per-run "already counted" marks for plan-item progress. `mark` records the
+ * item and increments its own counter in one synchronous step; `has` answers
+ * whether this run already counted that item, instead of comparing shared
+ * counters another concurrent worker may have bumped.
+ */
+export class PlanItemProgressTracker {
+  private readonly counted = new WeakSet<SyncPlanItem>();
+
+  mark(
+    result: PlanItemProgressCounters,
+    item: SyncPlanItem,
+    counter: PlanItemProgressCounter,
+  ): void {
+    this.counted.add(item);
+    switch (counter) {
+      case "uploaded":
+        result.uploaded++;
+        break;
+      case "downloaded":
+        result.downloaded++;
+        break;
+      case "deleted":
+        result.deleted++;
+        break;
+      case "foldersCreated":
+        result.foldersCreated = (result.foldersCreated ?? 0) + 1;
+        break;
+      case "foldersMoved":
+        result.foldersMoved = (result.foldersMoved ?? 0) + 1;
+        break;
+      case "foldersDeleted":
+        result.foldersDeleted = (result.foldersDeleted ?? 0) + 1;
+        break;
+      case "filesMoved":
+        result.filesMoved = (result.filesMoved ?? 0) + 1;
+        break;
+    }
+  }
+
+  has(item: SyncPlanItem): boolean {
+    return this.counted.has(item);
+  }
+}

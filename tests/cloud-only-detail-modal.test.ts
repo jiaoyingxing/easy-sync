@@ -5,6 +5,7 @@
  * 时间」冒充修改时间。
  */
 import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
 import { I18n } from "../src/i18n";
 import { CloudOnlyDetailModal } from "../src/ui/cloud-only-detail-modal";
 
@@ -152,5 +153,22 @@ describe("cloud-only detail card", () => {
 
     expect(created).not.toContain("cloudOnly.detail.scopeExcludedHint");
     modal.close();
+  });
+
+  it("marks the missing card as a prompt modal for the Android 1.15.0 destructive fallback", () => {
+    const modal = new CloudOnlyDetailModal(
+      {} as never,
+      { ...baseFacts, missing: true },
+      t,
+    );
+    modal.open();
+
+    expect(modal.modalEl.classList.contains("easy-sync-prompt-modal")).toBe(true);
+    modal.close();
+
+    const styles = readFileSync("styles.css", "utf8");
+    expect(styles).toMatch(
+      /body\.easy-sync-android \.modal\.easy-sync-prompt-modal button\.mod-destructive:not\(\.mod-cta\)\s*\{[^}]*background-color:/s,
+    );
   });
 });

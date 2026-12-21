@@ -609,6 +609,264 @@ describe("S03 — state-neutral local recovery journal", () => {
     expect(files.has(journal.intentPath)).toBe(false);
   });
 
+  it("does not revive a completed intent from a leftover .next staging file", async () => {
+    const path = "note.md";
+    const downloaded = bytes(9, 9, 9);
+    const { adapter, files, spies } = makeMemoryAdapter();
+    const hybridAdapter = {
+      ...adapter,
+      // 直写兜底场景：rename 不可用，prepare 后 .next 与 intent.json 并存。
+      rename: vi.fn(async () => { throw new Error("rename unsupported"); }),
+    } as unknown as DataAdapter;
+    const journal = new LocalRecoveryJournal(
+      hybridAdapter,
+      ".obsidian/plugins/easy-sync/tmp",
+    );
+
+    await journal.prepareCopiedOriginal(path, undefined, null, {
+      hash: await sha256Hex(downloaded),
+      size: downloaded.byteLength,
+    });
+    expect(files.has(`${journal.intentPath}.next`)).toBe(true);
+    await adapter.writeBinary(path, downloaded);
+
+    // complete() 经 readIntent 清理 .next 时遇到一次删除失败。完成后的两槽
+    // 都必须已被清掉，否则下一次 readIntent 会把旧 intent 复活，recover()
+    // 会把刚下载完成的目标当作「新版仍待恢复」而删除。
+    const originalRemove = spies.remove.getMockImplementation()!;
+    let failNextRemoval = true;
+    spies.remove.mockImplementation(async (candidate: string) => {
+      if (failNextRemoval && candidate === `${journal.intentPath}.next`) {
+        failNextRemoval = false;
+        throw new Error("Unable to delete file");
+      }
+      return originalRemove(candidate);
+    });
+    await journal.complete();
+
+    expect(files.has(journal.intentPath)).toBe(false);
+    expect(await new LocalRecoveryJournal(
+      hybridAdapter,
+      ".obsidian/plugins/easy-sync/tmp",
+    ).recover()).toBe("none");
+    expect(new Uint8Array(files.get(path) as ArrayBuffer))
+      .toEqual(new Uint8Array(downloaded));
+    expect(files.has(`${journal.intentPath}.next`)).toBe(false);
+  });
+
+  it("settles a completed replacement left only as a .next staging file", async () => {
+    const path = "note.md";
+    const oldContent = bytes(1, 2, 3);
+    const downloaded = bytes(4, 5, 6);
+    const { adapter, files } = makeMemoryAdapter({ [path]: downloaded });
+    const journal = new LocalRecoveryJournal(adapter, ".obsidian/plugins/easy-sync/tmp");
+    const nextPath = `${journal.intentPath}.next`;
+    files.set(nextPath, JSON.stringify({
+      version: 1,
+      targetPath: path,
+      recoveryPath: journal.copiedOriginalPath,
+      recoveryMode: "copy",
+      expected: { hash: await sha256Hex(oldContent), size: oldContent.byteLength },
+      downloaded: { hash: await sha256Hex(downloaded), size: downloaded.byteLength },
+      createdAt: 1,
+    }));
+
+    expect(await journal.recover()).toBe("already-completed");
+    expect(new Uint8Array(files.get(path) as ArrayBuffer)).toEqual(new Uint8Array(downloaded));
+    expect(files.has(nextPath)).toBe(false);
+    expect(files.has(journal.intentPath)).toBe(false);
+  });
+
+  it("settles a completed replacement already promoted to the canonical intent", async () => {
+    const path = "note.md";
+    const oldContent = bytes(1, 2);
+    const downloaded = bytes(3, 4);
+    const { adapter, files } = makeMemoryAdapter({ [path]: downloaded });
+    const journal = new LocalRecoveryJournal(adapter, ".obsidian/plugins/easy-sync/tmp");
+    files.set(journal.intentPath, JSON.stringify({
+      version: 1,
+      targetPath: path,
+      recoveryPath: journal.copiedOriginalPath,
+      recoveryMode: "copy",
+      expected: { hash: await sha256Hex(oldContent), size: oldContent.byteLength },
+      downloaded: { hash: await sha256Hex(downloaded), size: downloaded.byteLength },
+      createdAt: 1,
+    }));
+
+    expect(await journal.recover()).toBe("already-completed");
+    expect(new Uint8Array(files.get(path) as ArrayBuffer)).toEqual(new Uint8Array(downloaded));
+    expect(files.has(journal.intentPath)).toBe(false);
+  });
+
+  it("keeps a completed new download instead of rolling its orphaned intent back", async () => {
+    const path = "note.md";
+    const downloaded = bytes(7, 8, 9);
+    const { adapter, files } = makeMemoryAdapter({ [path]: downloaded });
+    const journal = new LocalRecoveryJournal(adapter, ".obsidian/plugins/easy-sync/tmp");
+    const nextPath = `${journal.intentPath}.next`;
+    files.set(nextPath, JSON.stringify({
+      version: 1,
+      targetPath: path,
+      recoveryPath: journal.copiedOriginalPath,
+      recoveryMode: "copy",
+      expected: null,
+      downloaded: { hash: await sha256Hex(downloaded), size: downloaded.byteLength },
+      createdAt: 1,
+    }));
+
+    expect(await journal.recover()).toBe("already-completed");
+    expect(new Uint8Array(files.get(path) as ArrayBuffer)).toEqual(new Uint8Array(downloaded));
+    expect(files.has(nextPath)).toBe(false);
+    expect(files.has(journal.intentPath)).toBe(false);
+  });
+
+  it("settles a completed bundle when all targets are current and every old copy is gone", async () => {
+    const mainPath = ".obsidian/plugins/demo/main.js";
+    const manifestPath = ".obsidian/plugins/demo/manifest.json";
+    const oldMain = bytes(1, 2);
+    const downloadedMain = bytes(3, 4);
+    const downloadedManifest = bytes(5, 6);
+    const { adapter, files } = makeMemoryAdapter({
+      [mainPath]: downloadedMain,
+      [manifestPath]: downloadedManifest,
+    });
+    const journal = new LocalRecoveryJournal(adapter, ".obsidian/plugins/easy-sync/tmp");
+    files.set(`${journal.intentPath}.next`, JSON.stringify({
+      version: 2,
+      kind: "bundle-replacement",
+      members: [
+        {
+          targetPath: mainPath,
+          recoveryPath: `${journal.recoveryDir}/bundle-0.original.bin`,
+          expected: { hash: await sha256Hex(oldMain), size: oldMain.byteLength },
+          downloaded: { hash: await sha256Hex(downloadedMain), size: downloadedMain.byteLength },
+        },
+        {
+          targetPath: manifestPath,
+          recoveryPath: `${journal.recoveryDir}/bundle-1.original.bin`,
+          expected: null,
+          downloaded: {
+            hash: await sha256Hex(downloadedManifest),
+            size: downloadedManifest.byteLength,
+          },
+        },
+      ],
+      createdAt: 1,
+    }));
+
+    expect(await journal.recover()).toBe("already-completed");
+    expect(new Uint8Array(files.get(mainPath) as ArrayBuffer)).toEqual(new Uint8Array(downloadedMain));
+    expect(new Uint8Array(files.get(manifestPath) as ArrayBuffer))
+      .toEqual(new Uint8Array(downloadedManifest));
+    expect(files.has(`${journal.intentPath}.next`)).toBe(false);
+    expect(files.has(journal.intentPath)).toBe(false);
+  });
+
+  it("rolls a fully downloaded bundle back while its recovery copies still exist", async () => {
+    const mainPath = ".obsidian/plugins/demo/main.js";
+    const manifestPath = ".obsidian/plugins/demo/manifest.json";
+    const oldMain = bytes(1, 2);
+    const oldManifest = bytes(3, 4);
+    const downloadedMain = bytes(5, 6);
+    const downloadedManifest = bytes(7, 8);
+    const { adapter, files } = makeMemoryAdapter({
+      [mainPath]: oldMain,
+      [manifestPath]: oldManifest,
+    });
+    const journal = new LocalRecoveryJournal(adapter, ".obsidian/plugins/easy-sync/tmp");
+    await journal.prepareCopiedBundleOriginals([
+      {
+        targetPath: mainPath,
+        expected: await entry(mainPath, oldMain),
+        original: oldMain,
+        downloaded: { hash: await sha256Hex(downloadedMain), size: downloadedMain.byteLength },
+      },
+      {
+        targetPath: manifestPath,
+        expected: await entry(manifestPath, oldManifest),
+        original: oldManifest,
+        downloaded: {
+          hash: await sha256Hex(downloadedManifest),
+          size: downloadedManifest.byteLength,
+        },
+      },
+    ]);
+    await adapter.writeBinary(mainPath, downloadedMain);
+    await adapter.writeBinary(manifestPath, downloadedManifest);
+
+    expect(await journal.recover()).toBe("restored");
+    expect(new Uint8Array(files.get(mainPath) as ArrayBuffer)).toEqual(new Uint8Array(oldMain));
+    expect(new Uint8Array(files.get(manifestPath) as ArrayBuffer))
+      .toEqual(new Uint8Array(oldManifest));
+  });
+
+  it("keeps every bundle member untouched when a later recovery copy is missing", async () => {
+    const mainPath = ".obsidian/plugins/demo/main.js";
+    const manifestPath = ".obsidian/plugins/demo/manifest.json";
+    const oldMain = bytes(1, 2);
+    const oldManifest = bytes(3, 4);
+    const downloadedMain = bytes(5, 6);
+    const downloadedManifest = bytes(7, 8);
+    const { adapter, files } = makeMemoryAdapter({
+      [mainPath]: oldMain,
+      [manifestPath]: oldManifest,
+    });
+    const journal = new LocalRecoveryJournal(adapter, ".obsidian/plugins/easy-sync/tmp");
+    await journal.prepareCopiedBundleOriginals([
+      {
+        targetPath: mainPath,
+        expected: await entry(mainPath, oldMain),
+        original: oldMain,
+        downloaded: { hash: await sha256Hex(downloadedMain), size: downloadedMain.byteLength },
+      },
+      {
+        targetPath: manifestPath,
+        expected: await entry(manifestPath, oldManifest),
+        original: oldManifest,
+        downloaded: {
+          hash: await sha256Hex(downloadedManifest),
+          size: downloadedManifest.byteLength,
+        },
+      },
+    ]);
+    await adapter.writeBinary(mainPath, downloadedMain);
+    await adapter.writeBinary(manifestPath, downloadedManifest);
+    const survivingCopy = `${journal.recoveryDir}/bundle-1.original.bin`;
+    await adapter.remove(survivingCopy);
+
+    await expect(journal.recover()).rejects.toThrow("Binary file missing");
+    expect(new Uint8Array(files.get(mainPath) as ArrayBuffer)).toEqual(new Uint8Array(downloadedMain));
+    expect(new Uint8Array(files.get(manifestPath) as ArrayBuffer))
+      .toEqual(new Uint8Array(downloadedManifest));
+    expect(files.has(journal.intentPath)).toBe(true);
+    expect(typeof JSON.parse(files.get(journal.intentPath) as string)).toBe("object");
+    await expect(journal.recover()).rejects.toThrow("Binary file missing");
+  });
+
+  it("keeps failing closed when the recovery copy is gone and the target is missing", async () => {
+    const path = "note.md";
+    const oldContent = bytes(1, 2);
+    const downloaded = bytes(3, 4);
+    const { adapter, files } = makeMemoryAdapter();
+    const journal = new LocalRecoveryJournal(adapter, ".obsidian/plugins/easy-sync/tmp");
+    files.set(`${journal.intentPath}.next`, JSON.stringify({
+      version: 1,
+      targetPath: path,
+      recoveryPath: journal.copiedOriginalPath,
+      recoveryMode: "copy",
+      expected: { hash: await sha256Hex(oldContent), size: oldContent.byteLength },
+      downloaded: { hash: await sha256Hex(downloaded), size: downloaded.byteLength },
+      createdAt: 1,
+    }));
+
+    await expect(journal.recover()).rejects.toThrow("Binary file missing");
+    expect(files.has(path)).toBe(false);
+    expect(files.has(journal.intentPath)).toBe(true);
+    expect(files.has(`${journal.intentPath}.next`)).toBe(false);
+    expect(JSON.parse(files.get(journal.intentPath) as string)).toMatchObject({ targetPath: path });
+    await expect(journal.recover()).rejects.toThrow("Binary file missing");
+  });
+
   it("cleanupOrphanCopies removes an orphaned copy when its target still exists", async () => {
     const recoveryPath = "assets/photo.png.easy-sync-recovery";
     const { adapter, files } = makeMemoryAdapter({

@@ -100,6 +100,10 @@ export function buildLoginPage(
               })
             : t(authEntry.descriptionKey),
         render: (setting) => {
+          // The host's update() re-runs render on the same Setting without
+          // rebuilding the row: reset our control slot before appending so the
+          // button is not stacked a second time.
+          setting.controlEl.empty();
           setting.addButton((btn) => {
             if (auth?.authState.isLoggedIn) {
               if (webdavActive) {
@@ -229,6 +233,9 @@ function renderWebDavConnectionRow(
   plugin: EasySyncPlugin,
 ): void {
   const facts = webDavConnectionFacts(plugin);
+  // Same idempotency contract as the other rows: update() re-runs this on the
+  // existing node, so the control slot must be reset before `addButton`.
+  setting.controlEl.empty();
   setting.addButton((btn) => {
     if (facts.active) {
       // 正在使用：唯一的动作是停用——保留配置与账本，只把活动云端交还

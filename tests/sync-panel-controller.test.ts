@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import type { App, WorkspaceLeaf } from "obsidian";
+import { I18n } from "../src/i18n";
 import type { SyncProgressState } from "../src/sync/sync-progress";
 import { SyncActionType } from "../src/sync/types";
 import { NOTICE_PRIORITY } from "../src/ui/notice-center";
+import { SYNC_RESULT_NOTICE_DURATION_MS } from "../src/ui/sync-notice";
 import {
   SyncPanelController,
   type SyncPanelControllerPorts,
@@ -147,6 +149,46 @@ describe("SyncPanelController", () => {
     const suppressed = makeController({ isNoticeSuppressed: () => true });
     suppressed.controller.beginSyncNotice();
     expect(suppressed.show).not.toHaveBeenCalled();
+  });
+
+  it("shows the missing-cloud-repository hold as an attention Notice, not a failure", () => {
+    const i18n = new I18n("zh-cn");
+    const { controller, show } = makeController({
+      getI18n: () => i18n,
+    });
+    const message = i18n.t("result.v2RemoteRepositoryMissing");
+
+    controller.finishSyncNotice({
+      success: false,
+      uploaded: 0,
+      downloaded: 0,
+      deleted: 0,
+      conflicts: 0,
+      remoteDeletePending: 0,
+      deferred: 1,
+      skippedLarge: 0,
+      skippedIgnored: 0,
+      errors: 0,
+      authExpired: false,
+      message,
+      runFacts: {
+        termination: "normal",
+        ordinaryPlanning: "not-entered",
+        userFileChanges: "unknown",
+      },
+    });
+
+    expect(show).toHaveBeenCalledWith(expect.objectContaining({
+      key: "sync-result:paused",
+      message,
+      priority: NOTICE_PRIORITY.attention,
+      durationMs: SYNC_RESULT_NOTICE_DURATION_MS,
+      className: "easy-sync-notice-result",
+    }));
+    expect(show).not.toHaveBeenCalledWith(expect.objectContaining({
+      key: "sync-result:failed",
+      priority: NOTICE_PRIORITY.failure,
+    }));
   });
 
   it("feeds completed and reverted rows to the progress store and view", () => {

@@ -107,6 +107,11 @@ export interface WebDavConnectionControllerPorts {
   getHasSavedPassword(): boolean;
   setHasSavedPassword(value: boolean): void;
   applyWebDavConnection(connection: WebDavCloudConnectionV1 | null): void;
+  /** 保存失败时把内存里的云端设置整体恢复成提交前的形状（含 provider）。 */
+  restoreCloudSettings(previous: {
+    readonly provider: "onedrive" | "webdav";
+    readonly webdav: WebDavCloudConnectionV1 | null;
+  }): void;
   saveSyncSettings(): Promise<void>;
 
   // 切换与运行时（4）
@@ -228,6 +233,36 @@ export class WebDavConnectionController {
   }
 
   /**
+   * 保存一份新的 WebDAV 连接记录（C3）。内存先写、再落盘；落盘失败时恢复
+   * 提交前的设置（含 provider），并且**不**失效仍在使用的旧运行时——旧实现
+   * 先改内存、先失效运行时再保存，失败后未保存的坐标会留在内存里被当成
+   * 「旧连接」参与下一次凭据回滚。只有确实落盘后才丢弃运行时。
+   */
+  async persistWebDavConnection(
+    connection: WebDavCloudConnectionV1 | null,
+  ): Promise<void> {
+    const previousSettings = this.cloudSettings;
+    this.cloudSettings = {
+      // 激活由保存并测试成功后的 `switchActiveCloud` 完成（F3-c/A8）：
+      // 写连接本身不改「当前活动云端」。否则一次失败的连接测试也会把
+      // 活动云端偷走——用户还没看到测试结果，账本已经换了。
+      provider: connection === null
+        ? "onedrive"
+        : previousSettings.provider,
+      webdav: connection,
+    };
+    try {
+      await this.saveSyncSettings();
+    } catch (error) {
+      this.ports.restoreCloudSettings(previousSettings);
+      throw error;
+    }
+    // 坐标或凭据已经落盘：这时才丢掉已引导的运行时，下次同步重新探测
+    // （旧密码不能继续用于新地址）。
+    this.invalidateWebDavRuntime();
+  }
+
+  /**
    * 打开 WebDAV 配置弹窗（C3 入口；登录页「WebDAV 连接」行调用）。
    *
    * 保存与测试全在 `createCloudConnectionController` 里：本方法只负责把
@@ -267,21 +302,7 @@ export class WebDavConnectionController {
     this.hasSavedWebDavPassword = (await secrets.readWebDavPassword()) !== null;
     const controller = createCloudConnectionController({
       readConnection: () => this.cloudSettings.webdav,
-      writeConnection: async (connection) => {
-        this.cloudSettings = {
-          // 激活由保存并测试成功后的 `switchActiveCloud` 完成（F3-c/A8）：
-          // 写连接本身不改「当前活动云端」。否则一次失败的连接测试也会把
-          // 活动云端偷走——用户还没看到测试结果，账本已经换了。
-          provider: connection === null
-            ? "onedrive"
-            : this.cloudSettings.provider,
-          webdav: connection,
-        };
-        // 坐标或凭据变了：丢掉已引导的运行时，下次同步重新探测（旧密码不能
-        // 继续用于新地址）。
-        this.invalidateWebDavRuntime();
-        await this.saveSyncSettings();
-      },
+      writeConnection: (connection) => this.persistWebDavConnection(connection),
       readPassword: () => secrets.readWebDavPassword(),
       writePassword: (password) => secrets.saveWebDavPassword(password),
       transport: createRequestUrlWebDavTransport(),

@@ -56,7 +56,8 @@ export interface PendingBrowserAuth {
   /** Terminal failure phase once the callback chain fails without success
    *  (state mismatch, provider error, token exchange or completion failure).
    *  The attempt is kept so the waiting modal can surface the failure —
-   *  device-flow parity; cleared by cancel / reopen / a new login. */
+   *  device-flow parity; cleared by cancel / reopen / a new login, or settled
+   *  as a success when a later verification binds the same queued session. */
   phase?: "failed";
   /** Timestamp when this auth attempt was started */
   createdAt: number;

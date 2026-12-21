@@ -66,6 +66,13 @@ export class StateV2ScopeTransitionError extends Error {
  * exact candidate stored in that record. No user/Graph mutation is involved.
  * Envelope, manifest and authority witness may be separate adapter files, but
  * every partial prefix is deterministic on restart and cannot expose V1.
+ *
+ * Slot promotion and cleanup never depend on a successful delete (F31: shared
+ * Android mounts reject deletes while rename/write still work). Envelope and
+ * manifest replacements prefer a direct rename and fall back to a verified
+ * write bounded by the control record; disposable slots (next/previous/staged
+ * witness) are best-effort cleanup. A delete refusal therefore leaves inert
+ * leftovers that a later round overwrites or removes, never a load blocker.
  */
 export class StateV2ScopeTransitionStore {
   constructor(
@@ -112,10 +119,18 @@ export class StateV2ScopeTransitionStore {
       );
     }
     if (existing && !sameRecord(existing, record, true)) {
-      throw new StateV2ScopeTransitionError(
-        "scope-transition-state-ambiguous",
-        "Another V2 scope transition is already committed",
-      );
+      if (!await this.transitionConverged(existing)) {
+        throw new StateV2ScopeTransitionError(
+          "scope-transition-state-ambiguous",
+          "Another V2 scope transition is already committed",
+        );
+      }
+      // The previous transition already converged, but a refused delete left
+      // its control record behind. That record is inert history, not an active
+      // transition: replacing it lets a later scope switch proceed on a mount
+      // where cleanup deletes never succeed.
+      await this.publishControlRecord(record);
+      return this.rollForward(record);
     }
     if (!existing) await this.publishControlRecord(record);
     return this.rollForward(existing ?? record);
@@ -123,7 +138,22 @@ export class StateV2ScopeTransitionStore {
 
   async recover(): Promise<SyncStateEnvelopeV2 | null> {
     const record = await this.loadControlRecord();
-    return record ? this.rollForward(record) : null;
+    if (!record) return null;
+    if (await this.transitionConverged(record)) {
+      // The transition already reached its exact target manifest and witness
+      // (the envelope may have advanced further through later ordinary
+      // publications). Its leftover control record is inert history: retire the
+      // control slots best-effort and leave envelope/manifest publication slots
+      // to the ordinary store, whose recovery journal may still be on disk
+      // because its cleanup delete was refused (F31).
+      await this.discardIfExists(this.paths.transitionNext);
+      await this.discardIfExists(this.paths.transitionCommitted);
+      const committed = await this.readEnvelopeOutcome(
+        this.paths.stateCommitted,
+      );
+      return committed.status === "valid" ? committed.value : record.candidate;
+    }
+    return this.rollForward(record);
   }
 
   private async rollForward(
@@ -172,69 +202,83 @@ export class StateV2ScopeTransitionStore {
         "V2 scope transition did not converge on one authority",
       );
     }
-    await this.removeIfExists(this.paths.stateNext);
-    await this.removeIfExists(this.paths.statePrevious);
-    await this.removeIfExists(this.paths.manifestNext);
-    await this.removeIfExists(this.paths.transitionNext);
-    await this.removeIfExists(this.paths.transitionCommitted);
+    // The authority above is already uniform. Leftovers are inert: later
+    // reads ignore or overwrite them and later rounds retry the cleanup, so a
+    // refused delete must never turn a converged transition into a blocker.
+    await this.discardIfExists(this.paths.stateNext);
+    await this.discardIfExists(this.paths.statePrevious);
+    await this.discardIfExists(this.paths.manifestNext);
+    await this.discardIfExists(this.paths.transitionNext);
+    await this.discardIfExists(this.paths.transitionCommitted);
     return committed;
   }
 
   private async publishCandidateEnvelope(
     record: StateV2ScopeTransitionRecord,
   ): Promise<void> {
-    const [committed, staged, previous] = await Promise.all([
-      this.readEnvelopeOptional(this.paths.stateCommitted),
-      this.readEnvelopeOptional(this.paths.stateNext),
-      this.readEnvelopeOptional(this.paths.statePrevious),
-    ]);
-    if (committed && sameEnvelope(committed, record.candidate)) return;
-    if (committed && !sameEnvelope(committed, record.sourceEnvelope)) {
+    const committedRead = await this.readEnvelopeOutcome(
+      this.paths.stateCommitted,
+    );
+    if (
+      committedRead.status === "valid"
+      && sameEnvelope(committedRead.value, record.candidate)
+    ) {
+      await this.discardIfExists(this.paths.stateNext);
+      await this.discardIfExists(this.paths.statePrevious);
+      return;
+    }
+    if (
+      committedRead.status === "valid"
+      && !sameEnvelope(committedRead.value, record.sourceEnvelope)
+    ) {
       throw new StateV2ScopeTransitionError(
         "scope-transition-state-ambiguous",
         "Committed V2 envelope is neither transition source nor target",
       );
     }
-    if (previous && !sameEnvelope(previous, record.sourceEnvelope)) {
-      throw new StateV2ScopeTransitionError(
-        "scope-transition-state-ambiguous",
-        "Previous V2 envelope is not the transition source",
-      );
-    }
-    if (staged && !sameEnvelope(staged, record.candidate)) {
-      throw new StateV2ScopeTransitionError(
-        "scope-transition-state-ambiguous",
-        "Staged V2 envelope is not the transition target",
+
+    // A torn or stale staged slot is disposable: the committed control record
+    // already pins the exact candidate, so overwrite it through a verified
+    // write instead of refusing the whole transition.
+    const staged = await this.readEnvelopeOutcome(this.paths.stateNext);
+    if (
+      staged.status !== "valid"
+      || !sameEnvelope(staged.value, record.candidate)
+    ) {
+      await this.writeEnvelopeVerified(
+        this.paths.stateNext,
+        record.candidate,
+        "V2 scope transition candidate failed staged read-back",
       );
     }
 
-    if (!staged) {
-      await this.adapter.write(
+    // Promote `next` onto `committed` without deleting either slot first.
+    // A direct rename replaces the old committed envelope atomically where
+    // the adapter allows rename-over-existing; `statePrevious` is no longer
+    // required because `record.sourceEnvelope` preserves the exact source.
+    // When rename is refused, the verified write channel completes the same
+    // promotion and a readable replacement (or torn bytes) at committed is
+    // never trusted without the record-bound candidate read-back below.
+    try {
+      await this.adapter.rename(
         this.paths.stateNext,
-        JSON.stringify(record.candidate),
+        this.paths.stateCommitted,
       );
-      const reread = await this.readEnvelopeRequired(this.paths.stateNext);
-      if (!sameEnvelope(reread, record.candidate)) {
-        throw new StateV2ScopeTransitionError(
-          "scope-transition-state-ambiguous",
-          "V2 scope transition candidate failed staged read-back",
+    } catch {
+      const afterRename = await this.readEnvelopeOutcome(
+        this.paths.stateCommitted,
+      );
+      if (
+        afterRename.status !== "valid"
+        || !sameEnvelope(afterRename.value, record.candidate)
+      ) {
+        await this.writeEnvelopeVerified(
+          this.paths.stateCommitted,
+          record.candidate,
+          "V2 scope transition candidate failed committed read-back",
         );
       }
     }
-    if (committed) {
-      await this.removeIfExists(this.paths.statePrevious);
-      await this.adapter.rename(
-        this.paths.stateCommitted,
-        this.paths.statePrevious,
-      );
-    } else if (!previous) {
-      throw new StateV2ScopeTransitionError(
-        "scope-transition-state-ambiguous",
-        "V2 scope transition source envelope disappeared",
-      );
-    }
-    await this.removeIfExists(this.paths.stateCommitted);
-    await this.adapter.rename(this.paths.stateNext, this.paths.stateCommitted);
     const target = await this.readEnvelopeRequired(this.paths.stateCommitted);
     if (!sameEnvelope(target, record.candidate)) {
       throw new StateV2ScopeTransitionError(
@@ -242,54 +286,76 @@ export class StateV2ScopeTransitionStore {
         "V2 scope transition candidate failed committed read-back",
       );
     }
+    await this.discardIfExists(this.paths.stateNext);
+    await this.discardIfExists(this.paths.statePrevious);
   }
 
   private async publishTargetManifest(
     source: StateV2Manifest,
     target: StateV2Manifest,
   ): Promise<void> {
-    const current = await readStateV2Manifest(
-      this.adapter,
-      this.paths.manifestCommitted,
-    );
-    if (current && sameManifest(current, target)) return;
+    let current: StateV2Manifest | null = null;
+    try {
+      current = await readStateV2Manifest(
+        this.adapter,
+        this.paths.manifestCommitted,
+      );
+    } catch {
+      // The durable transition record binds the source and target manifests,
+      // and this store is the only writer of the committed manifest while the
+      // record is active. An unreadable committed manifest is therefore a
+      // torn target write (or interrupted replacement), recoverable by
+      // rewriting the record-bound target below rather than blocking forever.
+      current = null;
+    }
+    if (current && sameManifest(current, target)) {
+      await this.discardIfExists(this.paths.manifestNext);
+      return;
+    }
     if (current && !sameManifest(current, source)) {
       throw new StateV2ScopeTransitionError(
         "scope-transition-state-ambiguous",
         "V2 manifest is neither transition source nor target",
       );
     }
-    const staged = await readStateV2Manifest(
-      this.adapter,
-      this.paths.manifestNext,
-    );
-    if (staged && !sameManifest(staged, target)) {
-      throw new StateV2ScopeTransitionError(
-        "scope-transition-state-ambiguous",
-        "Staged V2 manifest is not the transition target",
+    const staged = await this.readManifestOutcome(this.paths.manifestNext);
+    if (!staged || !sameManifest(staged, target)) {
+      await this.writeManifestVerified(
+        this.paths.manifestNext,
+        target,
+        "V2 scope transition manifest failed staged read-back",
       );
     }
-    if (!staged) {
-      await this.adapter.write(
+    // Same delete-independent promotion rule as the envelope: try rename
+    // (overwrites on normal adapters), otherwise complete through a verified
+    // write. A delete refusal on the old manifest no longer blocks the commit.
+    try {
+      await this.adapter.rename(
         this.paths.manifestNext,
-        JSON.stringify(target),
+        this.paths.manifestCommitted,
       );
-      const reread = await readStateV2Manifest(
-        this.adapter,
-        this.paths.manifestNext,
+    } catch {
+      const afterRename = await this.readManifestOutcome(
+        this.paths.manifestCommitted,
       );
-      if (!reread || !sameManifest(reread, target)) {
-        throw new StateV2ScopeTransitionError(
-          "scope-transition-state-ambiguous",
-          "V2 scope transition manifest failed staged read-back",
+      if (!afterRename || !sameManifest(afterRename, target)) {
+        await this.writeManifestVerified(
+          this.paths.manifestCommitted,
+          target,
+          "V2 scope transition manifest failed committed read-back",
         );
       }
     }
-    await this.removeIfExists(this.paths.manifestCommitted);
-    await this.adapter.rename(
-      this.paths.manifestNext,
+    const committed = await this.readManifestOutcome(
       this.paths.manifestCommitted,
     );
+    if (!committed || !sameManifest(committed, target)) {
+      throw new StateV2ScopeTransitionError(
+        "scope-transition-state-ambiguous",
+        "V2 scope transition manifest failed committed read-back",
+      );
+    }
+    await this.discardIfExists(this.paths.manifestNext);
   }
 
   private async loadControlRecord():
@@ -305,41 +371,67 @@ export class StateV2ScopeTransitionStore {
       );
     }
     if (!stagedPresent) return committed;
-    let staged: StateV2ScopeTransitionRecord;
+    let staged: StateV2ScopeTransitionRecord | null = null;
     try {
       staged = await this.readControlRecordRequired(this.paths.transitionNext);
-    } catch (error) {
+    } catch {
       if (!committed) {
-        await this.removeIfExists(this.paths.transitionNext);
+        await this.discardIfExists(this.paths.transitionNext);
         return null;
       }
-      throw error;
+      // The committed record is authoritative; an unreadable staged copy is
+      // an interrupted staging write (promotion only happens after a verified
+      // staged read-back) and cannot retire or replace it.
+      await this.discardIfExists(this.paths.transitionNext);
+      return committed;
     }
     if (committed) {
       if (!sameRecord(committed, staged, false)) {
-        throw new StateV2ScopeTransitionError(
-          "scope-transition-state-ambiguous",
-          "V2 scope transition slots disagree",
-        );
+        // A different staged record can only be an unpromoted attempt: this
+        // store changes authority only after the record itself is promoted.
+        // When the committed transition already converged, keep it and treat
+        // the staged attempt as a retryable cleanup leftover; otherwise two
+        // transitions disagree and the state stays fail-closed.
+        if (!await this.transitionConverged(committed)) {
+          throw new StateV2ScopeTransitionError(
+            "scope-transition-state-ambiguous",
+            "V2 scope transition slots disagree",
+          );
+        }
       }
-      await this.removeIfExists(this.paths.transitionNext);
+      await this.discardIfExists(this.paths.transitionNext);
       return committed;
     }
-    await this.adapter.rename(
-      this.paths.transitionNext,
+    await this.promoteControlRecord(staged);
+    const promoted = await this.readControlRecordOutcome(
       this.paths.transitionCommitted,
     );
-    return staged;
+    if (!promoted || !sameRecord(promoted, staged, false)) {
+      throw new StateV2ScopeTransitionError(
+        "scope-transition-state-ambiguous",
+        "V2 scope transition control record failed promotion read-back",
+      );
+    }
+    return promoted;
   }
 
   private async publishControlRecord(
     record: StateV2ScopeTransitionRecord,
   ): Promise<void> {
-    await this.removeIfExists(this.paths.transitionNext);
-    await this.adapter.write(
-      this.paths.transitionNext,
-      JSON.stringify(record),
-    );
+    await this.discardIfExists(this.paths.transitionNext);
+    try {
+      await this.adapter.write(
+        this.paths.transitionNext,
+        JSON.stringify(record),
+      );
+    } catch (error) {
+      // A lost write response can still have landed exact bytes; accept those
+      // and continue, otherwise surface the storage error.
+      const persisted = await this.readControlRecordOutcome(
+        this.paths.transitionNext,
+      );
+      if (!persisted || !sameRecord(persisted, record, false)) throw error;
+    }
     const staged = await this.readControlRecordRequired(
       this.paths.transitionNext,
     );
@@ -349,10 +441,70 @@ export class StateV2ScopeTransitionStore {
         "V2 scope transition control record failed staged read-back",
       );
     }
-    await this.adapter.rename(
-      this.paths.transitionNext,
+    await this.promoteControlRecord(staged);
+  }
+
+  /**
+   * Promote the verified staged control record without depending on delete.
+   *
+   * A direct rename handles both the empty destination and rename-over-existing
+   * adapters. When the mount refuses it, the already verified staged record is
+   * written over the committed slot and read back; the committed record still
+   * exists, so the transition authority never depends on a removed file.
+   */
+  private async promoteControlRecord(
+    record: StateV2ScopeTransitionRecord,
+  ): Promise<void> {
+    try {
+      await this.adapter.rename(
+        this.paths.transitionNext,
+        this.paths.transitionCommitted,
+      );
+    } catch {
+      // Fall through to verified outcome/write.
+    }
+    const committed = await this.readControlRecordOutcome(
       this.paths.transitionCommitted,
     );
+    if (committed && sameRecord(committed, record, false)) {
+      await this.discardIfExists(this.paths.transitionNext);
+      return;
+    }
+    try {
+      await this.writeControlRecordVerified(
+        this.paths.transitionCommitted,
+        record,
+      );
+    } catch (error) {
+      const observed = await this.readControlRecordOutcome(
+        this.paths.transitionCommitted,
+      );
+      if (observed && sameRecord(observed, record, false)) {
+        await this.discardIfExists(this.paths.transitionNext);
+        return;
+      }
+      throw error;
+    }
+    await this.discardIfExists(this.paths.transitionNext);
+  }
+
+  private async writeControlRecordVerified(
+    path: string,
+    record: StateV2ScopeTransitionRecord,
+  ): Promise<void> {
+    try {
+      await this.adapter.write(path, JSON.stringify(record));
+    } catch (error) {
+      const persisted = await this.readControlRecordOutcome(path);
+      if (!persisted || !sameRecord(persisted, record, false)) throw error;
+    }
+    const persisted = await this.readControlRecordOutcome(path);
+    if (!persisted || !sameRecord(persisted, record, false)) {
+      throw new StateV2ScopeTransitionError(
+        "scope-transition-state-ambiguous",
+        "V2 scope transition control record failed committed read-back",
+      );
+    }
   }
 
   private async readControlRecordRequired(
@@ -378,11 +530,145 @@ export class StateV2ScopeTransitionStore {
     return value;
   }
 
-  private async readEnvelopeOptional(
+  private async readControlRecordOutcome(
     path: string,
-  ): Promise<SyncStateEnvelopeV2 | null> {
-    if (!await this.adapter.exists(path)) return null;
-    return this.readEnvelopeRequired(path);
+  ): Promise<StateV2ScopeTransitionRecord | null> {
+    let present: boolean;
+    try {
+      present = await this.adapter.exists(path);
+    } catch {
+      return null;
+    }
+    if (!present) return null;
+    try {
+      return await this.readControlRecordRequired(path);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Whether the previous transition already owns the exact durable authority it
+   * was committed for. Only used to decide that a leftover control record (its
+   * cleanup delete was refused) is inert history and may be replaced.
+   *
+   * The envelope may have advanced past the transition candidate by later
+   * ordinary publications (for example the next remote-scope hold) once the
+   * manifest and witness were already switched to this transition's target.
+   * A committed envelope in the target scope at the candidate generation or
+   * newer is therefore still proof that this transition finished; the manifest
+   * and witness must still match its exact target.
+   */
+  private async transitionConverged(
+    record: StateV2ScopeTransitionRecord,
+  ): Promise<boolean> {
+    try {
+      const committed = await this.readEnvelopeOutcome(
+        this.paths.stateCommitted,
+      );
+      if (
+        committed.status !== "valid"
+        || !sameSyncScope(committed.value.scope, record.candidate.scope)
+        || committed.value.meta.commitSeq
+          < record.candidate.meta.commitSeq
+        || committed.value.meta.lifecycleEpoch
+          < record.candidate.meta.lifecycleEpoch
+      ) return false;
+      const targetManifest = targetManifestFor(record);
+      const manifest = await this.readManifestOutcome(
+        this.paths.manifestCommitted,
+      );
+      if (!manifest || !sameManifest(manifest, targetManifest)) return false;
+      const witness = await new StateV2AuthorityWitnessStore(
+        this.adapter,
+        this.paths.witness,
+      ).load();
+      return witness?.status === "active"
+        && sameManifest(witness.manifest, targetManifest);
+    } catch {
+      return false;
+    }
+  }
+
+  private async readEnvelopeOutcome(
+    path: string,
+  ): Promise<
+    | { status: "missing" }
+    | { status: "valid"; value: SyncStateEnvelopeV2 }
+    | { status: "invalid" }
+  > {
+    let present: boolean;
+    try {
+      present = await this.adapter.exists(path);
+    } catch {
+      return { status: "invalid" };
+    }
+    if (!present) return { status: "missing" };
+    try {
+      return {
+        status: "valid",
+        value: await this.readEnvelopeRequired(path),
+      };
+    } catch {
+      return { status: "invalid" };
+    }
+  }
+
+  private async writeEnvelopeVerified(
+    path: string,
+    candidate: SyncStateEnvelopeV2,
+    failureMessage: string,
+  ): Promise<void> {
+    try {
+      await this.adapter.write(path, JSON.stringify(candidate));
+    } catch (error) {
+      // A lost write response can still have landed the exact candidate.
+      const persisted = await this.readEnvelopeOutcome(path);
+      if (
+        persisted.status !== "valid"
+        || !sameEnvelope(persisted.value, candidate)
+      ) throw error;
+    }
+    const persisted = await this.readEnvelopeOutcome(path);
+    if (
+      persisted.status !== "valid"
+      || !sameEnvelope(persisted.value, candidate)
+    ) {
+      throw new StateV2ScopeTransitionError(
+        "scope-transition-state-ambiguous",
+        failureMessage,
+      );
+    }
+  }
+
+  private async readManifestOutcome(
+    path: string,
+  ): Promise<StateV2Manifest | null> {
+    try {
+      return await readStateV2Manifest(this.adapter, path);
+    } catch {
+      return null;
+    }
+  }
+
+  private async writeManifestVerified(
+    path: string,
+    manifest: StateV2Manifest,
+    failureMessage: string,
+  ): Promise<void> {
+    try {
+      await this.adapter.write(path, JSON.stringify(manifest));
+    } catch (error) {
+      const persisted = await this.readManifestOutcome(path);
+      if (!persisted || !sameManifest(persisted, manifest)) throw error;
+    }
+    const persisted = await this.readManifestOutcome(path);
+    if (!persisted || !sameManifest(persisted, manifest)) {
+      throw new StateV2ScopeTransitionError(
+        "scope-transition-state-ambiguous",
+        failureMessage,
+      );
+    }
   }
 
   private async readEnvelopeRequired(
@@ -401,8 +687,16 @@ export class StateV2ScopeTransitionStore {
     return value;
   }
 
-  private async removeIfExists(path: string): Promise<void> {
-    if (await this.adapter.exists(path)) await this.adapter.remove(path);
+  /**
+   * Disposable-slot cleanup is best-effort (F31): a refused delete leaves an
+   * inert artifact that later reads ignore or overwrite and later rounds retry.
+   */
+  private async discardIfExists(path: string): Promise<void> {
+    try {
+      if (await this.adapter.exists(path)) await this.adapter.remove(path);
+    } catch {
+      // See note above.
+    }
   }
 }
 

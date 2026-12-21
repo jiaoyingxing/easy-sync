@@ -90,6 +90,13 @@ export type IdentityRenameActionV2 =
  * identity-equivalent path. If a local file does occupy that slot, the release
  * no longer explains the absence: exclude that identity and its anchor path so
  * the ordinary file planner decides the real local copy instead.
+ *
+ * A local file can also reappear at the anchor's *old* path after the cloud
+ * renamed the released file. That does not invalidate the release at the
+ * current cloud path: only the occupied old path is withdrawn from the
+ * expected-absent set, while `staleAnchorPaths` reports the old anchor paths
+ * whose committed base belongs to the moved identity rather than to the local
+ * file now sitting there.
  */
 export function resolveCloudOnlyPathsForPlanningV2(input: {
   cloudOnlyPaths?: readonly string[];
@@ -99,12 +106,17 @@ export function resolveCloudOnlyPathsForPlanningV2(input: {
     remotePathById: ReadonlyMap<string, string>;
     fileAnchors: readonly Readonly<SyncAnchorV2>[];
   };
-}): { paths: readonly string[] | undefined; remoteIds: readonly string[] } {
+}): {
+  paths: readonly string[] | undefined;
+  remoteIds: readonly string[];
+  staleAnchorPaths: readonly string[];
+} {
   if ((input.cloudOnlyPaths?.length ?? 0) === 0
     && (input.cloudOnlyRemoteIds?.length ?? 0) === 0) {
     return {
       paths: input.cloudOnlyPaths,
       remoteIds: input.cloudOnlyRemoteIds ?? [],
+      staleAnchorPaths: [],
     };
   }
   const releasedRemoteIds = new Set(input.cloudOnlyRemoteIds ?? []);
@@ -113,6 +125,7 @@ export function resolveCloudOnlyPathsForPlanningV2(input: {
   );
   const collidedIds = new Set<string>();
   const collidedPaths = new Set<string>();
+  const staleAnchorPaths = new Set<string>();
   if (releasedRemoteIds.size > 0 && localPaths.size > 0) {
     for (const [remoteId, path] of input.state.remotePathById) {
       if (releasedRemoteIds.has(remoteId) && localPaths.has(identityPath(path))) {
@@ -121,20 +134,54 @@ export function resolveCloudOnlyPathsForPlanningV2(input: {
       }
     }
     for (const anchor of input.state.fileAnchors) {
-      if (anchor.remoteId && collidedIds.has(anchor.remoteId)) {
-        collidedPaths.add(identityPath(anchor.lastPath));
+      if (!anchor.remoteId || !releasedRemoteIds.has(anchor.remoteId)) continue;
+      const anchorPathKey = identityPath(anchor.lastPath);
+      if (collidedIds.has(anchor.remoteId)) {
+        collidedPaths.add(anchorPathKey);
+      }
+      if (!localPaths.has(anchorPathKey)) continue;
+      const remotePath = input.state.remotePathById.get(anchor.remoteId);
+      if (remotePath === undefined) continue;
+      // The local file occupies the old anchor path, not the current cloud
+      // path: the stable identity still moved away, so the base committed at
+      // the old path cannot be the local file's common ancestor.
+      if (identityPath(remotePath) !== anchorPathKey) {
+        staleAnchorPaths.add(anchor.lastPath);
       }
     }
   }
   const paths = new Set(
     (input.cloudOnlyPaths ?? []).filter((path) =>
-      !collidedPaths.has(identityPath(path))),
+      !localPaths.has(identityPath(path))
+      && !collidedPaths.has(identityPath(path))),
   );
   for (const id of collidedIds) releasedRemoteIds.delete(id);
   for (const [remoteId, path] of input.state.remotePathById) {
     if (releasedRemoteIds.has(remoteId)) paths.add(path);
   }
-  return { paths: [...paths], remoteIds: [...releasedRemoteIds] };
+  return {
+    paths: [...paths],
+    remoteIds: [...releasedRemoteIds],
+    staleAnchorPaths: [...staleAnchorPaths],
+  };
+}
+
+/**
+ * Drop base entries committed at a stale released-identity anchor path.
+ *
+ * A released identity renamed on the cloud may leave a real local file at
+ * its old anchor path. The base committed there belongs to the moved
+ * released identity, not to the local file; dropping it for this plan lets
+ * the local file be planned as an ordinary upload instead of a remote
+ * deletion.
+ */
+export function withoutStaleAnchorBaseEntriesV2<T extends Pick<BaseFileEntry, "path">>(
+  baseEntries: readonly T[],
+  staleAnchorPaths: readonly string[],
+): readonly T[] {
+  const staleBasePaths = new Set(staleAnchorPaths);
+  if (staleBasePaths.size === 0) return baseEntries;
+  return baseEntries.filter((entry) => !staleBasePaths.has(entry.path));
 }
 
 interface ReleasedFileAnchorPathConvergenceInputV2 {
@@ -160,9 +207,13 @@ type ReleasedFileAnchorPathConvergenceResultV2 =
  *
  * Only the evidenced state-only case is handled: the committed remote index
  * is complete, the same remote id still projects to a file, both old and new
- * paths are in sync scope and free of real local files, and no other anchor
- * already owns the new path or its identity spelling. Anything else stays
- * untouched; no content, remote id or move action is created here.
+ * paths are in sync scope, no real local file occupies the current remote
+ * path, and no other anchor already owns the new path or its identity
+ * spelling. A real local file at the *old* anchor path does not block the
+ * rebind: the released identity has moved away, so its stale base at the old
+ * path must follow it and the local file there is left to ordinary planning.
+ * Anything else stays untouched; no content, remote id or move action is
+ * created here.
  */
 export function convergeReleasedFileAnchorPathsV2(
   input: ReleasedFileAnchorPathConvergenceInputV2,
@@ -204,9 +255,11 @@ export function convergeReleasedFileAnchorPathsV2(
     ) continue;
     const oldPathKey = identityPath(anchor.lastPath);
     const remotePathKey = identityPath(remotePath);
-    if (localPathKeys.has(oldPathKey) || localPathKeys.has(remotePathKey)) {
-      continue;
-    }
+    // A real local file at the current remote path means the release no
+    // longer explains the local absence there; leave the identity to the
+    // ordinary file planner. A file at the old anchor path is handled by the
+    // rebind below (its base is stale for the local file that now sits there).
+    if (localPathKeys.has(remotePathKey)) continue;
     if (remotePathKey !== oldPathKey && anchorPathKeys.has(remotePathKey)) {
       continue;
     }

@@ -7,6 +7,11 @@ import {
 } from "obsidian";
 import type EasySyncPlugin from "../../main";
 import {
+  compatClearTimeout,
+  compatSetTimeout,
+  type TimeoutHandle,
+} from "../../obsidian-compat";
+import {
   SETTINGS_TAB_ICON,
   decorateSettingsRootRowIcons,
 } from "../settings-root-icons";
@@ -15,6 +20,55 @@ import { OBSIDIAN_DOWNLOAD_URL } from "./links";
 import { buildRootSettingDefinitions } from "./root";
 
 const SETTINGS_ROW_CLASS = "easy-sync-settings-row";
+
+const LEGACY_FOCUSABLE_SELECTOR =
+  'a[href], button, input, select, textarea, [tabindex]:not([tabindex="-1"])';
+const LEGACY_TEXT_INPUT_TYPES = new Set([
+  "text",
+  "search",
+  "url",
+  "tel",
+  "email",
+  "password",
+  "number",
+  "date",
+  "datetime-local",
+  "month",
+  "time",
+  "week",
+]);
+
+interface LegacyScrollPosition {
+  element: HTMLElement;
+  top: number;
+}
+
+interface LegacyFocusAnchor {
+  rowName: string;
+  tagName: string;
+  index: number;
+}
+
+interface LegacyViewState {
+  scroll: LegacyScrollPosition[];
+  focus: LegacyFocusAnchor | null;
+}
+
+/**
+ * Redrawing the legacy settings tree replaces its controls, so only a text
+ * entry may hold the redraw: replacing it would discard the value and focus.
+ * Toggles, buttons, selects and other click controls are safe to redraw after
+ * their event settles.
+ */
+function isLegacyTextEntryControl(element: Element): boolean {
+  const html = element as HTMLElement;
+  const tagName = html.tagName?.toUpperCase() ?? "";
+  if (tagName === "TEXTAREA") return true;
+  if (html.isContentEditable === true) return true;
+  if (tagName !== "INPUT") return false;
+  const type = ((element as HTMLInputElement).type || "text").toLowerCase();
+  return LEGACY_TEXT_INPUT_TYPES.has(type);
+}
 
 /**
  * Mark every declarative settings row owned by this tab. Sub-pages are
@@ -57,7 +111,7 @@ export class EasySyncSettingTab extends PluginSettingTab {
   refreshAuthState(): void {
     // 声明式页签的刷新一律走宿主 update()：重跑 getSettingDefinitions() 并
     // 重渲染每行回调（登录态、模式行、面板入口行都由可见谓词重估）。
-    this.update();
+    if (requireApiVersion("1.13.0")) this.update();
   }
 
   /**
@@ -118,7 +172,7 @@ export class EasySyncSettingTab extends PluginSettingTab {
   refreshSyncState(): void {
     // 与 refreshAuthState 同一刷新路径；件③ 反转入口的出现/退场与说明里的
     // 计数也靠宿主重渲染重估（单向模式下逐条或批量忽略后立刻生效）。
-    this.update();
+    if (requireApiVersion("1.13.0")) this.update();
   }
 
   hide(): void {
@@ -165,8 +219,83 @@ export class EasySyncSettingTab extends PluginSettingTab {
  * eslint 规则（settings-tab/no-deprecated-display）会把它判成可删的死代码。
  */
 class EasySyncLegacyHostSettingTab extends EasySyncSettingTab {
+  private legacyRenderVersion = 0;
+  private legacyCleanup: (() => void) | null = null;
+  private legacyPageName: string | null = null;
+  private legacyRefreshTimer: TimeoutHandle | null = null;
+  private legacyFocusOutCleanup: (() => void) | null = null;
+
   override display(): void {
+    this.renderLegacyView();
+  }
+
+  private renderLegacyView(preserve?: LegacyViewState): void {
+    this.legacyRenderVersion += 1;
+    const version = this.legacyRenderVersion;
+    this.clearLegacyRefreshDeferral();
+    this.legacyCleanup?.();
+    this.legacyCleanup = null;
     this.containerEl.empty();
+
+    // 1.11.0 有设置页分组组件，但 SecretStorage 到 1.11.4 才有；低于目标
+    // 版本的强装仍只显示升级指引。旧命令式设置轨不恢复。
+    if (!requireApiVersion("1.11.4")) {
+      this.renderHostRequirement();
+      return;
+    }
+    void this.mountLegacySettings(version, preserve);
+  }
+
+  private async mountLegacySettings(
+    version: number,
+    preserve?: LegacyViewState,
+  ): Promise<void> {
+    try {
+      const { mountLegacySettingTree } = await import("./legacy-tree-renderer");
+      if (version !== this.legacyRenderVersion) return;
+      this.legacyCleanup = mountLegacySettingTree(
+        this.containerEl,
+        this.getSettingDefinitions(),
+        this.plugin.i18n.t.bind(this.plugin.i18n),
+        {
+          pageName: this.legacyPageName,
+          onOpenPage: (pageName) => {
+            this.legacyPageName = pageName;
+            this.renderLegacyView();
+          },
+          onBack: () => {
+            this.legacyPageName = null;
+            this.renderLegacyView();
+          },
+        },
+      );
+      if (preserve) this.restoreLegacyView(preserve);
+    } catch (error) {
+      if (version !== this.legacyRenderVersion) return;
+      this.plugin.diag?.warn(
+        "lifecycle",
+        "failed to mount the legacy settings page",
+        error,
+      );
+      this.renderLegacyFailureFallback(preserve);
+    }
+  }
+
+  /**
+   * A legacy host is below this plugin's 1.13 declarative settings floor, so a
+   * mount failure must not leave the settings tab blank. The tree was already
+   * cleared, so render a minimal localized fallback row in its place.
+   */
+  private renderLegacyFailureFallback(preserve?: LegacyViewState): void {
+    this.legacyCleanup = null;
+    this.containerEl.empty();
+    new Setting(this.containerEl)
+      .setName(this.plugin.i18n.t("settings.legacy.renderFailed.title"))
+      .setDesc(this.plugin.i18n.t("settings.legacy.renderFailed.desc"));
+    if (preserve) this.restoreLegacyScroll(preserve.scroll);
+  }
+
+  private renderHostRequirement(): void {
     // 旧宿主提示页只许用最低版本的 API：`Setting` 自始就有；1.11 才有的分组
     // 组件在更老的宿主上是 undefined，会让提示页自己也抛错、整页白屏
     // （2026-11-26 用户反馈旧宿主「设置纯白板」的根因）。单行提示不需要分组卡片。
@@ -192,11 +321,158 @@ class EasySyncLegacyHostSettingTab extends EasySyncSettingTab {
       });
   }
 
-  // 旧宿主没有 1.13 的 SettingTab.update()：主类的后台刷新改为空操作，
-  // 避免设置窗未打开时也因缺失方法抛错。
-  override refreshAuthState(): void {}
+  private requestRefresh(): void {
+    if (!requireApiVersion("1.11.4")) return;
+    // 重画会替换控件：文本输入聚焦时等失焦再重画（计划 §3.3-6）；按钮／
+    // 开关等非文本控件在事件落定后合并一次重画，并恢复滚动与焦点。
+    const active = this.legacyActiveElementInsideContainer();
+    if (active) {
+      if (isLegacyTextEntryControl(active)) {
+        this.deferLegacyRefreshUntilFocusLeaves(active);
+      } else {
+        this.scheduleLegacyRefresh();
+      }
+      return;
+    }
+    this.clearLegacyRefreshDeferral();
+    this.renderLegacyView();
+  }
 
-  override refreshSyncState(): void {}
+  private legacyActiveElementInsideContainer(): Element | null {
+    const active = this.containerEl.ownerDocument?.activeElement ?? null;
+    if (!active) return null;
+    return this.containerEl.contains?.(active) ? active : null;
+  }
+
+  private deferLegacyRefreshUntilFocusLeaves(active: Element): void {
+    this.clearLegacyRefreshDeferral();
+    const onFocusOut = (): void => {
+      this.clearLegacyFocusOutDeferral();
+      this.scheduleLegacyRefresh();
+    };
+    active.addEventListener("focusout", onFocusOut);
+    this.legacyFocusOutCleanup = () => {
+      active.removeEventListener("focusout", onFocusOut);
+    };
+  }
+
+  private scheduleLegacyRefresh(): void {
+    if (this.legacyRefreshTimer !== null) return;
+    this.legacyRefreshTimer = compatSetTimeout(() => {
+      this.legacyRefreshTimer = null;
+      this.flushLegacyRefresh();
+    }, 0);
+  }
+
+  private flushLegacyRefresh(): void {
+    if (!requireApiVersion("1.11.4")) return;
+    const active = this.legacyActiveElementInsideContainer();
+    if (active && isLegacyTextEntryControl(active)) {
+      this.deferLegacyRefreshUntilFocusLeaves(active);
+      return;
+    }
+    this.renderLegacyView(this.captureLegacyViewState());
+  }
+
+  private clearLegacyRefreshDeferral(): void {
+    if (this.legacyRefreshTimer !== null) {
+      compatClearTimeout(this.legacyRefreshTimer);
+      this.legacyRefreshTimer = null;
+    }
+    this.clearLegacyFocusOutDeferral();
+  }
+
+  private clearLegacyFocusOutDeferral(): void {
+    this.legacyFocusOutCleanup?.();
+    this.legacyFocusOutCleanup = null;
+  }
+
+  private captureLegacyViewState(): LegacyViewState {
+    const scroll: LegacyScrollPosition[] = [];
+    let element: HTMLElement | null = this.containerEl;
+    while (element) {
+      if (element.scrollTop > 0) scroll.push({ element, top: element.scrollTop });
+      element = element.parentElement;
+    }
+    const active = this.legacyActiveElementInsideContainer();
+    let focus: LegacyFocusAnchor | null = null;
+    if (active && !isLegacyTextEntryControl(active)) {
+      const activeEl = active as HTMLElement;
+      const row = activeEl.closest?.(".setting-item") ?? null;
+      const rowName = row?.querySelector?.(".setting-item-name")
+        ?.textContent?.trim() ?? "";
+      if (row && rowName) {
+        const focusables = Array.from(
+          row.querySelectorAll<HTMLElement>(LEGACY_FOCUSABLE_SELECTOR),
+        );
+        const index = focusables.indexOf(activeEl);
+        if (index >= 0) {
+          focus = {
+            rowName,
+            tagName: activeEl.tagName.toUpperCase(),
+            index,
+          };
+        }
+      }
+    }
+    return { scroll, focus };
+  }
+
+  private restoreLegacyView(state: LegacyViewState): void {
+    this.restoreLegacyScroll(state.scroll);
+    if (state.focus) this.restoreLegacyFocus(state.focus);
+  }
+
+  private restoreLegacyScroll(positions: readonly LegacyScrollPosition[]): void {
+    for (const { element, top } of positions) {
+      if (typeof element.scrollTop === "number") element.scrollTop = top;
+    }
+  }
+
+  private restoreLegacyFocus(anchor: LegacyFocusAnchor): void {
+    const doc = this.containerEl.ownerDocument;
+    const active = doc?.activeElement;
+    if (
+      active
+      && active !== doc?.body
+      && !this.containerEl.contains?.(active)
+    ) return;
+    const rows = this.containerEl.querySelectorAll?.<HTMLElement>(".setting-item");
+    if (!rows) return;
+    for (const row of Array.from(rows)) {
+      const rowName = row.querySelector?.(".setting-item-name")
+        ?.textContent?.trim();
+      if (rowName !== anchor.rowName) continue;
+      const focusables = Array.from(
+        row.querySelectorAll<HTMLElement>(LEGACY_FOCUSABLE_SELECTOR),
+      );
+      const candidate = focusables[anchor.index];
+      if (
+        !candidate
+        || candidate.tagName.toUpperCase() !== anchor.tagName
+      ) continue;
+      candidate.focus?.({ preventScroll: true });
+      return;
+    }
+  }
+
+  // 旧宿主没有 1.13 的 SettingTab.update()：改走重画当前视图。
+  override refreshAuthState(): void {
+    this.requestRefresh();
+  }
+
+  override refreshSyncState(): void {
+    this.requestRefresh();
+  }
+
+  override hide(): void {
+    this.legacyRenderVersion += 1;
+    this.clearLegacyRefreshDeferral();
+    this.legacyCleanup?.();
+    this.legacyCleanup = null;
+    this.legacyPageName = null;
+    super.hide();
+  }
 }
 
 /** 按宿主能力选择设置页实例：1.13+ 声明式单轨，<1.13 只给升级指引。 */

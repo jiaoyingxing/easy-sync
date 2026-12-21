@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import type { DataAdapter } from "obsidian";
+import { requireApiVersion, type DataAdapter } from "obsidian";
 import { sha256Hex } from "../src/crypto";
 import {
   LAN_PARTITION_BYTES,
@@ -195,6 +195,43 @@ describe("LAN content source streaming path", () => {
     expect(result).toEqual({ size: 1.5 * MIB, hash: "ab".repeat(32) });
     expect(writes).toEqual([`write:${MIB}`, `append:${0.5 * MIB}`]);
     expect(adapter.remove).not.toHaveBeenCalled();
+  });
+
+  it("1.11.4–1.12.2 没有 appendBinary：取整包结果并一次 writeBinary", async () => {
+    vi.mocked(requireApiVersion).mockReturnValue(false);
+    try {
+      const payload = bytes(1.5 * MIB);
+      const hash = await sha256Hex(payload);
+      const adapter = {
+        writeBinary: vi.fn(),
+        appendBinary: vi.fn(),
+        remove: vi.fn().mockResolvedValue(undefined),
+      } as unknown as DataAdapter;
+      const requestBytes = vi.fn(async () => ({ bytes: payload, sha256: hash }));
+      const requestToSink = vi.fn();
+      const source = createLanContentSource({
+        requestBytes,
+        requestToSink,
+      } as unknown as LanPeerSession);
+
+      const result = await source.downloadFileToPath(
+        { ...HINT, size: payload.byteLength },
+        ".easy-sync/tmp/downloads/payload.part",
+        adapter,
+      );
+
+      expect(result).toEqual({ size: payload.byteLength, hash });
+      expect(requestBytes).toHaveBeenCalledOnce();
+      expect(requestToSink).not.toHaveBeenCalled();
+      expect(adapter.appendBinary).not.toHaveBeenCalled();
+      expect(adapter.writeBinary).toHaveBeenCalledOnce();
+      expect(adapter.writeBinary).toHaveBeenCalledWith(
+        ".easy-sync/tmp/downloads/payload.part",
+        payload,
+      );
+    } finally {
+      vi.mocked(requireApiVersion).mockReturnValue(true);
+    }
   });
 
   it("leaves the partial file to the caller when the sink request rejects", async () => {

@@ -24,7 +24,7 @@
  * 移动 32 MiB）抛 `WebDavUploadTooLargeError`。
  * 不伪造 sha256／quickXor 等内容指纹；`getFileMetadata.cTag` 只回显 eTag。
  */
-import type { DataAdapter } from "obsidian";
+import { requireApiVersion, type DataAdapter } from "obsidian";
 import type { ProviderCapabilities } from "../../sync/provider-capabilities";
 import type {
   ProviderBootstrapGroup,
@@ -757,7 +757,13 @@ export class WebDavProvider implements SyncProvider {
           for (const path of paths) {
             result.set(path, byId.get(relativeId(path)) ?? null);
           }
-        } catch {
+        } catch (error) {
+          // Root disappearance must not be flattened into "every path is
+          // absent": confirmed-delete batch absence reads this map as proof to
+          // erase local files. `listFolder` already converts a root 404 into
+          // `WebDavRootMissingError`; let it (and the per-path root check in
+          // `metadataAt`) escape instead of falling back to null answers.
+          if (error instanceof WebDavRootMissingError) throw error;
           // A parent listing that cannot be proven complete falls back to the
           // per-path read; the caller still gets a definite answer or the
           // same error the per-path read would have raised.
@@ -796,7 +802,9 @@ export class WebDavProvider implements SyncProvider {
     mtime: number;
   } | null> {
     const id = relativeId(filePath);
-    const stat = await this.client.stat(this.clientPath(id));
+    const stat = await this.client.stat(this.clientPath(id), {
+      requireRootPresent: true,
+    });
     if (!stat || stat.kind !== "file") return null;
     const parsedMtime = stat.lastModified ? Date.parse(stat.lastModified) : 0;
     return {
@@ -1144,9 +1152,14 @@ export class WebDavProvider implements SyncProvider {
       ? stat.eTag.trim()
       : null;
 
-    // 没有可版本化的强 ETag、不知道总长或是空文件：Range 续传没有意义，
-    // 删除残留后整包写一次（空文件也由整包路径落成 0 字节）。
-    if (strongETag === null || total === null || total <= 0) {
+    // 没有可版本化的强 ETag、不知道总长、是空文件，或 <1.12.3 宿主没有
+    // appendBinary：Range 续传没有意义，删除残留后整包写一次。
+    if (
+      !requireApiVersion("1.12.3")
+      || strongETag === null
+      || total === null
+      || total <= 0
+    ) {
       await this.removeResumeArtifacts(adapter, localPath, sidecarPath);
       return await this.downloadWholeFileToPath(
         id,
@@ -2444,7 +2457,13 @@ export class WebDavProvider implements SyncProvider {
 
   private async metadataAt(path: string): Promise<DriveItem | null> {
     const id = relativeId(path);
-    const stat = await this.client.stat(this.clientPath(id));
+    // Confirmed-delete confirmation reads a null metadata answer as "the remote
+    // object is gone". Require root evidence on absence so a root that vanished
+    // after scope initialization raises `WebDavRootMissingError` instead of
+    // feeding a false absence proof to the per-item / batch delete guards.
+    const stat = await this.client.stat(this.clientPath(id), {
+      requireRootPresent: true,
+    });
     return stat ? this.toDriveItem(stat, id) : null;
   }
 

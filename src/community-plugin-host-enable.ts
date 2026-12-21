@@ -24,7 +24,8 @@ type CommunityPluginHostEnableOutcome =
 
 interface HostEnableApi {
   loadManifests(): Promise<void> | void;
-  enablePluginAndSave(pluginId: string): Promise<void> | void;
+  /** Current hosts resolve `true`/`false`; older ones resolve nothing. */
+  enablePluginAndSave(pluginId: string): Promise<boolean | void> | boolean | void;
 }
 
 export function readCommunityPluginHostEnableApi(
@@ -48,7 +49,14 @@ export async function tryEnableDownloadedCommunityPlugin(
   }
   try {
     await api.loadManifests();
-    await api.enablePluginAndSave(pluginId);
+    const enabled = await api.enablePluginAndSave(pluginId);
+    // P3 host-enable: both verified hosts resolve `true|false`; `false` means
+    // the plugin failed to load. Treat it as a fallback so the user gets the
+    // existing "enable manually after restart" notice instead of silence.
+    // `void`/`undefined` keeps the older host contract as success.
+    if (enabled === false) {
+      return { kind: "fallback", reason: "host-enable-returned-false" };
+    }
     return { kind: "enabled" };
   } catch (error) {
     return {

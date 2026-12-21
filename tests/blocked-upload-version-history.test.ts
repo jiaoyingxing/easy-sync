@@ -244,6 +244,46 @@ describe("blocked upload version history (C8)", () => {
     expect(evidence.intendedSizeVersionAtMs).toBeNull();
   });
 
+  it("does not attribute an older same-size version to the current intent", () => {
+    // P3: only a version written at/after the intent's createdAt may prove
+    // that this upload landed. An earlier write with the same byte size (and
+    // versions whose mtime is unknown) are not evidence for this intent.
+    const earlierSameSize: DriveItemVersion[] = [{
+      id: "355.0",
+      size: 3230255,
+      lastModifiedDateTime: "2026-10-12T11:27:31Z",
+    }];
+    const beforeOnly = buildVersionHistoryEvidence(earlierSameSize, makeIntent());
+    expect(beforeOnly.intendedSizeSeen).toBe(false);
+    expect(beforeOnly.intendedSizeVersionId).toBeNull();
+    expect(beforeOnly.intendedSizeVersionAtMs).toBeNull();
+    expect(beforeOnly.versionsAtOrAfterIntent).toBe(0);
+
+    const unknownTime: DriveItemVersion[] = [{
+      id: "356.0",
+      size: 3230255,
+    }];
+    expect(buildVersionHistoryEvidence(unknownTime, makeIntent()).intendedSizeSeen)
+      .toBe(false);
+
+    // One earlier and one in-window same-size version: the in-window one is
+    // the evidence, not simply the newest same-size entry.
+    const mixed: DriveItemVersion[] = [
+      {
+        id: "355.0",
+        size: 3230255,
+        lastModifiedDateTime: "2026-10-12T11:27:31Z",
+      },
+      ...FIELD_MAIN_JS_VERSIONS,
+    ];
+    const evidence = buildVersionHistoryEvidence(mixed, makeIntent());
+    expect(evidence.intendedSizeSeen).toBe(true);
+    expect(evidence.intendedSizeVersionId).toBe("356.0");
+    expect(evidence.intendedSizeVersionAtMs).toBe(
+      Date.parse("2026-10-12T13:22:18Z"),
+    );
+  });
+
   it("treats an empty history as a valid answer", () => {
     const evidence = buildVersionHistoryEvidence([], makeIntent());
 

@@ -197,6 +197,71 @@ describe("resolveSyncNoticeOutcome", () => {
     expect(resolveSyncNoticeOutcome(result({ success: false, authExpired: true })))
       .toEqual({ kind: "authExpired", count: 0 });
   });
+
+  it("presents the missing-cloud-repository hold as paused, not failed", () => {
+    const zh = new I18n("zh-cn");
+    const en = new I18n("en");
+    const runFacts = {
+      termination: "normal" as const,
+      ordinaryPlanning: "not-entered" as const,
+      userFileChanges: "unknown" as const,
+    };
+    for (const message of [
+      zh.t("result.v2RemoteRepositoryMissing"),
+      en.t("result.v2RemoteRepositoryMissing"),
+      "result.v2RemoteRepositoryMissing",
+    ]) {
+      expect(resolveSyncNoticeOutcome(result({
+        success: false,
+        errors: 0,
+        deferred: 1,
+        message,
+        runFacts,
+      }))).toEqual({ kind: "paused", count: 0, message });
+    }
+  });
+
+  it("keeps genuine failures and ordinary deferred rounds failed", () => {
+    const zh = new I18n("zh-cn");
+    const missingMessage = zh.t("result.v2RemoteRepositoryMissing");
+    const runFacts = {
+      termination: "normal" as const,
+      ordinaryPlanning: "not-entered" as const,
+      userFileChanges: "unknown" as const,
+    };
+    // A real error with the same message must stay a failure.
+    expect(resolveSyncNoticeOutcome(result({
+      success: false,
+      errors: 1,
+      deferred: 1,
+      message: missingMessage,
+      runFacts,
+    }))).toEqual({ kind: "failed", count: 0 });
+    // An ordinary deferred round without the missing-repository proof is not paused.
+    expect(resolveSyncNoticeOutcome(result({
+      success: false,
+      errors: 0,
+      deferred: 1,
+      message: zh.t("result.deferred", { deferred: 1 }),
+      runFacts,
+    }))).toEqual({ kind: "failed", count: 0 });
+    // Any completed action or entered planning contradicts the pre-plan hold.
+    expect(resolveSyncNoticeOutcome(result({
+      success: false,
+      errors: 0,
+      deferred: 1,
+      uploaded: 1,
+      message: missingMessage,
+      runFacts,
+    }))).toEqual({ kind: "failed", count: 0 });
+    expect(resolveSyncNoticeOutcome(result({
+      success: false,
+      errors: 0,
+      deferred: 1,
+      message: missingMessage,
+      runFacts: { ...runFacts, ordinaryPlanning: "entered" },
+    }))).toEqual({ kind: "failed", count: 0 });
+  });
 });
 
 describe("shouldSuppressSyncNoticeForVisibleSidebar", () => {

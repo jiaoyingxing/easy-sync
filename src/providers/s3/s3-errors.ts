@@ -1,8 +1,9 @@
 /**
  * S3 HTTP／XML 错误 → 中性错误分类。
  *
- * 错误词汇复用 `RemoteErrorType` 的 12 类（B3 后挂中性基类），分类表与设计
- * §5.3 固定表逐行对应。两条容易踩的规则在这里集中处理：
+ * 错误词汇复用 `RemoteErrorType` 的 12 类；`S3Error` 继承中性 `RemoteError`
+ * 基类，`instanceof RemoteError` 与终端鉴权错误重抛对 S3 同样成立。分类表与
+ * 设计 §5.3 固定表逐行对应。两条容易踩的规则在这里集中处理：
  *
  * - `200` 不代表成功：COPY／Complete 可能在 200 响应体里返回 `<Error>`，
  *   必须解析内层 code；
@@ -11,7 +12,7 @@
  *
  * 本模块只做分类，不发请求，也不重试。
  */
-import { RemoteErrorType } from "../../remote/errors";
+import { RemoteError, RemoteErrorType } from "../../remote/errors";
 import { findChild, parseXml, XmlParseError } from "../xml";
 
 /** 重试指令。`after-auth-refresh` 表示先刷新临时凭据再重试一次。 */
@@ -167,9 +168,13 @@ export function headerValue(
   return undefined;
 }
 
-/** 带分类字段的 S3 错误。`ambiguousPreviousAttempt` 用于条件写的重试安全提示。 */
-export class S3Error extends Error {
-  readonly type: RemoteErrorType;
+/**
+ * 带分类字段的 S3 错误。`S3Error extends RemoteError`，所以中性错误路由
+ * （`instanceof RemoteError`、`type`、`statusCode`、`graphCode` 与终端
+ * `AuthExpired` 重抛）直接成立；`code`／`status`／`retry`／`retryAfterMs`
+ * 是 S3 侧保留字段。`ambiguousPreviousAttempt` 用于条件写的重试安全提示。
+ */
+export class S3Error extends RemoteError {
   readonly code: string;
   readonly status: number;
   readonly retry: S3RetryDirective;
@@ -177,9 +182,16 @@ export class S3Error extends Error {
   readonly ambiguousPreviousAttempt: boolean;
 
   constructor(classification: S3ErrorClassification, options: { ambiguousPreviousAttempt?: boolean } = {}) {
-    super(classification.message);
+    super(
+      classification.type,
+      classification.message,
+      classification.status,
+      classification.retryAfterMs === undefined
+        ? null
+        : Math.ceil(classification.retryAfterMs / 1000),
+      classification.code.length > 0 ? classification.code : null,
+    );
     this.name = "S3Error";
-    this.type = classification.type;
     this.code = classification.code;
     this.status = classification.status;
     this.retry = classification.retry;

@@ -299,6 +299,50 @@ describe("community plugin inventory", () => {
     });
   });
 
+  it("aligns manifest validation with the bundle parser: blank version and non-string minAppVersion are issues (M1)", async () => {
+    for (const manifest of [
+      { id: "broken", name: "Broken", version: "   " },
+      { id: "broken", name: "Broken", version: "1.0.0", minAppVersion: 3 },
+    ]) {
+      const files = new Map<string, string>([
+        [
+          ".obsidian/plugins/broken/manifest.json",
+          JSON.stringify(manifest),
+        ],
+        [".obsidian/plugins/broken/main.js", "module.exports = {};"],
+      ]);
+      const adapter = {
+        exists: vi.fn(async (path: string) =>
+          path === ".obsidian/plugins" || files.has(path)
+        ),
+        list: vi.fn(async () => ({
+          files: [],
+          folders: [".obsidian/plugins/broken"],
+        })),
+        read: vi.fn(async (path: string) => {
+          const value = files.get(path);
+          if (value === undefined) throw new Error("missing");
+          return value;
+        }),
+      } as unknown as DataAdapter;
+
+      const result = await buildCommunityPluginInventory(
+        adapter,
+        ".obsidian",
+      );
+
+      // The manager must not advertise a complete/usable bundle that the real
+      // bundle parser would reject at execution time.
+      expect(result[0]).toMatchObject({
+        id: "broken",
+        name: null,
+        local: true,
+        manifestIssue: true,
+      });
+      expect(result[0]).not.toHaveProperty("localBundleComplete");
+    }
+  });
+
   it("presents an ignored residual directory as a remote-only managed plugin", async () => {
     const adapter = {
       exists: vi.fn(async () => true),

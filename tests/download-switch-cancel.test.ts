@@ -12,6 +12,7 @@ import * as obsidian from "obsidian";
 import { OneDriveClient } from "../src/onedrive/client";
 import {
   combineAbortSignals,
+  combineAbortSignalsDisposable,
   createDownloadSwitchControl,
 } from "../src/onedrive/download-cancel";
 
@@ -86,6 +87,54 @@ describe("download switch control", () => {
     const combined2 = combineAbortSignals(round2.signal, local2.signal);
     round2.abort();
     expect(combined2?.aborted).toBe(true);
+  });
+
+  it("removes the listeners it added to the long-lived round signal on dispose", () => {
+    // P3: the round signal lives for the whole round, so every download that
+    // combined a per-download switch signal used to leave one abort listener
+    // behind. The disposable combiner must remove both listeners when the
+    // download settles, without aborting anything by itself.
+    const makeSignal = () => {
+      const listeners = new Set<() => void>();
+      return {
+        aborted: false,
+        listeners,
+        added: 0,
+        removed: 0,
+        addEventListener(_type: string, listener: () => void) {
+          this.added += 1;
+          listeners.add(listener);
+        },
+        removeEventListener(_type: string, listener: () => void) {
+          this.removed += 1;
+          listeners.delete(listener);
+        },
+        abort() {
+          this.aborted = true;
+          for (const listener of [...listeners]) listener();
+        },
+      };
+    };
+    const round = makeSignal();
+    const local = makeSignal();
+    const combined = combineAbortSignalsDisposable(
+      round as unknown as AbortSignal,
+      local as unknown as AbortSignal,
+    );
+    expect(round.added).toBe(1);
+    expect(local.added).toBe(1);
+    expect(combined.signal.aborted).toBe(false);
+
+    combined.dispose();
+    expect(round.removed).toBe(1);
+    expect(local.removed).toBe(1);
+    expect(round.listeners.size).toBe(0);
+    expect(local.listeners.size).toBe(0);
+    expect(combined.signal.aborted).toBe(false);
+
+    // A round abort after dispose no longer reaches the settled download.
+    round.abort();
+    expect(combined.signal.aborted).toBe(false);
   });
 });
 

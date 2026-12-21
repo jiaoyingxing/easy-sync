@@ -1,30 +1,6 @@
 import { structuredCloneImplementation } from "./structured-clone-compat";
-import { addIcon, apiVersion, EventRef, getIconIds, Menu, Notice, Plugin, requestUrl, TFile, TFolder, WorkspaceLeaf } from "obsidian";
+import { addIcon, apiVersion, EventRef, getIconIds, Menu, Notice, Plugin, TFile, TFolder, WorkspaceLeaf } from "obsidian";
 
-import {
-  fetchLatestStableVersion,
-  isUpdateCheckDue,
-  isNewerVersion,
-  isUpdateReminderSuppressed,
-  loadUpdateCheckState,
-  parseManifestVersion,
-  resolveNextUpdateCheckDelay,
-  resolveSkippedUpdateCheckDelay,
-  saveUpdateCheckState,
-  seedUpdateCheckStateFromLegacyPluginData,
-  shouldShowUpdateReminder,
-  SNOOZE_DURATION_MS,
-  UPDATE_CHECK_COLD_START_INTERVAL_MS,
-  UPDATE_CHECK_INTERVAL_MS,
-  type UpdateCheckStorage,
-  type UpdateReminderSnooze,
-} from "./update-check";
-import {
-  fetchPendingUpdateNotes,
-  resolveUpdateNotesDisplayState,
-  type UpdateNotesDisplayState,
-  type UpdateReleaseNote,
-} from "./update-notes";
 import { AuthModule, type AuthPluginContext } from "./auth/auth-module";
 import {
   AuthError,
@@ -90,10 +66,11 @@ import {
   type SyncRunOptions,
   type ReviewedContentEqualityProof,
 } from "./sync/sync-executor";
-import { vaultNameSideActionBlockedNotice, VaultNameFollowingController } from "./sync/vault-name-following";
+import { VaultNameFollowingController } from "./sync/vault-name-following";
 import { createVaultNameLocalStateStore } from "./sync/vault-name-local-store";
 import {
   presentVaultNameUnavailableModal,
+  resolveFirstSyncVaultNameForEntry,
   runVaultNameExternalChoice,
 } from "./ui/vault-rename-row";
 import { SyncPathSettingsUpdateError } from "./sync/sync-path-settings-error";
@@ -141,6 +118,9 @@ import { ConfirmModal, SyncPlanAlertModal } from "./ui/confirm-modal";
 import { CloudOnlyController } from "./ui/cloud-only-controller";
 import { WebDavConnectionController } from "./ui/webdav-connection-controller";
 import { StatusRibbonController } from "./ui/status-ribbon-controller";
+import type { UpdateNotesDisplayState } from "./update-notes";
+import { UpdateReminderController } from "./ui/update-reminder-controller";
+import { SideActionController } from "./ui/side-action-controller";
 import { CloudActivationController } from "./ui/cloud-activation-controller";
 import { RsMigrationOfferModal } from "./ui/rs-migration-offer-modal";
 import { RsMigrationFailureModal } from "./ui/rs-migration-failure-modal";
@@ -250,7 +230,7 @@ import {
   buildConflictEvidence,
   computeChangedPluginDataKeys,
   type DiagnosticResetFacts,
-  extractPreResetReportCore,
+  readPreResetReportExcerpt,
   findLatestAutomaticHandlingSummary,
   findLatestSharedProtocolProfileSummary,
   fingerprintOpaqueValue,
@@ -262,6 +242,7 @@ import {
   formatV2StorageAuthorityEvidence,
   formatDiagData,
   formatRunSummarySection,
+  freezeDiagnosticReportFacts,
   countJournalAndLockErrors,
   parseDiagnosticResetFacts,
   PRE_RESET_REPORT_EMBED_CHAR_LIMIT,
@@ -271,6 +252,7 @@ import {
   RecentPluginDataWriteLog,
   summarizeCommunityPluginSync,
   summarizeMutationRecovery,
+  type DiagnosticReportStateSnapshot,
 } from "./sync/diagnostic-report-evidence";
 import {
   deriveTransferRateFacts,
@@ -295,14 +277,7 @@ import {
   type LocalOnlyEntryRowV1,
 } from "./sync/local-only-copies";
 import { isLocalOnlyPathIgnored } from "./sync/local-only-ignore-memory";
-import {
-  isSyncDecisionTokenLike,
-  localDeleteDecisionPathHash,
-  localDeleteDecisionRecordToken,
-  localFolderDeleteDecisionPathHash,
-  localFolderDeleteDecisionRecordToken,
-  type LocalDeleteDecisionScopeV1,
-} from "./sync/local-delete-decision";
+import type { LocalDeleteDecisionScopeV1 } from "./sync/local-delete-decision";
 import type { LocalFileEntry } from "./sync/types";
 import {
   countLocalOnlyEditedFacts,
@@ -483,19 +458,6 @@ const KEY_ACCOUNT_CREDENTIAL_BINDING = "easy-sync-account-credential-binding-v1"
  *  (plan no longer uploads the bundle), so a future real misalignment can
  *  notify again. Never authorizes any mutation. */
 const KEY_UPLOAD_DOWNGRADE_NOTICE = "easy-sync-upload-downgrade-notice-v1";
-/** Render-path floor between plugin-folder manifest reads while the running
- *  version still looks behind the published release (see update reminder). */
-const INSTALLED_MANIFEST_REREAD_MS = 10_000;
-/** While the update row is on screen, re-read the installed manifest every
- *  second so a host update that lands without a reload retires the row almost
- *  immediately. The window is re-armed by renders, focus/visibility, layout
- *  changes and user input; it is not a permanent poll. */
-const UPDATE_PROMPT_WATCH_INTERVAL_MS = 1_000;
-const UPDATE_PROMPT_WATCH_WINDOW_MS = 5 * 60 * 1000;
-/** 「去更新」 hands off to the host updater, whose download can outlive the
- *  ordinary watch window; keep the fast watch armed long enough for the
- *  manifest write to be observed. */
-const UPDATE_PROMPT_WATCH_UPDATE_PAGE_WINDOW_MS = 10 * 60 * 1000;
 const DESCENDANT_FILE_RECONSTRUCTION_CONTINUATION_DELAY_MS = 250;
 const COMMUNITY_PLUGIN_FILE_DELETE_UNINSTALL_DELAY_MS = 150;
 const DESCENDANT_FILE_RECONSTRUCTION_RETRY_DELAYS_MS =
@@ -778,9 +740,16 @@ type DiagnosticReportRenderContext = {
   formatSize: (bytes?: number) => string;
   now: Date;
   auth: AuthModule["authState"] | undefined;
-  reportState: EasySyncPlugin["state"];
-  /** 同步历史（新→旧）；无状态时为空数组。 */
+  /** 报告开始时冻结的账本事实（同名字段与真实 getter 对齐）；各节不读 live StateManager。 */
+  reportState: DiagnosticReportStateSnapshot | null;
+  /** 同步历史（新→旧）；报告开始时冻结的快照，无状态时为空数组。 */
   history: StateManager["syncHistory"];
+  /** 报告开始时冻结的上一轮同步时间；不随后续后台轮次变化。 */
+  lastSyncTime: number;
+  /** 报告开始时冻结的待处理快照；各节只读这一份，不读 live StateManager。 */
+  pendingIssues: NonNullable<EasySyncPlugin["state"]>["pendingIssues"];
+  pendingConflicts: NonNullable<EasySyncPlugin["state"]>["pendingConflicts"];
+  pendingRemoteDeletes: NonNullable<EasySyncPlugin["state"]>["pendingRemoteDeletes"];
   resetFacts: DiagnosticResetFacts | null;
   platformLabel: string;
   automaticActivity: string;
@@ -898,6 +867,12 @@ export default class EasySyncPlugin extends Plugin {
    * `src/ui/settings-tab.ts` 与 `updateSyncDirection`。
    */
   syncDirection: SyncDirection = DEFAULT_SYNC_DIRECTION;
+  /**
+   * 上面这份账本级内存设置（同步方向、RS 采用标记等）是从哪一本账读出来的。
+   * 换账本后若还没重读（例如切换保存与重读之间的并发保存），`saveSyncSettings`
+   * 不得把上一本账的方向写进新账本。
+   */
+  private bookScopedSettingsBookId: string | null = null;
   syncEditorSettings = false;
   syncAppearance = false;
   syncThemes = false;
@@ -1018,6 +993,46 @@ export default class EasySyncPlugin extends Plugin {
     noteSelfSyncBundleUpdate: (path, actionType, success) =>
       this.trackSelfSyncBundleUpdate(path, actionType, success),
   });
+  /** 更新提醒控制器（源码可持续健康外移）；端口全是活读取闭包。 */
+  readonly updateReminderController = new UpdateReminderController({
+    getApp: () => this.app,
+    getManifest: () => this.manifest,
+    getDiag: () => this.diag,
+    getSyncView: () => this.syncView,
+    getSettingsTab: () => this.settingsTab,
+    getSyncExecutor: () => this.syncExecutor,
+    isSyncEntryInProgress: () => this.isSyncEntryInProgress,
+    isUnloaded: () => this.unloaded,
+  });
+  /** 侧栏一次性动作控制器（源码可持续健康外移）；端口全是活读取口。 */
+  readonly sideActionController = new SideActionController({
+    getApp: () => this.app,
+    getState: () => this.state,
+    getSyncExecutor: () => this.syncExecutor,
+    getOpLock: () => this.opLock,
+    getI18n: () => this.i18n,
+    getNoticeCenter: () => this.noticeCenter,
+    getSyncView: () => this.syncView,
+    getSettingsTab: () => this.settingsTab,
+    getDiag: () => this.diag,
+    isAutoSyncPaused: () => this.autoSyncPaused,
+    setAutoSyncPaused: (value) => {
+      this.autoSyncPaused = value;
+    },
+    getSyncDirection: () => this.syncDirection,
+    getConflictBatchDirection: () => this.conflictBatchDirection,
+    setConflictBatchDirection: (value) => {
+      this.conflictBatchDirection = value;
+    },
+    ensureStateLoaded: () => this.ensureStateLoaded(),
+    checkAccountBinding: () => this.checkAccountBinding(),
+    updateStatusBar: () => this.updateStatusBar(),
+    getMutationRecoveryDisplayState: () =>
+      this.getMutationRecoveryDisplayState(),
+    saveSyncSettings: () => this.saveSyncSettings(),
+    startAutoSync: () => this.startAutoSync(),
+    opHolderNameKey: (lock) => this.opHolderNameKey(lock),
+  });
   /** WebDAV 连接配置控制器（刀 4 外移）；端口全是活读取闭包。 */
   readonly webDavConnectionController = new WebDavConnectionController({
     getApp: () => this.app,
@@ -1041,6 +1056,12 @@ export default class EasySyncPlugin extends Plugin {
           ? "onedrive"
           : this.cloudSettings.provider,
         webdav: connection,
+      };
+    },
+    restoreCloudSettings: (previous) => {
+      this.cloudSettings = {
+        provider: previous.provider,
+        webdav: previous.webdav,
       };
     },
     saveSyncSettings: () => this.saveSyncSettings(),
@@ -1085,6 +1106,13 @@ export default class EasySyncPlugin extends Plugin {
     },
     showSyncBusyHint: () => this.showSyncBusyHint(),
     showSyncModeBusyNotice: () => this.showSyncModeBusyNotice(),
+    notifyOneDriveActivationFailed: () => {
+      this.noticeCenter?.show({
+        key: "onedrive-activation-failed",
+        message: this.i18n.t("settings.cloudConfig.saveFailed"),
+        priority: NOTICE_PRIORITY.attention,
+      });
+    },
     getApp: () => this.app,
     getI18n: () => this.i18n,
     getDiag: () => this.diag,
@@ -1760,6 +1788,9 @@ export default class EasySyncPlugin extends Plugin {
       // for it so a slow cold read cannot degrade into "due" and refetch.
       void this.ensureSettingsLoaded()
         .then(() => {
+          // M1: the settings read can outlive the plugin; a late continuation
+          // must not fetch, render, or re-arm the 24h timer on a dead instance.
+          if (this.unloaded) return;
           // The reminder can show from persisted lastKnownLatest before the
           // network round runs; read the installed copy first so an update
           // that landed while Obsidian was closed never flashes the row.
@@ -1782,6 +1813,9 @@ export default class EasySyncPlugin extends Plugin {
       this.startupPerformance.markStage("auth:start");
       void this.auth!.initialize()
         .then(() => {
+          // M1: unload during background auth init — do not settle readiness,
+          // schedule joins, or arm the startup sync round on a dead instance.
+          if (this.unloaded) return;
           const authState = this.auth?.authState;
           this.startupPerformance.markAuthReady({
             outcome: "ready",
@@ -1795,6 +1829,7 @@ export default class EasySyncPlugin extends Plugin {
           this.noteStartupReadinessSettled("auth");
         })
         .catch((e) => {
+          if (this.unloaded) return;
           this.startupPerformance.markAuthReady({
             outcome: "failed",
             loggedIn: false,
@@ -1811,6 +1846,9 @@ export default class EasySyncPlugin extends Plugin {
       this.startupPerformance.markStage("state:start");
       void this.ensureStateLoaded()
         .then(() => {
+          // M1: state load can outlive the plugin (unload during cold start or
+          // a cloud switch); drop every late continuation and timer.
+          if (this.unloaded) return;
           const state = this.state;
           const block = state?.v2StateLoadRecoveryBlock ?? null;
           this.startupPerformance.markStateReady({
@@ -1832,6 +1870,7 @@ export default class EasySyncPlugin extends Plugin {
           // 状态加载读的是上次提交的云端索引：重启期间发生的云端改名、
           // 或用户手动放回的文件，都要在列表读它之前先对齐记录。
           void this.cloudOnlyController.reconcileCloudOnlyRecords("state-loaded").then(() => {
+            if (this.unloaded) return;
             // 记录族读不出来时不再停下来等用户点按钮：按基线+完整云端
             // 索引把所有候选补成仅云端记录，不下载。
             void this.cloudOnlyController.autoRecoverCloudOnlyRecords();
@@ -1854,6 +1893,7 @@ export default class EasySyncPlugin extends Plugin {
           }
         })
         .catch((e) => {
+          if (this.unloaded) return;
           this.startupPerformance.markStateReady({
             outcome: "failed",
             activeV2: false,
@@ -2092,370 +2132,58 @@ export default class EasySyncPlugin extends Plugin {
   // ════ Update reminder (方案单 20260915-0025) ════
   // Prompt-only update notice: this plugin never downloads or writes its own
   // bundle (host policy forbids self-install); it only surfaces a sidebar row
-  // handing the user to Obsidian's own plugin update page. Every check
-  // failure stays silent and touches nothing.
+  // handing the user to Obsidian's own plugin update page. The reminder state
+  // machine and its timers now live in `UpdateReminderController`; the methods
+  // below keep the public wiring surface and delegate without changing order.
 
-  private updateLastCheckAt: number | null = null;
-  private updateLastKnownLatest: string | null = null;
-  private updateSnooze: UpdateReminderSnooze | null = null;
-  private updateCheckTimer: number | null = null;
-  /** Row-visible fast watch for the installed manifest (see the interval
-   *  constants above). Armed only while the reminder can actually show; the
-   *  deadline keeps it from becoming a permanent background poll. */
-  private updatePromptWatchTimer: number | null = null;
-  private updatePromptWatchUntil = 0;
   /** Own-bundle downloads observed in the round currently executing. Reset
    *  when the round starts and consumed once at its end; the restart notice
    *  and the fast prompt refresh both read them. */
   private selfSyncBundleDownloadedThisRound = false;
   private selfSyncManifestDownloadedThisRound = false;
   private selfSyncBundleDownloadFailedThisRound = false;
-  /** Inline release-notes read for the sidebar update row. One cache entry per
-   *  published latest; the request itself only starts when the row renders. */
-  private updateNotesCache: {
-    latest: string;
-    notes: readonly UpdateReleaseNote[];
-  } | null = null;
-  private updateNotesError: { latest: string } | null = null;
-  private updateNotesLoad: { latest: string } | null = null;
-  /** Version written in the plugin folder's manifest.json; unlike
-   *  `this.manifest.version` it advances without a reload. */
-  private installedManifestVersion: string | null = null;
-  private installedManifestVersionReadAt = 0;
-  private installedManifestVersionReading = false;
 
   /** Sidebar row model, or null when nothing should be shown. Single source
    *  of truth for both the body-mode gate and the row render. */
   getUpdatePromptState(): { latest: string; current: string } | null {
-    const latest = this.updateLastKnownLatest;
-    if (!latest) {
-      this.stopUpdatePromptWatch();
-      return null;
-    }
-    this.refreshInstalledManifestVersion();
-    const prompt = this.computeUpdatePromptState();
-    if (prompt) {
-      this.ensureUpdatePromptWatch();
-    } else {
-      this.stopUpdatePromptWatch();
-    }
-    return prompt;
+    return this.updateReminderController.getUpdatePromptState();
   }
 
-  /** Force one disk re-read from the row's fast watch or a sync event,
-   *  bypassing the render-path throttle. Cheap and safe when no prompt can
-   *  show (the private read already gates on the two version facts). */
+  /** Force one disk re-read from the row's fast watch or a sync event. */
   refreshUpdatePromptFromDisk(): void {
-    this.refreshInstalledManifestVersion(true);
+    this.updateReminderController.refreshUpdatePromptFromDisk();
   }
 
-  /** Pure read of the current row model; the disk refresh lives in the
-   *  public getter so this can be reused when a refresh settles. */
-  private computeUpdatePromptState(): { latest: string; current: string } | null {
-    const latest = this.updateLastKnownLatest;
-    if (!latest) return null;
-    const current = this.manifest.version;
-    if (!shouldShowUpdateReminder({
-      latest,
-      current,
-      installed: this.installedManifestVersion,
-    })) {
-      return null;
-    }
-    if (isUpdateReminderSuppressed(latest, this.updateSnooze, Date.now())) {
-      return null;
-    }
-    return { latest, current };
-  }
-
-  /**
-   * The running manifest version only advances on reload; the copy on disk
-   * advances the moment an update lands (host update awaiting reload, manual
-   * copy, self-sync download). Reading it lets the reminder retire as soon as
-   * the files are in place instead of pointing at an update the host can no
-   * longer offer. Read failures keep the last known value and never suppress.
-   */
-  private refreshInstalledManifestVersion(force = false): void {
-    if (this.unloaded || this.installedManifestVersionReading) return;
-    // Only the reminder's own gate needs this read: once the running version
-    // matches the published release no row can show, so an idle device does
-    // no extra folder reads.
-    const latest = this.updateLastKnownLatest;
-    if (!latest || !isNewerVersion(latest, this.manifest.version)) return;
-    const now = Date.now();
-    if (!force && now - this.installedManifestVersionReadAt < INSTALLED_MANIFEST_REREAD_MS) {
-      return;
-    }
-    this.installedManifestVersionReadAt = now;
-    this.installedManifestVersionReading = true;
-    const manifestFile = getEasySyncInstalledManifestFile(
-      getConfigDir(this.app.vault),
-      this.manifest.id,
-      this.manifest.dir,
-    );
-    let read: Promise<string>;
-    try {
-      read = this.app.vault.adapter.read(manifestFile);
-    } catch {
-      this.installedManifestVersionReading = false;
-      return;
-    }
-    void read.then(
-      (text) => {
-        this.installedManifestVersionReading = false;
-        if (this.unloaded) return;
-        const version = parseManifestVersion(text);
-        if (version === this.installedManifestVersion) return;
-        const wasVisible = this.computeUpdatePromptState() !== null;
-        this.installedManifestVersion = version;
-        if (version !== null && version !== this.manifest.version) {
-          this.diag.log("lifecycle", "installed manifest version differs from running", {
-            installed: version,
-            current: this.manifest.version,
-          });
-        }
-        if ((this.computeUpdatePromptState() !== null) !== wasVisible) {
-          this.syncView?.render();
-          this.settingsTab?.refreshSyncState();
-        }
-      },
-      () => {
-        // Unreadable folder state (plugin being replaced, permissions): the
-        // reminder keeps its previous decision and the next read retries.
-        this.installedManifestVersionReading = false;
-      },
-    ).catch(() => {
-      // A render torn down mid-read must not surface as an unhandled rejection.
-      this.installedManifestVersionReading = false;
-    });
-  }
-
-  /** 「去更新」：stateless handoff to the host's own plugin detail page.
-   *  The sidebar row must stay until the update actually runs or a snooze is
-   *  confirmed (行不清规则) — this method intentionally mutates nothing. The
-   *  host updater downloads in the background, so keep the fast disk watch
-   *  armed for the whole handoff instead of the ordinary short window. */
   openUpdatePage(): void {
-    if (this.computeUpdatePromptState() !== null) {
-      this.ensureUpdatePromptWatch(UPDATE_PROMPT_WATCH_UPDATE_PAGE_WINDOW_MS);
-    }
-    window.open(`obsidian://show-plugin?id=${encodeURIComponent(this.manifest.id)}`);
+    this.updateReminderController.openUpdatePage();
   }
 
-  /** Arm/renew the 1s installed-manifest watch. Only meaningful while the row
-   *  can show: kills itself on the first tick where the prompt is gone, when
-   *  the deadline passes, or on unload. Ticks are skipped while the document
-   *  is hidden; the next visible interaction re-arms through the event hooks. */
-  private ensureUpdatePromptWatch(
-    windowMs = UPDATE_PROMPT_WATCH_WINDOW_MS,
-  ): void {
-    if (this.unloaded) return;
-    // A full round owns the surface and hides the row; polling its disk
-    // version then is pure waste. The round-end render re-arms if needed.
-    if (this.syncExecutor?.isRunning === true || this.isSyncEntryInProgress) {
-      this.stopUpdatePromptWatch();
-      return;
-    }
-    const until = Date.now() + windowMs;
-    this.updatePromptWatchUntil = Math.max(this.updatePromptWatchUntil, until);
-    if (this.updatePromptWatchTimer !== null) return;
-    this.updatePromptWatchTimer = window.setInterval(() => {
-      if (this.unloaded || Date.now() > this.updatePromptWatchUntil) {
-        this.stopUpdatePromptWatch();
-        return;
-      }
-      if (
-        typeof document !== "undefined"
-        && document.visibilityState === "hidden"
-      ) {
-        return;
-      }
-      this.refreshUpdatePromptFromDisk();
-      if (this.computeUpdatePromptState() === null) {
-        this.stopUpdatePromptWatch();
-      }
-    }, UPDATE_PROMPT_WATCH_INTERVAL_MS);
-  }
-
-  private stopUpdatePromptWatch(): void {
-    if (this.updatePromptWatchTimer !== null) {
-      window.clearInterval(this.updatePromptWatchTimer);
-      this.updatePromptWatchTimer = null;
-    }
-    this.updatePromptWatchUntil = 0;
-  }
-
-  /** Re-arm the fast watch after an interaction that commonly precedes a host
-   *  update (focus/visibility/layout/pointer). No-op when no row can show. */
-  private armUpdatePromptWatchIfVisible(): void {
-    if (this.computeUpdatePromptState() !== null) {
-      this.ensureUpdatePromptWatch();
-    }
-  }
-
-  /**
-   * Inline release notes for the update row (2026-11-27). Reads once per
-   * published latest, only when the row actually renders; a cached result
-   * makes later renders immediate. A failed read is a row-local error with
-   * explicit retry / browser exits — never a Notice.
-   */
   ensureUpdateNotes(latest: string): UpdateNotesDisplayState {
-    const state = resolveUpdateNotesDisplayState({
-      latest,
-      cache: this.updateNotesCache,
-      error: this.updateNotesError,
-    });
-    if (
-      this.updateNotesCache?.latest !== latest
-      && this.updateNotesError?.latest !== latest
-      && this.updateNotesLoad?.latest !== latest
-    ) {
-      this.startUpdateNotesLoad(latest);
-    }
-    return state;
+    return this.updateReminderController.ensureUpdateNotes(latest);
   }
 
   retryUpdateNotes(latest: string): void {
-    if (this.updateNotesLoad?.latest === latest) return;
-    this.updateNotesError = null;
-    this.startUpdateNotesLoad(latest);
-    this.syncView?.refreshUpdateNotes(latest);
-  }
-
-  private startUpdateNotesLoad(latest: string): void {
-    this.updateNotesLoad = { latest };
-    void fetchPendingUpdateNotes(
-      (opts) => requestUrl(opts),
-      this.manifest.version,
-      latest,
-    )
-      .then((notes) => {
-        // The fetch can outlive the plugin (unload during flight): a stale
-        // continuation must not write bookkeeping or refresh a dead view.
-        if (this.unloaded) return;
-        if (notes === null) {
-          this.updateNotesError = { latest };
-          this.diag.log("lifecycle", "update notes unavailable", { latest });
-          return;
-        }
-        this.updateNotesCache = { latest, notes };
-        this.updateNotesError = null;
-        this.diag.log("lifecycle", "update notes loaded", {
-          latest,
-          count: notes.length,
-        });
-      })
-      .catch(() => {
-        if (!this.unloaded) this.updateNotesError = { latest };
-      })
-      .finally(() => {
-        if (this.updateNotesLoad?.latest === latest) this.updateNotesLoad = null;
-        if (this.unloaded) return;
-        // Local patch only: the update row is rebuilt by its own render path,
-        // so a notes read must not trigger a full sync-view render (which
-        // would also reset the sidebar scroll position).
-        this.syncView?.refreshUpdateNotes(latest);
-      });
+    this.updateReminderController.retryUpdateNotes(latest);
   }
 
   snoozeUpdateReminder(choice: "snooze" | "skipVersion"): void {
-    const latest = this.updateLastKnownLatest;
-    if (!latest) return;
-    this.updateSnooze = {
-      version: latest,
-      until: choice === "snooze" ? Date.now() + SNOOZE_DURATION_MS : null,
-    };
-    saveUpdateCheckState(this.updateDeviceStorage(), {
-      snooze: { ...this.updateSnooze },
-    });
-    this.syncView?.render();
+    this.updateReminderController.snoozeUpdateReminder(choice);
   }
 
-  /** Startup-tail + 24h-cycle check. lastKnownLatest persists the prompt
-   *  across restarts even when the throttle skips the network call; a failed
-   *  round leaves lastCheckAt untouched and is retried after one hour (still
-   *  silent) instead of waiting the regular 24h cycle. A cold start checks
-   *  again once the last success is at least one hour old, so a release that
-   *  landed while the app was closed does not wait for the full daily window;
-   *  the in-session timer keeps the plain 24h cadence. Bookkeeping persists
-   *  via the official App localStorage API (not the plugin data file) so a
-   *  routine write can never drift a V2 migration input digest mid-activation
-   *  (issue #18). */
   private runUpdateCheckFlow(options: { coldStart?: boolean } = {}): void {
-    void (async () => {
-      const now = Date.now();
-      const intervalMs = options.coldStart === true
-        ? UPDATE_CHECK_COLD_START_INTERVAL_MS
-        : UPDATE_CHECK_INTERVAL_MS;
-      let nextDelayMs = UPDATE_CHECK_INTERVAL_MS;
-      if (isUpdateCheckDue(this.updateLastCheckAt, now, intervalMs)) {
-        const latest = await fetchLatestStableVersion((opts) =>
-          requestUrl(opts),
-        );
-        // The fetch can outlive the plugin (unload during flight); a stale
-        // continuation must not write bookkeeping, re-render, or re-arm the
-        // 24h timer on a dead instance.
-        if (this.unloaded) return;
-        if (latest !== null) {
-          this.updateLastKnownLatest = latest;
-          this.updateLastCheckAt = now;
-          saveUpdateCheckState(this.updateDeviceStorage(), {
-            lastCheckAt: now,
-            lastKnownLatest: latest,
-          });
-          this.diag.log("lifecycle", "update check found release", {
-            latest,
-            current: this.manifest.version,
-            trigger: options.coldStart === true ? "cold-start" : "timer",
-          });
-        } else {
-          this.diag.log("lifecycle", "update check unavailable; retry scheduled", {
-            retryInMs: resolveNextUpdateCheckDelay(null),
-          });
-        }
-        nextDelayMs = resolveNextUpdateCheckDelay(latest);
-      } else {
-        // Skipped round: wake at the actual throttle boundary instead of
-        // pushing the next check a full interval past "now".
-        nextDelayMs = resolveSkippedUpdateCheckDelay(
-          this.updateLastCheckAt ?? now,
-          now,
-          intervalMs,
-        );
-      }
-      this.syncView?.render();
-      this.scheduleNextUpdateCheck(nextDelayMs);
-    })().catch(() => undefined);
+    this.updateReminderController.runUpdateCheckFlow(options);
   }
 
-  /** Vault-scoped device storage for the update-reminder bookkeeping via the
-   *  official App localStorage API — never the synced plugin data file, whose
-   *  whole content is bound into the V2 migration input digest. Hosts without
-   *  the API (bare test harnesses) keep the state in memory only. */
-  private updateDeviceStorage(): UpdateCheckStorage | null {
-    if (
-      typeof this.app.loadLocalStorage !== "function"
-      || typeof this.app.saveLocalStorage !== "function"
-    ) {
-      return null;
-    }
-    return {
-      getItem: (key) => {
-        const value = this.app.loadLocalStorage(key) as unknown;
-        return typeof value === "string" ? value : null;
-      },
-      setItem: (key, value) => this.app.saveLocalStorage(key, value),
-    };
+  private refreshInstalledManifestVersion(force = false): void {
+    this.updateReminderController.refreshInstalledManifestVersion(force);
   }
 
-  private scheduleNextUpdateCheck(
-    delayMs: number = UPDATE_CHECK_INTERVAL_MS,
-  ): void {
-    if (this.updateCheckTimer !== null) window.clearTimeout(this.updateCheckTimer);
-    this.updateCheckTimer = window.setTimeout(() => {
-      this.updateCheckTimer = null;
-      this.runUpdateCheckFlow();
-    }, delayMs);
+  private armUpdatePromptWatchIfVisible(): void {
+    this.updateReminderController.armUpdatePromptWatchIfVisible();
+  }
+
+  private stopUpdatePromptWatch(): void {
+    this.updateReminderController.stopUpdatePromptWatch();
   }
 
   onunload(): void {
@@ -2465,12 +2193,9 @@ export default class EasySyncPlugin extends Plugin {
     // The projection patches host methods, so it must be restored before
     // anything else can observe a half-removed plugin.
     this.cloudOnlyController.unload();
+    this.cloudActivationController.dispose();
     this.unloaded = true;
-    if (this.updateCheckTimer !== null) {
-      window.clearTimeout(this.updateCheckTimer);
-      this.updateCheckTimer = null;
-    }
-    this.stopUpdatePromptWatch();
+    this.updateReminderController.dispose();
     this.startupPerformance.cancel();
     this.diag.log("lifecycle", "unloading");
     this.lanController.unload();
@@ -2592,6 +2317,7 @@ export default class EasySyncPlugin extends Plugin {
     return await this.webDavConnectionController.openWebDavConfig();
   }
 
+  /** 侧栏一次性动作入口仍在装配根保留同名包装：reviewed 行与测试 spy 经此进入。 */
   private async runSideActionIntent(
     path: string,
     failureKey:
@@ -2606,195 +2332,28 @@ export default class EasySyncPlugin extends Plugin {
       | "notice.mutationResolution.failed",
     action: (executor: SyncExecutor, state: StateManager) => Promise<void>,
     requireIdleSideActions = false,
-    /** A confirmed batch waits for a round that is already running instead of
-     *  bouncing off it: the executor drains that round before it takes the
-     *  side-action queue (iOS 2026-10-27, 2,000 confirmed rows dropped by a
-     *  1–5 s round). Every other blocker keeps the ordinary busy notice. */
     tolerateRunningRound = false,
   ): Promise<boolean> {
-    const executor = this.syncExecutor;
-    const state = this.state;
-    if (!executor || !state) return false;
-
-    const rejectBusy = (): boolean => {
-      if (
-        (
-          this.opLock === null
-          || (tolerateRunningRound && this.opLock === "sync")
-        )
-        && (tolerateRunningRound || !executor.isRunning)
-        && (!requireIdleSideActions || !executor.hasSideActionsInFlight)
-      ) {
-        return false;
-      }
-      // The reason must name the actual blocker: a running round, the exact
-      // lock holder, or another in-flight side action. One generic sentence
-      // for all three read as a lie while the bar looked idle.
-      const reason = executor.isRunning && !tolerateRunningRound
-        ? this.i18n.t("result.alreadyRunning")
-        : this.opLock !== null
-          ? this.i18n.t("result.lockBusyWithHolder", {
-              holder: this.i18n.t(this.opHolderNameKey(this.opLock)),
-            })
-          : this.i18n.t("result.lockBusy");
-      this.noticeCenter.show({
-        key: `side-action-gateway:busy:${path}`,
-        message: this.i18n.t(failureKey, {
-          path,
-          reason,
-        }),
-        priority: NOTICE_PRIORITY.attention,
-        className: "easy-sync-notice-action",
-      });
-      return true;
-    };
-
-    try {
-      await this.ensureStateLoaded();
-      if (rejectBusy()) return false;
-      if (state.hasV2StateLoadRecoveryBlock) {
-        this.noticeCenter.show({
-          key: "side-action-gateway:v2-state-load-blocked",
-          message: this.i18n.t("result.v2StateLoadBlocked"),
-          priority: NOTICE_PRIORITY.critical,
-          className: "easy-sync-notice-action",
-          category: "safety",
-        });
-        return false;
-      }
-      if (state.hasV2RemoteScopeRecovery) {
-        this.noticeCenter.show({
-          key: "side-action-gateway:v2-scope-recovery-pending",
-          message: this.i18n.t("result.v2ScopeRecoveryPending"),
-          priority: NOTICE_PRIORITY.critical,
-          className: "easy-sync-notice-action",
-          category: "safety",
-        });
-        return false;
-      }
-      if (state.isV2StateActive === false) {
-        this.noticeCenter.show({
-          key: "side-action-gateway:v2-migration-required",
-          message: this.i18n.t("notice.v2MigrationRequired"),
-          priority: NOTICE_PRIORITY.attention,
-          className: "easy-sync-notice-action",
-          category: "safety",
-        });
-        return false;
-      }
-      const blockedNotice = vaultNameSideActionBlockedNotice(this.i18n.t.bind(this.i18n), state.pendingIssues);
-      if (blockedNotice) { this.noticeCenter.show(blockedNotice); return false; }
-      if (!await this.checkAccountBinding()) return false;
-      if (rejectBusy()) return false;
-      const hadPendingDecision =
-        (state.pendingIssues?.length ?? 0) > 0
-        || (state.pendingConflicts?.length ?? 0) > 0
-        || (state.pendingRemoteDeletes?.length ?? 0) > 0;
-      await action(executor, state);
-      await this.maybeResumeAutoSyncAfterResolvedDecisions(
-        state,
-        executor,
-        hadPendingDecision,
-      );
-      this.updateStatusBar();
-      this.syncView?.render();
-      this.settingsTab?.refreshSyncState();
-      return true;
-    } catch (error) {
-      const reason = describeError(error);
-      this.diag.warn("execute", `side-action gateway failed — ${path}`, reason);
-      this.noticeCenter.show({
-        key: `side-action-gateway:failed:${path}`,
-        message: this.i18n.t(failureKey, { path, reason }),
-        priority: NOTICE_PRIORITY.failure,
-        className: "easy-sync-notice-action",
-      });
-      this.updateStatusBar();
-      this.syncView?.render();
-      this.settingsTab?.refreshSyncState();
-      return false;
-    }
-  }
-
-  /**
-   * Legacy conflict-owned automatic pause cleanup. New runs never pause on
-   * conflicts (2026-09-01 decision), but a pause persisted by an older build
-   * may still exist when pending decisions settle. Release it only when the
-   * latest conflicted history entry is the sole pause owner — every other
-   * blocker (errors, review, recovery, auth) keeps the pause intact.
-   */
-  private async maybeResumeAutoSyncAfterResolvedDecisions(
-    state: StateManager,
-    executor: SyncExecutor,
-    hadPendingDecision: boolean,
-  ): Promise<void> {
-    if (
-      !hadPendingDecision
-      || !this.autoSyncPaused
-      || executor.isRunning
-      || executor.hasSideActionsInFlight
-      || state.planReviewActive
-      || (state.pendingIssues?.length ?? 0) > 0
-      || (state.pendingConflicts?.length ?? 0) > 0
-      || (state.pendingRemoteDeletes?.length ?? 0) > 0
-      || state.hasV2StateLoadRecoveryBlock
-      || state.hasV2RemoteScopeRecovery
-      || this.getMutationRecoveryDisplayState() !== null
-    ) return;
-
-    const latestHistory = state.syncHistory[0];
-    if (
-      !latestHistory
-      || latestHistory.status !== "partial"
-      || latestHistory.errors !== 0
-      || latestHistory.conflicts <= 0
-      || (latestHistory.recovery !== undefined
-        && latestHistory.recovery.state !== "recovered")
-    ) return;
-
-    this.autoSyncPaused = false;
-    try {
-      await this.saveSyncSettings();
-    } catch (error) {
-      this.autoSyncPaused = true;
-      this.diag.warn(
-        "state",
-        "failed to release legacy conflict-owned automatic pause after pending decisions settled",
-        error,
-      );
-      return;
-    }
-    this.startAutoSync();
-    this.diag.log(
-      "execute",
-      "released legacy conflict-owned automatic pause after pending decisions settled",
-      { historyId: latestHistory.id, mutations: 0 },
+    return await this.sideActionController.runSideActionIntent(
+      path,
+      failureKey,
+      action,
+      requireIdleSideActions,
+      tolerateRunningRound,
     );
   }
 
   resolveConflictKeepLocal(path: string): Promise<boolean> {
-    return this.runSideActionIntent(
-      path,
-      "notice.conflict.failed",
-      (executor) => executor.resolveConflictKeepLocal(path),
-    );
+    return this.sideActionController.resolveConflictKeepLocal(path);
   }
 
   /** Keep the local path and save the cloud version as a same-folder copy. */
   resolveConflictKeepBoth(path: string): Promise<boolean> {
-    return this.runSideActionIntent(
-      path,
-      "notice.conflict.failed",
-      (executor) => executor.resolveConflictKeepBoth(path),
-    );
+    return this.sideActionController.resolveConflictKeepBoth(path);
   }
 
   resolveConflictKeepRemote(path: string): Promise<boolean> {
-    return this.runSideActionIntent(
-      path,
-      "notice.conflict.failed",
-      (executor) => executor.resolveConflictKeepRemote(path),
-    );
+    return this.sideActionController.resolveConflictKeepRemote(path);
   }
 
   /** 冲突批量在飞方向；侧栏重挂时按它恢复对应按钮的加载态。 */
@@ -2802,292 +2361,54 @@ export default class EasySyncPlugin extends Plugin {
     return this.conflictBatchDirection;
   }
 
-  /**
-   * 冲突批量：整批只过一次 side-action 忙碌门，逐项仍走现役逐条安全链。
-   * 方向先落位再进等待，自动同步在准备期就能看见并让路。
-   */
   resolveConflictsKeepLocal(paths: readonly string[]): Promise<boolean> {
-    return this.runConflictBatch(paths, "local");
+    return this.sideActionController.resolveConflictsKeepLocal(paths);
   }
 
   resolveConflictsKeepRemote(paths: readonly string[]): Promise<boolean> {
-    return this.runConflictBatch(paths, "remote");
-  }
-
-  private async runConflictBatch(
-    paths: readonly string[],
-    direction: "local" | "remote",
-  ): Promise<boolean> {
-    const requested = [...new Set(paths)].sort((left, right) =>
-      left.localeCompare(right));
-    if (requested.length === 0 || this.conflictBatchDirection !== null) {
-      return false;
-    }
-    this.conflictBatchDirection = direction;
-    try {
-      return await this.runSideActionIntent(
-        requested[0],
-        "notice.conflict.failed",
-        (executor) => direction === "local"
-          ? executor.resolveConflictsKeepLocal(requested)
-          : executor.resolveConflictsKeepRemote(requested),
-      );
-    } finally {
-      this.conflictBatchDirection = null;
-    }
+    return this.sideActionController.resolveConflictsKeepRemote(paths);
   }
 
   reconcileIdenticalConflict(
     path: string,
     proof: ReviewedContentEqualityProof,
   ): Promise<boolean> {
-    return this.runSideActionIntent(
-      path,
-      "notice.conflict.failed",
-      (executor) => executor.reconcileIdenticalConflict(path, proof),
-    );
+    return this.sideActionController.reconcileIdenticalConflict(path, proof);
   }
 
-  /**
-   * Confirm one cloud-deletion follow row.
-   *
-   * Both file and folder rows write their device-local decision record and
-   * join the same side-action batch; the record is the crash/failure net and
-   * is pruned once the queued batch deletes the rows.
-   */
   async confirmRemoteDelete(path: string): Promise<boolean> {
-    await this.ensureStateLoaded();
-    return this.confirmLocalDeletePaths([path]);
+    return await this.sideActionController.confirmRemoteDelete(path);
   }
 
-  /**
-   * Write the device-local confirmation facts for the requested rows, then
-   * enqueue the whole batch into the side-action queue (files first, folders
-   * after). A round that is already running is waited out inside the queued
-   * task - no second plan round is started. The decision records are the
-   * crash/failure net only: if the queued batch never runs, the next plan
-   * converts the same rows; once the batch deletes them the records prune.
-   */
-  private async confirmLocalDeletePaths(
-    paths: readonly string[],
-  ): Promise<boolean> {
-    const state = this.state;
-    if (!state) return false;
-    // A running sync round must not drop a confirmed batch (the 2,000-row iOS
-    // case), but any other operation lock (reset, auth, another lifecycle
-    // owner) still closes this entry. Reading/writing the decision is local
-    // and does not take the side-action queue.
-    if (this.opLock !== null && this.opLock !== "sync") {
-      const holder = this.i18n.t(this.opHolderNameKey(this.opLock));
-      this.noticeCenter.show({
-        key: `local-delete-decision:busy:${paths[0] ?? ""}`,
-        message: this.i18n.t("notice.delete.failed", {
-          reason: this.i18n.t("result.lockBusyWithHolder", { holder }),
-        }),
-        priority: NOTICE_PRIORITY.attention,
-        className: "easy-sync-notice-action",
-      });
-      return false;
-    }
-    const pendingRows = Array.isArray(state.pendingRemoteDeletes)
-      ? state.pendingRemoteDeletes
-      : [];
-    const requested = new Set(paths);
-    const pending = pendingRows.filter((item) => requested.has(item.path));
-    if (pending.length === 0) return false;
-    // Decisions are a V2 plan input. Every pre-V2 or recovery-blocked case
-    // keeps the existing side-action exit, so a record can never be written
-    // in a state whose plan path cannot consume it.
-    const canUseDecisions = state.isV2StateActive === true
-      && state.hasV2StateLoadRecoveryBlock !== true
-      && state.hasV2RemoteScopeRecovery !== true;
-    const decisionScope = canUseDecisions
-      ? this.getLocalDeleteDecisionScope()
-      : null;
-    const folderRecordToken = decisionScope
-      ? localFolderDeleteDecisionRecordToken(decisionScope)
-      : null;
-    const decisionGroups = new Map<string, {
-      kind: "file" | "folder";
-      paths: string[];
-      hashes: string[];
-    }>();
-    for (const item of pending) {
-      if (!canUseDecisions) continue;
-      if (item.folder) {
-        // A folder row carries a committed anchor instead of a file decision
-        // token. Only the row the user actually saw (requiresConfirmation)
-        // can be recorded, and only inside the bound scope.
-        const hash = decisionScope && item.requiresConfirmation === true
-          ? localFolderDeleteDecisionPathHash(item, decisionScope)
-          : null;
-        if (!folderRecordToken || hash === null) continue;
-        const group = decisionGroups.get(folderRecordToken) ?? {
-          kind: "folder" as const,
-          paths: [],
-          hashes: [],
-        };
-        group.paths.push(item.path);
-        group.hashes.push(hash);
-        decisionGroups.set(folderRecordToken, group);
-        continue;
-      }
-      const token = item.decisionToken;
-      if (!isSyncDecisionTokenLike(token)) continue;
-      const recordToken = localDeleteDecisionRecordToken(token);
-      const group = decisionGroups.get(recordToken) ?? {
-        kind: "file" as const,
-        paths: [],
-        hashes: [],
-      };
-      group.paths.push(item.path);
-      group.hashes.push(localDeleteDecisionPathHash(token, item.path));
-      decisionGroups.set(recordToken, group);
-    }
-    if (decisionGroups.size > 0) {
-      try {
-        for (const [recordToken, group] of decisionGroups) {
-          await state.addLocalDeleteDecisions({
-            kind: group.kind,
-            recordToken,
-            paths: group.paths,
-            hashes: group.hashes,
-          });
-        }
-      } catch (error) {
-        const reason = describeError(error);
-        this.diag.warn(
-          "state",
-          "failed to record a local delete decision",
-          reason,
-        );
-        this.noticeCenter.show({
-          key: "local-delete-decision:failed",
-          message: this.i18n.t("notice.delete.failed", { reason }),
-          priority: NOTICE_PRIORITY.failure,
-          className: "easy-sync-notice-action",
-        });
-        return false;
-      }
-    }
-    // 确认＝入列（2026-10-27 用户拍板）：整批一次送入现役 side-action 队列，
-    // 文件先、文件夹后；正有轮在跑时批次排在轮后，由队列任务等待执行，不再
-    // 开第二轮计划。决定记录只在入列失败/崩溃后由计划兜底，不在本路径执行。
-    const enqueueOk = await this.runSideActionIntent(
-      pending[0].path,
-      "notice.delete.failed",
-      (executor) =>
-        executor.confirmRemoteDeletes(pending.map((item) => item.path)),
-      false,
-      true,
-    );
-    if (!enqueueOk && decisionGroups.size === 0) return false;
-    this.updateStatusBar();
-    this.syncView?.render();
-    this.settingsTab?.refreshSyncState();
-    return true;
-  }
-
-  /**
-   * Bound scope for device-local folder decision facts. It uses the same
-   * committed scope the plan seals against; a missing state/scope keeps the
-   * folder row on its existing side-action exit.
-   */
   getLocalDeleteDecisionScope(): LocalDeleteDecisionScopeV1 | null {
-    const state = this.state;
-    if (!state?.isV2StateActive) return null;
-    const scope = state.remoteScope;
-    const accountId = state.boundAccountId;
-    if (!scope || !accountId) return null;
-    return {
-      vaultName: this.app.vault.getName(),
-      accountId,
-      scope,
-    };
+    return this.sideActionController.getLocalDeleteDecisionScope();
   }
 
   /** 片④ 单向模式：把一条本机独有条目上传到云端（侧栏「上传到云端」）。 */
   uploadLocalOnlyEntry(targetPath: string): Promise<boolean> {
-    return this.runSideActionIntent(
-      targetPath,
-      "notice.delete.failed",
-      (executor) => executor.uploadLocalOnlyEntry(targetPath),
-    );
+    return this.sideActionController.uploadLocalOnlyEntry(targetPath);
   }
 
-  /**
-   * 件② 批量行「全部上传」：逐条走现役上行链，逐条成功提示关掉（同
-   * `confirmRemoteDeletes` 先例）。确认弹框已经在侧栏问过，这里不另弹总入队
-   * 提示——行上的加载态与逐条失败提示已经说明系统在处理。
-   */
   uploadLocalOnlyEntries(targetPaths: readonly string[]): Promise<boolean> {
-    const requestedPaths = [...new Set(targetPaths)];
-    if (requestedPaths.length === 0) return Promise.resolve(false);
-    return this.runSideActionIntent(
-      requestedPaths[0],
-      "notice.delete.failed",
-      (executor) => executor.uploadLocalOnlyEntries(requestedPaths),
-    );
+    return this.sideActionController.uploadLocalOnlyEntries(targetPaths);
   }
 
   /** 件② 批量行「全部留在本机」：一次写入整批忽略记忆（只影响提醒）。 */
   async ignoreLocalOnlyEntries(targetPaths: readonly string[]): Promise<void> {
-    const state = this.state;
-    if (!state || this.syncDirection !== "one-way") return;
-    await state.ignoreLocalOnlyPaths(targetPaths);
-    this.updateStatusBar();
-    this.syncView?.render();
-    this.settingsTab?.refreshSyncState();
+    return await this.sideActionController.ignoreLocalOnlyEntries(targetPaths);
   }
 
-  /**
-   * 件③ 反转入口的两个事实：面板看不见、但仍在记录族里的被忽略条目数
-   * （记录已退场的旧忽略项不计——它们本来就不会回来）。
-   */
   getIgnoredLocalOnlyCount(): number {
-    const state = this.state;
-    if (!state || this.syncDirection !== "one-way") return 0;
-    return countLocalOnlyRowFacts({
-      rows: projectLocalOnlyEntryRowsV1({
-        copies: state.localOnlyCopyEntries,
-        created: state.localOnlyCreatedEntries,
-      }),
-      memory: state.localOnlyIgnoreMemory,
-    }).dismissed;
+    return this.sideActionController.getIgnoredLocalOnlyCount();
   }
 
   /** 件③ 反转入口「放回同步面板」：清空忽略记忆，条目回到同步面板。 */
   async clearLocalOnlyIgnores(): Promise<void> {
-    const state = this.state;
-    if (!state || this.syncDirection !== "one-way") return;
-    const returning = this.getIgnoredLocalOnlyCount();
-    if (returning === 0) return;
-    await state.clearAllLocalOnlyIgnorePaths();
-    this.noticeCenter.show({
-      key: "local-only-ignored:reminded",
-      message: this.i18n.t("notice.localOnly.reminded", { count: returning }),
-      priority: NOTICE_PRIORITY.action,
-    });
-    this.updateStatusBar();
-    this.syncView?.render();
-    this.settingsTab?.refreshSyncState();
+    return await this.sideActionController.clearLocalOnlyIgnores();
   }
 
   async confirmRemoteDeletes(paths: readonly string[]): Promise<boolean> {
-    const requestedPaths = [...new Set(paths)];
-    if (requestedPaths.length === 0) return false;
-    // 批量删除确认后先弹一条总入队提示，避免用户误以为系统卡死。提示走
-    // ambient 过滤（遵循「通知横幅」设置），用户关闭提示时不弹；处理中
-    // 不再重复提示，进度由侧栏顶部进度展示承接。
-    this.noticeCenter.show({
-      key: "side-action:batch-delete:queueing",
-      message: this.i18n.t("notice.delete.queueing"),
-      priority: NOTICE_PRIORITY.action,
-      category: "ambient",
-      className: "easy-sync-notice-action",
-    });
-    await this.ensureStateLoaded();
-    return this.confirmLocalDeletePaths(requestedPaths);
+    return await this.sideActionController.confirmRemoteDeletes(paths);
   }
 
   async getEmptyFolderResolutionSnapshot(
@@ -3706,30 +3027,7 @@ export default class EasySyncPlugin extends Plugin {
     this.lastRoundDownloaded = Math.max(0, result.downloaded ?? 0);
     this.lanController.pokeWatcher();
     if (this.rsAdoptionMarker && this.state?.isV2StateActive === true) {
-      // The adoption choice is baked into the committed V2 authority; the
-      // device-local marker has served its purpose.
-      this.rsAdoptionMarker = null;
-      await this.updatePluginData((data) => {
-        delete data[KEY_RS_ADOPTION_MARKER];
-      });
-      this.diag.log(
-        "state",
-        "Remotely Save adoption marker cleared after authority commit",
-        { mutations: 0 },
-      );
-      // Journey 幕4: the adoption has been digested by the authority — this
-      // is the one correct moment for the completion reminder. Sent on an
-      // 8s delay because the round-result notice (shown by handleSyncResult
-      // right after this funnel returns) always preempts an immediate show.
-      this.rsMigrationCompletionNoticeTimer = compatSetTimeout(() => {
-        this.rsMigrationCompletionNoticeTimer = null;
-        this.noticeCenter?.show({
-          key: "rs-migration-completed",
-          message: this.i18n.t("rsMigration.completedNotice"),
-          priority: NOTICE_PRIORITY.info,
-          durationMs: 8_000,
-        });
-      }, 8_000);
+      await this.clearRsAdoptionMarkerAfterAuthorityCommit();
     }
     const localIgnores = result.communityPluginLocalIgnores;
     if (
@@ -4577,6 +3875,9 @@ export default class EasySyncPlugin extends Plugin {
     await this.ensureSettingsLoaded();
     if (this._stateLoaded || !this.state) return;
     this.stateLoadPromise ??= this.state.load().then(async () => {
+      // M1: a load that settles after unload must not show notices, seed
+      // participation, or continue with status/settings work.
+      if (this.unloaded) return;
       if (this.state?.consumeCommunityPluginEnablementRetiredThisLoad()) {
         this.noticeCenter.show({
           key: "community-plugin-enablement-retired",
@@ -4588,6 +3889,7 @@ export default class EasySyncPlugin extends Plugin {
       try {
         await this.ensureCommunityPluginParticipationInitialized();
       } catch (error) {
+        if (this.unloaded) return;
         // File/content sync can remain available, but the community-plugin
         // scope fails closed until its device-local intent can be loaded.
         this.applyCommunityPluginParticipationProjection(
@@ -4599,6 +3901,7 @@ export default class EasySyncPlugin extends Plugin {
           describeError(error),
         );
       }
+      if (this.unloaded) return;
       this._stateLoaded = true;
       // A pause persisted by an older build because of pending conflicts
       // (conflicts no longer pause automatic sync, 2026-09-01) is stale once
@@ -4853,18 +4156,12 @@ export default class EasySyncPlugin extends Plugin {
     this.syncView?.render();
   }
 
-  /** EasySync repository join offer (carrier 20261003-2128 §五.3, R1). Runs at
-   *  first-sync triggers when this vault has never synced: a read-only cloud
-   *  scan looks for EasySync repositories; when every one of them differs
-   *  from this vault's name (byte-for-byte — case-only differences included)
-   *  the offer names the count, and "join" opens the repository-name list
-   *  (pre-loaded from the same scan); closing the list returns to the offer.
-   *  Detection is a gain, not a safety gate: failures log and fall through to
-   *  the plain first sync. "abort" ends this round with the choice preserved
-   *  (the next first-sync trigger re-detects, no extra state involved).
-   *  `prefetched` lets the first-sync entry run this read-only scan in parallel
-   *  with the Remotely Save detection（2026-10-10 R4：两段串行等待实测合计约
-   *  10 秒，并发后取两者最大值）。 */
+  /** First-sync join offer (carrier 20261003-2128 §五.3, R1). Before an offer
+   *  or detection fallback, resolve the exact live-name state: a joinable
+   *  repository continues, only a confirmed free name is offered for fresh
+   *  creation, and an unknown state aborts without claiming occupancy. Out-of-
+   *  band detection errors still log; `prefetched` overlaps this read-only scan
+   *  with Remotely Save detection (2026-10-10 R4). */
   private async maybeOfferExistingVaultJoin(
     prefetched?: Promise<EasySyncRepositoryDetection> | null,
   ): Promise<"continue" | "abort"> {
@@ -4887,23 +4184,22 @@ export default class EasySyncPlugin extends Plugin {
       }
       this.diag.warn(
         "state",
-        "EasySync repository detection failed; the plain first sync proceeds",
+        "EasySync repository detection failed; checking the exact vault name before continuing",
         describeError(error),
       );
-      if (!await this.vaultNameAvailableForFreshCreation(vaultName)) return "abort";
-      return "continue";
+      const decision = await this.firstSyncVaultNameDecision(vaultName);
+      return decision === "join-existing" || decision === "create-fresh" || decision === "resume-incomplete" ? "continue" : "abort";
     }
-    if (detection.kind !== "others") {
-      if (
-        detection.kind === "none"
-        && !await this.vaultNameAvailableForFreshCreation(vaultName)
-      ) {
-        return "abort";
-      }
-      return "continue";
+    if (detection.kind === "same-name") return "continue";
+    if (detection.kind === "none") {
+      const decision = await this.firstSyncVaultNameDecision(vaultName);
+      return decision === "join-existing" || decision === "create-fresh" || decision === "resume-incomplete" ? "continue" : "abort";
     }
     const repositories = detection.repositories;
     if (repositories.some((name) => name === vaultName)) return "continue";
+    const decision = await this.firstSyncVaultNameDecision(vaultName);
+    if (decision === "join-existing" || decision === "resume-incomplete") return "continue";
+    if (decision !== "create-fresh") return "abort";
     this.diag.log(
       "state",
       "EasySync join offer shown for a never-synced vault",
@@ -4955,6 +4251,12 @@ export default class EasySyncPlugin extends Plugin {
     return false;
   }
 
+  private firstSyncVaultNameDecision(name: string) {
+    return resolveFirstSyncVaultNameForEntry({
+      controller: this.vaultNameFollowing, app: this.app, name, t: this.t,
+      noticeCenter: this.noticeCenter, diag: this.diag, isCancelled: () => this.entryCancelController?.signal.aborted === true,
+    });
+  }
   /** User chose restore/adopt for a cloud folder renamed outside EasySync. */
   async resolveVaultNameExternalChoice(choice: "restore" | "adopt"): Promise<void> {
     const controller = this.vaultNameFollowing;
@@ -5831,6 +5133,8 @@ export default class EasySyncPlugin extends Plugin {
       // participation projection from those settings and current file facts.
       this.communityPluginParticipation = null;
       this.communityPluginParticipationInitializationPromise = null;
+      // 重置已清掉落盘的 RS 采用标记：内存同步清空，避免重置后下一轮仍按 RS 采用处理。
+      this.rsAdoptionMarker = null;
       // Reset lineage lives in the settings domain (survives the reset) so
       // any later report can attribute its logs and embed the pre-reset
       // snapshot. Recorded only after the reset has actually happened.
@@ -5840,13 +5144,11 @@ export default class EasySyncPlugin extends Plugin {
         ...(preResetReportFile !== undefined ? { preResetReportFile } : {}),
         pluginVersion: this.manifest.version,
       };
-      // 规则行的「已读」记忆随重置一并清空（2026-10-12 用户裁决）：重置是用户的
-      // 大扫除出口，设置页的规则随之重新显示——不再单设恢复入口、零新增文案。
+      // 规则行的「已读」记忆随重置一并清空（2026-10-12 用户裁决）：重置是用户的大扫除出口，设置页的规则随之重新显示——不再单设恢复入口、零新增文案。
       this.acknowledgedRules = [];
       // 「今日不再提醒」也随重置清空，让云同步环境提醒按当前事实重新出现。
       this.vaultCloudClientWarningSnoozeDate = "";
-      // 重置丢弃本机基线，「待同步」的水位线一并清空：重置后的重新加入由
-      // 各自的入口承接，不再让旧改动时间在状态栏上继续亮着。
+      // 重置丢弃本机基线，「待同步」的水位线一并清空：重置后的重新加入由各自的入口承接，不再让旧改动时间在状态栏上继续亮着。
       this.localChangeWatermark.clear();
       try {
         await this.saveSyncSettings();
@@ -7186,6 +6488,7 @@ export default class EasySyncPlugin extends Plugin {
    * sync state and still re-enters through the shared operation lock.
    */
   private requestMutationRecoveryObservation(trigger: string): boolean {
+    if (this.unloaded) return false;
     if (!this.isAutoSyncMasterEnabled()) return false;
     if (this._stateLoaded && this.state?.hasV2StateLoadRecoveryBlock) {
       void this.attemptV2StateReloadSelfHeal();
@@ -7247,6 +6550,7 @@ export default class EasySyncPlugin extends Plugin {
    */
   private async runScheduledMutationRecovery():
     Promise<MutationRecoveryAttemptOutcome> {
+    if (this.unloaded) return { state: "inactive" };
     if (
       !this.isAutoSyncMasterEnabled()
       || (this.autoSyncPaused && !this.pausedBlockedRecoveryLacksManualExit())
@@ -7418,9 +6722,12 @@ export default class EasySyncPlugin extends Plugin {
     this.mutationRecoveryBlockReason = null;
     await this.updateActiveMutationRecoveryHistory((previous) => ({
       ...previous,
-      state: "waiting-network",
+      // The scheduler will not retry automatically until an external trigger
+      // arrives; a waiting-network history row would promise a retry the
+      // status bar, Ribbon and report already present as blocked.
+      state: "blocked",
       retryAt: undefined,
-      blockReason: undefined,
+      blockReason: "automatic-budget-exhausted",
       updatedAt: Date.now(),
     }));
     this.clearRibbonSuccess();
@@ -7448,7 +6755,7 @@ export default class EasySyncPlugin extends Plugin {
   /** See `SelfLocalOperations`: records / withdraws the plugin's own local
    *  changes so their host events neither arm a round nor light the clock. */
   private noteSelfLocalPath(
-    path: string,
+    path: string | readonly string[],
     event: "begin" | "merged" | "not-landed" = "begin",
   ): void {
     this.selfLocalOperations.apply(path, event, (merged) =>
@@ -8081,6 +7388,7 @@ export default class EasySyncPlugin extends Plugin {
       | "startup"
       | "state-reload-recovery",
   ): Promise<boolean> {
+    if (this.unloaded) return true;
     if (this.autoSyncPaused) return true;
     // F3-c：切换活动云端后的第一轮必须由用户手动发起（他自己点、看过计划
     // 再执行）；成功跑完一轮手动同步后标记才清，见同步收尾处。
@@ -8124,6 +7432,7 @@ export default class EasySyncPlugin extends Plugin {
     let dispatched = false;
     try {
       await this.ensureStateLoaded();
+      if (this.unloaded || !this.syncExecutor) return true;
       if (await this.dispatchV2StateLoadBlockIfPresent(
         "auto",
         `blocked auto sync result (${trigger})`,
@@ -8250,6 +7559,7 @@ export default class EasySyncPlugin extends Plugin {
     trigger: string,
     delayMs = DESCENDANT_FILE_RECONSTRUCTION_CONTINUATION_DELAY_MS,
   ): boolean {
+    if (this.unloaded) return false;
     if (trigger === "foreground") {
       this.descendantFileReconstructionFailures = 0;
     }
@@ -8284,6 +7594,7 @@ export default class EasySyncPlugin extends Plugin {
   }
 
   private async runDescendantFileReconstructionContinuation(): Promise<void> {
+    if (this.unloaded || !this.syncExecutor) return;
     if (!this.state?.confirmedDescendantFileReconstruction) return;
     // 计时器可能在总开关关闭/暂停之前就已排定：真正开跑前再按自动面静默规则
     // 让一次（stopAutoSync 也会取消计时器，这里兜住已进入回调的竞态）。
@@ -8303,6 +7614,7 @@ export default class EasySyncPlugin extends Plugin {
     }
     try {
       await this.ensureStateLoaded();
+      if (this.unloaded || !this.syncExecutor) return;
       if (
         !this.state?.confirmedDescendantFileReconstruction
         || this.state.hasV2StateLoadRecoveryBlock
@@ -8338,6 +7650,7 @@ export default class EasySyncPlugin extends Plugin {
    *  by real lifecycle entries (start / foreground / settings / resume) and by
    *  the next interval sync. */
   private resetAutoSyncTimer(): void {
+    if (this.unloaded) return;
     if (this.autoSyncTimer) {
       compatClearInterval(this.autoSyncTimer);
       this.autoSyncTimer = null;
@@ -8350,6 +7663,7 @@ export default class EasySyncPlugin extends Plugin {
   }
 
   startAutoSync(): void {
+    if (this.unloaded) return;
     this.resetAutoSyncTimer();
     if (this.autoSyncPaused) return;
     if (!this.isAutoSyncMasterEnabled()) return;
@@ -8404,6 +7718,7 @@ export default class EasySyncPlugin extends Plugin {
   }
 
   private scheduleCommunityPluginJoinSync(trigger = "settings"): void {
+    if (this.unloaded) return;
     if (this.autoSyncDirtyHint.mark()) {
       this.diag?.log(
         "state",
@@ -8479,6 +7794,7 @@ export default class EasySyncPlugin extends Plugin {
    *  A hidden page (the tab stays constructed after close) does not need it at
    *  all, and a visible one only needs progress facts at human cadence. */
   private refreshSettingsSyncStateSoon(): void {
+    if (this.unloaded) return;
     const tab = this.settingsTab;
     if (!tab) return;
     const container = tab.containerEl as HTMLElement | undefined;
@@ -8868,30 +8184,28 @@ export default class EasySyncPlugin extends Plugin {
       this.lastResetFacts = parseDiagnosticResetFacts(data[KEY_LAST_RESET_FACTS]);
       this.rsAdoptionMarker = parseRsAdoptionMarker(data[KEY_RS_ADOPTION_MARKER]);
       this.syncMaxFileSizeMb = normalizeMaxFileSizeMb(data[KEY_MAX_FILE_SIZE_MB]);
-      const deviceUpdateState = loadUpdateCheckState(this.updateDeviceStorage());
-      const legacyUpdateState = seedUpdateCheckStateFromLegacyPluginData(data);
-      this.updateLastCheckAt = deviceUpdateState.lastCheckAt
-        ?? legacyUpdateState.lastCheckAt;
-      this.updateLastKnownLatest = deviceUpdateState.lastKnownLatest
-        ?? legacyUpdateState.lastKnownLatest;
-      const storedUpdateSnooze = deviceUpdateState.snooze
-        ?? legacyUpdateState.snooze;
-      if (storedUpdateSnooze) {
-        this.updateSnooze = storedUpdateSnooze;
-      }
+      this.updateReminderController.loadPersistedUpdateState(data);
       this.automaticHandlingPolicy = readAutomaticHandlingPolicy(
         data[KEY_AUTOMATIC_HANDLING_POLICY],
         data[KEY_LEGACY_AUTO_MERGE],
       );
-    // `data` 是**当前账本**的视图，而「当前账本」由云端字段决定（F1 分账）。
-    // 所以云端字段必须先读：先读其余账本键会拿到上一本账的视图（切换云端
-    // 后的第一次加载会因此读到另一个云端的同步模式与基线）。
-    this.cloudSettings = readCloudSettings(data, {
-      provider: KEY_CLOUD_PROVIDER,
-      webdav: KEY_CLOUD_WEBDAV,
-    });
-    this.syncDirection = readSyncDirection(data[KEY_SYNC_DIRECTION]);
-  }
+      // `data` 是**当前账本**的视图，而「当前账本」由云端字段决定（F1 分账）。
+      // 所以云端字段必须先读：先读其余账本键会拿到上一本账的视图（切换云端
+      // 后的第一次加载会因此读到另一个云端的同步模式与基线）。
+      this.cloudSettings = readCloudSettings(data, {
+        provider: KEY_CLOUD_PROVIDER,
+        webdav: KEY_CLOUD_WEBDAV,
+      });
+      this.syncDirection = readSyncDirection(data[KEY_SYNC_DIRECTION]);
+    } else {
+      // P1-1：全新安装（`loadData()` 返回 null）按新账默认值运行。
+      this.cloudSettings = EMPTY_CLOUD_SETTINGS;
+      this.syncDirection = DEFAULT_SYNC_DIRECTION;
+      this.rsAdoptionMarker = null;
+    }
+    // P1-1：latch 属于加载时的账本；null 数据同样是 OneDrive 默认账，
+    // 让 `saveSyncSettings` 照常落盘 `sync-direction`（fresh install 重启不丢）。
+    this.bookScopedSettingsBookId = this.activeCloudBookId;
     // The read is background work now: a plugin that unloaded while it was in
     // flight must not push settings into a torn-down session.
     if (this.unloaded) return;
@@ -9167,7 +8481,11 @@ export default class EasySyncPlugin extends Plugin {
       data[KEY_ACTIVATION_FIRST_MANUAL] = this.activationFirstManualPending;
       data[KEY_MAX_FILE_SIZE_MB] = this.syncMaxFileSizeMb;
       data[KEY_AUTOMATIC_HANDLING_POLICY] = { ...this.automaticHandlingPolicy };
-      data[KEY_SYNC_DIRECTION] = this.syncDirection;
+      // 只有内存里的方向确实属于当前这本账时才落盘：换账本后尚未重读的
+      // 间隙里，绝不能用上一本账的方向覆盖新账本自己的设置。
+      if (this.bookScopedSettingsBookId === this.activeCloudBookId) {
+        data[KEY_SYNC_DIRECTION] = this.syncDirection;
+      }
       data[KEY_NOTIFICATION_POPUPS] = this.notificationPopups;
       data[KEY_STATUS_ICON] = this.statusIcon;
       data[KEY_LAN_ACCELERATION] = this.lanAccelerationEnabled;
@@ -9284,11 +8602,16 @@ export default class EasySyncPlugin extends Plugin {
     );
   }
 
-  async updateSyncPathSettings(
+  /**
+   * Build the normalized next sync-path settings for `patch` against the
+   * current committed settings. Shared by the plain settings commit and the
+   * restricted-plugin one-confirm path so both normalize the community-plugin
+   * policy identically.
+   */
+  private buildSyncPathSettingsCandidate(
+    previous: Readonly<SyncPathSettings>,
     patch: Partial<SyncPathSettings>,
-    operationEpoch?: number,
-  ): Promise<void> {
-    const previous = this.captureSyncPathSettings();
+  ): SyncPathSettings {
     const candidate: SyncPathSettings = {
       ...previous,
       ...patch,
@@ -9332,6 +8655,16 @@ export default class EasySyncPlugin extends Plugin {
       candidate.syncPluginData = candidate.syncCommunityPlugins
         && candidate.syncPluginData;
     }
+    return candidate;
+  }
+
+  async updateSyncPathSettings(
+    patch: Partial<SyncPathSettings>,
+    operationEpoch?: number,
+    options: Readonly<{ allowedLockHolder?: string }> = {},
+  ): Promise<void> {
+    const previous = this.captureSyncPathSettings();
+    const candidate = this.buildSyncPathSettingsCandidate(previous, patch);
     if (
       previous.syncPluginFiles === candidate.syncPluginFiles
       && previous.syncEditorSettings === candidate.syncEditorSettings
@@ -9369,7 +8702,8 @@ export default class EasySyncPlugin extends Plugin {
       throw new SyncPathSettingsUpdateError("recovery");
     }
     const lockHolder = this.acquireOpLock("sync-path-settings");
-    if (lockHolder !== null) {
+    const ownsLock = lockHolder === null;
+    if (!ownsLock && lockHolder !== options.allowedLockHolder) {
       throw new SyncPathSettingsUpdateError("busy");
     }
 
@@ -9387,7 +8721,10 @@ export default class EasySyncPlugin extends Plugin {
       }
       throw error;
     } finally {
-      this.releaseOpLock();
+      // A caller that already owns the shared lock (community-plugin cloud
+      // cleanup, P1-2) keeps it across its own remaining tail; only the
+      // acquisition performed here is released.
+      if (ownsLock) this.releaseOpLock();
     }
   }
 
@@ -9475,7 +8812,8 @@ export default class EasySyncPlugin extends Plugin {
     await this.ensureStateLoaded();
     const state = this.state;
     const executor = this.syncExecutor;
-    if (!state?.isV2StateActive || !executor || executor.isRunning) {
+    const cleanupLock = "community-plugin-participation";
+    const showBusy = (): false => {
       this.noticeCenter.show({
         key: `cloud-cleanup:busy:${pluginId}`,
         message: this.i18n.t("result.lockBusy"),
@@ -9483,129 +8821,183 @@ export default class EasySyncPlugin extends Plugin {
         className: "easy-sync-notice-action",
       });
       return false;
+    };
+    // 守卫同时覆盖轮次内活动与其它操作锁（旧实现只看 executor.isRunning）。
+    if (!state?.isV2StateActive || !executor || this.isSyncPathBusy()) {
+      return showBusy();
     }
-    const participation = state.getCommunityPluginParticipation?.();
-    const phase = participation?.pluginsById[pluginId]?.phase;
-    if (
-      phase === "join-requested"
+    // P1-2：清理会删云端文件，必须与参与变更（加入/恢复）互斥。取得与范围／
+    // 参与事务同一把操作锁并持有到后处理结束：期间 `request-join` 只能排队
+    // 或被 busy 拒绝，「刷新期间重新加入、随后被旧快照清云端包」不再可达。
+    if (this.acquireOpLock(cleanupLock) !== null) {
+      return showBusy();
+    }
+    let cleanupCompleted = false;
+    try {
+      const expectedParticipation = state.getCommunityPluginParticipation?.();
+      const expectedPhase = expectedParticipation?.pluginsById[pluginId]?.phase;
+      if (this.isCommunityPluginCloudCleanupBlockedPhase(expectedPhase)) {
+        return false;
+      }
+      let evidenceEntries: RemoteFileEntry[];
+      try {
+        const catalog = await this.refreshCommunityPluginRemoteCatalog();
+        if (!catalog || catalog.stale) {
+          throw new Error("no trusted remote catalog evidence for cloud cleanup");
+        }
+        const entry = catalog.entries.find(
+          (candidate) => candidate.pluginId === pluginId,
+        );
+        evidenceEntries = entry
+          ? remoteCommunityPluginCatalogEntryEntries(entry)
+          : [];
+      } catch (error) {
+        this.diag?.warn(
+          "state",
+          "community plugin cloud cleanup stopped before planning: no fresh catalog evidence",
+          describeError(error),
+        );
+        this.noticeCenter.show({
+          key: `cloud-cleanup:failed:${pluginId}`,
+          message: this.i18n.t("notice.communityPlugins.cloudCleanupFailed", {
+            plugin: pluginId,
+          }),
+          priority: NOTICE_PRIORITY.attention,
+          className: "easy-sync-notice-action",
+        });
+        return false;
+      }
+      // 刷新是 await：期间可能来了加入/恢复请求、对账、同步活动、切云端或
+      // 卸载。执行清理前按同一份参与快照与阶段复验；不一致即按 busy 退出。
+      const currentParticipation = state.getCommunityPluginParticipation?.();
+      if (
+        this.unloaded
+        || this.state !== state
+        || this.syncExecutor !== executor
+        || executor.hasActivityInFlight === true
+        || JSON.stringify(currentParticipation)
+          !== JSON.stringify(expectedParticipation)
+        || this.isCommunityPluginCloudCleanupBlockedPhase(
+          currentParticipation?.pluginsById[pluginId]?.phase,
+        )
+      ) {
+        this.diag?.log(
+          "state",
+          "community plugin cloud cleanup aborted after refresh revalidation",
+          {
+            pluginId,
+            phase: currentParticipation?.pluginsById[pluginId]?.phase ?? null,
+            mutations: 0,
+          },
+        );
+        if (this.unloaded) return false;
+        return showBusy();
+      }
+      const result = await executor.runCommunityPluginCloudCleanup(
+        pluginId,
+        { entries: evidenceEntries },
+      );
+      if (result.status === "failed") {
+        this.noticeCenter.show({
+          key: `cloud-cleanup:failed:${pluginId}`,
+          message: this.i18n.t("notice.communityPlugins.cloudCleanupFailed", {
+            plugin: pluginId,
+          }),
+          priority: NOTICE_PRIORITY.attention,
+          className: "easy-sync-notice-action",
+        });
+        return false;
+      }
+      if (result.status === "blocked") {
+        this.noticeCenter.show({
+          key: `cloud-cleanup:blocked:${pluginId}`,
+          message: this.i18n.t("notice.communityPlugins.cloudCleanupBlocked", {
+            plugin: pluginId,
+          }),
+          priority: NOTICE_PRIORITY.attention,
+          className: "easy-sync-notice-action",
+        });
+        return false;
+      }
+      const markers = this.readCommunityPluginCloudCleanupMarkers();
+      markers.push({ pluginId, cleanedAt: Date.now() });
+      this.writeCommunityPluginCloudCleanupMarkers(markers);
+      // 下面的后处理仍在清理锁内：如果先放锁，刚并发提交的 request-join
+      // 会被这里旧的 confirm-excluded 覆盖，用户的重加入意图静默丢失。
+      try {
+        await this.excludeCommunityPluginFromSyncPolicy(pluginId, {
+          allowedLockHolder: cleanupLock,
+        });
+      } catch (error) {
+        // The cloud objects are already deleted; a local policy update failure
+        // must not turn a successful cleanup into a reported failure. The
+        // excluded row and counts catch up on the next inventory refresh.
+        this.diag?.warn(
+          "state",
+          "cloud cleanup succeeded but the local plugin sync policy could not be updated",
+          describeError(error),
+        );
+      }
+      // 清理成功即退出参与并撤侧栏待定行（2026-09-16 用户拍板）：否则参与层
+      // 可能随后把已双侧删除的插件翻成 blocked/remote-bundle-missing 残留，发
+      // 现通道也会借合并目录里的过期条目重新提议安装。Best-effort —— 失败只
+      // 记日志，不回滚已完成的清理。
+      try {
+        await this.commitCommunityPluginParticipationCommand({
+          type: "confirm-excluded",
+          pluginId,
+        }, {
+          allowedLockHolder: cleanupLock,
+          expectedParticipation: currentParticipation ?? undefined,
+        });
+      } catch (error) {
+        this.diag?.warn(
+          "state",
+          "community plugin participation exit after cloud cleanup failed",
+          describeError(error),
+        );
+      }
+      try {
+        await this.persistCommunityPluginAdoptionCommand({
+          type: "remove-pending",
+          pluginId,
+        });
+      } catch (error) {
+        this.diag?.warn(
+          "state",
+          "community plugin pending adoption row removal after cloud cleanup failed",
+          describeError(error),
+        );
+      }
+      cleanupCompleted = true;
+      this.noticeCenter.show({
+        key: `cloud-cleanup:done:${pluginId}`,
+        message: this.i18n.t("notice.communityPlugins.cloudCleanupDone", {
+          plugin: pluginId,
+        }),
+        priority: NOTICE_PRIORITY.info,
+        className: "easy-sync-notice-action",
+      });
+      return true;
+    } finally {
+      this.releaseOpLock();
+      // 清理成功即触发一轮同步（2026-09-16 用户拍板）：云端删除由清理事务直接
+      // 完成，但本机索引消费删除墓碑、基线收敛不应等下一个间隔轮。走现役一次
+      // 性动作的立即同步尾（忙/锁/首同步未定时回退脏标记调度），与采用行
+      // 「下载并同步」同形。必须在放锁之后调用：持锁时它只会退成脏标记调度。
+      if (cleanupCompleted) this.startCommunityPluginJoinNow();
+    }
+  }
+
+  /** 清理入口与刷新后复验共用：这些阶段绝不允许进入云端清理事务。 */
+  private isCommunityPluginCloudCleanupBlockedPhase(
+    phase: string | undefined,
+  ): boolean {
+    return phase === "join-requested"
       || phase === "restoring"
       || phase === "participating"
       || phase === "exit-requested"
-      || phase === "blocked"
-    ) {
-      return false;
-    }
-    let evidenceEntries: RemoteFileEntry[];
-    try {
-      const catalog = await this.refreshCommunityPluginRemoteCatalog();
-      if (!catalog || catalog.stale) {
-        throw new Error("no trusted remote catalog evidence for cloud cleanup");
-      }
-      const entry = catalog.entries.find(
-        (candidate) => candidate.pluginId === pluginId,
-      );
-      evidenceEntries = entry
-        ? remoteCommunityPluginCatalogEntryEntries(entry)
-        : [];
-    } catch (error) {
-      this.diag?.warn(
-        "state",
-        "community plugin cloud cleanup stopped before planning: no fresh catalog evidence",
-        describeError(error),
-      );
-      this.noticeCenter.show({
-        key: `cloud-cleanup:failed:${pluginId}`,
-        message: this.i18n.t("notice.communityPlugins.cloudCleanupFailed", {
-          plugin: pluginId,
-        }),
-        priority: NOTICE_PRIORITY.attention,
-        className: "easy-sync-notice-action",
-      });
-      return false;
-    }
-    const result = await executor.runCommunityPluginCloudCleanup(
-      pluginId,
-      { entries: evidenceEntries },
-    );
-    if (result.status === "failed") {
-      this.noticeCenter.show({
-        key: `cloud-cleanup:failed:${pluginId}`,
-        message: this.i18n.t("notice.communityPlugins.cloudCleanupFailed", {
-          plugin: pluginId,
-        }),
-        priority: NOTICE_PRIORITY.attention,
-        className: "easy-sync-notice-action",
-      });
-      return false;
-    }
-    if (result.status === "blocked") {
-      this.noticeCenter.show({
-        key: `cloud-cleanup:blocked:${pluginId}`,
-        message: this.i18n.t("notice.communityPlugins.cloudCleanupBlocked", {
-          plugin: pluginId,
-        }),
-        priority: NOTICE_PRIORITY.attention,
-        className: "easy-sync-notice-action",
-      });
-      return false;
-    }
-    const markers = this.readCommunityPluginCloudCleanupMarkers();
-    markers.push({ pluginId, cleanedAt: Date.now() });
-    this.writeCommunityPluginCloudCleanupMarkers(markers);
-    try {
-      await this.excludeCommunityPluginFromSyncPolicy(pluginId);
-    } catch (error) {
-      // The cloud objects are already deleted; a local policy update failure
-      // must not turn a successful cleanup into a reported failure. The
-      // excluded row and counts catch up on the next inventory refresh.
-      this.diag?.warn(
-        "state",
-        "cloud cleanup succeeded but the local plugin sync policy could not be updated",
-        describeError(error),
-      );
-    }
-    // 清理成功即退出参与并撤侧栏待定行（2026-09-16 用户拍板）：否则参与层
-    // 可能随后把已双侧删除的插件翻成 blocked/remote-bundle-missing 残留，发
-    // 现通道也会借合并目录里的过期条目重新提议安装。Best-effort —— 失败只
-    // 记日志，不回滚已完成的清理。
-    try {
-      await this.commitCommunityPluginParticipationCommand({
-        type: "confirm-excluded",
-        pluginId,
-      });
-    } catch (error) {
-      this.diag?.warn(
-        "state",
-        "community plugin participation exit after cloud cleanup failed",
-        describeError(error),
-      );
-    }
-    try {
-      await this.persistCommunityPluginAdoptionCommand({
-        type: "remove-pending",
-        pluginId,
-      });
-    } catch (error) {
-      this.diag?.warn(
-        "state",
-        "community plugin pending adoption row removal after cloud cleanup failed",
-        describeError(error),
-      );
-    }
-    // 清理成功即触发一轮同步（2026-09-16 用户拍板）：云端删除由清理事务直接
-    // 完成，但本机索引消费删除墓碑、基线收敛不应等下一个间隔轮。走现役一次
-    // 性动作的立即同步尾（忙/锁/首同步未定时回退脏标记调度），与采用行
-    // 「下载并同步」同形。
-    this.startCommunityPluginJoinNow();
-    this.noticeCenter.show({
-      key: `cloud-cleanup:done:${pluginId}`,
-      message: this.i18n.t("notice.communityPlugins.cloudCleanupDone", {
-        plugin: pluginId,
-      }),
-      priority: NOTICE_PRIORITY.info,
-      className: "easy-sync-notice-action",
-    });
-    return true;
+      || phase === "blocked";
   }
 
   /**
@@ -9616,6 +9008,7 @@ export default class EasySyncPlugin extends Plugin {
    */
   private async excludeCommunityPluginFromSyncPolicy(
     pluginId: string,
+    options: Readonly<{ allowedLockHolder?: string }> = {},
   ): Promise<void> {
     const policy = cloneCommunityPluginSyncPolicy(
       this.communityPluginSyncPolicy,
@@ -9626,7 +9019,7 @@ export default class EasySyncPlugin extends Plugin {
       syncCommunityPlugins: this.syncCommunityPlugins,
       syncPluginData: this.syncPluginData,
       communityPluginSyncPolicy: policy,
-    });
+    }, undefined, options);
   }
 
   private readCommunityPluginCloudCleanupMarkers():
@@ -10379,6 +9772,16 @@ export default class EasySyncPlugin extends Plugin {
       }
     }
     if (candidatePluginIds.size === 0) return { followUpPluginIds: [] };
+    // M4: capture the reconciliation tokens this observation is based on. A
+    // vault create/modify/delete during the observation bumps the token (and
+    // may re-queue); the commit must then revalidate inside its lock.
+    const observedReconciliationTokens = new Map<string, number>();
+    for (const pluginId of candidatePluginIds) {
+      const token = this.pendingCommunityPluginReconciliationIds.get(pluginId);
+      if (token !== undefined) {
+        observedReconciliationTokens.set(pluginId, token);
+      }
+    }
     const localBundleFacts = await this.observeCommunityPluginLocalBundleFacts(
       [...candidatePluginIds],
     );
@@ -10392,12 +9795,54 @@ export default class EasySyncPlugin extends Plugin {
       autoParticipatePluginIds,
     });
     if (planned.commands.length === 0) return planned;
+    const commandedPluginIds = new Set(
+      planned.commands.flatMap((command) =>
+        command.type === "set-scope-enabled" ? [] : [command.pluginId]
+      ),
+    );
+    let commitSkipped = false;
     await this.commitCommunityPluginParticipationCommands(
       planned.commands,
       {
         allowedLockHolder: input.allowedLockHolder,
         expectedParticipation: participation,
         commitSyncPathSettingsTransition: true,
+        // M4: 提交前在锁内复验「三文件」现状与对账令牌。观察期里重建的
+        // bundle 不能被这次快照的 exit-requested/confirm-excluded 覆盖。
+        validateBeforeCommit: async () => {
+          let accepted = true;
+          try {
+            if (commandedPluginIds.size > 0) {
+              const freshFacts = await this.observeCommunityPluginLocalBundleFacts(
+                [...commandedPluginIds],
+              );
+              for (const pluginId of commandedPluginIds) {
+                if (
+                  (freshFacts.get(pluginId) ?? "absent")
+                    !== (localBundleFacts.get(pluginId) ?? "absent")
+                ) {
+                  accepted = false;
+                  break;
+                }
+              }
+            }
+            if (accepted) {
+              for (const [pluginId, token] of observedReconciliationTokens) {
+                if (
+                  this.pendingCommunityPluginReconciliationIds.get(pluginId)
+                    !== token
+                ) {
+                  accepted = false;
+                  break;
+                }
+              }
+            }
+          } catch {
+            accepted = false;
+          }
+          if (!accepted) commitSkipped = true;
+          return accepted;
+        },
         // F33 (2026-10-22): when a plugin's local bundle vanished while an
         // intent-only code-upload record still blocks recovery, the
         // participation exit is the only channel that can retire that record.
@@ -10408,6 +9853,24 @@ export default class EasySyncPlugin extends Plugin {
         allowPluginCodeRecoveryScopeExit: true,
       },
     );
+    if (commitSkipped) {
+      this.diag?.log(
+        "state",
+        "community plugin local reconciliation skipped before commit; local facts or reconciliation token changed",
+        {
+          trigger: input.trigger,
+          commands: planned.commands.length,
+          mutations: 0,
+        },
+      );
+      // 事件处理器通常已经排入新令牌；这里再排一次跟随刷新，保证同步内
+      // 复验失败（没有队列事件）时也会按新事实重算。
+      for (const pluginId of candidatePluginIds) {
+        this.queueCommunityPluginLocalReconciliation(pluginId);
+      }
+      this.scheduleCommunityPluginLocalReconciliationFollowUp();
+      return { followUpPluginIds: [] };
+    }
     this.diag?.log(
       "state",
       "reconciled community plugin participation from current local bundles",
@@ -10634,6 +10097,93 @@ export default class EasySyncPlugin extends Plugin {
           }
         : {}),
     });
+    await this.finishCommunityPluginJoinRequest(pluginId, options);
+  }
+
+  /**
+   * Restricted-plugin "one confirmation" path (M3): enable the plugin's files
+   * participation and commit the sync-path settings patch (including the data
+   * policy computed by the manager) as one logical operation under the same
+   * operation lock.
+   *
+   * The settings candidate is committed first as the prepared transition,
+   * then the `request-join` batch as the final authority — the same ordering
+   * as the existing participation+scope transaction. If the final
+   * participation write fails, the settings transition is compensated back to
+   * its previous value, so a failed/busy confirmation never leaves the files
+   * switch on while the data policy stays off. Adoption/cleanup-marker cleanup
+   * and the deferred sync trigger only run after both writes succeeded.
+   */
+  async enableCommunityPluginFilesWithSyncPathSettings(
+    pluginId: string,
+    syncPathSettingsPatch: Partial<SyncPathSettings>,
+    options: Readonly<{
+      deferJoinSyncRound?: boolean;
+      allowedLockHolder?: string;
+    }> = {},
+  ): Promise<void> {
+    await this.ensureStateLoaded();
+    const current = await this.ensureCommunityPluginParticipationInitialized();
+    if (!current) {
+      throw new SyncPathSettingsUpdateError("recovery");
+    }
+    const phase = current.pluginsById[pluginId]?.phase;
+    if (
+      phase === "join-requested"
+      || phase === "restoring"
+      || phase === "participating"
+    ) {
+      // Participation is already enabled (e.g. a retry after a previous
+      // settings-only failure): only the data policy is left to commit.
+      await this.updateSyncPathSettings(
+        syncPathSettingsPatch,
+        undefined,
+        options.allowedLockHolder
+          ? { allowedLockHolder: options.allowedLockHolder }
+          : {},
+      );
+      return;
+    }
+    const catalog = this.getCurrentRemoteCommunityPluginCatalog();
+    const catalogEntry = !catalog?.stale
+      ? catalog?.entries.find((entry) =>
+          entry.pluginId === pluginId && entry.bundleState === "complete"
+        )
+      : undefined;
+    await this.commitCommunityPluginParticipationCommands([{
+      type: "request-join",
+      pluginId,
+      operationId:
+        `join-${Date.now()}-${
+          ++this.communityPluginParticipationOperationSequence
+        }`,
+      ...(catalog && catalogEntry
+        ? {
+            targetCatalogRevision: catalog.revision,
+            targetBundleDigest: catalogEntry.bundleDigest,
+          }
+        : {}),
+    }], {
+      ...(options.allowedLockHolder
+        ? { allowedLockHolder: options.allowedLockHolder }
+        : {}),
+      expectedParticipation: current,
+      commitSyncPathSettingsTransition: true,
+      syncPathSettingsPatch,
+    });
+    await this.finishCommunityPluginJoinRequest(pluginId, options);
+  }
+
+  /**
+   * Post-commit tail shared by the plain join path and the restricted-plugin
+   * one-confirm path: only a committed join revokes the local ignore / pending
+   * adoption row and the cloud-cleanup marker, then follows the caller's
+   * deferred-or-immediate sync timing.
+   */
+  private async finishCommunityPluginJoinRequest(
+    pluginId: string,
+    options: Readonly<{ deferJoinSyncRound?: boolean }> = {},
+  ): Promise<void> {
     try {
       await this.clearCommunityPluginAdoptionFor(pluginId);
     } catch (error) {
@@ -10897,8 +10447,12 @@ export default class EasySyncPlugin extends Plugin {
 
   private async commitCommunityPluginParticipationCommand(
     command: Readonly<DeviceCommunityPluginParticipationCommand>,
+    options: Readonly<{
+      allowedLockHolder?: string;
+      expectedParticipation?: Readonly<DeviceCommunityPluginParticipationV1>;
+    }> = {},
   ): Promise<void> {
-    await this.commitCommunityPluginParticipationCommands([command]);
+    await this.commitCommunityPluginParticipationCommands([command], options);
   }
 
   private async commitCommunityPluginParticipationCommands(
@@ -10908,6 +10462,14 @@ export default class EasySyncPlugin extends Plugin {
       expectedParticipation?: Readonly<DeviceCommunityPluginParticipationV1>;
       commitSyncPathSettingsTransition?: boolean;
       allowPluginCodeRecoveryScopeExit?: boolean;
+      /** Restricted-plugin one-confirm path: sync-path settings (including
+       *  the data policy) to commit in the same logical operation as the
+       *  participation transition. The settings transition is committed
+       *  first, then the participation batch as the final authority; if that
+       *  final write fails, the settings are compensated back to `previous`. */
+      syncPathSettingsPatch?: Partial<SyncPathSettings>;
+      /** Revalidate tokens/local facts inside the lock; false skips the commit. */
+      validateBeforeCommit?: () => Promise<boolean>;
     }> = {},
   ): Promise<void> {
     if (commands.length === 0) return;
@@ -10965,6 +10527,8 @@ export default class EasySyncPlugin extends Plugin {
       expectedParticipation?: Readonly<DeviceCommunityPluginParticipationV1>;
       commitSyncPathSettingsTransition?: boolean;
       allowPluginCodeRecoveryScopeExit?: boolean;
+      syncPathSettingsPatch?: Partial<SyncPathSettings>;
+      validateBeforeCommit?: () => Promise<boolean>;
     }>;
   }): Promise<void> {
     const { commands, state, options } = args;
@@ -10974,6 +10538,16 @@ export default class EasySyncPlugin extends Plugin {
         !== JSON.stringify(options.expectedParticipation)
     ) {
       throw new SyncPathSettingsUpdateError("busy");
+    }
+    if (
+      options.validateBeforeCommit
+      && !await options.validateBeforeCommit()
+    ) {
+      // M4: the observation that produced these commands was invalidated
+      // before the durable write (files recreated, a newer reconciliation
+      // token landed, or the lock waited). Skip the whole commit; callers
+      // re-queue so the next pass plans from fresh facts.
+      return;
     }
     const previousParticipation = state.getCommunityPluginParticipation();
     if (!previousParticipation) {
@@ -11026,15 +10600,42 @@ export default class EasySyncPlugin extends Plugin {
       this.settingsTab?.refreshSyncState();
       return;
     }
+    if (
+      options.syncPathSettingsPatch !== undefined
+      && options.commitSyncPathSettingsTransition !== true
+    ) {
+      throw new Error(
+        "Community-plugin settings patch requires a sync-path settings transition",
+      );
+    }
     const previousSyncPathSettings =
       options.commitSyncPathSettingsTransition
         ? this.captureSyncPathSettings()
         : null;
     let candidateSyncPathSettings: SyncPathSettings | null = null;
     if (previousSyncPathSettings) {
-      this.applyCommunityPluginParticipationProjection(targetParticipation);
-      candidateSyncPathSettings = this.captureSyncPathSettings();
-      this.applyCommunityPluginParticipationProjection(previousParticipation);
+      if (options.syncPathSettingsPatch !== undefined) {
+        // M3: build the settings candidate against the post-transition
+        // projection so a restricted-plugin "files + data" confirmation lands
+        // both sides of the projection in one commit.
+        // `buildSyncPathSettingsCandidate` reads the live participation
+        // projection for the files/scope overrides.
+        this.applyCommunityPluginParticipationProjection(targetParticipation);
+        try {
+          candidateSyncPathSettings = this.buildSyncPathSettingsCandidate(
+            previousSyncPathSettings,
+            options.syncPathSettingsPatch,
+          );
+        } finally {
+          this.applyCommunityPluginParticipationProjection(
+            previousParticipation,
+          );
+        }
+      } else {
+        this.applyCommunityPluginParticipationProjection(targetParticipation);
+        candidateSyncPathSettings = this.captureSyncPathSettings();
+        this.applyCommunityPluginParticipationProjection(previousParticipation);
+      }
     }
     const requiresSyncPathSettingsCommit = Boolean(
       previousSyncPathSettings
@@ -11046,6 +10647,47 @@ export default class EasySyncPlugin extends Plugin {
       JSON.stringify(previousParticipation)
         !== JSON.stringify(targetParticipation);
     if (
+      previousSyncPathSettings
+      && candidateSyncPathSettings
+      && options.syncPathSettingsPatch !== undefined
+    ) {
+      // The one-confirm contract is "files + data together": refuse to start
+      // the participation write unless the merged candidate really enables
+      // the joining plugin's data policy (e.g. the manager's inventory no
+      // longer contains the plugin, so the computed patch became a no-op).
+      const joinedPluginIds = commands.flatMap((command) =>
+        command.type === "request-join" ? [command.pluginId] : []
+      );
+      const candidateDataPolicy =
+        candidateSyncPathSettings.communityPluginSyncPolicy.data;
+      if (
+        joinedPluginIds.length > 0
+        && (
+          !candidateSyncPathSettings.syncPluginData
+          || joinedPluginIds.some((pluginId) =>
+            !isPluginSelected(candidateDataPolicy, pluginId)
+          )
+        )
+      ) {
+        throw new Error(
+          "Restricted community plugin data policy was not enabled",
+        );
+      }
+    }
+    // M3: the old one-confirm flow retired pending state in the participation
+    // commit before the second (settings) write. Keep that order in the
+    // combined commit: all fallible preparation runs before the settings
+    // transition, and the participation batch stays the final authority.
+    let retiredExcludedPendingState = false;
+    if (options.syncPathSettingsPatch !== undefined) {
+      await this.retireExcludedCommunityPluginPendingState(
+        targetParticipation,
+        participationStateChanged,
+      );
+      retiredExcludedPendingState = true;
+    }
+    let syncPathSettingsCommitted = false;
+    if (
       requiresSyncPathSettingsCommit
       && previousSyncPathSettings
       && candidateSyncPathSettings
@@ -11054,18 +10696,77 @@ export default class EasySyncPlugin extends Plugin {
         previousSyncPathSettings,
         candidateSyncPathSettings,
       );
-    } else {
+      syncPathSettingsCommitted = true;
+    } else if (!retiredExcludedPendingState) {
       await this.retireExcludedCommunityPluginPendingState(
         targetParticipation,
         participationStateChanged,
       );
     }
-    await state.updateCommunityPluginParticipationBatch(commands);
-    const committed = state.getCommunityPluginParticipation();
-    if (!committed) {
-      throw new Error("Community-plugin participation commit disappeared");
+    let participationCommitted = false;
+    try {
+      await state.updateCommunityPluginParticipationBatch(commands);
+      const committed = state.getCommunityPluginParticipation();
+      if (!committed) {
+        throw new Error("Community-plugin participation commit disappeared");
+      }
+      participationCommitted = JSON.stringify(committed)
+        === JSON.stringify(targetParticipation);
+      if (!participationCommitted) {
+        throw new Error(
+          "Community-plugin participation commit did not match the planned transition",
+        );
+      }
+      this.applyCommunityPluginParticipationProjection(committed);
+      if (
+        requiresSyncPathSettingsCommit
+        && options.syncPathSettingsPatch !== undefined
+      ) {
+        // The settings commit refreshed the surfaces before the participation
+        // projection was applied; refresh once more so every surface sees the
+        // combined files+data state.
+        this.advanceCommunityPluginInventoryRevision();
+        this.updateStatusBar();
+        this.syncView?.render();
+        this.settingsTab?.refreshSyncState();
+      }
+    } catch (error) {
+      // Only the restricted-plugin one-confirm patch compensates its settings
+      // transition; the existing scope-transition callers keep the topic's
+      // contract (old participation stays authoritative, no cross-store
+      // rollback).
+      if (
+        !participationCommitted
+        && syncPathSettingsCommitted
+        && options.syncPathSettingsPatch !== undefined
+        && previousSyncPathSettings
+        && candidateSyncPathSettings
+      ) {
+        // M3: the settings transition was committed, but the final
+        // participation write failed. Compensate the settings back to their
+        // previous value so the restricted plugin is not left with a data
+        // policy it never joined. This is compensation, not a cross-store
+        // transaction: the old participation stays authoritative and the
+        // original error is always rethrown (the outer commit catch
+        // re-projects the durable participation and refreshes the UI).
+        try {
+          await this.commitSyncPathSettingsCandidate(
+            candidateSyncPathSettings,
+            previousSyncPathSettings,
+          );
+        } catch (compensationError) {
+          this.diag?.warn(
+            "state",
+            "community plugin participation commit failed and its sync path settings compensation also failed",
+            {
+              originalError: describeError(error),
+              compensationError: describeError(compensationError),
+            },
+          );
+        }
+      }
+      throw error;
     }
-    this.applyCommunityPluginParticipationProjection(committed);
     if (!requiresSyncPathSettingsCommit) {
       this.advanceCommunityPluginInventoryRevision();
       this.updateStatusBar();
@@ -11207,10 +10908,20 @@ export default class EasySyncPlugin extends Plugin {
     if (this.remoteCommunityPluginCatalogRefreshPromise) {
       return this.remoteCommunityPluginCatalogRefreshPromise;
     }
+    if (
+      this.isWebDavSyncActive()
+      && !this.webdavRuntime?.peek()?.provider
+    ) {
+      // The WebDAV runtime is normally bootstrapped by a sync round. A
+      // manager-open refresh or cloud cleanup after restart may run before
+      // any round; bootstrap it here instead of silently returning no
+      // catalog evidence (or falling back to the OneDrive client).
+      await this.ensureWebDavSyncReady();
+    }
     const state = this.state;
-    const onedrive = this.onedrive;
+    const provider = this.activeCommunityPluginCatalogProvider();
     const scope = state?.remoteScope;
-    if (!state?.isV2StateActive || !onedrive || !scope) return null;
+    if (!state?.isV2StateActive || !provider || !scope) return null;
     if (this.syncExecutor?.hasActivityInFlight) {
       return this.getCurrentRemoteCommunityPluginCatalog();
     }
@@ -11219,7 +10930,8 @@ export default class EasySyncPlugin extends Plugin {
       try {
         return await this.runDeltaFreshRemoteCommunityPluginCatalogRefresh({
           state,
-          onedrive,
+          provider,
+          useFullScan: this.isWebDavSyncActive(),
           scope,
           previous,
         });
@@ -11269,6 +10981,12 @@ export default class EasySyncPlugin extends Plugin {
    */
   async ensureCommunityPluginDisplayNames(): Promise<void> {
     await this.ensureStateLoaded();
+    if (
+      this.isWebDavSyncActive()
+      && !this.webdavRuntime?.peek()?.provider
+    ) {
+      await this.ensureWebDavSyncReady();
+    }
     const catalog = this.getCurrentRemoteCommunityPluginCatalog();
     if (!catalog || this.syncExecutor?.hasActivityInFlight) return;
     if (this.communityPluginDisplayNamesPromise) {
@@ -11284,6 +11002,16 @@ export default class EasySyncPlugin extends Plugin {
         this.communityPluginDisplayNamesPromise = null;
       });
     return this.communityPluginDisplayNamesPromise;
+  }
+
+  private activeCommunityPluginCatalogProvider(): Pick<
+    SyncProviderV2,
+    "downloadFile" | "fullScan" | "getDeltaByFolderId"
+  > | null {
+    if (this.isWebDavSyncActive()) {
+      return this.webdavRuntime?.peek()?.provider ?? null;
+    }
+    return this.onedrive;
   }
 
   /** Bounded probe shared by the round-end and manager paths. */
@@ -11328,24 +11056,33 @@ export default class EasySyncPlugin extends Plugin {
 
   private async runDeltaFreshRemoteCommunityPluginCatalogRefresh(args: {
     state: StateManager;
-    onedrive: OneDriveClient;
+    provider: Pick<
+      SyncProviderV2,
+      "downloadFile" | "fullScan" | "getDeltaByFolderId"
+    >;
+    useFullScan: boolean;
     scope: NonNullable<StateManager["remoteScope"]>;
     previous: RemoteCommunityPluginCatalogV1 | null;
   }): Promise<RemoteCommunityPluginCatalogV1> {
     const {
       state,
-      onedrive,
+      provider,
+      useFullScan,
       scope,
       previous,
     } = args;
-    const delta = await onedrive.getDeltaByFolderId(scope.filesRootId);
+    // WebDAV has no recursive delta by root id; its full scan is the active
+    // cloud's enumeration. OneDrive keeps the Graph folder-delta read.
+    const items = useFullScan
+      ? await provider.fullScan(this.app.vault.getName())
+      : (await provider.getDeltaByFolderId(scope.filesRootId)).value;
     if (!sameSyncScope(state.remoteScope, scope)) {
       throw new Error("Remote plugin catalog scope changed during refresh");
     }
     const catalog = await buildRemoteCommunityPluginCatalog({
       scope,
       configDir: getConfigDir(this.app.vault),
-      items: delta.value,
+      items,
       manifestObservations:
         state.getCommunityPluginManifestObservations(),
       observedAt: Date.now(),
@@ -11388,9 +11125,8 @@ export default class EasySyncPlugin extends Plugin {
    */
   private async syncRoundCommunityPluginCatalogUpdate(): Promise<void> {
     const state = this.state;
-    const onedrive = this.onedrive;
     const scope = state?.remoteScope;
-    if (!state?.isV2StateActive || !onedrive || !scope) return;
+    if (!state?.isV2StateActive || !scope) return;
     if (!this.syncCommunityPlugins) return;
     if (this.syncExecutor?.hasActivityInFlight) return;
     const committedIndex = state.getCommittedRemoteIndex();
@@ -11404,7 +11140,6 @@ export default class EasySyncPlugin extends Plugin {
     try {
       await this.runRoundCommunityPluginCatalogRefresh({
         state,
-        onedrive,
         scope,
         committedIndex,
         previous,
@@ -11420,7 +11155,6 @@ export default class EasySyncPlugin extends Plugin {
 
   private async runRoundCommunityPluginCatalogRefresh(args: {
     state: StateManager;
-    onedrive: OneDriveClient;
     scope: NonNullable<StateManager["remoteScope"]>;
     committedIndex: NonNullable<
       ReturnType<StateManager["getCommittedRemoteIndex"]>
@@ -11429,7 +11163,6 @@ export default class EasySyncPlugin extends Plugin {
   }): Promise<void> {
     const {
       state,
-      onedrive,
       scope,
       committedIndex,
       previous,
@@ -11452,7 +11185,10 @@ export default class EasySyncPlugin extends Plugin {
       next,
     );
     await state.setRemoteCommunityPluginCatalog(catalog);
-    await this.probeCommunityPluginDisplayFacts(catalog, previous, onedrive);
+    const provider = this.activeCommunityPluginCatalogProvider();
+    if (provider) {
+      await this.probeCommunityPluginDisplayFacts(catalog, previous, provider);
+    }
     this.communityPluginCatalogRefreshConsecutiveFailures = 0;
     this.communityPluginCatalogLastRefreshFailureAt = 0;
     // Sweep against the freshly built index evidence only, and only when
@@ -11720,6 +11456,10 @@ export default class EasySyncPlugin extends Plugin {
     }
     const auth = this.auth?.authState;
     const reportState = this.state;
+    // D3: freeze every round fact the report renders (state getters, history,
+    // pending rows, progress verification) before the first await below; the
+    // sections read only this snapshot, never live StateManager/progress getters.
+    const reportFacts = freezeDiagnosticReportFacts(reportState, this.progressStore.state.recoveryVerification);
     // Reset lineage for this report: suppressed in the reset-flow snapshot so
     // that file stays the raw "before" evidence (no nested prior-reset data).
     const resetFacts = resetSnapshot ? null : this.lastResetFacts;
@@ -11792,14 +11532,10 @@ export default class EasySyncPlugin extends Plugin {
       if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
       return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
     };
-    // One log snapshot and one history slice feed every section: sections must
-    // not re-read them, otherwise two rows of the same report can disagree.
+    // One log snapshot and one frozen state/history snapshot feed every
+    // section: sections must not re-read live state, otherwise two rows of the
+    // same report can disagree.
     const diagSnapshot = await this.diag.snapshot(500);
-    const remoteScopeRecoverySummary =
-      this.progressStore.state.recoveryVerification
-      ?? reportState?.syncHistory.find(
-        (entry) => entry.remoteScopeRecovery !== undefined,
-      )?.remoteScopeRecovery;
 
     const renderCtx: DiagnosticReportRenderContext = {
       lines,
@@ -11811,8 +11547,12 @@ export default class EasySyncPlugin extends Plugin {
       formatSize,
       now,
       auth,
-      reportState,
-      history: this.state?.syncHistory ?? [],
+      reportState: reportFacts.state,
+      history: reportFacts.history,
+      lastSyncTime: reportFacts.lastSyncTime,
+      pendingIssues: reportFacts.pendingIssues,
+      pendingConflicts: reportFacts.pendingConflicts,
+      pendingRemoteDeletes: reportFacts.pendingRemoteDeletes,
       resetFacts,
       platformLabel,
       automaticActivity,
@@ -11834,7 +11574,7 @@ export default class EasySyncPlugin extends Plugin {
       // the pre-window bypass that lets the report show more than one round.
       diagAll: diagSnapshot.entries,
       runSummaries: diagSnapshot.runSummaries,
-      remoteScopeRecoverySummary,
+      remoteScopeRecoverySummary: reportFacts.remoteScopeRecoverySummary,
     };
 
     // 节序＝排查阅读顺序：现在卡在哪 → 身份与状态 → 环境与恢复 → 过程记录
@@ -12098,6 +11838,9 @@ export default class EasySyncPlugin extends Plugin {
 
   /** 换账本后从新账重读状态；失败不抛给调用方（切换本身已落盘）。 */
   private async reloadStateForActiveBook(): Promise<void> {
+    // P1-1/C2：`loadSyncSettings` 只在启动读一次；不重读的话，上一本账的
+    // 同步方向与 RS 采用标记会被后续 `saveSyncSettings` 固化进新账本。
+    await this.reloadBookScopedSettingsForActiveBook();
     this._stateLoaded = false;
     this.stateLoadPromise = null;
     try {
@@ -12111,6 +11854,83 @@ export default class EasySyncPlugin extends Plugin {
     }
     this.updateStatusBar();
     this.syncView?.render();
+  }
+
+  /**
+   * 把目标账本的账本级内存设置重读进内存与执行器（P1-1/C2）。
+   *
+   * 只碰真正属于账本的字段：`sync-direction` 与 `rs-adoption-marker`
+   * （其余账本键由 `StateManager.load()` 在换账本后重读）。读不出新账本时按
+   * 新账本的默认值运行（双向、无采用标记），绝不沿用旧账本的值。
+   */
+  private async reloadBookScopedSettingsForActiveBook(): Promise<void> {
+    try {
+      const data = await this.readPluginDataSnapshot();
+      if (this.unloaded) return;
+      this.syncDirection = readSyncDirection(data?.[KEY_SYNC_DIRECTION]);
+      this.rsAdoptionMarker = parseRsAdoptionMarker(
+        data?.[KEY_RS_ADOPTION_MARKER],
+      );
+      this.bookScopedSettingsBookId = this.activeCloudBookId;
+      this.diag.log("state", "book-scoped settings reloaded after cloud switch", {
+        syncDirection: this.syncDirection,
+        rsAdoptionPending: this.rsAdoptionMarker !== null,
+      });
+    } catch (error) {
+      if (this.unloaded) return;
+      this.syncDirection = DEFAULT_SYNC_DIRECTION;
+      this.rsAdoptionMarker = null;
+      this.bookScopedSettingsBookId = this.activeCloudBookId;
+      this.diag.warn(
+        "state",
+        "book-scoped settings reload after cloud switch failed; using new-book defaults",
+        describeError(error),
+      );
+    }
+    this.syncExecutor?.setSyncDirection(this.syncDirection);
+  }
+
+  /**
+   * M3: the adoption choice is baked into the committed V2 authority; the
+   * device-local marker has served its purpose. Clearing it is one segment of
+   * the post-run tail: a write failure must not abort history, notices or
+   * recovery. Only a successful clear empties the in-memory marker and arms
+   * the completion reminder; on failure the marker is preserved so the next
+   * round keeps passing `rsAdoptionPending` and retries the clear.
+   */
+  private async clearRsAdoptionMarkerAfterAuthorityCommit(): Promise<void> {
+    if (!this.rsAdoptionMarker || this.state?.isV2StateActive !== true) return;
+    try {
+      await this.updatePluginData((data) => {
+        delete data[KEY_RS_ADOPTION_MARKER];
+      });
+    } catch (error) {
+      this.diag.warn(
+        "state",
+        "failed to clear Remotely Save adoption marker after authority commit; keeping it for the next round",
+        describeError(error),
+      );
+      return;
+    }
+    this.rsAdoptionMarker = null;
+    this.diag.log(
+      "state",
+      "Remotely Save adoption marker cleared after authority commit",
+      { mutations: 0 },
+    );
+    // Journey 幕4: the adoption has been digested by the authority — this
+    // is the one correct moment for the completion reminder. Sent on an
+    // 8s delay because the round-result notice (shown by handleSyncResult
+    // right after this funnel returns) always preempts an immediate show.
+    this.rsMigrationCompletionNoticeTimer = compatSetTimeout(() => {
+      this.rsMigrationCompletionNoticeTimer = null;
+      this.noticeCenter?.show({
+        key: "rs-migration-completed",
+        message: this.i18n.t("rsMigration.completedNotice"),
+        priority: NOTICE_PRIORITY.info,
+        durationMs: 8_000,
+      });
+    }, 8_000);
   }
 
   private async shouldConfirmCloudActivation(): Promise<boolean> {
@@ -12144,9 +11964,14 @@ export default class EasySyncPlugin extends Plugin {
       filesRootFingerprint,
       fmt,
       fmtShort,
+      history,
+      lastSyncTime,
       lines,
       mutationRecoveryDisplay,
       now,
+      pendingConflicts,
+      pendingIssues,
+      pendingRemoteDeletes,
       platformLabel,
       reportI18n,
       reportState,
@@ -12216,7 +12041,7 @@ export default class EasySyncPlugin extends Plugin {
       dirtyPending: this.autoSyncDirtyHint.pending,
       activity: automaticActivity,
     }));
-    lines.push(`**上次同步**: ${fmt(this.state?.lastSyncTime ?? 0)}`);
+    lines.push(`**上次同步**: ${fmt(lastSyncTime)}`);
     if (mutationRecoveryDisplay) {
       const pathlessRecovery = {
         ...mutationRecoveryDisplay,
@@ -12328,9 +12153,9 @@ export default class EasySyncPlugin extends Plugin {
     )}`);
     lines.push(`**同步范围指纹**: account ${accountFingerprint} / drive ${driveFingerprint} / vault ${vaultFingerprint} / files ${filesRootFingerprint}`);
     lines.push(`**云端快照**: generation ${reportState?.remoteGeneration ?? 0}`);
-    lines.push(`**状态规模**: 基线 ${reportState?.baseSnapshot.length ?? 0} / 云端文件 ${reportState?.remoteSnapshot.length ?? 0} / 云端目录 ${reportState?.remoteFolders.length ?? 0} / 冲突 ${reportState?.pendingConflicts.length ?? 0} / 待删除 ${reportState?.pendingRemoteDeletes.length ?? 0} / 待处理项 ${reportState?.pendingIssues.length ?? 0}`);
+    lines.push(`**状态规模**: 基线 ${reportState?.baseSnapshot.length ?? 0} / 云端文件 ${reportState?.remoteSnapshot.length ?? 0} / 云端目录 ${reportState?.remoteFolders.length ?? 0} / 冲突 ${pendingConflicts.length} / 待删除 ${pendingRemoteDeletes.length} / 待处理项 ${pendingIssues.length}`);
     lines.push(`**增量游标**: ${reportState?.remoteDeltaLink ? "已保存" : "无"}`);
-    lines.push(`**最近同步记录 ID**: ${reportState?.syncHistory?.[0]?.id ?? "—"}`);
+    lines.push(`**最近同步记录 ID**: ${history[0]?.id ?? "—"}`);
     lines.push(`**社区插件策略指纹**: ${communityPluginSummary.policyFingerprint}`);
     const recentPluginDataWrites = formatRecentPluginDataWrites(
       this.pluginDataWriteLog.list(),
@@ -12409,11 +12234,11 @@ export default class EasySyncPlugin extends Plugin {
   private renderDiagnosticSyncHistorySection(ctx: DiagnosticReportRenderContext): void {
     const {
       fmt,
+      history,
       lines,
       reportI18n,
     } = ctx;
     // ── Sync History ──
-    const history = this.state?.syncHistory ?? [];
     lines.push("## 近期同步记录");
     lines.push("");
     if (history.length === 0) {
@@ -12423,7 +12248,7 @@ export default class EasySyncPlugin extends Plugin {
       lines.push("|------|------|------|----------------|------|------|------|----------|------------|------------|------------|----------|------|------------------|------|-----------|------|");
       for (const h of history) {
         const mode = h.mode === "manual" ? "手动" : h.mode === "auto" ? "自动" : "首次";
-        const statusMap: Record<string, string> = { success: "已完成", partial: "部分完成", cancelled: "已取消", authExpired: "登录过期", failed: "失败", "retry-pending": "稍后重试" };
+        const statusMap: Record<string, string> = { success: "已完成", partial: "部分完成", cancelled: "已取消", authExpired: "登录过期", failed: "失败", "retry-pending": "稍后重试", paused: "已暂停" };
         const status = statusMap[h.status] ?? h.status;
         const duration = formatSyncHistoryDurationSeconds(h);
         const skipLarge = h.skippedLarge ?? 0;
@@ -12548,12 +12373,17 @@ export default class EasySyncPlugin extends Plugin {
       formatActionLabel,
       formatSize,
       lines,
+      pendingConflicts = [],
+      pendingIssues = [],
+      pendingRemoteDeletes = [],
       reportState,
     } = ctx;
     // ── Pending Issues ──
-    const issues = this.state?.pendingIssues ?? [];
-    const conflicts = this.state?.pendingConflicts ?? [];
-    const deletes = this.state?.pendingRemoteDeletes ?? [];
+    // Same frozen snapshot as the overview/history: a background round that
+    // lands while the report renders must not swap this section's rows.
+    const issues = pendingIssues;
+    const conflicts = pendingConflicts;
+    const deletes = pendingRemoteDeletes;
     lines.push("## 当前待处理问题");
     lines.push("");
 
@@ -12864,21 +12694,13 @@ export default class EasySyncPlugin extends Plugin {
       lines.push("");
       lines.push("> 以下内容摘自重置前自动生成的报告，反映重置那一刻之前的设备状态。");
       lines.push("");
-      let excerpt = "";
-      try {
-        const preResetFile = this.app.vault.getAbstractFileByPath(
-          resetFacts.preResetReportFile,
-        );
-        if (preResetFile instanceof TFile) {
-          excerpt = extractPreResetReportCore(
-            await this.app.vault.cachedRead(preResetFile),
-            PRE_RESET_REPORT_EMBED_CHAR_LIMIT,
-          );
-        }
-      } catch {
-        // A missing or unreadable pre-reset report must not fail the current
-        // report; the lineage section above still names the file.
-      }
+      // The snapshot is written with adapter.write and may not be indexed by
+      // the host as a TFile yet on mobile; read it through the adapter, and
+      // degrade to the same "unreadable" line when it is truly missing.
+      const excerpt = await readPreResetReportExcerpt(
+        () => this.app.vault.adapter.read(resetFacts.preResetReportFile!),
+        PRE_RESET_REPORT_EMBED_CHAR_LIMIT,
+      );
       if (excerpt.length > 0) {
         lines.push(...excerpt.split("\n"));
       } else {
@@ -13162,7 +12984,7 @@ export default class EasySyncPlugin extends Plugin {
   private async removeSecret(key: string): Promise<void> {
     const ss = this.app.secretStorage;
     if (!ss) return;
-    // deleteSecret 自宿主 1.11.4 起运行时必有，minAppVersion 1.13.4 下恒走
+    // deleteSecret 自宿主 1.11.4 起运行时必有，minAppVersion 1.11.4 下恒走
     // 真删；官方类型仍未收录，调用经本地 cast（原空串回写兜底已退场）。
     await (ss as unknown as { deleteSecret(k: string): Promise<void> }).deleteSecret(key);
   }

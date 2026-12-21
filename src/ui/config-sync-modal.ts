@@ -1230,25 +1230,22 @@ export class ConfigSyncModal extends EasySyncModal {
         this.getRowKey("data", item.id),
         true,
         async () => {
-          // Both writes share one idle-window attempt: the files switch is
-          // committed first, then the data patch. The helper does not hold
-          // the operation lock for the whole callback, so a sync round
-          // starting between them can still fail the second write and leave
-          // the switch committed without the policy (the caller reports it).
-          await this.plugin.runSettingsMutationWhenSyncIdle(async () => {
-            await this.plugin.updateCommunityPluginFilesSelection(
-              item.id,
-              true,
-              { deferJoinSyncRound: true },
-            );
+          // The restricted-plugin confirmation enables files participation and
+          // the data policy as one logical commit under a single operation
+          // lock (`enableCommunityPluginFilesWithSyncPathSettings`). A
+          // busy/failed confirmation compensates the settings write and leaves
+          // both switches off instead of enabling files without data.
+          await this.plugin.runSettingsMutationWhenSyncIdle(() => {
             const next = enableCommunityPluginDataWithFiles(
               this.captureSelectionSettings(),
               item.id,
               this.getKnownPluginIds(),
               this.plugin.manifest.id,
             );
-            await this.plugin.updateSyncPathSettings(
+            return this.plugin.enableCommunityPluginFilesWithSyncPathSettings(
+              item.id,
               this.toSyncPathSettingsPatch(next),
+              { deferJoinSyncRound: true },
             );
           });
         },

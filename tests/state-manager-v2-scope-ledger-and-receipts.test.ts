@@ -300,6 +300,92 @@ describe("StateManager V2 production controller", () => {
     expect(restarted.isV2StateActive).toBe(false);
   });
 
+  it("keeps ledger and quarantine evidence when a pending local recovery journal blocks forced reset", async () => {
+    const harness = makeHarness();
+    const state = new StateManager(harness.plugin);
+    try {
+      await state.load();
+      const quarantined = uploadMutation();
+      await state.beginMutationIntent(quarantined.intent);
+      await state.recordMutationReceipt(quarantined.receipt);
+      await state.quarantineUnreachableUploadReceipt({
+        record: {
+          intent: quarantined.intent,
+          receipt: quarantined.receipt,
+        },
+        remoteId: quarantined.remote.driveId,
+        localMissing: true,
+        graphItemMissing: true,
+        now: 70,
+      });
+      const pending = uploadMutationAt(3);
+      await state.beginMutationIntent(pending.intent);
+      const journalPath = `${paths.tmpDir}/recovery/intent.json`;
+      harness.files.set(journalPath, "pending");
+
+      await expect(state.forceReset()).rejects.toThrow(/local file recovery/i);
+
+      expect(state.mutationLedger).toEqual([{
+        intent: pending.intent,
+        receipt: null,
+      }]);
+      expect(state.mutationRecoveryQuarantine).toHaveLength(1);
+      expect(state.mutationRecoveryQuarantine[0].operationId)
+        .toBe(quarantined.intent.operationId);
+      expect(state.forceResetAudit).toBeNull();
+      expect(harness.pluginData["easy-sync-v2-mutation-ledger"])
+        .toHaveLength(1);
+      expect(harness.pluginData["easy-sync-v2-recovery-quarantine"])
+        .toHaveLength(1);
+      expect(harness.files.get(journalPath)).toBe("pending");
+
+      // Once the journal clears, the same forced reset still terminates all
+      // evidence and writes exactly one audit entry.
+      harness.files.delete(journalPath);
+      const audit = await state.forceReset();
+      expect(audit).toMatchObject({
+        ledgerCount: 1,
+        quarantineCount: 1,
+        corrupt: false,
+      });
+      expect(state.mutationLedger).toEqual([]);
+      expect(state.mutationRecoveryQuarantine).toEqual([]);
+      expect(state.forceResetAudit).toEqual(audit);
+    } finally {
+      await state.close();
+    }
+  });
+
+  it("restores forced-reset evidence when reset fails after the evidence was cleared", async () => {
+    const harness = makeHarness();
+    const state = new StateManager(harness.plugin);
+    try {
+      await state.load();
+      const pending = uploadMutationAt(4);
+      await state.beginMutationIntent(pending.intent);
+      const list = harness.rawAdapter.list.getMockImplementation()!;
+      harness.rawAdapter.list.mockRejectedValue(new Error("disk offline"));
+
+      await expect(state.forceReset()).rejects.toThrow("disk offline");
+
+      expect(state.mutationLedger).toEqual([{
+        intent: pending.intent,
+        receipt: null,
+      }]);
+      expect(state.forceResetAudit).toBeNull();
+      expect(harness.pluginData["easy-sync-v2-mutation-ledger"])
+        .toHaveLength(1);
+
+      harness.rawAdapter.list.mockImplementation(list);
+      const audit = await state.forceReset();
+      expect(audit).toMatchObject({ ledgerCount: 1, corrupt: false });
+      expect(state.mutationLedger).toEqual([]);
+      expect(state.forceResetAudit).toEqual(audit);
+    } finally {
+      await state.close();
+    }
+  });
+
   it("restores a corrupt mutation ledger from its checksummed backup", async () => {
     const harness = makeHarness();
     const state = new StateManager(harness.plugin);

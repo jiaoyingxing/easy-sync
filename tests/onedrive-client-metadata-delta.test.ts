@@ -1974,16 +1974,6 @@ describe("OneDriveClient.detectExistingEasySyncRepositories", () => {
     return Object.assign(new Error(`HTTP ${status} ${label}`), { status });
   }
 
-  function storageNameOf(name: string): string {
-    try {
-      const decoded = decodeURIComponent(name);
-      if (decoded !== name && encodeURIComponent(decoded) === name) return name;
-    } catch {
-      // Not percent-encoded.
-    }
-    return encodeURIComponent(name);
-  }
-
   function mockVaults(
     vaults: Array<{ name: string; slots: string[] | null }>,
     options: { sameNameProbeFailure?: boolean } = {},
@@ -2008,10 +1998,11 @@ describe("OneDriveClient.detectExistingEasySyncRepositories", () => {
       }
       const match = /vaults\/([^/]+)\/\.easy-sync:\/children/.exec(url);
       if (match) {
-        const storage = match[1];
-        const target = vaults.find(
-          (vault) => storageNameOf(vault.name) === storage,
-        );
+        // Graph decodes each URL path segment once. A legacy directory's
+        // literal percent-encoded name therefore arrives double-encoded in
+        // the request path and decodes back to the literal folder name.
+        const storage = decodeURIComponent(match[1]);
+        const target = vaults.find((vault) => vault.name === storage);
         // 云端缺席与非活仓目录都是 404，与同名快通道探针看到的形态一致。
         if (!target || target.slots === null) {
           if (options.sameNameProbeFailure && !target) {
@@ -2051,9 +2042,9 @@ describe("OneDriveClient.detectExistingEasySyncRepositories", () => {
     const client = new OneDriveClient(async () => "token");
     await expect(client.detectExistingEasySyncRepositories("任意库"))
       .resolves.toEqual({ kind: "none" });
-    // 列举重试一次（共 2 次）；并发的同名快通道另有 1 次，同属 404。
-    // 关键是不无限重试。
-    expect(calls).toBeLessThanOrEqual(3);
+    // 列举重试一次（共 2 次）；非 ASCII 同名快通道按 canonical/legacy 各探
+    // 一次（共 2 次），同属 404。关键是不无限重试。
+    expect(calls).toBeLessThanOrEqual(4);
   });
 
   it("keeps the same-name probe result when the vaults listing stays 404", async () => {
@@ -2123,12 +2114,31 @@ describe("OneDriveClient.detectExistingEasySyncRepositories", () => {
       });
   });
 
-  it("decodes legacy percent-encoded directory names and probes them verbatim", async () => {
+  it("decodes legacy percent-encoded directory names and probes them double-encoded", async () => {
     const legacyName = encodeURIComponent("我的笔记");
-    mockVaults([{ name: legacyName, slots: ["protocol-v3.json"] }]);
+    const transport = mockVaults([
+      { name: legacyName, slots: ["protocol-v3.json"] },
+    ]);
     const client = new OneDriveClient(async () => "token");
     await expect(client.detectExistingEasySyncRepositories("别的库"))
       .resolves.toEqual({ kind: "others", repositories: ["我的笔记"] });
+    expect(transport.requests.some((url) => url.includes(
+      `/vaults/${encodeURIComponent(legacyName)}/.easy-sync:/children`,
+    ))).toBe(true);
+  });
+
+  it("finds a same-name repository stored under the legacy percent-encoded name", async () => {
+    const legacyName = encodeURIComponent("我的笔记");
+    const transport = mockVaults([
+      { name: legacyName, slots: ["protocol-v3.json"] },
+    ]);
+    const client = new OneDriveClient(async () => "token");
+    await expect(client.detectExistingEasySyncRepositories("我的笔记"))
+      .resolves.toEqual({ kind: "same-name" });
+    const controlPaths = controlProbes(transport.requests);
+    expect(controlPaths.some((url) => url.includes(
+      `/vaults/${encodeURIComponent(legacyName)}/.easy-sync:/children`,
+    ))).toBe(true);
   });
 
   it("short-circuits the probe batches when the cloud already holds this vault's name", async () => {

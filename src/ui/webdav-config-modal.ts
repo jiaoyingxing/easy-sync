@@ -23,6 +23,7 @@
 import {
   Notice,
   Setting,
+  requireApiVersion,
   type App,
   type TextComponent,
 } from "obsidian";
@@ -199,7 +200,7 @@ export class WebDavConfigModal extends EasySyncModal<boolean> {
         // 用户一动手就撤掉上一次的错误态：红框是对这一份输入的判断，
         // 不是对上一次点击的记账。
         input.addEventListener("input", () => {
-          this.rootPrefixRow?.setErrorMessage(null);
+          this.setRootPrefixError(null);
         });
       },
       undefined,
@@ -246,6 +247,11 @@ export class WebDavConfigModal extends EasySyncModal<boolean> {
   }
 
   onClose(): void {
+    // Esc / backdrop / the window X close the modal without going through
+    // `settle`; an awaiting `openAndWait()` must still resolve false instead of
+    // hanging forever. `settle` nulls the resolver first, so a real save or
+    // cancel choice cannot be overwritten here.
+    this.takePendingResolve()?.(false);
     this.keyboardDispose?.();
     this.keyboardDispose = null;
     this.keyboardInsetDispose?.();
@@ -293,7 +299,7 @@ export class WebDavConfigModal extends EasySyncModal<boolean> {
       password: this.passwordField?.getValue?.() ?? "",
     };
     // 上一次的错误态属于上一次的输入，这次点击重新判断。
-    this.rootPrefixRow?.setErrorMessage(null);
+    this.setRootPrefixError(null);
     const requiredProblem = this.validateDraft(draft);
     if (requiredProblem) {
       this.setStatus(requiredProblem, true);
@@ -325,7 +331,7 @@ export class WebDavConfigModal extends EasySyncModal<boolean> {
       if (result.rootPrefixError) {
         // 这个文件夹的问题挂在该字段上：标红那一行＋下方红字（用户 2026-11-23
         // 说这个机制「非常好，可以作为 UI 储备」）。宿主原生能力，不新增样式。
-        this.rootPrefixRow?.setErrorMessage(result.rootPrefixError);
+        this.setRootPrefixError(result.rootPrefixError);
       }
       // 失败：配置不落盘、弹窗保持原状。原因留在常驻状态行里，不再只靠
       // 会消失的 Notice（2026-11-28 用户要求把结果写进弹窗）。
@@ -335,6 +341,11 @@ export class WebDavConfigModal extends EasySyncModal<boolean> {
     } finally {
       this.setSubmitting(false);
     }
+  }
+
+  private setRootPrefixError(message: string | null): void {
+    if (!requireApiVersion("1.13.0")) return;
+    this.rootPrefixRow?.setErrorMessage(message);
   }
 
   /** 状态行是提交期与失败原因的唯一常驻载体；空串＝清空。 */

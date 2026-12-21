@@ -217,6 +217,148 @@ export function parseDeletionLedgerLogV1(
   };
 }
 
+/**
+ * Read a compaction checkpoint (`.next`). Only a complete snapshot is
+ * admissible: it must end with a newline, start with the header line and
+ * contain no malformed line. A torn staging write, garbage or an older
+ * format is ignored (`null`) so recovery never adopts a partial snapshot.
+ */
+export function parseDeletionLedgerNextSnapshotV1(
+  content: string,
+): DeletionLedgerEntryV1[] | null {
+  if (content.length === 0 || !content.endsWith("\n")) return null;
+  const byRemoteId = new Map<string, DeletionLedgerEntryV1>();
+  let headerSeen = false;
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.length === 0) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      return null;
+    }
+    if (isDeletionLedgerLogHeaderV1(parsed)) {
+      if (headerSeen) return null;
+      headerSeen = true;
+      continue;
+    }
+    const entry = readDeletionLedgerEntryV1(parsed);
+    if (!entry) return null;
+    const existing = byRemoteId.get(entry.remoteId);
+    if (!existing || entry.deletedAt >= existing.deletedAt) {
+      byRemoteId.set(entry.remoteId, entry);
+    }
+  }
+  return headerSeen ? [...byRemoteId.values()] : null;
+}
+
+/**
+ * Union two entry lists by remote id, keeping the newer `deletedAt`. A stale
+ * `.next` subset therefore cannot roll a newer main-log record back.
+ */
+export function mergeDeletionLedgerEntriesV1(
+  primary: readonly DeletionLedgerEntryV1[],
+  recovered: readonly DeletionLedgerEntryV1[],
+): DeletionLedgerEntryV1[] {
+  const byRemoteId = new Map(
+    primary.map((entry) => [entry.remoteId, entry]),
+  );
+  for (const entry of recovered) {
+    const existing = byRemoteId.get(entry.remoteId);
+    if (existing && existing.deletedAt >= entry.deletedAt) continue;
+    byRemoteId.set(entry.remoteId, entry);
+  }
+  return [...byRemoteId.values()];
+}
+
+interface DeletionLedgerLogLoadV1 {
+  entries: DeletionLedgerEntryV1[];
+  /** Physical line count of the main log (header included). */
+  lines: number;
+  malformedLines: number;
+  needsNewline: boolean;
+}
+
+/**
+ * Load the main log and union any complete `.next` compaction snapshot.
+ * Recovery is additive: a torn or stale `.next` can never remove or roll
+ * back a clue that the main log still holds.
+ */
+export function loadDeletionLedgerLogV1(
+  raw: string | null,
+  nextRaw: string | null,
+): DeletionLedgerLogLoadV1 {
+  const recovered = nextRaw === null
+    ? null
+    : parseDeletionLedgerNextSnapshotV1(nextRaw);
+  if (raw === null) {
+    return {
+      entries: recovered ?? [],
+      lines: 0,
+      malformedLines: 0,
+      needsNewline: false,
+    };
+  }
+  const parsed = parseDeletionLedgerLogV1(raw);
+  return {
+    entries: recovered === null
+      ? parsed.entries
+      : mergeDeletionLedgerEntriesV1(parsed.entries, recovered),
+    lines: parsed.lines,
+    malformedLines: parsed.malformedLines,
+    needsNewline: raw.length > 0 && !raw.endsWith("\n"),
+  };
+}
+
+interface DeletionLedgerSidecarAdapterV1 {
+  exists?: (path: string) => Promise<boolean>;
+  read: (path: string) => Promise<string>;
+}
+
+interface DeletionLedgerSidecarReadV1 {
+  status: "loaded" | "missing" | "unreadable";
+  log: DeletionLedgerLogLoadV1 | null;
+  error?: unknown;
+}
+
+/**
+ * Read the deletion-ledger sidecar family once per state load. A readable
+ * main log plus a complete `.next` are merged; a missing main log may still
+ * recover from a complete `.next` (the fallback overwrite tore it). Only an
+ * unreadable main log on an adapter that can prove existence is reported as
+ * `unreadable` so the caller can block writes for the session.
+ */
+export async function readDeletionLedgerSidecarV1(
+  adapter: DeletionLedgerSidecarAdapterV1,
+  path: string,
+): Promise<DeletionLedgerSidecarReadV1> {
+  const exists = typeof adapter.exists === "function"
+    ? adapter.exists.bind(adapter)
+    : null;
+  let raw: string | null = null;
+  try {
+    raw = exists && !await exists(path)
+      ? null
+      : await adapter.read(path);
+  } catch (error) {
+    if (exists) return { status: "unreadable", log: null, error };
+    raw = null;
+  }
+  let nextRaw: string | null = null;
+  try {
+    const nextPath = `${path}.next`;
+    if (!exists || await exists(nextPath)) {
+      nextRaw = await adapter.read(nextPath);
+    }
+  } catch {
+    // An unreadable or torn `.next` is only a staging checkpoint; the main
+    // log stays authoritative and writes are not blocked by it.
+  }
+  if (raw === null && nextRaw === null) return { status: "missing", log: null };
+  return { status: "loaded", log: loadDeletionLedgerLogV1(raw, nextRaw) };
+}
+
 export function serializeDeletionLedgerLogV1(
   family: DeletionLedgerV1,
 ): string {

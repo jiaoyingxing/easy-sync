@@ -405,9 +405,31 @@ export class StateEnvelopeV2Store {
     }
 
     // Crash after next -> committed, before artifact cleanup.
+    //
+    // The committed next sequence is proof only when it holds the exact
+    // journal-bound candidate. When the staged candidate is still readable
+    // with the same sequence but different bytes, a readable committed slot
+    // is a write-channel replacement, not a landed rename: prefer the exact
+    // previous envelope when it is journal-bound, otherwise fail closed with
+    // every slot preserved.
     if (committed?.meta.commitSeq === recovery.nextCommitSeq) {
-      await this.cleanupPublishedArtifacts();
-      return "published";
+      const stagedCandidate = nextRead.status === "valid"
+        && nextRead.value.meta.commitSeq === recovery.nextCommitSeq
+        ? nextRead.value
+        : null;
+      if (stagedCandidate && !sameEnvelope(stagedCandidate, committed)) {
+        if (previous?.meta.commitSeq !== recovery.previousCommitSeq) {
+          throw new StateEnvelopeV2LoadError(
+            "publication-state-ambiguous",
+            "V2 committed state does not match the journal-bound staged candidate",
+          );
+        }
+        await this.restorePrevious();
+        committed = previous;
+      } else {
+        await this.cleanupPublishedArtifacts();
+        return "published";
+      }
     }
 
     // Crash after committed -> previous, before next -> committed. A corrupt
@@ -882,8 +904,51 @@ export class StateEnvelopeV2Store {
    * and the write channel completes the same promotion with a read-back. A
    * refusal of the write channel itself still fails this round; recovery
    * resolves it on the next round, the same conservative contract.
+   *
+   * A readable committed slot only proves the rename landed when it holds the
+   * exact source envelope copied before the move. Same-sequence replacement
+   * bytes are not proof: the rename is treated as refused, the journal-bound
+   * source is restored through the verified write channel, and the source
+   * slot is kept until that write is proven. Removal is best-effort cleanup
+   * only (F31); it never decides which bytes own the committed slot.
    */
   private async renameIntoCommittedSlot(from: string): Promise<void> {
+    // Copy the source before touching the destination: if the move is refused
+    // after a write-channel replacement appeared at `committed`, this exact
+    // envelope is what must be verified back, not whatever is readable there.
+    let source: SyncStateEnvelopeV2 | null = null;
+    try {
+      source = await this.readEnvelopeRequired(from);
+    } catch (error) {
+      // An absent source can have been consumed by a rename that landed
+      // before its response was lost; the caller had already validated the
+      // slot it asked to move. An unreadable source still exists, so it must
+      // fail closed instead of accepting whatever readable bytes sit at
+      // committed.
+      let sourcePresent = true;
+      try {
+        sourcePresent = await this.adapter.exists(from);
+      } catch {
+        // Presence unreadable: keep the fail-closed branch.
+      }
+      if (!sourcePresent) {
+        const committedOutcome = await this.readEnvelopeOutcome(
+          this.paths.committed,
+        );
+        if (committedOutcome.status === "valid") return;
+      }
+      throw error;
+    }
+    const alreadyCommitted = await this.readEnvelopeOutcome(
+      this.paths.committed,
+    );
+    if (
+      alreadyCommitted.status === "valid"
+      && sameEnvelope(alreadyCommitted.value, source)
+    ) {
+      await this.removeIfExists(from);
+      return;
+    }
     await this.removeIfExists(this.paths.committed);
     try {
       await this.adapter.rename(from, this.paths.committed);
@@ -891,25 +956,42 @@ export class StateEnvelopeV2Store {
       const committedOutcome = await this.readEnvelopeOutcome(
         this.paths.committed,
       );
-      if (committedOutcome.status === "valid") {
+      if (
+        committedOutcome.status === "valid"
+        && sameEnvelope(committedOutcome.value, source)
+      ) {
+        // The rename landed even though its response was lost.
         await this.removeIfExists(from);
         return;
       }
-      let staged: SyncStateEnvelopeV2;
+      // Another readable envelope (including same-sequence replacement bytes)
+      // is not the move we asked for. Restore the exact source through the
+      // verified write channel; when that channel is also refused, preserve
+      // both slots and fail this round so a later round can retry.
       try {
-        staged = await this.readEnvelopeRequired(from);
+        await this.writeEnvelopeVerified(this.paths.committed, source);
       } catch {
         throw error;
       }
-      await this.adapter.write(
-        this.paths.committed,
-        JSON.stringify(staged),
-      );
-      const promoted = await this.readEnvelopeRequired(this.paths.committed);
-      if (!sameEnvelope(promoted, staged)) throw error;
+      await this.removeIfExists(from);
+      return;
+    }
+    const settled = await this.readEnvelopeOutcome(this.paths.committed);
+    if (
+      settled.status !== "valid"
+      || !sameEnvelope(settled.value, source)
+    ) {
+      // A "successful" rename that left other bytes at committed is not
+      // trusted either; use the same verified write before retiring source.
+      try {
+        await this.writeEnvelopeVerified(this.paths.committed, source);
+      } catch {
+        throw new Error(
+          "V2 committed state slot did not match the promoted envelope",
+        );
+      }
       await this.removeIfExists(from);
     }
-    await this.readEnvelopeRequired(this.paths.committed);
   }
 
   private async cleanupPublishedArtifacts(): Promise<void> {

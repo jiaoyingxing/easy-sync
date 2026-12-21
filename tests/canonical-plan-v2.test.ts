@@ -233,6 +233,7 @@ function build(input: {
   includeFilePath?: (path: string) => boolean;
   includeFolderPath?: (path: string) => boolean;
   preserveFolderPath?: (path: string) => boolean;
+  localFileNameLimitBytes?: number;
 }) {
   return buildCanonicalPlanCandidateV2({
     envelope: input.state,
@@ -249,8 +250,134 @@ function build(input: {
     preserveFolderPath: input.preserveFolderPath,
     configDir: ".obsidian",
     automaticDeleteLocalFiles: false,
+    localFileNameLimitBytes: input.localFileNameLimitBytes,
   });
 }
+
+describe("local file name limit preflight in the canonical plan", () => {
+  const longFile = "“侯王若能守之”,作为一方之主，就要好好地遵守自然 规律。至于如何遵守自然规律，读《道德经》读到现在，就是两 个字，叫作守虚。第一，要谦虚；第二，要没有自己的意见；第 三，不坚持任何事情，一切看着办。.md";
+  const longFolder = "目".repeat(86); // 258 UTF-8 bytes
+
+  it("keeps the untouched Download on desktop/without a limit and skips it on mobile", () => {
+    const state = envelope({ files: [{ id: "long-file", name: longFile, size: 365 }] });
+    const desktop = build({ state, localFiles: [] });
+    expect(desktop.items).toEqual([
+      expect.objectContaining({
+        type: SyncActionType.Download,
+        path: longFile,
+      }),
+    ]);
+    const limited = build({ state, localFiles: [], localFileNameLimitBytes: 255 });
+    expect(limited.items).toEqual([{
+      type: SyncActionType.SkipOneDriveInvalidName,
+      path: longFile,
+      reason: "reason.localFileNameTooLong",
+      remote: expect.objectContaining({ path: longFile, size: 365 }),
+    }]);
+  });
+
+  it("skips a long remote folder creation and its descendant downloads together", () => {
+    const state = envelope({
+      folders: [{ id: "long-folder", name: longFolder }],
+      files: [{ id: "inside", name: "inside.md", parentId: "long-folder" }],
+    });
+    const unrestricted = build({ state, localFiles: [] });
+    expect(unrestricted.items.map((item) => item.type).sort()).toEqual([
+      SyncActionType.CreateLocalFolder,
+      SyncActionType.Download,
+    ]);
+    const limited = build({ state, localFiles: [], localFileNameLimitBytes: 255 });
+    expect(limited.items).toEqual([
+      expect.objectContaining({
+        type: SyncActionType.SkipOneDriveInvalidName,
+        path: longFolder,
+        reason: "reason.localFileNameTooLong",
+      }),
+      expect.objectContaining({
+        type: SyncActionType.SkipOneDriveInvalidName,
+        path: `${longFolder}/inside.md`,
+        reason: "reason.localFileNameTooLong",
+      }),
+    ]);
+    // No local folder is authorised by the plan itself.
+    expect(limited.items.some((item) => item.type === SyncActionType.CreateLocalFolder))
+      .toBe(false);
+  });
+
+  it("skips a remote file rename onto a long target path on mobile", () => {
+    const state = envelope({
+      files: [{ id: "file-a", name: longFile }],
+      fileAnchors: [fileAnchor("file-a", "report.md")],
+    });
+
+    const desktop = build({
+      state,
+      localFiles: [localFile("report.md")],
+    });
+    expect(desktop.status).toBe("planned");
+    expect(desktop.items).toEqual([expect.objectContaining({
+      type: SyncActionType.MoveLocalFile,
+      path: longFile,
+      renameFrom: "report.md",
+    })]);
+
+    const limited = build({
+      state,
+      localFiles: [localFile("report.md")],
+      localFileNameLimitBytes: 255,
+    });
+    expect(limited.status).toBe("planned");
+    // The local rename target is unmaterialisable; the plan emits the existing
+    // visible skip row instead of a rename that fails on every round.
+    expect(limited.items).toEqual([{
+      type: SyncActionType.SkipOneDriveInvalidName,
+      path: longFile,
+      reason: "reason.localFileNameTooLong",
+      remote: expect.objectContaining({ path: longFile }),
+    }]);
+  });
+
+  it("skips a remote folder rename onto a long target path without processing its descendants", () => {
+    const state = envelope({
+      folders: [{ id: "folder-a", name: longFolder }],
+      files: [{ id: "note-a", name: "note.md", parentId: "folder-a" }],
+      folderAnchors: [folderAnchor("folder-a", "Notes")],
+      fileAnchors: [fileAnchor("note-a", "Notes/note.md")],
+    });
+    const local = {
+      localFiles: [localFile("Notes/note.md")],
+      localFolders: localFolders("Notes"),
+    };
+
+    const desktop = build({ state, ...local });
+    expect(desktop.status).toBe("planned");
+    // Desktop keeps the single carried folder move; its descendant has no
+    // action of its own.
+    expect(desktop.items).toEqual([expect.objectContaining({
+      type: SyncActionType.MoveLocalFolder,
+      path: longFolder,
+      renameFrom: "Notes",
+    })]);
+
+    const limited = build({
+      state,
+      ...local,
+      localFileNameLimitBytes: 255,
+    });
+    expect(limited.status).toBe("planned");
+    // The skipped folder move still carries its subtree: no descendant is
+    // individually downloaded, moved, uploaded or listed as a second row.
+    expect(limited.items).toEqual([{
+      type: SyncActionType.SkipOneDriveInvalidName,
+      path: longFolder,
+      reason: "reason.localFileNameTooLong",
+    }]);
+    const descendantActions = limited.items.filter((item) =>
+      item.path.startsWith(`${longFolder}/`) || item.path.startsWith("Notes/")
+    );
+    expect(descendantActions).toEqual([]);
+  });
+});
 
 /** The production planner combines the scanner scope with the scan-coverage
  *  fact: dot paths outside the config dir are invisible to the host index, so
@@ -1944,6 +2071,101 @@ describe("canonical V2 plan candidate", () => {
       }),
     ]);
     expect({ state, localFiles }).toEqual(before);
+  });
+
+  it("#41 defers child-file relocations under a folder moved in the same plan", () => {
+    const hashOne = "1".repeat(64);
+    const hashTwo = "2".repeat(64);
+    const state = envelope({
+      folders: [{ id: "notes", name: "Notes" }],
+      files: [
+        { id: "file-a", name: "a.md", parentId: "notes", hash: hashOne },
+        { id: "file-b", name: "b.md", parentId: "notes", hash: hashTwo },
+      ],
+      folderAnchors: [folderAnchor("notes", "Notes")],
+      fileAnchors: [
+        fileAnchor("file-a", "Notes/a.md", hashOne),
+        fileAnchor("file-b", "Notes/b.md", hashTwo),
+      ],
+    });
+    // Only the folder rename is reported as a host hint. The two child
+    // renames are paired by their unique content; moving them in the same
+    // plan would record the pre-translation source path in their receipts
+    // while the folder receipt already reprojects the committed index.
+    const candidate = build({
+      state,
+      localFiles: [
+        localFile("Archive/a2.md", hashOne),
+        localFile("Archive/b2.md", hashTwo),
+      ],
+      localFolders: localFolders("Archive"),
+      localMoveHints: [{
+        version: 1,
+        scope,
+        remoteId: "notes",
+        fromPath: "Notes",
+        toPath: "Archive",
+        observedAt: 10,
+      }],
+    });
+
+    expect(candidate.status).toBe("planned");
+    expect(candidate.items).toEqual([
+      expect.objectContaining({
+        type: SyncActionType.MoveRemoteFolder,
+        path: "Archive",
+        renameFrom: "Notes",
+      }),
+    ]);
+  });
+
+  it("#41 holds a child moved out of a folder moved in the same plan for the next plan", () => {
+    const hashOne = "1".repeat(64);
+    const hashTwo = "2".repeat(64);
+    const state = envelope({
+      folders: [
+        { id: "notes", name: "Notes" },
+        { id: "other", name: "Other" },
+      ],
+      files: [
+        { id: "file-a", name: "a.md", parentId: "notes", hash: hashOne },
+        { id: "file-b", name: "b.md", parentId: "notes", hash: hashTwo },
+      ],
+      folderAnchors: [
+        folderAnchor("notes", "Notes"),
+        folderAnchor("other", "Other"),
+      ],
+      fileAnchors: [
+        fileAnchor("file-a", "Notes/a.md", hashOne),
+        fileAnchor("file-b", "Notes/b.md", hashTwo),
+      ],
+    });
+
+    const candidate = build({
+      state,
+      localFiles: [
+        localFile("Other/c.md", hashOne),
+        localFile("Archive/b2.md", hashTwo),
+      ],
+      localFolders: localFolders("Archive", "Other"),
+      localMoveHints: [{
+        version: 1,
+        scope,
+        remoteId: "notes",
+        fromPath: "Notes",
+        toPath: "Archive",
+        observedAt: 10,
+      }],
+    });
+
+    expect(candidate.status).toBe("planned");
+    expect(candidate.items).toEqual([
+      expect.objectContaining({
+        type: SyncActionType.MoveRemoteFolder,
+        path: "Archive",
+        renameFrom: "Notes",
+      }),
+    ]);
   });
 
   it("fails closed instead of returning a partial file-only candidate", () => {
@@ -3865,7 +4087,7 @@ describe("local delete decisions sealed into the plan (S4)", () => {
       .toBe(sealed.preDecisionIdentity?.digest);
   });
 
-  it("refuses the whole record when one path no longer matches, even if another does", async () => {
+  it("applies the matching path of a record and keeps the stale sibling for confirmation", async () => {
     const { state, finalized, localFiles } = await finalizedPlan({
       deleted: ["a.md", "b.md"],
     });
@@ -3882,14 +4104,19 @@ describe("local delete decisions sealed into the plan (S4)", () => {
       [decisionFor(finalized, ["a.md", "b.md"], hashes)],
       new Set(localFiles.map((entry) => entry.path)),
     );
-    expect(sealed.items).toEqual([
-      expect.objectContaining({ type: SyncActionType.ConfirmLocalDelete, path: "a.md" }),
+    expect(sealed.items).toHaveLength(2);
+    expect(sealed.items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: SyncActionType.DeleteLocal, path: "a.md" }),
       expect.objectContaining({ type: SyncActionType.ConfirmLocalDelete, path: "b.md" }),
+    ]));
+    expect(sealed.appliedLocalDeleteDecisions).toEqual([
+      { kind: "file", token: "local-delete:test", path: "a.md" },
     ]);
-    expect(sealed.appliedLocalDeleteDecisions).toEqual([]);
     expect(sealed.localDeleteDecisionReport?.rejected).toEqual([
       expect.objectContaining({ path: "b.md" }),
     ]);
+    expect(sealed.localDeleteDecisionReport?.nextDecisions[0].paths)
+      .toEqual(["a.md", "b.md"]);
   });
 
   it("recovers after a crash: drops a checkpoint-settled path only when both sides are absent and still applies the residual row", async () => {

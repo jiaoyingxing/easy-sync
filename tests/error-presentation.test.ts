@@ -270,4 +270,31 @@ describe("known plugin bundle error presentation", () => {
       "zh-cn",
     )).toBeNull();
   });
+
+  it("turns recovery-drift errors into actionable copy in both locales", () => {
+    const migrationMessages = [
+      "Public 1.1.3 input changed before IndexedDB planner preparation",
+      "Public 1.1.3 input changed during IndexedDB planner preparation",
+      "Public 1.1.3 migration input changed before review",
+      "V2 migration hold cannot commit after the public 1.1.3 input changed",
+      "V2 migration hold source changed during IndexedDB staging",
+    ];
+    for (const raw of migrationMessages) {
+      const zhCopy = presentKnownError(raw, zh(), "zh-cn");
+      const enCopy = presentKnownError(raw, en(), "en");
+      expect(zhCopy).toContain("立即同步");
+      expect(zhCopy).not.toContain("Public 1.1.3");
+      expect(enCopy).toContain("Sync now");
+      expect(enCopy).not.toContain("Public 1.1.3");
+    }
+    const unresolved =
+      "Mutation recovery is unresolved; shared state checkpoint stopped";
+    expect(presentKnownError(unresolved, zh(), "zh-cn"))
+      .toContain("再点一次“立即同步”");
+    expect(presentKnownError(unresolved, en(), "en"))
+      .toContain("sync again");
+    // Unrelated internal failures keep the historical presentation contract.
+    expect(presentKnownError("Mutation ledger is corrupt", zh(), "zh-cn"))
+      .toBe("同步内部状态异常，本轮未完成该操作；原始详情保留在诊断日志");
+  });
 });

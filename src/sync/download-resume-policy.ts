@@ -6,8 +6,45 @@
  * 情形保持原整包／移动端单流路径。纯函数，无 I/O、无副作用。
  */
 
+import { stableHash64 } from "./sync-idle-observation";
+
 /** 桌面续传分支的最小文件大小：小文件的固定分块请求成本高于整包收益。 */
 export const DESKTOP_RESUMABLE_DOWNLOAD_MIN_BYTES = 8 * 1024 * 1024;
+
+/**
+ * 下载暂存文件沿用 `<tmpDir>/downloads/<vault path>.part` 时，路径各段必须
+ * 给调用方追加的最长后缀留出余量。当前最长为 `.part.receipt-ready`（19 字节），
+ * 因此单段原路径不得超过 255 - 19 = 236 个 UTF-8 字节；超过时改用扁平的
+ * 稳定哈希短名，避免 Android/iOS 等按字节限制文件名的文件系统在临时文件上
+ * 先失败，也避免原名在 236–255 字节之间时目标本身可写而暂存件不可写。
+ */
+export const DOWNLOAD_TEMP_SEGMENT_SAFE_BYTES = 255 - 19;
+
+/**
+ * Pure path rule for the download temp carrier. Ordinary names keep the
+ * historical path (and therefore its resume/cleanup compatibility); any path
+ * with a long segment falls back to a flat deterministic short name under
+ * `downloads/`. Hash collisions are only an availability concern: every
+ * download still verifies the bytes and hash before commit, so they can never
+ * authorise a wrong write.
+ */
+export function downloadTempPathForVaultFile(
+  tmpDir: string,
+  filePath: string,
+): string {
+  const encoder = new TextEncoder();
+  const fitsLegacyPath = filePath.split("/").every(
+    (segment) => encoder.encode(segment).byteLength
+      <= DOWNLOAD_TEMP_SEGMENT_SAFE_BYTES,
+  );
+  // `stableHash64` may render negative lanes with a leading `-`; keep that
+  // sign information in a filename-safe token (both signs of a lane can
+  // otherwise collapse to the same digits).
+  const base = fitsLegacyPath
+    ? filePath
+    : stableHash64(filePath).replace(/-/g, "x");
+  return `${tmpDir}/downloads/${base}.part`;
+}
 
 export function shouldUseDesktopResumableDownload(input: {
   /** 宿主是 Capacitor 移动 App；手机继续走单流整包（2026-10-28 回退结论）。 */

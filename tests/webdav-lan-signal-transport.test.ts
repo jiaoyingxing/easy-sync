@@ -10,8 +10,13 @@ import { WebDavClient } from "../src/providers/webdav/webdav-client";
 import { createWebDavLanSignalTransport } from "../src/providers/webdav/webdav-lan-signal-transport";
 import {
   LAN_PAIRING_PATH,
+  LAN_SIGNAL_ACTIVE_PATH,
   LAN_SIGNAL_ROOT,
   LanSignalPreconditionError,
+  cleanupExpiredLanSignalSessions,
+  createLanPairingRecord,
+  createLanSignalSession,
+  publishLanSignalOffer,
 } from "../src/sync/lan-signaling";
 import {
   installWebDavProbeFixture,
@@ -35,6 +40,20 @@ async function createTransport() {
   });
   await client.initialize();
   return createWebDavLanSignalTransport(client);
+}
+
+function sdpWithFingerprint(fingerprint: string): string {
+  const colonized = fingerprint.match(/.{2}/g)?.join(":").toUpperCase()
+    ?? fingerprint;
+  return [
+    "v=0",
+    "o=- 1 2 IN IP4 127.0.0.1",
+    "s=-",
+    "t=0 0",
+    `a=fingerprint:sha-256 ${colonized}`,
+    "m=application 9 UDP/DTLS/SCTP webrtc-datachannel",
+    "",
+  ].join("\r\n");
 }
 
 describe("WebDAV LAN 信令传输", () => {
@@ -94,5 +113,55 @@ describe("WebDAV LAN 信令传输", () => {
     )).rejects.toThrow(/outside the control plane/);
     await expect(transport.writeText(LAN_PAIRING_PATH, "{}"))
       .rejects.toThrow(/createOnly or ifMatch/);
+  });
+
+  it("listPaths 保留会话目录；过期会话的嵌套文件被发现，且只删过期会话", async () => {
+    const transport = await createTransport();
+    const pairing = await createLanPairingRecord({ now: 1_000 });
+    const expiredId = "a".repeat(32);
+    const liveId = "b".repeat(32);
+
+    const expiredOffer = await publishLanSignalOffer(transport, {
+      pairing,
+      sdp: sdpWithFingerprint("ab".repeat(32)),
+      now: 1_000,
+      session: createLanSignalSession({
+        now: 1_000,
+        ttlMs: 10_000,
+        sessionId: expiredId,
+      }),
+    });
+    expect(expiredOffer.status).toBe("published");
+    const liveOffer = await publishLanSignalOffer(transport, {
+      pairing,
+      sdp: sdpWithFingerprint("cd".repeat(32)),
+      now: 11_000,
+      session: createLanSignalSession({ now: 11_000, sessionId: liveId }),
+    });
+    expect(liveOffer.status).toBe("published");
+    // 会话目录里的未知文件不属于清理清单，必须保留。
+    const unknownInExpired = `${LAN_SIGNAL_ROOT}/${expiredId}/notes.txt`;
+    await transport.writeText(unknownInExpired, "keep me", { createOnly: true });
+
+    const listed = await transport.listPaths(`${LAN_SIGNAL_ROOT}/`);
+    expect(listed).toEqual(expect.arrayContaining([
+      LAN_SIGNAL_ACTIVE_PATH,
+      `${LAN_SIGNAL_ROOT}/${expiredId}`,
+      `${LAN_SIGNAL_ROOT}/${liveId}`,
+    ]));
+
+    const cleanup = await cleanupExpiredLanSignalSessions(transport, {
+      pairing,
+      now: 11_000,
+    });
+    expect(cleanup.removedSessions).toEqual([expiredId]);
+    expect(
+      await transport.readText(`${LAN_SIGNAL_ROOT}/${expiredId}/offer.json`),
+    ).toBeNull();
+    expect(await transport.readText(unknownInExpired)).not.toBeNull();
+    expect(
+      await transport.readText(`${LAN_SIGNAL_ROOT}/${liveId}/offer.json`),
+    ).not.toBeNull();
+    expect(await transport.readText(LAN_SIGNAL_ACTIVE_PATH)).not.toBeNull();
   });
 });

@@ -813,14 +813,25 @@ export class SearchComponent {
 }
 
 export class Setting {
+  static instances: Setting[] = [];
+  name: string | null = null;
+  desc: string | null = null;
   descEl: HTMLElement = createMockElement();
   nameEl: HTMLElement = createMockElement();
   controlEl: HTMLElement = createMockElement();
   settingEl: HTMLElement = createMockElement();
 
-  constructor(_containerEl: HTMLElement) {}
-  setName(_name: string): this { return this; }
-  setDesc(_desc: string): this { return this; }
+  constructor(_containerEl: HTMLElement) {
+    Setting.instances.push(this);
+  }
+  setName(name: string): this {
+    this.name = name;
+    return this;
+  }
+  setDesc(desc: string | DocumentFragment): this {
+    this.desc = typeof desc === "string" ? desc : desc.textContent ?? "";
+    return this;
+  }
   /** 宿主 1.13.0 起的字段级错误态：标红该行并在下方显示红字。 */
   errorEl: HTMLElement | null = null;
   setErrorMessage(message: string | null): this {
@@ -855,10 +866,26 @@ export class Setting {
 }
 
 export class SettingGroup {
-  constructor(_containerEl: HTMLElement) {}
-  setHeading(_text: string): this { return this; }
+  static instances: SettingGroup[] = [];
+  heading: string | null = null;
+  classes: string[] = [];
+  settings: Setting[] = [];
+
+  constructor(public containerEl: HTMLElement) {
+    SettingGroup.instances.push(this);
+  }
+  setHeading(text: string): this {
+    this.heading = text;
+    return this;
+  }
+  addClass(...classes: string[]): this {
+    this.classes.push(...classes.flatMap((value) => value.split(/\s+/).filter(Boolean)));
+    return this;
+  }
   addSetting(callback: (setting: Setting) => void): this {
-    callback(new Setting({} as HTMLElement));
+    const setting = new Setting(this.containerEl);
+    this.settings.push(setting);
+    callback(setting);
     return this;
   }
 }

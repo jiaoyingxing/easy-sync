@@ -180,6 +180,33 @@ describe("local archive copy writing", () => {
     expect(new Uint8Array(store.files.get(result!.archivePath)!)).toEqual(new Uint8Array(bytes));
   });
 
+  it("reuses an existing same-bytes archive instead of accumulating copies", async () => {
+    const { bytes, expected } = await makeSource("local version\n");
+    const archivePath = localArchiveFilePathV1({
+      pluginDir: PLUGIN_DIR,
+      path: sourcePath,
+      archivedAt,
+    });
+    const store = makeAdapter({
+      [sourcePath]: bytes,
+      [archivePath]: bytes.slice(0),
+    });
+
+    const result = await writeLocalArchiveCopyV1({
+      adapter: store.adapter,
+      path: sourcePath,
+      pluginDir: PLUGIN_DIR,
+      tmpDir: TMP_DIR,
+      expected,
+      archivedAt,
+      isCurrent: () => true,
+    });
+
+    expect(result?.archivePath).toBe(archivePath);
+    expect([...store.files.keys()].filter((path) =>
+      path.startsWith(`${PLUGIN_DIR}/archive/`))).toEqual([archivePath]);
+  });
+
   it("refuses to archive a source that no longer matches the reviewed version", async () => {
     const { expected } = await makeSource("local version\n");
     const racedBytes = new TextEncoder().encode("raced\n").buffer;

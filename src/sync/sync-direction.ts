@@ -18,6 +18,7 @@
 import {
   getEasySyncPaths,
   isEasySyncSelfSyncFilePath,
+  normalizeVaultPathKey,
 } from "../obsidian-compat";
 import { classifyCommunityPluginManagedPath } from "./community-plugin-deletion-boundary";
 import { normalizePluginIds } from "./community-plugin-sync-policy";
@@ -73,6 +74,19 @@ export function isExcludedFromOneWaySyncPath(
   configDir: string,
   pluginId = "easy-sync",
 ): boolean {
+  const normalizedDir = normalizeVaultPathKey(configDir).replace(/^\/+|\/+$/g, "");
+  const normalizedPath = normalizeVaultPathKey(path);
+  // The container folders themselves are plan items too: if one-way mode
+  // dropped `<configDir>` or `<configDir>/plugins`, their excluded children
+  // would remain planned against a missing parent. Keep both containers among
+  // the config/plugin blocks that keep two-way behavior.
+  if (
+    normalizedDir
+    && (normalizedPath === normalizedDir
+      || normalizedPath === `${normalizedDir}/plugins`)
+  ) {
+    return true;
+  }
   if (isObsidianManagedConfigPath(path, configDir)) return true;
   if (isObsidianConfigWhitelistDirectoryPath(path, configDir)) return true;
   if (isEasySyncSelfSyncFilePath(path, configDir, pluginId)) return true;

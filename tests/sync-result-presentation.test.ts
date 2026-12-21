@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
 import { I18n } from "../src/i18n";
 import type { SyncResult } from "../src/sync/sync-executor";
 import type { FileProgress } from "../src/sync/sync-progress";
@@ -113,6 +114,52 @@ describe("sync result presentation", () => {
       uploaded: 1,
       errors: 1,
     }))).toBe("partial");
+  });
+
+  it("classifies the missing-cloud-repository hold as paused history, not failed", () => {
+    const zh = new I18n("zh-cn");
+    const en = new I18n("en");
+    const runFacts = {
+      termination: "normal" as const,
+      ordinaryPlanning: "not-entered" as const,
+      userFileChanges: "unknown" as const,
+    };
+    const missing = (overrides: Partial<SyncResult> = {}) => result({
+      success: false,
+      errors: 0,
+      deferred: 1,
+      message: zh.t("result.v2RemoteRepositoryMissing"),
+      runFacts,
+      ...overrides,
+    });
+
+    expect(resolveSyncHistoryStatus(missing())).toBe("paused");
+    expect(resolveSyncHistoryStatus(missing({
+      message: en.t("result.v2RemoteRepositoryMissing"),
+    }))).toBe("paused");
+    // Raw message keys are kept for legacy rows and test doubles.
+    expect(resolveSyncHistoryStatus(missing({
+      message: "result.v2RemoteRepositoryMissing",
+    }))).toBe("paused");
+
+    // Genuine failures, ordinary deferrals and post-planning runs stay failed.
+    expect(resolveSyncHistoryStatus(missing({ errors: 1 }))).toBe("failed");
+    expect(resolveSyncHistoryStatus(missing({
+      message: zh.t("result.deferred", { deferred: 1 }),
+    }))).toBe("failed");
+    expect(resolveSyncHistoryStatus(missing({ uploaded: 1 }))).toBe("failed");
+    expect(resolveSyncHistoryStatus(missing({
+      runFacts: { ...runFacts, ordinaryPlanning: "entered" },
+    }))).toBe("failed");
+  });
+
+  it("gives paused history its own non-error copy and status style", () => {
+    expect(new I18n("zh-cn").t("syncView.history.status.paused")).toBe("已暂停");
+    expect(new I18n("en").t("syncView.history.status.paused")).toBe("Paused");
+    const styles = readFileSync("styles.css", "utf8");
+    expect(styles).toMatch(
+      /\.easy-sync-history-status\.is-paused\s*\{[^}]*color:\s*var\(--text-warning\)/s,
+    );
   });
 
   it("separates remote deletion confirmations from real conflicts without changing the control count", () => {

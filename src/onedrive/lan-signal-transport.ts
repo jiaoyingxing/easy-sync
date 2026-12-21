@@ -64,9 +64,10 @@ export function createOneDriveLanSignalTransport(
   vaultName: string,
   observer?: LanSignalTransportObserver,
 ): LanSignalTransport {
-  // One pass per transport: a transport instance serves exactly one session
-  // attempt, so this is "ensure once per handshake", not "assume forever".
-  const folderState = { ensured: false };
+  // One manager reuses this transport across handshakes and sessions, so the
+  // cache is keyed by exact parent directory path: a top-level write has no
+  // parent and must not mark nested directories as already created.
+  const ensuredFolders = new Set<string>();
   return {
     readText: (path) => {
       assertLanSignalObjectPath(path);
@@ -99,7 +100,7 @@ export function createOneDriveLanSignalTransport(
         async () => {
           const confirmedName = await confirmedVaultName(client, vaultName);
           const relativePath = toControlRelativePath(path);
-          await ensureParentFolder(client, confirmedName, relativePath, folderState);
+          await ensureParentFolder(client, confirmedName, relativePath, ensuredFolders);
           const written = await client.writePluginControlText(
             confirmedName,
             relativePath,
@@ -194,31 +195,27 @@ function toControlRelativePath(path: string): string {
 }
 
 /**
- * Ensure the parent collection exists, at most once per transport instance.
+ * Ensure every directory on the parent chain of one signaling record exists.
  *
- * Every signaling write used to PUT-create its parent chain first, and on an
- * established session every one of those PUTs answered 409 "already exists".
- * With a ~1.4 s control-plane RTT that is pure latency on the critical path of
- * a handshake: six of them in one measured connect. The directories belong to
- * the room, not to a record, so one successful pass per transport (one per
- * session attempt) is enough; a later 404/409 from a concurrent cleanup is
- * handled by the write's own fallback.
+ * Every write used to PUT-create its whole parent chain, and on an established
+ * session each PUT answered 409 "already exists" — pure latency on the
+ * handshake's critical path. The cache therefore records each directory that
+ * has been created (a cached ancestor covers its descendants), not a single
+ * "some chain was ensured" boolean: a top-level pairing write creates no
+ * parent, so the later `lan-presence` and `lan-signal/<session>` directories
+ * must still be created exactly once each. A new session directory gets its
+ * own folder even when the shared `lan-signal` root already exists.
  */
 async function ensureParentFolder(
   client: OneDriveClient,
   vaultName: string,
   relativePath: string,
-  state: { ensured: boolean },
+  ensured: Set<string>,
 ): Promise<void> {
-  if (state.ensured) return;
   const segments = relativePath.split("/");
   segments.pop();
-  if (segments.length === 0) {
-    state.ensured = true;
-    return;
-  }
-  await client.ensurePluginControlFolder(vaultName, segments.join("/"));
-  state.ensured = true;
+  if (segments.length === 0) return;
+  await client.ensurePluginControlFolder(vaultName, segments.join("/"), ensured);
 }
 
 async function observe<T>(

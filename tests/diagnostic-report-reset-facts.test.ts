@@ -4,6 +4,7 @@ import {
   extractPreResetReportCore,
   parseDiagnosticResetFacts,
   PRE_RESET_REPORT_EMBED_CHAR_LIMIT,
+  readPreResetReportExcerpt,
   resetPhasePrefix,
   type DiagnosticResetFacts,
 } from "../src/sync/diagnostic-report-evidence";
@@ -103,6 +104,26 @@ describe("extractPreResetReportCore", () => {
 
   it("嵌入上限为实测出处的固定值（8 份真实报告核心节最大 4751 字符）", () => {
     expect(PRE_RESET_REPORT_EMBED_CHAR_LIMIT).toBe(16_000);
+  });
+});
+
+describe("readPreResetReportExcerpt", () => {
+  it("reads through the supplied reader even when the host has not indexed the report file", async () => {
+    const excerpt = await readPreResetReportExcerpt(
+      async () => SAMPLE_REPORT,
+      PRE_RESET_REPORT_EMBED_CHAR_LIMIT,
+    );
+    expect(excerpt).toContain("## 当前同步概况");
+    expect(excerpt).toContain("### 失败文件明细");
+  });
+
+  it("degrades to an empty excerpt when the report is missing or unreadable", async () => {
+    await expect(readPreResetReportExcerpt(
+      async () => {
+        throw new Error("ENOENT");
+      },
+      PRE_RESET_REPORT_EMBED_CHAR_LIMIT,
+    )).resolves.toBe("");
   });
 });
 
@@ -213,9 +234,12 @@ describe("重置血统源码守卫", () => {
     expect(source).toContain("## 重置前档案摘录（${resetFacts.preResetReportFile}）");
     expect(anomaliesSection).toContain("resetPhasePrefix(e.ts, resetFacts)");
     expect(source).toContain("resetSnapshot ? null : this.lastResetFacts");
-    expect(source).toContain(
-      "extractPreResetReportCore(\n            await this.app.vault.cachedRead(preResetFile),",
+    expect(anomaliesSection).toContain(
+      "() => this.app.vault.adapter.read(resetFacts.preResetReportFile!)",
     );
+    expect(anomaliesSection).toContain("readPreResetReportExcerpt(");
+    expect(anomaliesSection).not.toContain("getAbstractFileByPath(");
+    expect(anomaliesSection).not.toContain("cachedRead(");
     expect(anomaliesSection).toContain("PRE_RESET_REPORT_EMBED_CHAR_LIMIT");
   });
   it("设置域持久化重置标记键", () => {

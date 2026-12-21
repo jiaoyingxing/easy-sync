@@ -16,6 +16,7 @@ import {
   isEasySyncSelfSyncFilePath,
   isPathOverSizeLimit,
   normalizeVaultPathKey,
+  type HostPlatformFacts,
 } from "../obsidian-compat";
 import {
   compareEasySyncBuildStamps,
@@ -35,6 +36,7 @@ import {
   DEFAULT_REMOTE_NAMING_POLICY,
   type RemoteNamingPolicy,
 } from "./provider-naming-policy";
+import { PLAN_REASON } from "./plan-reason";
 
 /**
  * True when any path segment has a name OneDrive can never store (Graph
@@ -49,6 +51,72 @@ export function hasOneDriveInvalidNamePath(
   return path.split("/").some(
     (segment) => policy.describeInvalidName(segment) !== null,
   );
+}
+
+/** POSIX-style mobile filesystems (Android FUSE/ext4, iOS APFS) cap one name
+ * component at 255 UTF-8 bytes. */
+export const MOBILE_LOCAL_FILE_NAME_MAX_UTF8_BYTES = 255;
+
+/** Only the mobile apps opt into the local name preflight; desktop keeps its
+ * existing path rules and every fixture without this fact stays byte-identical. */
+export function localFileNameLimitBytesFor(
+  platform: Pick<HostPlatformFacts, "isAndroidApp" | "isIosApp">,
+): number | undefined {
+  return platform.isAndroidApp || platform.isIosApp
+    ? MOBILE_LOCAL_FILE_NAME_MAX_UTF8_BYTES
+    : undefined;
+}
+
+/** True when any vault-relative path segment exceeds the platform's UTF-8
+ * filename byte limit. Pure: the caller supplies the device limit. */
+export function hasTooLongLocalNamePath(
+  path: string,
+  limitBytes: number,
+): boolean {
+  const encoder = new TextEncoder();
+  return path.split("/").some(
+    (segment) => encoder.encode(segment).byteLength > limitBytes,
+  );
+}
+
+/** Turn one planned local file/folder materialisation or relocation that this
+ * device provably cannot store into the existing visible skip family (no
+ * transfer, no local write/rename, no error count, no automatic-sync pause).
+ * `MoveLocalFile`/`MoveLocalFolder` are included because a remote rename or
+ * move onto an over-limit path emits a local rename; the folder move still
+ * carries its descendants, so only the folder row becomes the skip. Other
+ * actions are returned untouched; undefined limits leave every existing caller
+ * unchanged. */
+export function toLocalFileNameLimitSkipItem(
+  item: SyncPlanItem,
+  limitBytes: number | undefined,
+): SyncPlanItem {
+  if (
+    limitBytes === undefined
+    || (
+      item.type !== SyncActionType.Download
+      && item.type !== SyncActionType.CreateLocalFolder
+      && item.type !== SyncActionType.MoveLocalFile
+      && item.type !== SyncActionType.MoveLocalFolder
+    )
+    || !hasTooLongLocalNamePath(item.path, limitBytes)
+  ) return item;
+  return {
+    type: SyncActionType.SkipOneDriveInvalidName,
+    path: item.path,
+    reason: PLAN_REASON.localFileNameTooLong,
+    ...(item.remote ? { remote: item.remote } : {}),
+  };
+}
+
+/** Apply the local-name preflight to a finished plan item list. Absent limit
+ * returns a shallow copy with the exact prior item behaviour. */
+export function applyLocalFileNameLimitToPlanItems(
+  items: readonly SyncPlanItem[],
+  limitBytes: number | undefined,
+): SyncPlanItem[] {
+  if (limitBytes === undefined) return [...items];
+  return items.map((item) => toLocalFileNameLimitSkipItem(item, limitBytes));
 }
 
 export interface FileDecisionFactsV2 {

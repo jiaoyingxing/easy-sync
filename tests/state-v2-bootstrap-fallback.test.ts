@@ -51,6 +51,7 @@ import {
   IndexedDbPublic113StateStore,
   type Public113IndexedDbCandidateStoreFactory,
 } from "../src/sync/indexeddb-public-1-1-3-state";
+import { createVaultNameLocalStateStore } from "../src/sync/vault-name-local-store";
 import { StateV2IndexedDbActiveStore, stateV2ActiveIndexedDbDatabaseName } from "../src/sync/state-v2-indexeddb-active";
 import { openDB } from "idb";
 import {
@@ -618,6 +619,70 @@ describe("V1 to V2 controlled production activation", () => {
       expect(await inspectionStore.inspect())
         .toMatchObject({ phase: "missing" });
       await inspectionStore.close();
+      expectNoFileMutations(harness.mutations);
+    } finally {
+      await new IndexedDbPublic113StateStore(databaseName).delete();
+    }
+  });
+
+  it("does not treat the vault-name gate's device-local confirmation write as migration input drift", async () => {
+    const databaseName =
+      `easy-sync-activation:vault-name-following-gate:${crypto.randomUUID()}`;
+    const fixture = public113CleanFixtureInput();
+    let harness: ReturnType<typeof makeHarness>;
+    let wroteGateMemory = false;
+    harness = makeHarness({
+      ...fixture,
+      createPublic113IndexedDbCandidateStore: () => {
+        // The first-scope vault-name gate writes this key after beginRound
+        // snapshotted the migration source. Stand at the round's pre-planner
+        // re-read of the source so the drift guard sees the same key change.
+        if (!wroteGateMemory) {
+          wroteGateMemory = true;
+          const gateMemoryStore = createVaultNameLocalStateStore(
+            async () => harness.pluginData,
+            async (mutator) => {
+              mutator(harness.pluginData);
+            },
+          );
+          // updatePluginData runs synchronously inside write() before its
+          // first await resumes, matching the gate write at this stand-in.
+          void gateMemoryStore.write({
+            version: 1,
+            deviceId: "device-a",
+            scopeKey: [
+              scope.accountId,
+              scope.driveId,
+              scope.vaultFolderId,
+              scope.filesRootId,
+            ].join("|"),
+            confirmedName: "testVault",
+            confirmedRevision: 1,
+            waitNoticeActive: false,
+            occupiedNoticeFor: null,
+            initiatedTarget: null,
+            externalNoticeFor: null,
+          });
+        }
+        const store = new IndexedDbPublic113StateStore(databaseName);
+        return {
+          stageCandidate: store.stageCandidate.bind(store),
+          loadPreparedPlannerView: store.loadPreparedPlannerView.bind(store),
+          close: store.close.bind(store),
+          delete: store.delete.bind(store),
+        };
+      },
+    });
+    try {
+      await harness.state.load();
+      expect(await harness.executor.run("manual")).toMatchObject({
+        success: false,
+        message: "result.pausedForReview",
+      });
+      expect(harness.state.activeV2MigrationHold).toMatchObject({
+        phase: "pending",
+      });
+      expect(harness.state.isV2StateActive).toBe(false);
       expectNoFileMutations(harness.mutations);
     } finally {
       await new IndexedDbPublic113StateStore(databaseName).delete();

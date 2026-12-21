@@ -93,7 +93,12 @@ export class DiagnosticLogger {
   private flushChain: Promise<void> = Promise.resolve();
   private adapter: DataAdapter | null = null;
   private logDir = getEasySyncPaths(DEFAULT_CONFIG_DIR).logsDir;
-  private lastPruneDate: string | null = null;
+  /** Known total bytes across the log directory as of the latest prune, plus
+   *  the day it described. Retention cannot wait for the next day: once this
+   *  total grows past `MAX_LOG_BYTES`, the next successful write prunes the
+   *  oldest segments immediately. `null` ⇒ the directory has not been
+   *  measured yet, so the next write prunes (and re-measures). */
+  private retainedBytes: { date: string; bytes: number } | null = null;
   /** Segment already selected for the day, with this logger's own UTF-8 byte
    *  count for it. Selection must not be re-derived from `stat` on every
    *  flush: a stale or failing size read used to move one sync round's lines
@@ -115,6 +120,7 @@ export class DiagnosticLogger {
     this.logDir = getEasySyncPaths(configDir).logsDir;
     // The byte record belongs to the previous log directory.
     this.segment = null;
+    this.retainedBytes = null;
   }
 
   /** Enable all categories. Called when the user turns on diagnostic logging. */
@@ -254,16 +260,59 @@ export class DiagnosticLogger {
       this.pushRing(notice);
       payload = [notice, ...batch];
     }
-    const text = payload.map((e) => JSON.stringify(e)).join("\n") + "\n";
+    // Errors are non-enumerable, so plain JSON.stringify(raw Error) writes
+    // `{}` and loses the whole message. Project at the shared serialization
+    // sink so every caller (including the ~24 that pass a raw Error) keeps
+    // name/message/stack and nested causes without changing its call shape.
+    const text = payload
+      .map((e) => {
+        try {
+          return JSON.stringify(projectDiagnosticData(e));
+        } catch {
+          // The projection is defensive, but an exotic proxy/getter must
+          // never drop the whole pending batch: keep the readable envelope.
+          return JSON.stringify({
+            ts: e.ts,
+            cat: e.cat,
+            lvl: e.lvl,
+            msg: e.msg,
+            data: "[Unserializable diagnostic data]",
+          });
+        }
+      })
+      .join("\n") + "\n";
 
-    if (await this.persistBatch(today, text, utf8Bytes(text))) {
+    const textBytes = utf8Bytes(text);
+    const previousSegment = this.segment ? { ...this.segment } : null;
+    if (await this.persistBatch(today, text, textBytes)) {
       this.unpersistedBatches = 0;
       this.unpersistedEntries = 0;
       this.writeFailureReported = false;
-      // Prune daily; always run after write to enforce byte limits
-      if (this.lastPruneDate !== today) {
-        await pruneLogs(this.adapter, this.logDir, MAX_LOG_DAYS, MAX_LOG_BYTES);
-        this.lastPruneDate = today;
+      const rolled = previousSegment !== null
+        && previousSegment.date === today
+        && this.segment !== null
+        && this.segment.index !== previousSegment.index;
+      this.retainedBytes = this.retainedBytes?.date === today
+        ? { date: today, bytes: this.retainedBytes.bytes + textBytes }
+        : null;
+      // Enforce retention on the write itself: a day change, a segment roll,
+      // or accumulated bytes crossing the total cap must prune now instead of
+      // waiting for tomorrow (D2 2026-12-20). The old daily-only check let a
+      // same-day overflow keep every old segment past the 30 MiB limit.
+      if (
+        this.retainedBytes === null
+        || rolled
+        || this.retainedBytes.bytes > MAX_LOG_BYTES
+      ) {
+        const remaining = await pruneLogs(
+          this.adapter,
+          this.logDir,
+          MAX_LOG_DAYS,
+          MAX_LOG_BYTES,
+        );
+        this.retainedBytes = remaining === null
+          ? null
+          : { date: today, bytes: remaining };
       }
       return;
     }
@@ -487,14 +536,20 @@ export class DiagnosticLogger {
       }
 
       const jsonlFiles = listed.files
-        .filter((f) => /^\d{4}-\d{2}-\d{2}(?:\.\d+)?\.jsonl$/.test(fileName(f)))
-        .sort((a, b) => fileName(b).localeCompare(fileName(a))) // newest first
+        .map((path) => ({ path, identity: logFileIdentity(path) }))
+        .filter((entry): entry is { path: string; identity: LogFileIdentity } =>
+          entry.identity !== null)
+        // Newest first by date and *numeric* segment index: `.10` is newer
+        // than `.9`, while lexical order reads `.9` as newest and can drop
+        // the real newest segment out of the three-file window.
+        .sort((a, b) =>
+          compareLogFilesNewestFirst(a.identity, b.identity))
         .slice(0, 3);
 
       if (jsonlFiles.length === 0) return this.buffer.slice(-count);
 
       const entries: DiagEntry[] = [];
-      for (const filePath of jsonlFiles) {
+      for (const { path: filePath } of jsonlFiles) {
         try {
           const raw = await this.adapter.read(filePath);
           for (const line of raw.split("\n")) {
@@ -553,6 +608,139 @@ function utf8Bytes(text: string): number {
   return UTF8.encode(text).byteLength;
 }
 
+/** True for real `Error`s, including errors constructed in another realm
+ *  (iframe/worker) where `instanceof Error` is false but the tag still says
+ *  `[object Error]`. */
+function isErrorValue(value: object): value is Error {
+  try {
+    return value instanceof Error
+      || Object.prototype.toString.call(value) === "[object Error]";
+  } catch {
+    return false;
+  }
+}
+
+function ownEnumerableKeys(value: object): string[] {
+  try {
+    return Object.keys(value);
+  } catch {
+    return [];
+  }
+}
+
+function readDiagnosticProperty(value: object, key: string): unknown {
+  try {
+    return (value as Record<string, unknown>)[key];
+  } catch {
+    return "[Unreadable]";
+  }
+}
+
+/**
+ * Project an arbitrary diagnostic value to JSON-safe data without losing raw
+ * `Error` evidence.
+ *
+ * `JSON.stringify(new Error("boom"))` returns `{}` because `name`, `message`
+ * and `stack` are non-enumerable. Many `diag.warn/error` callers pass a raw
+ * Error as `data`, so persisted JSONL and the report used to show empty
+ * evidence. Errors (top-level, nested in objects/arrays, or reached through
+ * `cause` / `AggregateError.errors`) are projected to
+ * `{ name, message, stack?, ...ownEnumerableFields, cause? }`. Everything else
+ * keeps its structured shape: dates/URLs keep `toJSON` semantics, circular
+ * references become `"[Circular]"` and bigints their decimal string instead of
+ * throwing. Used at the logger's JSONL sink and the report formatter so both
+ * read the same representation.
+ */
+export function projectDiagnosticData(
+  value: unknown,
+  ancestors: WeakSet<object> = new WeakSet(),
+): unknown {
+  if (typeof value === "bigint") return value.toString();
+  if (value === null || typeof value !== "object") return value;
+
+  if (isErrorValue(value)) {
+    if (ancestors.has(value)) return "[Circular]";
+    ancestors.add(value);
+    try {
+      const projected: Record<string, unknown> = {};
+      const name = readDiagnosticProperty(value, "name");
+      const message = readDiagnosticProperty(value, "message");
+      const stack = readDiagnosticProperty(value, "stack");
+      projected.name = typeof name === "string" && name.length > 0
+        ? name
+        : "Error";
+      if (typeof message === "string") {
+        projected.message = message;
+      } else {
+        try {
+          // Non-string message is not expected on a real Error; keep a JSON
+          // form instead of the `[object Object]` default stringification.
+          projected.message =
+            JSON.stringify(projectDiagnosticData(message)) ?? "";
+        } catch {
+          projected.message = "[Unreadable]";
+        }
+      }
+      if (typeof stack === "string" && stack.length > 0) {
+        projected.stack = stack;
+      }
+      for (const key of ownEnumerableKeys(value)) {
+        if (key === "name" || key === "message" || key === "stack") continue;
+        projected[key] = projectDiagnosticData(
+          readDiagnosticProperty(value, key),
+          ancestors,
+        );
+      }
+      if (!Object.prototype.hasOwnProperty.call(projected, "cause")) {
+        const cause = readDiagnosticProperty(value, "cause");
+        if (cause !== undefined) {
+          projected.cause = projectDiagnosticData(cause, ancestors);
+        }
+      }
+      if (!Object.prototype.hasOwnProperty.call(projected, "errors")) {
+        const errors = readDiagnosticProperty(value, "errors");
+        if (Array.isArray(errors)) {
+          projected.errors = projectDiagnosticData(errors, ancestors);
+        }
+      }
+      return projected;
+    } finally {
+      ancestors.delete(value);
+    }
+  }
+
+  if (ancestors.has(value)) return "[Circular]";
+  ancestors.add(value);
+  try {
+    // Date, URL, …: preserve JSON.stringify's normal conversion instead of
+    // flattening objects that carry no enumerable own fields to `{}`.
+    const toJSON = readDiagnosticProperty(value, "toJSON");
+    if (typeof toJSON === "function") {
+      try {
+        const converted = (toJSON as () => unknown).call(value);
+        if (converted !== value) {
+          return projectDiagnosticData(converted, ancestors);
+        }
+      } catch {
+        // Fall through to the structural projection below.
+      }
+    }
+    if (Array.isArray(value)) {
+      return value.map((item) => projectDiagnosticData(item, ancestors));
+    }
+    const projected: Record<string, unknown> = {};
+    for (const key of ownEnumerableKeys(value)) {
+      projected[key] = projectDiagnosticData(
+        readDiagnosticProperty(value, key),
+        ancestors,
+      );
+    }
+    return projected;
+  } finally {
+    ancestors.delete(value);
+  }
+}
+
 /** `YYYY-MM-DD.jsonl` for segment 0, `YYYY-MM-DD.<n>.jsonl` after that. */
 function segmentPath(dir: string, date: string, index: number): string {
   return index === 0 ? `${dir}/${date}.jsonl` : `${dir}/${date}.${index}.jsonl`;
@@ -590,33 +778,46 @@ async function ensureDir(
 
 /** Enforce triple retention limit: max days, max total bytes, per-file cap
  *  (already enforced at append time via segment rolling). Oldest files
- *  deleted first. Prune failures are silent — logging infrastructure must
- *  never block sync. */
+ *  deleted first by date and then *numeric* segment index — base `.jsonl`,
+ *  `.1`, `.2`, … `.10`; lexical order would delete `.1`/`.10` before `.2` and
+ *  keep the oldest base segment. Returns the known remaining byte total so the
+ *  logger can notice same-day overflow on its next write without re-listing on
+ *  every flush; `null` when the directory could not be listed (unknown, so
+ *  the caller retries next flush). Prune failures are silent — logging
+ *  infrastructure must never block sync. */
 async function pruneLogs(
   adapter: DataAdapter,
   dir: string,
   maxDays: number,
   maxBytes: number,
-): Promise<void> {
+): Promise<number | null> {
   let listed: { files: string[] };
   try {
     listed = await adapter.list(dir);
   } catch {
-    return;
+    return null;
   }
 
-  const logPattern = /^\d{4}-\d{2}-\d{2}(?:\.\d+)?\.jsonl$/;
-  const logs = listed.files.filter((p) => logPattern.test(fileName(p)));
+  const logs = listed.files
+    .map((path) => ({ path, identity: logFileIdentity(path) }))
+    .filter((entry): entry is { path: string; identity: LogFileIdentity } =>
+      entry.identity !== null);
 
   // Collect size for each log file
-  const sized: Array<{ path: string; size: number }> = [];
-  for (const p of logs) {
+  const sized: Array<{
+    path: string;
+    date: string;
+    index: number;
+    size: number;
+  }> = [];
+  for (const { path, identity } of logs) {
+    const resolved = path.includes("/") ? path : `${dir}/${path}`;
     try {
-      const st = await adapter.stat(p.includes("/") ? p : `${dir}/${p}`);
-      if (st) sized.push({ path: p, size: st.size });
+      const st = await adapter.stat(resolved);
+      if (st) sized.push({ path: resolved, ...identity, size: st.size });
     } catch { /* skip unstatable */ }
   }
-  sized.sort((a, b) => fileName(a.path).localeCompare(fileName(b.path)));
+  sized.sort(compareLogFilesOldestFirst);
 
   // Delete files older than maxDays
   const cutoff = localDate();
@@ -624,24 +825,66 @@ async function pruneLogs(
   cutoffDate.setDate(cutoffDate.getDate() - maxDays);
   const cutoffStr = `${cutoffDate.getFullYear()}-${String(cutoffDate.getMonth() + 1).padStart(2, "0")}-${String(cutoffDate.getDate()).padStart(2, "0")}`;
 
-  let remaining: typeof sized = [];
+  const remaining: typeof sized = [];
+  let total = 0;
   for (const s of sized) {
-    const name = fileName(s.path);
-    const fileDate = name.slice(0, 10); // YYYY-MM-DD prefix
-    if (fileDate < cutoffStr) {
-      try { await adapter.remove(s.path); } catch { /* skip */ }
+    if (s.date < cutoffStr) {
+      try {
+        await adapter.remove(s.path);
+      } catch {
+        // A refused delete still occupies space and must stay in the total.
+        remaining.push(s);
+        total += s.size;
+      }
     } else {
       remaining.push(s);
+      total += s.size;
     }
   }
 
   // Delete oldest files until total bytes within limit
-  let total = remaining.reduce((sum, s) => sum + s.size, 0);
   for (const s of remaining) {
     if (total <= maxBytes) break;
-    try { await adapter.remove(s.path); } catch { /* skip */ }
-    total -= s.size;
+    try {
+      await adapter.remove(s.path);
+      total -= s.size;
+    } catch { /* keep counting a file that could not be removed */ }
   }
+  return total;
+}
+
+/** Log file names: `YYYY-MM-DD.jsonl` (segment 0) or `YYYY-MM-DD.<n>.jsonl`. */
+const LOG_FILE_PATTERN = /^(\d{4}-\d{2}-\d{2})(?:\.(\d+))?\.jsonl$/;
+
+interface LogFileIdentity {
+  date: string;
+  /** Numeric segment index; the base `.jsonl` is 0. */
+  index: number;
+}
+
+function logFileIdentity(path: string): LogFileIdentity | null {
+  const match = LOG_FILE_PATTERN.exec(fileName(path));
+  if (!match) return null;
+  return {
+    date: match[1],
+    index: match[2] === undefined ? 0 : Number(match[2]),
+  };
+}
+
+/** Oldest first: date, then numeric segment (base, `.1`, …, `.10`). */
+function compareLogFilesOldestFirst(
+  a: LogFileIdentity,
+  b: LogFileIdentity,
+): number {
+  return a.date.localeCompare(b.date) || a.index - b.index;
+}
+
+/** Newest first: date, then numeric segment (`.10`, `.9`, … base). */
+function compareLogFilesNewestFirst(
+  a: LogFileIdentity,
+  b: LogFileIdentity,
+): number {
+  return b.date.localeCompare(a.date) || b.index - a.index;
 }
 
 function fileName(path: string): string {

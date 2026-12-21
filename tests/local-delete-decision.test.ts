@@ -187,7 +187,7 @@ describe("local delete decision (S4)", () => {
     expect(result.nextDecisions).toHaveLength(1);
   });
 
-  it("refuses the whole record when one path is mismatched", () => {
+  it("applies the matching path and keeps only the mismatched path for confirmation", () => {
     const first = confirmItem("a.md");
     const second = confirmItem("b.md");
     const result = apply({
@@ -203,7 +203,7 @@ describe("local delete decision (S4)", () => {
     });
     expect(result.items).toEqual([
       expect.objectContaining({
-        type: SyncActionType.ConfirmLocalDelete,
+        type: SyncActionType.DeleteLocal,
         path: "a.md",
       }),
       expect.objectContaining({
@@ -211,10 +211,22 @@ describe("local delete decision (S4)", () => {
         path: "b.md",
       }),
     ]);
-    expect(result.applied).toEqual([]);
+    expect(result.applied).toEqual([
+      { kind: "file", token: "record", path: "a.md" },
+    ]);
     expect(result.rejected).toEqual([
       expect.objectContaining({ path: "b.md" }),
     ]);
+    expect(result.nextDecisions).toEqual([{
+      kind: "file",
+      token: "record",
+      paths: ["a.md", "b.md"],
+      planDigest: serializeLocalDeleteDecisionHashes([
+        localDeleteDecisionPathHash(first.decisionToken!, "a.md"),
+        "f".repeat(16),
+      ]),
+      createdAt: 1,
+    }]);
   });
 
   it("prunes only a path proven absent on both sides and keeps the rest applicable", () => {
@@ -260,7 +272,15 @@ describe("local delete decision (S4)", () => {
       localPaths: ["a.md", "out-of-scope.md"],
       remotePaths: [],
     });
-    expect(result.applied).toEqual([]);
+    expect(result.applied).toEqual([
+      { kind: "file", token: "record", path: "a.md" },
+    ]);
+    expect(result.items).toEqual([
+      expect.objectContaining({
+        type: SyncActionType.DeleteLocal,
+        path: "a.md",
+      }),
+    ]);
     expect(result.pruned).toEqual([]);
     expect(result.rejected).toEqual([
       expect.objectContaining({ path: "out-of-scope.md" }),

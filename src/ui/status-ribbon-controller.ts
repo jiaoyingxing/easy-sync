@@ -379,21 +379,27 @@ export class StatusRibbonController {
     }
 
     const recovery = this.getMutationRecoveryDisplayState();
+    // An exhausted scheduler has no retry left; `main` keeps the legacy
+    // waiting-network kind for that snapshot, so the carrier maps it to the
+    // stable blocked wording instead of "waiting for the network".
+    if (
+      recovery?.kind === "blocked"
+      || (recovery?.kind === "waiting-network" && recovery.exhausted === true)
+    ) {
+      this.renderStatusBarItem(
+        this.statusBarEl,
+        RIBBON_STATUS_ICONS.attention,
+        "attention",
+        t("status.recoveryBlocked"),
+      );
+      return;
+    }
     if (recovery?.kind === "waiting-network") {
       this.renderStatusBarItem(
         this.statusBarEl,
         RIBBON_STATUS_ICONS.attention,
         "attention",
         t("status.waitingForNetwork"),
-      );
-      return;
-    }
-    if (recovery?.kind === "blocked") {
-      this.renderStatusBarItem(
-        this.statusBarEl,
-        RIBBON_STATUS_ICONS.attention,
-        "attention",
-        t("status.recoveryBlocked"),
       );
       return;
     }
@@ -508,7 +514,7 @@ export class StatusRibbonController {
       && recovery
       && !hasHigherPriorityAttention
         ? this.i18n.t(
-            recovery.kind === "waiting-network"
+            recovery.kind === "waiting-network" && recovery.exhausted !== true
               ? "ribbon.waitingForNetwork"
               : "ribbon.recoveryBlocked",
           )

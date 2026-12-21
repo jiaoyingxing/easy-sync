@@ -302,7 +302,9 @@ export function convergeSamePathFolderFusionsV2(
       const contentHash = pair.remote.node.contentHash!;
       const prior = fileAnchors.find((anchor) =>
         anchor.remoteId === pair.remote.id)
-        ?? fileAnchors.find((anchor) => anchor.lastPath === pair.local.path);
+        ?? fileAnchors.find((anchor) =>
+          anchor.lastPath === pair.local.path
+          || anchor.lastPath === pair.remote.path);
       const previousAncestorHashes = advanceAncestorHistoryV2(
         prior,
         contentHash,
@@ -311,7 +313,14 @@ export function convergeSamePathFolderFusionsV2(
       nextFileAnchors[anchorId] = {
         anchorId,
         remoteId: pair.remote.id,
-        lastPath: pair.local.path,
+        // Record the cloud projection, not the local spelling: the folder
+        // anchor this file now belongs to records the cloud path, and a
+        // later case-only folder move receipt translates every descendant
+        // anchored below that source path byte-for-byte (smoke shape:
+        // cloud `Notes`, local `NOTES`, fused anchor `Notes`). A local
+        // spelling here made the planner read the untouched subtree as
+        // `local-rename-evidence-conflict`.
+        lastPath: pair.remote.path,
         contentHash,
         size: pair.remote.node.size!,
         ...(pair.remote.node.eTag !== undefined

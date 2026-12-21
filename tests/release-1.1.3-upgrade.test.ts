@@ -190,9 +190,9 @@ describe("public release 1.1.3 upgrade boundary", () => {
     });
     expect(currentManifest).toMatchObject({
       id: fixture.manifest.id,
-      // 2026-11-07: the floor was raised to 1.13.4; the 1.1.3 fixture keeps
-      // its historical 1.11.4 as the shipped release asset.
-      minAppVersion: "1.13.4",
+      // 2026-12-20: the current floor is again 1.11.4 (1.8.5 local candidate);
+      // the 1.1.3 fixture keeps its historical 1.11.4 as the shipped release asset.
+      minAppVersion: "1.11.4",
       isDesktopOnly: fixture.manifest.isDesktopOnly,
     });
     expect(SS_REFRESH_TOKEN).toBe(fixture.oauth.secretStorageKey);

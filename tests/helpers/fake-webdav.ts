@@ -40,6 +40,8 @@ export type FakeWebDavProfile =
   | "put-2xx-without-write"
   | "propfind-404-body"
   | "move-201-without-destination"
+  /** 常量强 ETag：所有资源返回同一个强 ETag，且它不随内容变化（W2 负向）。 */
+  | "constant-etag"
   /** 坚果云画像：If-None-Match: * 被忽略（已有文件会被覆盖）。 */
   | "ignore-if-none-match"
   /** 坚果云画像：DELETE 上的 If-Match 被忽略（陈旧条件仍删除）。 */
@@ -766,6 +768,12 @@ export class FakeWebDavServer {
   }
 
   private eTagOf(resource: FakeWebDavResource): string {
+    if (this.profiles.has("constant-etag")) {
+      // A server that hands out the same strong ETag for every version. A
+      // stale If-Match would still match newer bytes, so neither conditional
+      // update nor conditional delete is safe here.
+      return '"easysync-constant-etag"';
+    }
     const digest = createHash("sha1")
       .update(resource.body)
       .update(String(resource.version))

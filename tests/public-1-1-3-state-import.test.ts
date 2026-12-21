@@ -165,6 +165,7 @@ describe("public 1.1.3 state importer", () => {
       "release-1.1.3-unknown-key": { mustSurvive: true },
       "easy-sync-history": [{ round: 1 }],
       "acknowledged-rules": ["first-sync"],
+      "easy-sync-vault-name-following-v1": { confirmedRevision: 1 },
     };
     const digest = await public113MigrationInputDigestV2(createPublic113MigrationInput({
       lifecycleEpoch: 7,
@@ -190,6 +191,9 @@ describe("public 1.1.3 state importer", () => {
         // 记忆键翻动把整轮打回（`Public 1.1.3 input changed before IndexedDB
         // planner preparation`）。它不是迁移输入，也不能反过来作废迁移授权。
         "acknowledged-rules": ["first-sync", "migration-review"],
+        // 2026-12-20 现场：首次范围的名字门在迁移准备前写入本机确认记忆，
+        // 同一轮重读摘要时把这个设备和名记忆当成迁移输入漂移。
+        "easy-sync-vault-name-following-v1": { confirmedRevision: 2 },
         // 2026-11-28 现场：确认迁移时 `clearPlanReview` 清空这组派生决定，
         // 计划改版又会重写它；它不参与迁移候选，不能反过来作废迁移授权。
         "easy-sync-plan-review-active": false,
@@ -297,6 +301,7 @@ describe("public 1.1.3 state importer", () => {
           "auto-sync-paused": true,
           "easy-sync-last-sync-time": 100,
           "easy-sync-history": [{ round: 1 }],
+          "easy-sync-vault-name-following-v1": { confirmedRevision: 1 },
         },
         remoteState,
         baseEntries: [base],
@@ -312,6 +317,7 @@ describe("public 1.1.3 state importer", () => {
           "auto-sync-paused": false,
           "easy-sync-last-sync-time": 200,
           "easy-sync-history": [{ round: 1 }, { round: 2 }],
+          "easy-sync-vault-name-following-v1": { confirmedRevision: 2 },
         },
         remoteState,
         baseEntries: [base],

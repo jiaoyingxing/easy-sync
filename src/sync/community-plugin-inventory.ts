@@ -390,17 +390,25 @@ async function readPluginManifest(
   path: string,
 ): Promise<{ manifest: PluginManifest } | null> {
   try {
-    const parsed: unknown = JSON.parse(await adapter.read(path));
-    if (!parsed || typeof parsed !== "object") return null;
-    const manifest = parsed as Partial<PluginManifest>;
-    if (
-      typeof manifest.id !== "string"
-      || !isSafePluginId(manifest.id)
-      || typeof manifest.name !== "string"
-      || manifest.name.trim().length === 0
-      || typeof manifest.version !== "string"
-    ) return null;
-    return { manifest: manifest as PluginManifest };
+    const text = await adapter.read(path);
+    // M1: use the same parser as the real bundle path. A hand-rolled check
+    // accepted `version: "   "` and a non-string `minAppVersion`, so the
+    // manager reported the bundle as usable while execution later refused it.
+    const parsed = parseCommunityPluginBundleManifest(text, path);
+    // The inventory row still requires a display name; the bundle parser
+    // treats a missing/blank name as "no name" instead of failing the bundle.
+    if (parsed.name === null) return null;
+    return {
+      manifest: {
+        id: parsed.id,
+        name: parsed.name,
+        version: parsed.version,
+        ...(parsed.minAppVersion !== null
+          ? { minAppVersion: parsed.minAppVersion }
+          : {}),
+        isDesktopOnly: parsed.isDesktopOnly,
+      } as PluginManifest,
+    };
   } catch {
     return null;
   }

@@ -248,12 +248,13 @@ export class LanAutoConnectManager {
   /**
    * The signaling adapter, created once per manager.
    *
-   * Each transport instance caches "the control directories exist", so
-   * building a new one per poll threw that away and re-created already existing
-   * folders with a PUT that answers 409 — two cloud round trips per poll, on a
-   * ~1.4 s control plane. One adapter for the whole manager keeps the cache
-   * meaningful. It holds no socket and no session; recreating it was never a
-   * correctness requirement, only an accident of the wiring.
+   * Each transport instance caches which control directories it has created,
+   * so building a new one per poll threw that away and re-created already
+   * existing folders with a PUT that answers 409 — two cloud round trips per
+   * poll, on a ~1.4 s control plane. One adapter for the whole manager keeps
+   * the per-directory cache meaningful. It holds no socket and no session;
+   * recreating it was never a correctness requirement, only an accident of the
+   * wiring.
    */
   private transport: LanSignalTransport | null = null;
   /** Sender-side liveness timer; one per open host session. */
@@ -274,6 +275,13 @@ export class LanAutoConnectManager {
   private hostSession: LanHostSession | null = null;
   private acquireInFlight: Promise<LanContentSource | null> | null = null;
   private acquirerSession: LanAcquirerSession | null = null;
+  /**
+   * Peer connections of handshakes that have not handed ownership to a live
+   * session record yet. stop() closes these too; without the set, an early
+   * return (no offer, failed answer write, channel timeout) leaked the
+   * connection and stop() could not reach it because no session held it.
+   */
+  private readonly pendingPeerConnections = new Set<RTCPeerConnection>();
   private lastAcquireFailureAt: number | null = null;
   private transferChain: Promise<void> = Promise.resolve();
   /** Last phase handed to the sidebar sink; `undefined` = never reported.
@@ -342,8 +350,17 @@ export class LanAutoConnectManager {
     this.watcherIntervalMs = LAN_WATCHER_IDLE_INTERVAL_MS;
     this.closeHostSession("stopped");
     this.closeAcquirerSession("stopped");
-    // The adapter caches "directories exist"; a stopped manager has no reason
-    // to trust it next time (another device may have cleaned the room up).
+    for (const pending of [...this.pendingPeerConnections]) {
+      try {
+        pending.close();
+      } catch {
+        // Already closed.
+      }
+    }
+    this.pendingPeerConnections.clear();
+    // The adapter caches which control directories it created; a stopped
+    // manager has no reason to trust it next time (another device may have
+    // cleaned the room up).
     this.transport = null;
     // The indicator must never outlive the sessions it describes.
     this.syncPhaseFromSessions();
@@ -592,6 +609,7 @@ export class LanAutoConnectManager {
     );
     let pc: RTCPeerConnection | null = null;
     let session: LanPeerSession | null = null;
+    let signalAnswerWritten = false;
     try {
       const offer = await pollLanSignal(async () => {
         const read = await readLanSignalOffer(transport, {
@@ -629,6 +647,7 @@ export class LanAutoConnectManager {
       });
 
       pc = this.createPeerConnection();
+      this.pendingPeerConnections.add(pc);
       const channelReady = createChannelPromise();
       pc.ondatachannel = (event) => {
         channelReady.resolve(event.channel);
@@ -658,6 +677,7 @@ export class LanAutoConnectManager {
         this.recordAcquireFailure("answer-write");
         return null;
       }
+      signalAnswerWritten = true;
       this.lastStep = "answer-written";
       this.log("answer-written", "LAN answer written", {
         result: "ok",
@@ -736,6 +756,9 @@ export class LanAutoConnectManager {
         result: "error",
       }, `LAN acquire failed: ${describeError(error)}`);
       session?.close();
+      if (session !== null && this.acquirerSession?.session === session) {
+        this.closeAcquirerSession("error");
+      }
       try {
         pc?.close();
       } catch {
@@ -747,6 +770,37 @@ export class LanAutoConnectManager {
       // another device safe.
       await clearLanPresenceRequest(transport, { eTag: written.eTag })
         .catch(() => undefined);
+      const retained = session !== null
+        && this.acquirerSession?.session === session;
+      if (pc !== null) {
+        if (!retained) {
+          // Every non-success exit (no offer, wrong type, empty SDP, failed
+          // answer write, no channel, inject-failed) left the connection with
+          // no owner. stop() cannot close what no session holds, so close here.
+          try {
+            pc.close();
+          } catch {
+            // Already closed.
+          }
+        }
+        this.pendingPeerConnections.delete(pc);
+      }
+      if (!retained && !this.stopped) {
+        // cleanupStale used to hang only on the success path, so a device that
+        // kept failing accumulated expired sessions until some later success or
+        // TTL. A failed attempt sweeps now; once the answer was published, it
+        // also leaves a terminal close marker so the host stops polling sooner.
+        if (signalAnswerWritten) {
+          void closeLanSignalSession(transport, {
+            pairing,
+            session: signalSession,
+            role: "joiner",
+            status: "failed",
+            now: this.timers.now(),
+          }).catch(() => undefined)
+            .then(() => this.cleanupStale(transport, pairing));
+        }
+      }
     }
   }
 
@@ -869,8 +923,10 @@ export class LanAutoConnectManager {
     this.reportTransferPhase(this.hasLiveSession() ? "connected" : "pairing");
     let pc: RTCPeerConnection | null = null;
     let session: LanPeerSession | null = null;
+    let publishedSession: LanSignalSession | null = null;
     try {
       pc = this.createPeerConnection();
+      this.pendingPeerConnections.add(pc);
       const dc = pc.createDataChannel(CHANNEL_LABEL, { ordered: true });
       const candidates = collectCandidates(pc);
       const offer = await pc.createOffer();
@@ -904,6 +960,7 @@ export class LanAutoConnectManager {
         this.lastStep = `publish-${published.status}`;
         return;
       }
+      publishedSession = published.session;
       this.lastStep = "offer-published";
       this.log("offer-published", "LAN offer published", {
         result: "ok",
@@ -939,13 +996,8 @@ export class LanAutoConnectManager {
       });
       if (answer === null || this.stopped) {
         this.lastStep = "answer-timeout";
-        await closeLanSignalSession(transport, {
-          pairing,
-          session: published.session,
-          role: "host",
-          status: "failed",
-          now: this.timers.now(),
-        }).catch(() => undefined);
+        // The finally block writes the failed close marker and sweeps stale
+        // sessions for every non-success exit of this handshake.
         return;
       }
       if (answer.record.type !== "answer") return;
@@ -1033,6 +1085,9 @@ export class LanAutoConnectManager {
         .then(() => this.cleanupStale(transport, pairing));
     } catch (error) {
       session?.close();
+      if (session !== null && this.hostSession?.session === session) {
+        this.closeHostSession("host-error");
+      }
       try {
         pc?.close();
       } catch {
@@ -1044,6 +1099,34 @@ export class LanAutoConnectManager {
       }, `LAN host session failed: ${describeError(error)}`);
       this.lastStep = "host-error";
     } finally {
+      const retained = session !== null && this.hostSession?.session === session;
+      if (pc !== null) {
+        if (!retained) {
+          // A failed publish/answer/channel handshake never became a live
+          // session; close its connection instead of leaking it past stop().
+          try {
+            pc.close();
+          } catch {
+            // Already closed.
+          }
+        }
+        this.pendingPeerConnections.delete(pc);
+      }
+      if (!retained && !this.stopped) {
+        // A failed handshake must not wait for a future success (or TTL) to
+        // sweep stale signaling objects. If the offer was published, leave a
+        // terminal close marker so a late joiner learns the outcome.
+        if (publishedSession !== null) {
+          void closeLanSignalSession(transport, {
+            pairing,
+            session: publishedSession,
+            role: "host",
+            status: "failed",
+            now: this.timers.now(),
+          }).catch(() => undefined)
+            .then(() => this.cleanupStale(transport, pairing));
+        }
+      }
       // Every host handshake ends on this tick either with a live session
       // (`connected`) or with nothing to show (`null`); without this a failed
       // publish/answer timeout would leave the chip parked on "pairing".
@@ -1323,19 +1406,25 @@ export class LanAutoConnectManager {
      * file re-acquires a fresh channel instead of reusing a half-dead one.
      *
      * The abort race matters even before the task starts: a per-file deadline
-     * can fire while this transfer is still queued behind a stalled one. The
-     * caller must get its rejection immediately, and the session must close so
-     * the stalled head of the chain is released.
+     * can fire while this transfer is still queued behind another file. The
+     * caller must get its rejection immediately, but a queued request does not
+     * own the shared wire: only a transfer that has actually started may close
+     * the session. Tearing it down from a queued waiter would reject the file
+     * that is legitimately in flight and push both to the cloud.
      */
     const guarded = <T>(
       task: () => Promise<T>,
       signal?: AbortSignal,
     ): Promise<T> => {
+      let started = false;
       const next = run(async () => {
         if (signal?.aborted === true) {
-          this.closeAcquirerSession("aborted");
+          // Queued and already cancelled: drop this request only. Closing the
+          // session here (or in the abort listener below) would kill whatever
+          // transfer currently owns the channel.
           throw new Error("LAN request aborted");
         }
+        started = true;
         if (peer !== null) {
           const health = peer.getHealth(LAN_TRANSFER_SILENCE_MS);
           if (!health.healthy) {
@@ -1352,7 +1441,9 @@ export class LanAutoConnectManager {
         const onAbort = (): void => {
           if (settled) return;
           settled = true;
-          this.closeAcquirerSession("aborted");
+          // Ownership: an active transfer may close the session it is using;
+          // a waiter still queued behind another file must not.
+          if (started) this.closeAcquirerSession("aborted");
           reject(new Error("LAN request aborted"));
         };
         if (signal.aborted) {

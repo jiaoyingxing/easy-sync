@@ -1,11 +1,16 @@
 import { describe, expect, it } from "vitest";
 import {
+  applyLocalFileNameLimitToPlanItems,
   applySelfSyncBundleResolutionV2,
   generateFileDecisionPlanV2,
   hasOneDriveInvalidNamePath,
+  hasTooLongLocalNamePath,
+  localFileNameLimitBytesFor,
+  MOBILE_LOCAL_FILE_NAME_MAX_UTF8_BYTES,
   orderSyncPlanItemsV2,
   planSelfSyncBundleResolutionV2,
   protectEasySyncSelfSyncPlan,
+  toLocalFileNameLimitSkipItem,
   type FileDecisionFactsV2,
 } from "../src/sync/file-decision-planner-v2";
 import {
@@ -437,6 +442,119 @@ describe("V2 pure file decision planner", () => {
       summarizeCanonicalPlanReviewV2(aboveThreshold.items).impactCount,
       aboveThreshold.lastTotalFiles,
     )).toBe(true);
+  });
+});
+
+describe("platform local file name limit preflight", () => {
+  const bytes = (value: string) => new TextEncoder().encode(value).byteLength;
+  const longChinese = "汉".repeat(86); // 258 UTF-8 bytes
+  const longReported = "“侯王若能守之”,作为一方之主，就要好好地遵守自然 规律。至于如何遵守自然规律，读《道德经》读到现在，就是两 个字，叫作守虚。第一，要谦虚；第二，要没有自己的意见；第 三，不坚持任何事情，一切看着办。.md";
+  const android = {
+    isDesktopApp: false,
+    isMobileApp: true,
+    isIosApp: false,
+    isAndroidApp: true,
+    isDesktop: false,
+    isMobile: true,
+  };
+  const desktop = {
+    isDesktopApp: true,
+    isMobileApp: false,
+    isIosApp: false,
+    isAndroidApp: false,
+    isDesktop: true,
+    isMobile: false,
+  };
+
+  it("only enables the byte limit for the mobile apps and keeps desktop unchanged", () => {
+    expect(localFileNameLimitBytesFor(android))
+      .toBe(MOBILE_LOCAL_FILE_NAME_MAX_UTF8_BYTES);
+    expect(localFileNameLimitBytesFor({ ...android, isAndroidApp: false, isIosApp: true }))
+      .toBe(MOBILE_LOCAL_FILE_NAME_MAX_UTF8_BYTES);
+    expect(localFileNameLimitBytesFor(desktop)).toBeUndefined();
+    expect(MOBILE_LOCAL_FILE_NAME_MAX_UTF8_BYTES).toBe(255);
+  });
+
+  it("measures UTF-8 bytes per path segment, not UTF-16 code units", () => {
+    expect(bytes("汉".repeat(85))).toBe(255);
+    expect(bytes(longChinese)).toBe(258);
+    expect(hasTooLongLocalNamePath("Notes/ok.md", 255)).toBe(false);
+    expect(hasTooLongLocalNamePath(`Notes/${"汉".repeat(84)}.md`, 255))
+      .toBe(false);
+    expect(hasTooLongLocalNamePath(`Notes/${longChinese}`, 255)).toBe(true);
+    expect(hasTooLongLocalNamePath(`Notes/${longReported}`, 255)).toBe(true);
+    expect(hasTooLongLocalNamePath(`${longChinese}/short.md`, 255)).toBe(true);
+    expect(hasTooLongLocalNamePath(`05 处理/${longReported}`, 255)).toBe(true);
+  });
+
+  it("turns only planned remote-to-local materialisations into the visible skip row", () => {
+    const path = `05 处理/${longReported}`;
+    const remoteEntry = remote(path, { size: 365 });
+    const download: SyncPlanItem = {
+      type: SyncActionType.Download,
+      path,
+      remote: remoteEntry,
+    };
+    expect(toLocalFileNameLimitSkipItem(download, 255)).toEqual({
+      type: SyncActionType.SkipOneDriveInvalidName,
+      path,
+      reason: "reason.localFileNameTooLong",
+      remote: remoteEntry,
+    });
+    const folder: SyncPlanItem = {
+      type: SyncActionType.CreateLocalFolder,
+      path: `05 处理/${longChinese}`,
+    };
+    expect(toLocalFileNameLimitSkipItem(folder, 255)).toEqual({
+      type: SyncActionType.SkipOneDriveInvalidName,
+      path: `05 处理/${longChinese}`,
+      reason: "reason.localFileNameTooLong",
+    });
+    // Conflict resolutions and uploads are not converted; execution guards
+    // only the local materialisation itself.
+    const upload: SyncPlanItem = {
+      type: SyncActionType.Upload,
+      path: `05 处理/${longReported}`,
+      local: local(`05 处理/${longReported}`),
+    };
+    const conflict: SyncPlanItem = {
+      type: SyncActionType.Conflict,
+      path,
+      local: local(path),
+      remote: remoteEntry,
+      reason: "reason.bothSidesModified",
+    };
+    expect(toLocalFileNameLimitSkipItem(upload, 255)).toBe(upload);
+    expect(toLocalFileNameLimitSkipItem(conflict, 255)).toBe(conflict);
+    expect(toLocalFileNameLimitSkipItem(download, undefined)).toBe(download);
+    // Desktop/no limit leaves every item untouched.
+    expect(applyLocalFileNameLimitToPlanItems([download, folder], undefined))
+      .toEqual([download, folder]);
+    expect(applyLocalFileNameLimitToPlanItems([download, folder], 255))
+      .toEqual([
+        expect.objectContaining({
+          type: SyncActionType.SkipOneDriveInvalidName,
+          reason: "reason.localFileNameTooLong",
+        }),
+        expect.objectContaining({
+          type: SyncActionType.SkipOneDriveInvalidName,
+          reason: "reason.localFileNameTooLong",
+        }),
+      ]);
+  });
+
+  it("keeps ordinary names on both platforms as Download / CreateLocalFolder", () => {
+    const download: SyncPlanItem = {
+      type: SyncActionType.Download,
+      path: "Notes/short.md",
+      remote: remote("Notes/short.md"),
+    };
+    const folder: SyncPlanItem = {
+      type: SyncActionType.CreateLocalFolder,
+      path: "Notes/新目录",
+    };
+    expect(applyLocalFileNameLimitToPlanItems([download, folder], 255))
+      .toEqual([download, folder]);
   });
 });
 

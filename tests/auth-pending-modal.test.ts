@@ -7,6 +7,7 @@ import { functionBody } from "./helpers/source-scope";
 function makeModal(loggedIn: boolean, show: ReturnType<typeof vi.fn>) {
   const auth = {
     authState: { isLoggedIn: loggedIn },
+    browserAttemptSucceeded: loggedIn,
   } as unknown as AuthModule;
   const modal = new AuthPendingModal(
     {} as never,
@@ -57,6 +58,44 @@ describe("AuthPendingModal auto-completion", () => {
 
     expect(show).not.toHaveBeenCalled();
     expect(settled).toBeNull();
+  });
+
+  it("does not confirm success from isLoggedIn alone while /me is still pending", async () => {
+    // The token is stored before `/me` binds the account, so isLoggedIn flips
+    // first. Only the settled success signal may close the modal and announce
+    // success; otherwise a later `/me` failure would leave no failure exit.
+    const show = vi.fn();
+    const auth = {
+      authState: { isLoggedIn: true, accountId: "" },
+      browserAttemptFailed: false,
+      browserAttemptSucceeded: false,
+    } as unknown as AuthModule;
+    const modal = new AuthPendingModal(
+      {} as never,
+      "pending-title",
+      "pending-message",
+      "复制登录链接",
+      "重新打开登录页面",
+      "取消登录",
+      undefined,
+      undefined,
+      {
+        auth,
+        noticeCenter: { show },
+        t: ((key: string) => key) as never,
+      },
+    );
+    let settled: { action: string } | null = null;
+    void modal.awaitAction().then((result) => {
+      settled = result;
+    });
+
+    (modal as unknown as { onAuthTick: () => void }).onAuthTick();
+    await Promise.resolve();
+
+    expect(show).not.toHaveBeenCalled();
+    expect(settled).toBeNull();
+    modal.close();
   });
 
   it("removes the manual recheck affordance and wires the state tick", () => {

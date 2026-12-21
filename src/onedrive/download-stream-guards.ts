@@ -1,24 +1,36 @@
-/** Shared streaming-download guards for every CDN body reader (fetch sites
- *  and the Node-https multi-range streams alike). Moved verbatim from
- *  client.ts on 2026-09-14 so the multi-range downloader can reuse the exact
- *  stall/slow semantics without a client.ts import cycle.
+/**
+ * Shared streaming-download guards for every CDN body reader (fetch sites
+ * and the Node-https multi-range streams alike). Moved verbatim from
+ * client.ts on 2026-09-14 so the multi-range downloader can reuse the exact
+ * stall/slow semantics without a client.ts import cycle.
  *
- *  The zero-progress watchdog guards both the response-header wait and each
- *  body read: firing aborts the linked signal (releasing the underlying
- *  connection) and rejects the guarded promise with a retryable stall error;
- *  the total budget and user cancel keep working through the outer signal
- *  link. The slow-connection gate evaluates the achieved rate over
- *  non-overlapping windows at each body chunk; aborts the attempt (retryable
- *  via the stalled marker) while the reconnect budget lasts, then accepts
- *  the current connection for the rest of the download. A judged-slow window
- *  is still kept when the file can finish inside the download's remaining
- *  budget (2026-11-10) — the gate abandons only connections that cannot
- *  deliver the file before the deadline. */
+ * 2026-12-21 source-health: the response-level guards that used to live in
+ * client.ts now sit beside them, still verbatim and pure: `browserFetch`
+ * (active-window fetch), `withTimeout`/`withAbortableTimeout` (request
+ * deadlines), `readContentAsObject` (GET /content 401 -> object-level
+ * Unauthorized), `contentRangeStart` / `discardResponseBody` and
+ * `fetchStreamedResumeResponse` (streamed 206 resume proof: a visible
+ * wrong-start 206 is discarded and re-fetched from byte 0; a hidden
+ * Content-Range keeps the old 206 + length contract).
+ *
+ * The zero-progress watchdog guards both the response-header wait and each
+ * body read: firing aborts the linked signal (releasing the underlying
+ * connection) and rejects the guarded promise with a retryable stall error;
+ * the total budget and user cancel keep working through the outer signal
+ * link. The slow-connection gate evaluates the achieved rate over
+ * non-overlapping windows at each body chunk; aborts the attempt (retryable
+ * via the stalled marker) while the reconnect budget lasts, then accepts
+ * the current connection for the rest of the download. A judged-slow window
+ * is still kept when the file can finish inside the download's remaining
+ * budget (2026-11-10) — the gate abandons only connections that cannot
+ * deliver the file before the deadline. */
 
 import {
   compatClearTimeout,
   compatSetTimeout,
   describeError,
+  isAbortError,
+  isRecord,
   TimeoutHandle,
 } from "../obsidian-compat";
 import { OneDriveError, OneDriveErrorType, SyntheticRequestTimeoutError } from "./types";
@@ -319,4 +331,202 @@ export function isUncancellableRequestTimeout(error: unknown): boolean {
 export function requestErrorMessage(rawError: unknown): string {
   const message = describeError(rawError);
   return message.replace(/https?:\/\/\S+/g, "[redacted-url]");
+}
+
+// ---- Moved verbatim from client.ts (2026-12-21 source-health) ----
+/**
+ * Fetch one streamed download, validating a resumed 206 before its body is
+ * stitched onto an on-disk prefix.
+ *
+ * The buffered sibling (`downloadUrlFetch`) already refuses a 206 whose visible
+ * `Content-Range` starts anywhere but the requested offset. Streaming used to
+ * accept any 206 while a prefix existed: a broken endpoint that answers a
+ * Range request with `bytes 0-…/total` and only the remaining byte count would
+ * be appended after the prefix, yielding a same-size corrupt file that a
+ * hash-less OneDrive plan cannot detect. A visible wrong start now discards
+ * that body and re-fetches the whole file from byte 0. When the renderer hides
+ * `Content-Range` (documented CDN CORS behaviour) the 206 status plus the body
+ * length/hash contract stays the available evidence, exactly as before.
+ */
+export async function fetchStreamedResumeResponse(
+  url: string,
+  init: { headers?: Record<string, string>; cache: RequestCache },
+  resumeOffset: number,
+  watchdog: DownloadStallWatchdog,
+): Promise<Response> {
+  const request = (withRange: boolean): Promise<Response> => watchdog.guard(
+    browserFetch(url, {
+      method: "GET",
+      ...(init.headers !== undefined || withRange
+        ? {
+          headers: {
+            ...(init.headers ?? {}),
+            ...(withRange ? { Range: `bytes=${resumeOffset}-` } : {}),
+          },
+        }
+        : {}),
+      cache: init.cache,
+      signal: watchdog.signal,
+    }),
+  );
+  const res = await request(resumeOffset > 0);
+  if (resumeOffset <= 0 || res.status !== 206) return res;
+  const visibleRange = res.headers.get("Content-Range");
+  const start = contentRangeStart(visibleRange);
+  if (start === null || start === resumeOffset) return res;
+  await discardResponseBody(res);
+  return await request(false);
+}
+
+// ---- Moved verbatim from client.ts (2026-12-21 source-health) ----
+/** `Content-Range: bytes <start>-<end>/<total>` → its start; null when the
+ *  header is absent or not a byte range (a CDN that ignores the Range request
+ *  answers 200 without one, and a cross-origin renderer response may not
+ *  expose the header at all). */
+export function contentRangeStart(raw: string | null): number | null {
+  if (!raw) return null;
+  const match = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(raw.trim());
+  if (!match) return null;
+  const start = Number(match[1]);
+  const end = Number(match[2]);
+  return Number.isSafeInteger(start) && end >= start ? start : null;
+}
+
+/** Release a response body we are not going to read (the range answer that
+ *  cannot be stitched). Cancelling frees the connection instead of leaving a
+ *  whole-file body streaming behind the fresh request. */
+export async function discardResponseBody(res: Response): Promise<void> {
+  try { await res.body?.cancel(); } catch { /* body already closed */ }
+}
+
+// ---- Moved verbatim from client.ts (2026-12-21 source-health) ----
+/**
+ * Request-deadline wrapper for Graph calls. A timeout rejects with
+ * `SyntheticRequestTimeoutError`; that type plus its `source`/`timeoutMs`
+ * fields are a contract upper layers branch on, so they must never degrade to
+ * a generic `Error`. Every other rejection is normalized through `toErrorLike`
+ * because `requestUrl` can reject with plain Graph error records whose status
+ * fields downstream classification reads. `compatSetTimeout` keeps the timer
+ * on the same active-window source as the rest of the plugin. The wrapped
+ * promise is never cancelled: its handlers stay attached, so a late
+ * settlement is ignored once this outer promise has settled and cannot become
+ * an unhandled rejection.
+ *
+ * Intentionally not merged with `withTimeout` in `src/update-check.ts`: that
+ * copy rejects with `Error("update-check-timeout")`, passes rejection reasons
+ * through untouched and uses `window.setTimeout`; its only caller swallows
+ * every failure, so it has no error-identity or normalization contract. A
+ * shared shell would need an injected error factory, rejection normalizer and
+ * timer provider just to reproduce two unrelated contracts, while risking
+ * that one caller silently inherits the other's semantics.
+ */
+export function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = compatSetTimeout(
+      () => reject(new SyntheticRequestTimeoutError(ms)),
+      ms,
+    );
+    promise.then(
+      (value) => {
+        compatClearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        compatClearTimeout(timer);
+        reject(toErrorLike(error));
+      },
+    );
+  });
+}
+
+export function withAbortableTimeout<T>(
+  run: (signal: AbortSignal) => Promise<T>,
+  ms: number,
+  outerSignal: AbortSignal | null | undefined,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const controller = new AbortController();
+    let timedOut = false;
+    const onAbort = () => controller.abort();
+    if (outerSignal) {
+      if (outerSignal.aborted) {
+        controller.abort();
+      } else {
+        outerSignal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
+    const timer = compatSetTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, ms);
+    run(controller.signal).then(
+      (value) => {
+        compatClearTimeout(timer);
+        outerSignal?.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        compatClearTimeout(timer);
+        outerSignal?.removeEventListener("abort", onAbort);
+        if (timedOut && isAbortError(error)) {
+          // 刀 2：客户端 deadline 到点＝SyntheticRequestTimeoutError（消息
+          // 逐字节不变；此前是裸 Error，只能靠文本前缀识别）。
+          reject(new SyntheticRequestTimeoutError(ms));
+          return;
+        }
+        reject(toErrorLike(error));
+      },
+    );
+  });
+}
+
+/** Linked-signal zero-progress watchdog and per-download slow-connection
+ *  gate live in download-stream-guards.ts (verbatim move, 2026-09-14) so the
+ *  Node-https multi-range streams share the exact stall/slow semantics. */
+
+export function browserFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  const currentWindow = typeof window !== "undefined" ? (window.activeWindow ?? window) : null;
+  if (currentWindow && typeof currentWindow.fetch === "function") {
+    return currentWindow.fetch(input, init);
+  }
+  throw new TypeError("fetch unavailable");
+}
+
+function toErrorLike(error: unknown): Error {
+  if (error instanceof Error) return error;
+  const wrapped = new Error(String(error));
+  if (isRecord(error)) Object.assign(wrapped, error);
+  return wrapped;
+}
+
+// ---- Moved verbatim from client.ts (2026-12-21 source-health) ----
+/**
+ * A GET `/content` 401 is the endpoint refusing this object's bytes, not proof
+ * that the whole login session expired: `/content` answers 401 even with a
+ * healthy token (App Folder files). Letting `AuthExpired` escape a control,
+ * protocol, baseline or version read would pause automatic sync and tell the
+ * user to log in again for one unreadable object. Map it to the object-level
+ * `Unauthorized` class the download waterfall already uses; ordinary Graph
+ * endpoints keep classifying 401 as `AuthExpired`.
+ */
+export async function readContentAsObject<T>(
+  label: string,
+  run: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await run();
+  } catch (error) {
+    if (error instanceof OneDriveError
+      && error.type === OneDriveErrorType.AuthExpired) {
+      throw new OneDriveError(
+        OneDriveErrorType.Unauthorized,
+        `${label} content download rejected`,
+        error.statusCode,
+        error.retryAfterSeconds,
+        error.graphCode,
+        error.graphError,
+      );
+    }
+    throw error;
+  }
 }

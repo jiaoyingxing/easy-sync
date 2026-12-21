@@ -118,7 +118,7 @@ import type {
   SyncProviderV2,
 } from "./sync-provider";
 import { countChangedRemoteSnapshotItems } from "./remote-snapshot-stability";
-import { keepRemovalsTheCloudStillHas } from "./remote-removal-verification";
+import { keepFolderRemovalsTheCloudStillHas, keepRemovalsTheCloudStillHas, retainMissingAncestorFolders } from "./remote-removal-verification";
 import {
   isEasySyncInternalPath,
   isHostIndexInvisibleUserPath,
@@ -127,8 +127,10 @@ import type { LocalFileInspection, LocalFileStatInspection, LocalScanMetrics, Lo
 import {
   hasOneDriveInvalidNamePath,
   isObsidianManagedConfigPath,
+  localFileNameLimitBytesFor,
   protectEasySyncSelfSyncPlan,
   remoteContentMatchesBase,
+  toLocalFileNameLimitSkipItem,
 } from "./file-decision-planner-v2";
 import {
   localDeleteDecisionCompositionAuthorized,
@@ -145,7 +147,7 @@ import {
   MAX_MUTATION_CHECKPOINT_BATCH,
   StateManager,
 } from "./state-manager";
-import { shouldUseDesktopResumableDownload } from "./download-resume-policy";
+import { downloadTempPathForVaultFile, shouldUseDesktopResumableDownload } from "./download-resume-policy";
 import type {
   MutationCheckpointCommitMetrics,
   PendingIssue,
@@ -497,6 +499,8 @@ import {
   DownloadRemoteVersionChangedError,
   IncrementalRemoteHierarchyError,
   bundleMemberOf,
+  failedUploadObservationRetryDelayMs,
+  isRetryableMutationRecoveryObservationError,
   withBundleMember,
   LocalCommitPreconditionError,
   LocalFolderCreateUnconfirmedError,
@@ -512,6 +516,7 @@ import {
   createAutomaticHandlingMetrics,
   createFileTransferMetrics,
   createMutationPersistenceMetrics,
+  PlanItemProgressTracker,
   recordAutomaticMergeManual,
   recordCheckpointMetrics,
   summarizeLatencyMs,
@@ -521,6 +526,7 @@ import {
   type ExecutionMetrics,
   type ExecutionPhaseState,
   type FileTransferMetrics,
+  type PlanItemProgressCounter,
   type PreparedDownload,
   type SyncRunPhase,
   type UploadTransferObservation,
@@ -588,9 +594,9 @@ export interface SyncResult {
   deferred: number;
   skippedLarge: number;
   skippedIgnored: number;
-  /** Files skipped because their name contains characters OneDrive cannot
-   *  store (Graph would reject every upload with 400). Visible skip with a
-   *  rename hint; they rejoin ordinary sync after the user renames them. */
+  /** Files/folders skipped because the name cannot complete sync on this
+   *  side (unstorable provider chars or a segment over the local byte limit).
+   *  Visible skip with a rename hint; they rejoin after the user renames them. */
   skippedInvalidName: number;
   /** Paths settled as configuration skips this round, capped and de-duplicated
    *  (`MAX_HISTORY_SKIP_PATHS`). History keeps them so every round can expand
@@ -1279,15 +1285,6 @@ function uploadCheckpointBatch(platform: HostPlatformFacts): number {
  *  has to stay responsive, so the wait re-checks the round instead of sleeping
  *  the full Retry-After in one go. */
 const UPLOAD_PAUSE_POLL_MS = 250;
-/** Bounded read-only observation retries for one failed upload intent. The
- *  first probe after a failed PUT is the only step that can settle the
- *  intent in the same round; a degraded link (2026-11-28 field: the tunnel
- *  answered 530 on recovery probes) deserves two short re-reads before the
- *  record is deferred, but an unreachable server must not hold the round. */
-const FAILED_UPLOAD_OBSERVATION_RETRY_DELAYS_MS = [500, 1_500] as const;
-/** A rate-limited probe honours Retry-After only while it stays short; a long
- *  cooldown belongs to the cross-round recovery scheduler, not to one item. */
-const FAILED_UPLOAD_OBSERVATION_RETRY_AFTER_CAP_MS = 5_000;
 /** Network fan-out inside a cleanup wave. Every member is one tiny DELETE, so
  *  a full desktop wave runs as one concurrent fold instead of 64 serial round
  *  trips; mobile keeps its smaller 8. */
@@ -2001,12 +1998,6 @@ type SettleAppliedMutationRecoveryArgs = {
   item: SyncPlanItem;
   metrics: ExecutionMetrics;
   fileSize: number | undefined;
-  completedBefore: number;
-  deletedBefore: number;
-  foldersCreatedBefore: number;
-  foldersMovedBefore: number;
-  foldersDeletedBefore: number;
-  filesMovedBefore: number;
   automaticHandlingPolicy: Readonly<AutomaticHandlingPolicy>;
   automaticDeleteCompleted: boolean;
   isFolderCreate: (candidate: SyncPlanItem) => boolean;
@@ -2122,6 +2113,9 @@ export class SyncExecutor {
    *  and never persisted — it is evidence about *this* pass only. */
   private verifiedReceiptRefusedAbsorption = new Set<string>();
   private staleFirstSyncEvidenceChecked = false;
+  /** Per-item "already counted" marks (2026-12-21 review E3; see
+   *  `PlanItemProgressTracker`). */
+  private readonly itemProgress = new PlanItemProgressTracker();
   /** 每条被阻塞上传记录最近一次取证的云端摘要：同摘要不再重复落盘。 */
   private readonly blockedUploadEvidenceDigests = new Map<string, string>();
   /** Blocked-upload read-only evidence (2026-10-13 field case): the retained
@@ -2205,7 +2199,10 @@ export class SyncExecutor {
     private platform: HostPlatformFacts = hostPlatformFacts,
     /** Registers (`begin`) or withdraws (`merged` / `not-landed`) the fact that
      *  this path is changed by the plugin itself: see `SelfLocalOperations`. */
-    private onSelfLocalOperation?: (path: string, event: "begin" | "merged" | "not-landed") => void,
+    private onSelfLocalOperation?: (
+      path: string | readonly string[],
+      event: "begin" | "merged" | "not-landed",
+    ) => void,
     /** Provider-neutral first-sync scope source. When supplied and its four
      *  legacy identities match the observed vault scope, its S0 provider
      *  fields are merged into `runStep02PrepareRemoteVaultScope`'s scope before the first V2
@@ -3693,9 +3690,7 @@ export class SyncExecutor {
             || latest.revision !== current.revision
             || !this.canContinue(operationEpoch)
           ) {
-            throw new MutationNotAppliedError(
-              this.t("notice.folderLocation.changed", { path: current.path }),
-            );
+            throw new MutationNotAppliedError(new Error(this.t("notice.folderLocation.changed", { path: current.path })));
           }
           const result: SyncResult = {
             success: false,
@@ -3742,9 +3737,7 @@ export class SyncExecutor {
             this.automaticHandlingPolicy,
           );
           if (!executed.mutationApplied || !executed.folderUpsert) {
-            throw new MutationNotAppliedError(
-              this.t("notice.folderLocation.changed", { path: current.path }),
-            );
+            throw new MutationNotAppliedError(new Error(this.t("notice.folderLocation.changed", { path: current.path })));
           }
           return folderMutationCheckpoint(
             executed.folderUpsert,
@@ -3931,9 +3924,7 @@ export class SyncExecutor {
             || !this.canContinue(operationEpoch)
             || !await this.liveFolderSubtreeMatches(latest)
           ) {
-            throw new MutationNotAppliedError(
-              this.t("notice.folderSubtree.changed", { path: current.path }),
-            );
+            throw new MutationNotAppliedError(new Error(this.t("notice.folderSubtree.changed", { path: current.path })));
           }
           try {
             await this.provider.deleteItem(
@@ -3948,9 +3939,7 @@ export class SyncExecutor {
             );
           } catch (error) {
             if (error instanceof RemoteError && isRemoteMutationConflict(error)) {
-              throw new MutationNotAppliedError(
-                this.t("notice.folderSubtree.changed", { path: current.path }),
-              );
+              throw new MutationNotAppliedError(new Error(this.t("notice.folderSubtree.changed", { path: current.path })));
             }
             throw error;
           }
@@ -4204,11 +4193,7 @@ export class SyncExecutor {
           operationEpoch,
           async (latest) => {
             if (!latest.remoteETag) {
-              throw new MutationNotAppliedError(
-                this.t("notice.emptyFolder.deleteUnavailable", {
-                  path: latest.path,
-                }),
-              );
+              throw new MutationNotAppliedError(new Error(this.t("notice.emptyFolder.deleteUnavailable", { path: latest.path })));
             }
             try {
               await this.provider.deleteItem(
@@ -4226,9 +4211,7 @@ export class SyncExecutor {
                 error instanceof RemoteError
                 && isRemoteMutationConflict(error)
               ) {
-                throw new MutationNotAppliedError(
-                  this.t("notice.emptyFolder.changed"),
-                );
+                throw new MutationNotAppliedError(new Error(this.t("notice.emptyFolder.changed", { path: latest.path })));
               }
               throw error;
             }
@@ -6358,9 +6341,7 @@ export class SyncExecutor {
             latest?.revision !== current.revision
             || local.status !== "missing"
           ) {
-            throw new MutationNotAppliedError(
-              this.t("notice.emptyFolder.changed"),
-            );
+            throw new MutationNotAppliedError(new Error(this.t("notice.emptyFolder.changed", { path: current.path })));
           }
           return mutate(current);
         },
@@ -6389,6 +6370,15 @@ export class SyncExecutor {
   ): Promise<void> {
     const local = current.status === "present" ? current.entry ?? undefined : undefined;
     if (pendingKind === "conflict") {
+      if (!local && !item.remote) {
+        // The row only existed for its local copy (remote already absent) and
+        // that copy is gone now: both record paths are empty. Rebuilding the
+        // row would mint a pending conflict with no side left to choose, so
+        // retire it instead — the next plan has nothing to decide here
+        // (2026-12-21 review E2).
+        await this.state.removePendingConflict(item.path);
+        return;
+      }
       await this.state.addPendingConflict(this.withDecisionToken({
         type: SyncActionType.Conflict,
         path: item.path,
@@ -7585,15 +7575,15 @@ export class SyncExecutor {
     if (!this.platform.isMobileApp || fileSize < MOBILE_STREAM_DOWNLOAD_MIN_BYTES) {
       return null;
     }
-    // appendBinary/rename 自宿主 1.12.3 起必有（DataAdapter 类型已收录），
-    // minAppVersion 1.13.4 下不再做运行时探测（原「appendBinary missing」
-    // 兜底随版本抬升退场，2026-11-07）。
+    // appendBinary 自宿主 1.12.3 起才存在。1.11.4–1.12.2 返回 null，
+    // 让执行器走已有的整包下载、校验与提交路径；1.12.3+ 保留流式路径。
+    if (!requireApiVersion("1.12.3")) return null;
     return this.scanner.vault.adapter;
   }
 
   private getDownloadTempPath(filePath: string): string {
     const { tmpDir } = getEasySyncPaths(this.scanner.vault);
-    return `${tmpDir}/downloads/${filePath}.part`;
+    return downloadTempPathForVaultFile(tmpDir, filePath);
   }
 
   /**
@@ -8011,7 +8001,7 @@ export class SyncExecutor {
    */
   private recoverLocalJournal(
     journal: LocalRecoveryJournal = this.getRecoveryJournal(),
-  ): Promise<"none" | "restored" | "preserved-newer"> {
+  ): Promise<"none" | "restored" | "preserved-newer" | "already-completed"> {
     return journal.recover({
       readDownloadedContent: (targetPath) =>
         this.readDownloadedTempBytes(targetPath),
@@ -12113,7 +12103,7 @@ export class SyncExecutor {
     ): CanonicalPlanCandidateV2 => {
       const startedAt = performance.now();
       const candidate = buildCanonicalPlanCandidateV2({
-        namingPolicy: this.providerNamingPolicy,
+        namingPolicy: this.providerNamingPolicy, localFileNameLimitBytes: localFileNameLimitBytesFor(this.platform),
         envelope,
         localFiles: planningLocalEntries,
         localFolders,
@@ -12148,7 +12138,7 @@ export class SyncExecutor {
     let canonicalPlanCandidate: CanonicalPlanCandidateV2 | null = null;
     if (migrationPlannerState) {
       canonicalPlanCandidate = buildCanonicalPlanCandidateFromStateV2({
-        namingPolicy: this.providerNamingPolicy,
+        namingPolicy: this.providerNamingPolicy, localFileNameLimitBytes: localFileNameLimitBytesFor(this.platform),
         state: migrationPlannerState,
         localFiles: planningLocalEntries,
         localFolders,
@@ -14634,7 +14624,7 @@ export class SyncExecutor {
       const includeRootFilePath = (path: string): boolean =>
         includeCanonicalFilePath(path) && isAtOrBelowPath(path, root);
       let candidate = buildCanonicalPlanCandidateV2({
-        namingPolicy: this.providerNamingPolicy,
+        namingPolicy: this.providerNamingPolicy, localFileNameLimitBytes: localFileNameLimitBytesFor(this.platform),
         envelope: sourceEnvelope,
         localFiles: scan.entries,
         localFolders: scan.folders ?? [],
@@ -15008,7 +14998,7 @@ export class SyncExecutor {
       );
     let continuationCandidate = continuationEnvelope
       ? buildCanonicalPlanCandidateV2({
-        namingPolicy: this.providerNamingPolicy,
+          namingPolicy: this.providerNamingPolicy, localFileNameLimitBytes: localFileNameLimitBytesFor(this.platform),
           envelope: continuationEnvelope,
           localFiles: continuationScan.entries,
           localFolders: continuationScan.folders ?? [],
@@ -19027,6 +19017,8 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     uploadObservation?: UploadTransferObservation,
   ): Promise<DeferredMutationCompletion | undefined> {
     if (!this.canContinue(operationEpoch, result)) return;
+    // Route an unmaterialisable local name to the visible skip before any intent/transfer/write.
+    item = toLocalFileNameLimitSkipItem(item, localFileNameLimitBytesFor(this.platform));
     // 清理/上传波：意图已由波次一次性落盘，回执并入波次统一提交。
     const prePersistedIntent = cleanupWave !== undefined && cleanupWave.intent !== null;
     const receiptSink = cleanupWave !== undefined ? cleanupWave.receipts : null;
@@ -19073,14 +19065,6 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       : null;
     const transferAlreadyStarted = transferDirection === "download"
       && preparedDownload !== undefined;
-    const completedBefore = transferDirection === "upload"
-      ? result.uploaded
-      : result.downloaded;
-    const deletedBefore = result.deleted;
-    const foldersCreatedBefore = result.foldersCreated ?? 0;
-    const foldersMovedBefore = result.foldersMoved ?? 0;
-    const foldersDeletedBefore = result.foldersDeleted ?? 0;
-    const filesMovedBefore = result.filesMoved ?? 0;
     const automaticMergeCandidatesBefore =
       run.metrics.automaticHandling.textMerge.candidates;
     const automaticMergeSettledBefore =
@@ -19121,7 +19105,6 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       isFolderDelete: (candidate: SyncPlanItem) => boolean;
       transferMetrics: FileTransferMetrics | null;
       transferDirection: "upload" | "download" | null;
-      completedBefore: number;
       prePersistedIntent: boolean;
       receiptSink: MutationReceiptV1[] | null;
       mutationIntent: MutationIntent | null;
@@ -19157,7 +19140,6 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
         isFolderDelete,
         transferMetrics,
         transferDirection,
-        completedBefore,
         prePersistedIntent,
         receiptSink,
         mutationIntent,
@@ -19315,10 +19297,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
         });
       }
       if (transferMetrics && transferDirection) {
-        const completedAfter = transferDirection === "upload"
-          ? result.uploaded
-          : result.downloaded;
-        if (completedAfter > completedBefore) {
+        if (this.itemProgress.has(item)) {
           transferOutcome = "succeeded";
           transferMetrics.logicalBytes += Math.max(0, fileSize ?? 0);
         } else {
@@ -19480,7 +19459,6 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
         isFolderDelete: run.isFolderDelete,
         transferMetrics,
         transferDirection,
-        completedBefore,
         prePersistedIntent,
         receiptSink,
         mutationIntent,
@@ -19564,12 +19542,6 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
           item,
           metrics: run.metrics,
           fileSize,
-          completedBefore,
-          deletedBefore,
-          foldersCreatedBefore,
-          foldersMovedBefore,
-          foldersDeletedBefore,
-          filesMovedBefore,
           automaticHandlingPolicy,
           automaticDeleteCompleted,
           isFolderCreate: run.isFolderCreate,
@@ -22540,16 +22512,25 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     }
   }
 
+  /** Count one plan item through the shared tracker. Callers decide whether
+   *  the item was already counted via `itemProgress.has`. */
+  private countPlanItemProgress(
+    result: SyncResult,
+    item: SyncPlanItem,
+    counter: PlanItemProgressCounter,
+  ): void {
+    this.itemProgress.mark(result, item, counter);
+  }
+
   /** Settle the recovery-shape side effects of an applied mutation whose
-   *  checkpoint was replayed: count the item, keep the automatic-delete and
-   *  resolved-issue ledgers in step, and return the transfer outcome the
-   *  caller's finally has to publish. The success callbacks stay with the
-   *  caller, which owns the item's completion row. */
+   *  checkpoint was replayed: count the item exactly once, keep the
+   *  automatic-delete and resolved-issue ledgers in step, and return the
+   *  transfer outcome the caller's finally has to publish. The success
+   *  callbacks stay with the caller, which owns the item's completion row. */
   private async settleAppliedMutationRecovery(args: SettleAppliedMutationRecoveryArgs): Promise<SettleAppliedMutationRecoveryOutcome> {
     const {
       operationEpoch, result, transferMetrics, item,
-      metrics, fileSize, completedBefore, deletedBefore,
-      foldersCreatedBefore, foldersMovedBefore, foldersDeletedBefore, filesMovedBefore,
+      metrics, fileSize,
       automaticHandlingPolicy, isFolderCreate, isFolderMove,
       isFolderDelete, resolvedIssuePaths,
     } = args;
@@ -22559,31 +22540,30 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       transferOutcome = transferMetrics ? "cancelled" : null;
       return { cancelled: true, transferOutcome };
     }
-    if (item.type === SyncActionType.Upload && result.uploaded === completedBefore) {
-      result.uploaded++;
-      metrics.uploadBytes += Math.max(0, fileSize ?? 0);
-    } else if (item.type === SyncActionType.Download && result.downloaded === completedBefore) {
-      result.downloaded++;
-    } else if (
-      (item.type === SyncActionType.DeleteLocal || item.type === SyncActionType.DeleteRemote)
-      && result.deleted === deletedBefore
-    ) {
-      result.deleted++;
-    } else if (isFolderCreate(item)
-      && (result.foldersCreated ?? 0) === foldersCreatedBefore) {
-      result.foldersCreated = foldersCreatedBefore + 1;
-    } else if (isFolderMove(item)
-      && (result.foldersMoved ?? 0) === foldersMovedBefore) {
-      result.foldersMoved = foldersMovedBefore + 1;
-    } else if (isFolderDelete(item)
-      && (result.foldersDeleted ?? 0) === foldersDeletedBefore) {
-      result.foldersDeleted = foldersDeletedBefore + 1;
-    } else if (
-      (item.type === SyncActionType.MoveLocalFile
+    if (!this.itemProgress.has(item)) {
+      if (item.type === SyncActionType.Upload) {
+        this.countPlanItemProgress(result, item, "uploaded");
+        metrics.uploadBytes += Math.max(0, fileSize ?? 0);
+      } else if (item.type === SyncActionType.Download) {
+        this.countPlanItemProgress(result, item, "downloaded");
+      } else if (
+        item.type === SyncActionType.DeleteLocal
+        || item.type === SyncActionType.DeleteRemote
+      ) {
+        this.countPlanItemProgress(result, item, "deleted");
+      } else if (isFolderCreate(item)) {
+        this.countPlanItemProgress(result, item, "foldersCreated");
+      } else if (isFolderMove(item)) {
+        this.countPlanItemProgress(result, item, "foldersMoved");
+      } else if (isFolderDelete(item)) {
+        this.countPlanItemProgress(result, item, "foldersDeleted");
+      } else if (
+        item.type === SyncActionType.MoveLocalFile
         || (item.type === SyncActionType.RenameRemote
-          && Boolean(item.targetParentRemoteId)))
-      && (result.filesMoved ?? 0) === filesMovedBefore) {
-      result.filesMoved = filesMovedBefore + 1;
+          && Boolean(item.targetParentRemoteId))
+      ) {
+        this.countPlanItemProgress(result, item, "filesMoved");
+      }
     }
     if (automaticHandlingPolicy.autoDeleteLocalFiles
       && item.type === SyncActionType.DeleteLocal
@@ -23116,35 +23096,42 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     ) {
       // Content diverged: create the winning copy on the losing side first,
       // then retire the losing copy. Both steps are external mutations; the
-      // shared envelope is only updated after both receipts exist.
+      // shared envelope is only updated after both receipts exist. The copies
+      // sit at different paths: keep-local keeps the local copy's path and
+      // keep-remote keeps the remote copy's path, so both steps follow the
+      // actually kept/loser paths — not the record's fixed `path`/`sourcePath`
+      // roles (moveLocal keeps the local copy at sourcePath; 2026-12-21 review,
+      // P1 executor-a).
       const local = localPresent[0];
       const remote = remotePresent[0];
       const keepLocal = choice === "keep-local";
+      const winnerPath = keepLocal ? local.path : remote.path;
+      const loserPath = keepLocal ? remote.path : local.path;
       const stepOne = keepLocal
         ? createIntent(
             "upload",
-            snapshot.path,
+            winnerPath,
             local,
-            { path: snapshot.path, exists: false },
+            { path: winnerPath, exists: false },
           )
         : createIntent(
             "download",
-            remote.path,
-            { path: remote.path, exists: false },
+            winnerPath,
+            { path: winnerPath, exists: false },
             remote,
           );
       const stepTwo = keepLocal
         ? createIntent(
             "deleteRemote",
-            remote.path,
-            { path: remote.path, exists: false },
+            loserPath,
+            { path: loserPath, exists: false },
             remote,
           )
         : createIntent(
             "deleteLocal",
-            local.path,
+            loserPath,
             local,
-            { path: local.path, exists: false },
+            { path: loserPath, exists: false },
           );
       return {
         version: 2,
@@ -26106,7 +26093,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     remote: RemoteFileEntry,
     expected: BaseFileEntry,
   ): Promise<boolean> {
-    // rename 自宿主 1.12.3 起必有，minAppVersion 1.13.4 下不再探测。
+    // rename 在 1.11.4 已有，minAppVersion 1.11.4 下不再探测。
     const adapter = this.scanner.vault.adapter;
     const readyPath = `${this.getDownloadTempPath(path)}.receipt-ready`;
     await this.ensureParentDirs(readyPath);
@@ -27591,7 +27578,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
         throw new LocalFolderCreateUnconfirmedError(item.path);
       }
     }
-    result.foldersCreated = (result.foldersCreated ?? 0) + 1;
+    this.countPlanItemProgress(result, item, "foldersCreated");
     return {
       executed: true,
       mutationApplied: true,
@@ -27667,7 +27654,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     }
     if (!this.canContinue(operationEpoch, result)) return { executed: false };
     await this.renameLocalFolder(item.renameFrom, item.path);
-    result.foldersMoved = (result.foldersMoved ?? 0) + 1;
+    this.countPlanItemProgress(result, item, "foldersMoved");
     return {
       executed: true,
       mutationApplied: true,
@@ -27816,7 +27803,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
         kind: "folder",
       });
     }
-    result.foldersDeleted = (result.foldersDeleted ?? 0) + 1;
+    this.countPlanItemProgress(result, item, "foldersDeleted");
     return {
       executed: true,
       mutationApplied: true,
@@ -27875,7 +27862,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
         if (!this.canContinue(operationEpoch, result)) return { executed: false };
         if (!fresh) {
           remoteDeletes.push(item.path);
-          result.deleted++;
+          this.countPlanItemProgress(result, item, "deleted");
           return { executed: true, baseRemoval: item.path };
         }
         const remoteEntry = this.toMetadataRemoteEntry(
@@ -27910,7 +27897,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
               kind: "file",
             });
             remoteDeletes.push(item.path);
-            result.deleted++;
+            this.countPlanItemProgress(result, item, "deleted");
             return { executed: true, mutationApplied: true, baseRemoval: item.path };
           } catch (retryError) {
             if (!(retryError instanceof RemoteError && isRemoteMutationConflict(retryError))) {
@@ -27936,7 +27923,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       kind: "file",
     });
     remoteDeletes.push(item.path);
-    result.deleted++;
+    this.countPlanItemProgress(result, item, "deleted");
     return { executed: true, mutationApplied: true, baseRemoval: item.path };
   }
 
@@ -28055,7 +28042,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
         kind: "file",
       });
     }
-    result.deleted++;
+    this.countPlanItemProgress(result, item, "deleted");
     return { executed: true, mutationApplied: true, baseRemoval: item.path };
   }
 
@@ -28913,7 +28900,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
         configDir,
       ));
     let canonical = buildCanonicalPlanCandidateV2({
-      namingPolicy: this.providerNamingPolicy,
+      namingPolicy: this.providerNamingPolicy, localFileNameLimitBytes: localFileNameLimitBytesFor(this.platform),
       envelope: prepared.envelope,
       localFiles: planningLocalEntries,
       localFolders: scan.folders ?? [],
@@ -29206,7 +29193,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
         };
       }
       await this.clearRetainedEmptyCollectionSafely(item.path);
-      result.foldersCreated = (result.foldersCreated ?? 0) + 1;
+      this.countPlanItemProgress(result, item, "foldersCreated");
       return {
         executed: true,
         mutationApplied: true,
@@ -29243,7 +29230,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       parentRemoteId,
     );
     await this.clearRetainedEmptyCollectionSafely(item.path);
-    result.foldersCreated = (result.foldersCreated ?? 0) + 1;
+    this.countPlanItemProgress(result, item, "foldersCreated");
     return {
       executed: true,
       mutationApplied: true,
@@ -29392,7 +29379,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     ) {
       throw new Error(`Remote folder move read-back failed: ${item.renameFrom} -> ${item.path}`);
     }
-    result.foldersMoved = (result.foldersMoved ?? 0) + 1;
+    this.countPlanItemProgress(result, item, "foldersMoved");
     return {
       executed: true,
       mutationApplied: true,
@@ -29526,7 +29513,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
           completionReason: this.t("reason.folder.remote-version-changed"),
         };
       }
-      result.foldersDeleted = (result.foldersDeleted ?? 0) + 1;
+      this.countPlanItemProgress(result, item, "foldersDeleted");
       return {
         executed: true,
         mutationApplied: true,
@@ -29611,7 +29598,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
         item.path,
         afterDelete.eTag?.trim() ? afterDelete.eTag : null,
       );
-      result.foldersDeleted = (result.foldersDeleted ?? 0) + 1;
+      this.countPlanItemProgress(result, item, "foldersDeleted");
       return {
         executed: true,
         mutationApplied: true,
@@ -29623,7 +29610,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       path: item.path,
       kind: "folder",
     });
-    result.foldersDeleted = (result.foldersDeleted ?? 0) + 1;
+    this.countPlanItemProgress(result, item, "foldersDeleted");
     return {
       executed: true,
       mutationApplied: true,
@@ -29760,7 +29747,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       );
       remoteDeletes.push(item.renameFrom);
       remoteUpserts.push({ ...item.remote, path: item.path });
-      result.filesMoved = (result.filesMoved ?? 0) + 1;
+      this.countPlanItemProgress(result, item, "filesMoved");
       return {
         executed: true,
         mutationApplied: true,
@@ -29776,7 +29763,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     }
     remoteDeletes.push(item.renameFrom);
     remoteUpserts.push({ ...item.remote, path: item.path });
-    result.filesMoved = (result.filesMoved ?? 0) + 1;
+    this.countPlanItemProgress(result, item, "filesMoved");
     return {
       executed: true,
       mutationApplied: true,
@@ -29960,7 +29947,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       uploadResult,
       item.remote?.parentId,
     ));
-    if (countResult) result.uploaded++;
+    if (countResult) this.countPlanItemProgress(result, item, "uploaded");
     this.state.cacheBaseContent(item.path, content);
     return { executed: true, mutationApplied: true, baseUpsert };
   }
@@ -30815,7 +30802,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       Date.now() - localCommitStartedAt;
 
     const hash = downloaded.hash;
-    result.downloaded++;
+    this.countPlanItemProgress(result, item, "downloaded");
     if (content) {
       this.state.cacheBaseContent(item.path, content);
     }
@@ -31039,7 +31026,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       ) {
         remoteDeletes.push(item.renameFrom);
         remoteUpserts.push(followUpUpserts[0]);
-        result.filesMoved = (result.filesMoved ?? 0) + 1;
+        this.countPlanItemProgress(result, item, "filesMoved");
         return {
           executed: true,
           mutationApplied: true,
@@ -31053,7 +31040,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     remoteDeletes.push(item.renameFrom);
     remoteUpserts.push(movedRemote);
     if (item.targetParentRemoteId) {
-      result.filesMoved = (result.filesMoved ?? 0) + 1;
+      this.countPlanItemProgress(result, item, "filesMoved");
     }
     return {
       executed: true,
@@ -31316,6 +31303,9 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       error.type !== RemoteErrorType.NetworkError
       && error.type !== RemoteErrorType.RateLimited
       && error.type !== RemoteErrorType.ServerError
+      // 408 is classified as Unknown by HTTP status; treat it like the
+      // network-class failures this read-only observation retry owns (D4).
+      && error.statusCode !== 408
     ) {
       return false;
     }
@@ -32410,7 +32400,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
         configDir,
       ));
     let canonical = buildCanonicalPlanCandidateV2({
-      namingPolicy: this.providerNamingPolicy,
+      namingPolicy: this.providerNamingPolicy, localFileNameLimitBytes: localFileNameLimitBytesFor(this.platform),
       envelope: prepared.envelope,
       localFiles: planningLocalEntries,
       localFolders: scan.folders ?? [],
@@ -32993,27 +32983,27 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     throw scopeLoss;
   }
 
-  private async commitPreparedRemoteState(
-    entries: RemoteFileEntry[],
-    deltaLink: string | null,
-    scope: SyncScope,
-    folders: RemoteFolderEntry[] = [],
-  ): Promise<void> {
-    // F57: 索引条目是「云端有这份文件」的记忆，丢掉它之前必须看一眼云端。
-    // 只核对「被移除但本机仍留着」的条目；批量清理按上限放行。
+  private async commitPreparedRemoteState(entries: RemoteFileEntry[], deltaLink: string | null, scope: SyncScope, folders: RemoteFolderEntry[] = []): Promise<void> {
+    // F57 / F-A P1: 索引条目是「云端有这个对象」的记忆；丢掉前先读云端，文件夹按 id 核对，保留文件的祖先目录始终补回。
+    const committedFolders = this.state.remoteFolders;
     const verified = await keepRemovalsTheCloudStillHas({
-      nextEntries: entries,
-      committedEntries: this.state.remoteSnapshot,
-      isPathIncluded: (path) => this.shouldIncludeRemotePath(path),
+      nextEntries: entries, committedEntries: this.state.remoteSnapshot, isPathIncluded: (path) => this.shouldIncludeRemotePath(path),
       isLocalPresent: async (path) => (await this.inspectLocalPath(path).catch(() => null))?.status === "present",
       readLive: (paths) => this.inspectRemoteEvidenceVersions(paths),
     });
-    if (verified.kept.length > 0) {
-      this.diag?.warn("onedrive", "remote snapshot would have dropped entries the cloud still holds — kept them", { kept: verified.kept.length, checked: verified.checked, firstPath: verified.kept[0]?.path, mutations: 0 });
-    } else if (verified.skippedForVolume) {
-      this.diag?.log("onedrive", "remote snapshot removal batch is a bulk change — committed without path verification");
-    }
-    await this.state.setRemoteState(verified.entries as RemoteFileEntry[], deltaLink, scope, folders);
+    const checkedFolders = await keepFolderRemovalsTheCloudStillHas({
+      nextFolders: folders, committedFolders,
+      isLocalFolderPresent: async (path) => (await this.inspectLocalFolder(path)).status !== "missing",
+      readLiveFolder: async (folder) => { try { const live = await this.provider.getDriveItemMetadataById(folder.driveId); return live === null ? false : live.deleted || live.file ? false : live.id === folder.driveId ? (live.folder ? true : null) : null; } catch { return null; } },
+    });
+    const retainedFolders = retainMissingAncestorFolders({ entries: verified.entries, folders: checkedFolders.folders, committedFolders, filesRootId: scope.filesRootId });
+    if (verified.kept.length > 0) this.diag?.warn("onedrive", "remote snapshot would have dropped entries the cloud still holds — kept them", { kept: verified.kept.length, checked: verified.checked, firstPath: verified.kept[0]?.path, mutations: 0 });
+    else if (verified.skippedForVolume) this.diag?.log("onedrive", "remote snapshot removal batch is a bulk change — committed without path verification");
+    if (checkedFolders.kept.length > 0) this.diag?.warn("onedrive", "remote snapshot would have dropped folders the cloud still holds — kept them", { kept: checkedFolders.kept.length, checked: checkedFolders.checked, firstPath: checkedFolders.kept[0]?.path, mutations: 0 });
+    else if (checkedFolders.skippedForVolume) this.diag?.log("onedrive", "remote folder removal batch is a bulk change — committed without folder verification");
+    const retainedAncestors = retainedFolders.length - checkedFolders.folders.length;
+    if (retainedAncestors > 0) this.diag?.log("onedrive", "retained committed ancestor folders for kept files", { retained: retainedAncestors, firstPath: retainedFolders[checkedFolders.folders.length]?.path });
+    await this.state.setRemoteState(verified.entries as RemoteFileEntry[], deltaLink, scope, retainedFolders);
     this.isolatedMutationRecoveryPathCache = null;
   }
 
@@ -34271,7 +34261,8 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
    * leaves an empty remote shell. It is remembered in plugin data; the planner
    * must not see it as a new remote folder (which would recreate the local
    * directory). The memory is pruned when the remote folder disappears, gains
-   * children, or changes its eTag. Local recreation clears it in
+   * children (files or child folders — a new empty subfolder is a child too),
+   * or changes its eTag. Local recreation clears it in
    * `executeCreateRemoteFolderItem` instead of being inferred here.
    */
   private async applyRetainedEmptyCollectionFilter(
@@ -34281,9 +34272,26 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     const retained = this.retainedEmptyCollectionsForScan();
     if (retained.length === 0) return { entries, folders };
     const folderByPath = new Map(folders.map((folder) => [folder.path, folder]));
+    const retainedPaths = new Set(retained.map((entry) => entry.path));
     const foldersWithChildren = new Set<string>();
     for (const entry of entries) {
       let parent = parentPathOf(entry.path);
+      while (parent) {
+        foldersWithChildren.add(parent);
+        parent = parentPathOf(parent);
+      }
+    }
+    // A non-retained child folder is a child even when its whole subtree is
+    // empty. Without this, a retained shell that gained `docs/sub` stayed
+    // hidden while `docs/sub` was projected, and every later round failed
+    // hierarchy projection with "Remote hierarchy missing parent"
+    // (2026-12-21 review, P1 executor-b). Retained shells that already contain
+    // another retained shell (`docs` + `docs/sub` after a decomposed rename)
+    // are not active children; counting them would expose the outer shell on
+    // the next zero-plan round.
+    for (const folder of folders) {
+      if (retainedPaths.has(folder.path)) continue;
+      let parent = parentPathOf(folder.path);
       while (parent) {
         foldersWithChildren.add(parent);
         parent = parentPathOf(parent);
@@ -37098,7 +37106,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     target: { hash: string; size: number },
     payload: ArrayBuffer,
   ): Promise<void> {
-    // rename 自宿主 1.12.3 起必有，minAppVersion 1.13.4 下不再探测。
+    // rename 在 1.11.4 已有，minAppVersion 1.11.4 下不再探测。
     const adapter = this.scanner.vault.adapter;
     const readyPath = `${this.getDownloadTempPath(path)}.merge-ready`;
     await this.ensureParentDirs(readyPath);
@@ -37410,7 +37418,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       item.local = undefined;
     }
     if (remoteAfterCommit) item.remote = remoteAfterCommit;
-    result.uploaded++;
+    this.countPlanItemProgress(result, item, "uploaded");
     metrics.uploadBytes += target.size;
     if (fullyMerged) {
       automaticMetrics.textMerge.completed++;
@@ -37444,7 +37452,15 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     await this.state.addPendingConflict(this.withDecisionToken(item));
     if (!this.canContinue(operationEpoch, result)) return { executed: false };
     result.conflicts++;
-    return { executed: true };
+    // The item's own upload/download/delete did not run — its outcome is the
+    // visible pending-conflict row. Report that as a distinct conflict
+    // completion: the caller must not emit a succeeded action row for the
+    // same path (2026-12-21 review E4).
+    return {
+      executed: false,
+      completionActionType: SyncActionType.Conflict,
+      completionReason: this.t(item.reason ?? "syncView.conflict.defaultReason"),
+    };
   }
 
   /** Retire a false conflict from exact bytes already inspected by the detail view. */
@@ -39030,15 +39046,11 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
             || remoteByPath.status !== "missing"
             || local.status !== "present"
           ) {
-            throw new MutationNotAppliedError(this.t("notice.decisionExpired"));
+            throw new MutationNotAppliedError(new Error(this.t("notice.decisionExpired")));
           }
           const shellOutcome = await this.deleteEmptyLocalFolder(path);
           if (shellOutcome !== "deleted") {
-            throw new MutationNotAppliedError(
-              this.t(shellOutcome === "unknown"
-                ? "reason.folder.local-inspection-failed"
-                : "reason.delete.folderNotEmpty"),
-            );
+            throw new MutationNotAppliedError(new Error(this.t(shellOutcome === "unknown" ? "reason.folder.local-inspection-failed" : "reason.delete.folderNotEmpty")));
           }
           // 跟随删除侧：删掉本机这份空壳之后补记一条，身份来自 committed 目录锚点。
           await this.noteFollowedCloudDeletionLedger({
@@ -39109,7 +39121,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
             this.inspectRemoteFolder(path),
           ]);
           if (local.status !== "present" || remote.status !== "missing") {
-            throw new MutationNotAppliedError(this.t("notice.decisionExpired"));
+            throw new MutationNotAppliedError(new Error(this.t("notice.decisionExpired")));
           }
           const folder = await this.createRemoteFolderWithReadback(
             path,
@@ -39554,9 +39566,12 @@ export function isAuthFailure(error: unknown): boolean {
  * the access-token refresh could not reach the token endpoint. The last form
  * arrives as `AuthError.NetworkError` — transient by contract (the credential
  * is kept and the session stays logged in), not an auth expiry.
- * HTTP 408 joins NetworkError because the existing cross-round classifier
- * (`classifySharedSyncProtocolObservationFailure`) already treats both as
- * "network-unavailable" — same class, same handling.
+ * HTTP 408 joins NetworkError because the cross-round classifiers
+ * (`classifySharedSyncProtocolObservationFailure`,
+ * `isRetryableMutationRecoveryObservationError`,
+ * `failedUploadObservationRetryDelayMs` and
+ * `isRetryableOrdinaryRemoteReadFailure`) treat both as "network-unavailable"
+ * — same class, same handling.
  *
  * Only classifies the thrown failure; whether the round may skip the
  * automatic pause is decided by the caller through `networkFailureErrors`.
@@ -39604,61 +39619,6 @@ function throttleRetryAfter(
       ? retryAfter
       : null,
   };
-}
-
-/**
- * A transient Graph read failure proves nothing about the mutation outcome,
- * but it also does not invalidate the independent evidence available for
- * later ledger records. Keep the failed intent pending and continue read-only
- * recovery. Request-level retry budgets are already exhausted before a 429 or
- * retryable 5xx reaches this cross-round classifier.
- */
-function isRetryableMutationRecoveryObservationError(
-  error: unknown,
-): error is RemoteError {
-  return error instanceof RemoteError
-    && (
-      error.type === RemoteErrorType.NetworkError
-      || error.type === RemoteErrorType.RateLimited
-      || error.type === RemoteErrorType.ServerError
-    );
-}
-
-/**
- * Delay before re-reading the remote path of a failed upload, or null when
- * this answer is final for the round.
- *
- * Retried: transport failure/timeout, a plain 5xx, and a WebDAV operation
- * lock (423 — an OpenList/Quark lock is a transient server condition even
- * for a read; delete/move recovery keeps its stricter contract). Rate limits
- * are retried only while Retry-After stays under the in-round cap; a long
- * cooldown belongs to the cross-round recovery scheduler. Permission and
- * path answers are final.
- */
-function failedUploadObservationRetryDelayMs(
-  error: unknown,
-  attempt: number,
-): number | null {
-  const scheduleDelayMs = FAILED_UPLOAD_OBSERVATION_RETRY_DELAYS_MS[attempt];
-  if (scheduleDelayMs === undefined || !(error instanceof RemoteError)) {
-    return null;
-  }
-  if (error.statusCode === 423) return scheduleDelayMs;
-  if (
-    error.type === RemoteErrorType.NetworkError
-    || error.type === RemoteErrorType.ServerError
-  ) return scheduleDelayMs;
-  if (error.type !== RemoteErrorType.RateLimited) return null;
-  const retryAfter = error.retryAfterSeconds;
-  if (
-    retryAfter === null
-    || !Number.isFinite(retryAfter)
-    || retryAfter < 0
-  ) return scheduleDelayMs;
-  const retryAfterMs = retryAfter * 1_000;
-  return retryAfterMs <= FAILED_UPLOAD_OBSERVATION_RETRY_AFTER_CAP_MS
-    ? Math.max(scheduleDelayMs, retryAfterMs)
-    : null;
 }
 
 /**
@@ -39837,6 +39797,7 @@ export {
   isNetworkClassFailure,
   throttleRetryAfter,
   isRetryableMutationRecoveryObservationError,
+  failedUploadObservationRetryDelayMs,
   isRemoteMutationConflict,
   isDefinitiveRestoreAbsence,
   isDeltaStateInvalid,

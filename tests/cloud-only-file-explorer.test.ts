@@ -33,8 +33,9 @@ function makeEl(): {
   className: string;
   classes: Set<string>;
   dataset: Record<string, string>;
-  parentNode: null;
+  parentNode: unknown;
   appendChild: (child: unknown) => unknown;
+  insertBefore: (child: unknown, reference: unknown) => unknown;
   querySelector: () => null;
   createSpan: (options?: { cls?: string; attr?: Record<string, string> }) => unknown;
   toggleClass: (name: string, on?: boolean) => unknown;
@@ -57,9 +58,18 @@ function makeEl(): {
     removed: false,
     remove() {
       el.removed = true;
+      el.parentNode = null;
     },
     appendChild(child: unknown) {
+      (child as { parentNode?: unknown }).parentNode = el;
       el.children.push(child);
+      return child;
+    },
+    insertBefore(child: unknown, reference: unknown) {
+      (child as { parentNode?: unknown }).parentNode = el;
+      const index = el.children.indexOf(reference);
+      if (index < 0) el.children.push(child);
+      else el.children.splice(index, 0, child);
       return child;
     },
     _spans: [] as unknown[],
@@ -68,6 +78,7 @@ function makeEl(): {
     createSpan(options?: { cls?: string; attr?: Record<string, string> }) {
       const span = makeEl();
       if (options?.cls) span.className = options.cls;
+      span.parentNode = el;
       el._spans.push(span);
       return span;
     },
@@ -459,6 +470,33 @@ describe("cloud-only file-list projection", () => {
     // The row is a real host row object (never a hole: the layout engine reads
     // `info` off every entry).
     expect(items[0]!.info).toBeDefined();
+    handle.uninstall();
+  });
+
+  it("projects released rows even when the vault has no real TFile to borrow a prototype from", () => {
+    // Every user file released + reload (or a restored session on an empty
+    // vault): `getFiles()` is empty, yet the released entries are the only
+    // remaining presence and must stay visible. The stand-in falls back to the
+    // host's own TFile.prototype instead of skipping the record.
+    const { app, view, rowsOf } = makeApp();
+    (app.vault as unknown as { getFiles: () => unknown[] }).getFiles = () => [];
+    const handle = installCloudOnlyFileExplorer({
+      app: app as never,
+      getRecords: () => records,
+      onActivate: () => undefined,
+      getStatusLabel: () => "status",
+      onContextMenu: () => undefined,
+    });
+    view.sort();
+
+    const items = rowsOf("attachments");
+    expect(items).toHaveLength(1);
+    expect(items[0]!.file?.path).toBe("attachments/report.pdf");
+    // The stand-in still never enters the vault index (no shadowing of a real file).
+    expect(
+      (app.vault as unknown as { getAbstractFileByPath(p: string): unknown })
+        .getAbstractFileByPath("attachments/report.pdf"),
+    ).toBeNull();
     handle.uninstall();
   });
 
@@ -1327,6 +1365,31 @@ describe("file-list exclusion badges", () => {
 
     expect(first!.removed).toBe(true);
     expect(scopeIconOf(row)).toBeUndefined();
+    handle.uninstall();
+  });
+
+  it("re-inserts a badge when the host clears the row shell but keeps the same selfEl", () => {
+    const { app, view, fileItems } = makeMarkedApp();
+    const handle = installWithScopeMarks(app, ({ path }) =>
+      path === "Archive" ? "excluded-folder" : null,
+    );
+    view.sort();
+    const row = fileItems.Archive as Parameters<typeof scopeIconOf>[0] & {
+      selfEl: { _spans: unknown[] };
+    };
+    const first = scopeIconOf(row);
+    expect(first).toBeDefined();
+
+    // The host rewrote the row's children while keeping the same shell node:
+    // the old badge is detached even though the stored host identity matches.
+    (first as unknown as { parentNode: unknown }).parentNode = null;
+    row.selfEl._spans.length = 0;
+    expect(scopeIconOf(row)).toBeUndefined();
+
+    handle.refresh();
+
+    expect(scopeIconOf(row)).toBeDefined();
+    expect(scopeIconOf(row)).not.toBe(first);
     handle.uninstall();
   });
 

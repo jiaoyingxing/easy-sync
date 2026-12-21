@@ -25,6 +25,7 @@ import { sha256Hex } from "../../src/crypto";
 import {
   getEasySyncLegacyPaths,
   getEasySyncPaths,
+  type HostPlatformFacts,
 } from "../../src/obsidian-compat";
 import {
   createFolderSyncScopeSnapshotV1,
@@ -133,6 +134,7 @@ export class V2ActivationTestExecutor extends SyncExecutor {
     diag: ConstructorParameters<typeof SyncExecutor>[6],
     fileManager: ConstructorParameters<typeof SyncExecutor>[7],
     private readonly activationFolderPaths: Set<string>,
+    platform?: HostPlatformFacts,
   ) {
     super(
       client,
@@ -143,6 +145,10 @@ export class V2ActivationTestExecutor extends SyncExecutor {
       undefined,
       diag,
       fileManager,
+      undefined,
+      undefined,
+      undefined,
+      platform,
     );
     this.initialActivationFolderPaths = new Set(activationFolderPaths);
   }
@@ -487,7 +493,9 @@ export function makeHarness(input?: {
     Public113IndexedDbCandidateStoreFactory;
   indexedDbVaultInstanceId?: string;
   createStateV2IndexedDbActiveStore?:
-    PluginDataStore["createStateV2IndexedDbActiveStore"];
+      PluginDataStore["createStateV2IndexedDbActiveStore"];
+  /** Optional device facts for tests that exercise mobile-only local limits. */
+  platform?: HostPlatformFacts;
 }) {
   const files = new Map<string, string>(
     Object.entries(input?.initialFiles ?? {}),
@@ -495,9 +503,15 @@ export function makeHarness(input?: {
   const localEntryState = [
     ...(input?.local ?? [localA]),
   ].map((entry) => ({ ...entry }));
-  const localFolderPaths = new Set(
+  const initialLocalFolderPaths = new Set(
     (input?.localFolders ?? [{ path: "Notes" }]).map((folder) => folder.path),
   );
+  const localFolderPaths = new Set(initialLocalFolderPaths);
+  /** Folders created by persistence/cleanup through the adapter, not supplied
+   *  as vault content. The real LocalScanner excludes config descendants; the
+   *  broad folder double would otherwise expose internal writes as vault
+   *  folders on subsequent rounds. */
+  const adapterCreatedFolderPaths = new Set<string>();
   const remoteItemState = [
     ...(input?.remoteItems ?? remoteItems(input?.remoteHash)),
   ];
@@ -763,6 +777,7 @@ export function makeHarness(input?: {
     }),
     mkdir: vi.fn(async (path: string) => {
       localFolderPaths.add(path);
+      adapterCreatedFolderPaths.add(path);
     }),
     rmdir: vi.fn(async (path: string, recursive = false) => {
       if (recursive) {
@@ -772,11 +787,13 @@ export function makeHarness(input?: {
         for (const folder of [...localFolderPaths]) {
           if (folder === path || folder.startsWith(`${path}/`)) {
             localFolderPaths.delete(folder);
+            adapterCreatedFolderPaths.delete(folder);
           }
         }
         return;
       }
       localFolderPaths.delete(path);
+      adapterCreatedFolderPaths.delete(path);
     }),
     stat: vi.fn(async (path: string) => localFolderPaths.has(path)
       ? { type: "folder", ctime: 1, mtime: 1, size: 0 }
@@ -905,6 +922,16 @@ export function makeHarness(input?: {
       entries: localEntryState.map((entry) => ({ ...entry })),
       folders: [...localFolderPaths]
         .filter((path) => !path.startsWith(paths.pluginDirPrefix))
+        // The real LocalScanner excludes the config dir; drop config folders
+        // created only by persistence/ancestor cleanup, while keeping config
+        // content intentionally supplied by the test.
+        .filter((path) =>
+          (path !== ".obsidian" && !path.startsWith(".obsidian/"))
+          || !adapterCreatedFolderPaths.has(path)
+          || initialLocalFolderPaths.has(path)
+          || localEntryState.some(
+            (entry) => entry.path === path || entry.path.startsWith(`${path}/`),
+          ))
         .sort()
         .map((path) => ({ path })),
       folderScanComplete: input?.folderScanComplete ?? true,
@@ -1345,12 +1372,14 @@ export function makeHarness(input?: {
     diag as never,
     fileManager as never,
     localFolderPaths,
+    input?.platform,
   );
   return {
     files,
     hostWrites,
     localEntryState,
     localFolderPaths,
+    adapterCreatedFolderPaths,
     remoteItemState,
     pluginData,
     rawAdapter,
@@ -1720,7 +1749,10 @@ export async function prepareUnanchoredSharedFolderHarness() {
     undefined,
     { activateV2State: true },
   )).success).toBe(true);
-  for (const path of folderPaths) harness.localFolderPaths.add(path);
+  for (const path of folderPaths) {
+    harness.localFolderPaths.add(path);
+    harness.adapterCreatedFolderPaths.delete(path);
+  }
   const remoteFolders = remoteFolderTree(folderPaths);
   harness.remoteItemState.push(...remoteFolders);
   await harness.state.setRemoteState(
@@ -1830,7 +1862,10 @@ export async function stageConfirmedDescendantWithoutFolderAnchors(
   )).success).toBe(true);
 
   harness.localEntryState.push({ ...pluginFile });
-  for (const path of pluginFolders) harness.localFolderPaths.add(path);
+  for (const path of pluginFolders) {
+    harness.localFolderPaths.add(path);
+    harness.adapterCreatedFolderPaths.delete(path);
+  }
   harness.remoteItemState.push(...remotePluginFolders, remotePluginFile);
   await harness.state.setRemoteState(
     [

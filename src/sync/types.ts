@@ -194,10 +194,11 @@ export enum SyncActionType {
   Conflict = "conflict",
   SkipLargeFile = "skipLargeFile",
   SkipIgnoredPath = "skipIgnoredPath",
-  /** A name OneDrive can never store (e.g. containing `?`); Graph always
-   *  rejects it with 400, so the path can never be uploaded. The planned item
-   *  is shown visibly with a rename hint instead of producing an upload
-   *  intent that would fail forever and re-block mutation recovery. */
+  /** A name that cannot complete sync on this side of the transfer: an upload
+   *  target OneDrive can never store (e.g. containing `?`), or a download /
+   *  local-folder / local-move target whose segment exceeds this platform's
+   *  local file name limit. The planned item is shown visibly with a rename hint instead
+   *  of producing an action that would fail forever and block the round. */
   SkipOneDriveInvalidName = "skipOneDriveInvalidName",
   RetryLater = "retryLater",
   AuthExpired = "authExpired",

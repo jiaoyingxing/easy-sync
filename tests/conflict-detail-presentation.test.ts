@@ -382,8 +382,13 @@ describe("conflict detail presentation", () => {
 
     // Exactly two call sites: the automatic <= limit/unknown-size path and
     // the explicit button. Only the shared method performs the download.
+    // Which provider serves it (OneDrive client vs active WebDAV runtime) is
+    // asserted through `resolveConflictRemoteDownloader` in
+    // tests/review-ui-fixes.test.ts, not by pinning the number of
+    // `.downloadFile(` occurrences in this file.
     expect(source.match(/this\.downloadAndCompareRemote\(\{/g)).toHaveLength(2);
-    expect(source.match(/\.downloadFile\(/g)).toHaveLength(1);
+    expect(source).toContain("resolveConflictRemoteDownloader(");
+    expect(source).not.toContain("this.plugin.onedrive!.downloadFile");
     const automaticCall = source.indexOf(
       "const outcome = await this.downloadAndCompareRemote({",
     );

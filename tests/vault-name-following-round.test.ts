@@ -175,6 +175,7 @@ function createGateHarness(options: {
       updateVaultNameRegistry: (id: string, eTag: string, content: string) =>
         options.naming.updateVaultNameRegistry(id, eTag, content),
       listVaultDirectories: () => options.naming.listVaultDirectories(),
+      probeLiveRepositoryForVaultName: async () => "absent",
     },
     getDriveItemMetadataById: (id: string) => options.naming.readFolder(id),
     renameItem: (

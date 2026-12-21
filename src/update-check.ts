@@ -85,13 +85,24 @@ export function isUpdateCheckDue(
 
 /** Next wake-up for a round the throttle skipped: the actual remaining
  *  interval, never the full period counted from "now" (which would push the
- *  next check later every time a render or a startup lands early). */
+ *  next check later every time a render or a startup lands early).
+ *
+ *  Bounded on both ends (M4): a future `lastCheckAt` (clock rolled back or a
+ *  corrupt stored key) must never ask `setTimeout` for more than one throttle
+ *  interval. `setTimeout` overflows above 2^31−1 ms and fires immediately, so
+ *  an unbounded remaining time becomes a tight re-schedule/render loop that
+ *  still never reaches the boundary. Waiting at most one interval keeps the
+ *  cadence ordinary; the next round then observes the actual remaining gap. */
 export function resolveSkippedUpdateCheckDelay(
   lastCheckAt: number,
   now: number,
   intervalMs = UPDATE_CHECK_INTERVAL_MS,
 ): number {
-  return Math.max(60_000, lastCheckAt + intervalMs - now);
+  const minimumMs = 60_000;
+  const maximumMs = Math.max(minimumMs, intervalMs);
+  const remainingMs = lastCheckAt + intervalMs - now;
+  if (!Number.isFinite(remainingMs)) return maximumMs;
+  return Math.min(maximumMs, Math.max(minimumMs, remainingMs));
 }
 
 /**

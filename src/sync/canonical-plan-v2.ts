@@ -8,6 +8,7 @@
  */
 
 import {
+  applyLocalFileNameLimitToPlanItems,
   applySelfSyncBundleResolutionV2,
   generateFileDecisionPlanV2,
   isObsidianManagedConfigPath,
@@ -47,7 +48,7 @@ import {
 import {
   crossPathIdentityConflictItemV2,
   identityMovePendingItem,
-  planIdentityRenamesFromStateV2, resolveCloudOnlyPathsForPlanningV2,
+  planIdentityRenamesFromStateV2, resolveCloudOnlyPathsForPlanningV2, withoutStaleAnchorBaseEntriesV2,
   settleIdentityMoveVerificationV2,
   type IdentityMoveVerificationV2,
   type IdentityRenameActionV2,
@@ -119,6 +120,7 @@ interface CanonicalPlanFactsV2 {
   providerUploadLimitBytes?: number;
   /** 远端命名策略；缺省为 OneDrive 历史口径。 */
   namingPolicy?: RemoteNamingPolicy;
+  localFileNameLimitBytes?: number; // 本机文件名每段 UTF-8 字节上限；缺省不启用本地名称预检。
   /** Installed EasySync plugin folder (`manifest.dir`); exempt from the size gate. */
   ownPluginDir?: string;
   localMoveHints?: readonly LocalFolderMoveHintV1[];
@@ -402,7 +404,7 @@ export function buildCanonicalPlanCandidateFromStateV2(
   const filePlan = generateFileDecisionPlanV2({
     localEntries: localFiles,
     remoteEntries: fileFacts.remoteEntries,
-    baseEntries: fileFacts.baseEntries,
+    baseEntries: withoutStaleAnchorBaseEntriesV2(fileFacts.baseEntries, releasedPlanning.staleAnchorPaths),
     skippedLarge: input.skippedLarge.filter(includeFilePath),
     cloudOnlyPaths: releasedPlanning.paths?.filter(includeFilePath),
     configDir: input.configDir,
@@ -887,6 +889,9 @@ interface CanonicalPlannedFileMovementsInputV2 {
  *   · 没有本轮动作可依赖（墓碑、出范围、内容冲突、被别的文件夹移动携带等）。
  * 过滤条件必须与 `applyIdentityRenameActionsV2` 的发射条件逐条一致，否则会把
  * 「会被吞掉的动作」误当成对账依据：范围、携带、远端事实缺一不可。
+ * 例外只有一处：某文件夹移动在本轮真的发射后，它子树里的 `move-local` 会
+ * 被押后到下一计划（见 `applyIdentityRenameActionsV2` 的 emittedFolderMoves
+ * 分支）；该形态在本门里必先命中后代投影不符而扣下文件夹移动，故不在此列。
  */
 function collectPlannedFileMoveTargetsV2({
   identityActions,
@@ -1126,6 +1131,22 @@ function composeCanonicalActionsV2(
       otherProtectedRoots,
     });
   }
+  // Folder moves that actually survived the folder-plan gates above. Their
+  // receipts mechanically reproject the whole committed subtree in one state
+  // commit, so a descendant file relocation emitted alongside them would
+  // record pre-translation paths the file reducer can no longer match
+  // (issue #41: receipted `renameRemote` refused with `V2 remote move is
+  // missing its source deletion`). A withheld folder move protects nothing
+  // here on purpose: its descendants reconcile first, as before.
+  const emittedFolderMoves = moveItems
+    .filter((item) =>
+      (item.type === SyncActionType.MoveRemoteFolder
+        || item.type === SyncActionType.MoveLocalFolder)
+      && Boolean(item.renameFrom))
+    .map((item) => ({
+      sourcePath: item.renameFrom!,
+      targetPath: item.path,
+    }));
 
   // The create marker protects the new parent's subtree below. The old cloud
   // paths of the folders being moved need the same hold: without it the file
@@ -1231,6 +1252,7 @@ function composeCanonicalActionsV2(
     identityActions,
     includeFilePath,
     carriedFolderMoves,
+    emittedFolderMoves,
     remoteFilesById,
     protectedRoots,
     fileItems,
@@ -1262,14 +1284,14 @@ function composeCanonicalActionsV2(
     identityReplacements,
     identityMoveVerifications,
     unanchoredDescendantEvidence,
-    items: [
+    items: applyLocalFileNameLimitToPlanItems([
       ...createItems,
       ...moveItems.filter((item) => !isStagedChildItem(item)),
       ...identityItems.filter((item) => !isStagedChildItem(item)),
       ...fileItems,
       ...deleteItems.filter((item) => !isStagedChildItem(item)),
       ...deferredItems.filter((item) => !isStagedChildItem(item)),
-    ],
+    ], input.localFileNameLimitBytes),
   };
 }
 
@@ -2064,6 +2086,7 @@ function applyIdentityRenameActionsV2(args: {
   identityActions: readonly IdentityRenameActionV2[];
   includeFilePath: (path: string) => boolean;
   carriedFolderMoves: readonly { sourcePath: string; targetPath: string }[];
+  emittedFolderMoves: readonly { sourcePath: string; targetPath: string }[];
   remoteFilesById: Map<string, RemoteFileEntry>;
   protectedRoots: Set<string>;
   fileItems: SyncPlanItem[];
@@ -2084,6 +2107,7 @@ function applyIdentityRenameActionsV2(args: {
     identityActions,
     includeFilePath,
     carriedFolderMoves,
+    emittedFolderMoves,
     remoteFilesById,
     protectedRoots,
     deferredItems,
@@ -2114,6 +2138,28 @@ function applyIdentityRenameActionsV2(args: {
         carriedFolderMoves,
       )
     ) continue;
+    if (
+      "fromPath" in action
+      && isFileSourceInsideMovedFolder(action.fromPath, emittedFolderMoves)
+    ) {
+      // The folder move emitted this round reprojects the committed subtree
+      // before this file could execute. Defer the descendant's own relocation
+      // to the next plan (the folder-move continuation or a later round),
+      // which starts from the translated anchor path, and keep ordinary
+      // decisions off both paths meanwhile. External files entering the moved
+      // folder have a source outside it and stay in this plan unchanged.
+      const heldPaths = new Set(
+        [action.fromPath, action.toPath].map(normalizeRemotePathKey),
+      );
+      fileItems = fileItems.filter(
+        (candidate) =>
+          !heldPaths.has(normalizeRemotePathKey(candidate.path))
+          && !heldPaths.has(
+            normalizeRemotePathKey(candidate.renameFrom ?? ""),
+          ),
+      );
+      continue;
+    }
     if (action.type === "conflict") {
       fileItems = applyIdentityConflictActionV2({
         action,
@@ -4472,6 +4518,17 @@ function isFileMoveCarriedByFolderMove(
     return normalizeRemotePathKey(toPath)
       === normalizeRemotePathKey(translated);
   });
+}
+
+/** Strict descendant check for a file source inside a folder being moved. */
+function isFileSourceInsideMovedFolder(
+  fromPath: string,
+  folderMoves: readonly { sourcePath: string; targetPath: string }[],
+): boolean {
+  return folderMoves.some((move) =>
+    isAtOrBelowPath(fromPath, move.sourcePath)
+    && normalizeRemotePathKey(fromPath)
+      !== normalizeRemotePathKey(move.sourcePath));
 }
 
 export function projectFolderIdentitiesForMove(

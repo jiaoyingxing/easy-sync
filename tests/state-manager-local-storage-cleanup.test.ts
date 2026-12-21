@@ -2,6 +2,12 @@ import { describe, expect, it, vi } from "vitest";
 import { StateManager } from "../src/sync/state-manager";
 import { ANCESTOR_HISTORY_RETENTION_MS } from "../src/sync/state-envelope-v2";
 import {
+  canonicalPlanDigestV2,
+  summarizeCanonicalPlanReviewV2,
+} from "../src/sync/canonical-plan-v2";
+import { MigrationHoldV2Store } from "../src/sync/migration-hold-v2";
+import { SyncActionType, type SyncPlanItem } from "../src/sync/types";
+import {
   envelope,
   hashA,
   hashB,
@@ -30,6 +36,81 @@ function installStat(harness: ReturnType<typeof makeHarness>, now: number) {
       mtimes.set(path, mtime);
     },
   };
+}
+
+const TERMINAL_HOLD_ITEMS: SyncPlanItem[] = [{
+  type: SyncActionType.CreateRemoteFolder,
+  path: "Empty",
+  folder: { parentRemoteId: scope.filesRootId, parentPath: "" },
+}];
+
+async function persistMigrationHold(
+  harness: ReturnType<typeof makeHarness>,
+  phase: "pending" | "completed" | "cancelled",
+): Promise<void> {
+  const store = new MigrationHoldV2Store(harness.plugin.app.vault.adapter, {
+    committed: paths.stateV2MigrationHoldFile,
+    next: paths.stateV2MigrationHoldNextFile,
+  });
+  const candidate = envelope(1);
+  const pending = await store.publishPending({
+    candidate,
+    sourceStateDigest: "1".repeat(64),
+    canonicalIdentity: {
+      version: 3,
+      scope,
+      sourceCommitSeq: candidate.meta.commitSeq,
+      digest: canonicalPlanDigestV2({
+        items: TERMINAL_HOLD_ITEMS,
+        lastTotalFiles: 1,
+        scope,
+        sourceCommitSeq: candidate.meta.commitSeq,
+      }),
+    },
+    canonicalReview: summarizeCanonicalPlanReviewV2(TERMINAL_HOLD_ITEMS),
+    items: TERMINAL_HOLD_ITEMS,
+    lastTotalFiles: 1,
+    now: 1_000,
+  });
+  if (phase === "pending") return;
+  if (phase === "cancelled") {
+    const cancelled = await store.transition(
+      pending.revision,
+      pending.canonicalIdentity,
+      "cancelled",
+      2_000,
+    );
+    expect(cancelled?.phase).toBe("cancelled");
+    return;
+  }
+  const confirmed = await store.confirm(
+    pending.revision,
+    pending.canonicalIdentity,
+    {
+      schemaVersion: 1,
+      protocolVersion: 2,
+      migrationGeneration: "a".repeat(64),
+      confirmedAllDevicesUpdatedAt: 1_900,
+      recordId: "protocol-id",
+      recordETag: "protocol-etag",
+    },
+    2_000,
+  );
+  if (!confirmed) throw new Error("migration hold confirm failed");
+  const authorityCommitted = await store.transition(
+    confirmed.revision,
+    confirmed.canonicalIdentity,
+    "authority-committed",
+    3_000,
+  );
+  if (!authorityCommitted) throw new Error("migration hold authority commit failed");
+  const completed = await store.transition(
+    authorityCommitted.revision,
+    authorityCommitted.canonicalIdentity,
+    "completed",
+    4_000,
+  );
+  expect(completed?.phase).toBe("completed");
 }
 
 describe("StateManager local storage cleanup", () => {
@@ -145,6 +226,62 @@ describe("StateManager local storage cleanup", () => {
     const state = new StateManager(harness.plugin);
     await state.load();
     await state.runLocalStorageCleanup("healthy");
+
+    expect(harness.files.has(orphanPath)).toBe(true);
+  });
+
+  it.each(["completed", "cancelled"] as const)(
+    "sweeps an aged orphan ancestor while a %s migration hold remains stored",
+    async (phase) => {
+      const now = Date.now();
+      const committed = envelope(1);
+      committed.anchors.byAnchorId["file:file-a"]!.ancestorHash = hashA;
+      const harness = makeHarness({ committed });
+      await persistMigrationHold(harness, phase);
+      const stats = installStat(harness, now);
+      harness.folders.add(paths.ancestorsV2Dir);
+      const reachablePath = `${paths.ancestorsV2Dir}/${hashA}.txt`;
+      const orphanPath = `${paths.ancestorsV2Dir}/${hashB}.txt`;
+      harness.files.set(reachablePath, "reachable");
+      harness.files.set(orphanPath, "orphan");
+      stats.setMtime(reachablePath, now - 8 * DAY);
+      stats.setMtime(orphanPath, now - 8 * DAY);
+
+      const state = new StateManager(harness.plugin);
+      try {
+        await state.load();
+        await state.runLocalStorageCleanup("healthy");
+      } finally {
+        await state.close();
+      }
+
+      expect(harness.files.has(reachablePath)).toBe(true);
+      expect(harness.files.has(orphanPath)).toBe(false);
+      expect(
+        JSON.parse(harness.files.get(paths.stateV2MigrationHoldFile)!).phase,
+      ).toBe(phase);
+    },
+  );
+
+  it("still skips the ancestor sweep while a migration hold is active", async () => {
+    const now = Date.now();
+    const committed = envelope(1);
+    committed.anchors.byAnchorId["file:file-a"]!.ancestorHash = hashA;
+    const harness = makeHarness({ committed });
+    await persistMigrationHold(harness, "pending");
+    const stats = installStat(harness, now);
+    harness.folders.add(paths.ancestorsV2Dir);
+    const orphanPath = `${paths.ancestorsV2Dir}/${hashB}.txt`;
+    harness.files.set(orphanPath, "orphan");
+    stats.setMtime(orphanPath, now - 8 * DAY);
+
+    const state = new StateManager(harness.plugin);
+    try {
+      await state.load();
+      await state.runLocalStorageCleanup("healthy");
+    } finally {
+      await state.close();
+    }
 
     expect(harness.files.has(orphanPath)).toBe(true);
   });

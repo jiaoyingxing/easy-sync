@@ -594,35 +594,49 @@ export class CloudOnlyController {
     const executor = this.syncExecutor;
     if (!state || !executor) return;
     if (state.isCloudOnlyHydrating(path)) return;
-    const confirmed = await new ConfirmModal(
-      this.app,
-      this.i18n.t("cloudOnly.confirm.removeRecord.title"),
-      this.i18n.t("cloudOnly.confirm.removeRecord.confirm"),
-      this.i18n.t("cloudOnly.detail.cancel"),
-      (key, params) => this.i18n.t(key, params),
-      {
-        message: this.i18n.t("cloudOnly.confirm.removeRecord.message", {
-          name: path,
-        }),
-      },
-    ).awaitConfirm();
-    if (!confirmed) return;
-    // Proof, not a snapshot read: dropping this record while the cloud copy
-    // still exists would let the next round read the absence as a local
-    // deletion and delete the file.
-    const gone = await executor.releasedFileIsGoneFromCloud(path);
-    if (!gone) {
+    try {
+      const confirmed = await new ConfirmModal(
+        this.app,
+        this.i18n.t("cloudOnly.confirm.removeRecord.title"),
+        this.i18n.t("cloudOnly.confirm.removeRecord.confirm"),
+        this.i18n.t("cloudOnly.detail.cancel"),
+        (key, params) => this.i18n.t(key, params),
+        {
+          message: this.i18n.t("cloudOnly.confirm.removeRecord.message", {
+            name: path,
+          }),
+        },
+      ).awaitConfirm();
+      if (!confirmed) return;
+      // Proof, not a snapshot read: dropping this record while the cloud copy
+      // still exists would let the next round read the absence as a local
+      // deletion and delete the file.
+      const gone = await executor.releasedFileIsGoneFromCloud(path);
+      if (!gone) {
+        this.showCloudOnlyNotice(
+          this.i18n.t("cloudOnly.notice.stillInCloud", { name: path }),
+        );
+        this.cloudOnlyExplorer?.refresh();
+        return;
+      }
+      await state.removeCloudOnlyFiles([path]);
+      this.refreshExplorer();
       this.showCloudOnlyNotice(
-        this.i18n.t("cloudOnly.notice.stillInCloud", { name: path }),
+        this.i18n.t("cloudOnly.notice.recordRemoved", { name: path }),
       );
-      this.cloudOnlyExplorer?.refresh();
-      return;
+    } catch (error) {
+      // Called from a menu item with `void` and from the detail card's outer
+      // catch: a storage/probe failure must surface as feedback, not become an
+      // unhandled rejection while the row silently stays.
+      this.diag.warn("state", "cloud-only record removal failed", {
+        path,
+        error: describeError(error),
+      });
+      this.refreshExplorer();
+      this.showCloudOnlyNotice(
+        this.i18n.t("cloudOnly.notice.removeRecordFailed", { name: path }),
+      );
     }
-    await state.removeCloudOnlyFiles([path]);
-    this.refreshExplorer();
-    this.showCloudOnlyNotice(
-      this.i18n.t("cloudOnly.notice.recordRemoved", { name: path }),
-    );
   }
 
   /**
@@ -681,20 +695,27 @@ export class CloudOnlyController {
   public openCloudOnlyContextMenu(path: string, event: MouseEvent): void {
     const menu = new Menu();
     const downloading = this.state?.isCloudOnlyHydrating(path) === true;
-    menu.addItem((item) => {
-      item
-        .setTitle(
-          this.i18n.t(
-            downloading ? "cloudOnly.menu.downloading" : "cloudOnly.menu.download",
-          ),
-        )
-        .setIcon("download")
-        .setDisabled(downloading)
-        .onClick(() => {
-          if (downloading) return;
-          this.requestReleasedFileDownload(path);
-        });
-    });
+    // A missing cloud copy has no bytes to fetch: offering download here could
+    // only fail or open a card whose sole action is removing the placeholder.
+    // Resolve the missing proof before adding the download entry, and reuse it
+    // below for the remove-record group.
+    const missing = this.cloudOnlyRecordLooksMissing(path);
+    if (!missing) {
+      menu.addItem((item) => {
+        item
+          .setTitle(
+            this.i18n.t(
+              downloading ? "cloudOnly.menu.downloading" : "cloudOnly.menu.download",
+            ),
+          )
+          .setIcon("download")
+          .setDisabled(downloading)
+          .onClick(() => {
+            if (downloading) return;
+            this.requestReleasedFileDownload(path);
+          });
+      });
+    }
     menu.addItem((item) => {
       item
         .setTitle(this.i18n.t("cloudOnly.menu.showDetails"))
@@ -716,7 +737,6 @@ export class CloudOnlyController {
           void clipboard.writeText(path).catch(() => undefined);
         });
     });
-    const missing = this.cloudOnlyRecordLooksMissing(path);
     const canDeleteCloudCopy =
       this.activeCloudReadiness().provider === "onedrive" && !missing;
     if (canDeleteCloudCopy || missing) {
@@ -752,7 +772,17 @@ export class CloudOnlyController {
           .setIcon("list-x")
           .setWarning(true)
           .onClick(() => {
-            void this.removeCloudOnlyRecord(path);
+            // The method reports its own failures, but keep the promise
+            // handled for any unexpected synchronous/early throw.
+            void this.removeCloudOnlyRecord(path).catch((error) => {
+              this.diag.warn("state", "cloud-only record removal failed", {
+                path,
+                error: describeError(error),
+              });
+              this.showCloudOnlyNotice(
+                this.i18n.t("cloudOnly.notice.removeRecordFailed", { name: path }),
+              );
+            });
           });
       });
     }

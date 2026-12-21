@@ -15,7 +15,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { ButtonComponent, TextComponent } from "obsidian";
+import { ButtonComponent, TextComponent, requireApiVersion } from "obsidian";
 import { WebDavConfigModal } from "../src/ui/webdav-config-modal";
 import { functionBody } from "./helpers/source-scope";
 
@@ -551,5 +551,41 @@ describe("WebDavConfigModal host loading contract", () => {
     expect(returned).toBeInstanceOf(Promise);
     release?.();
     await flush();
+  });
+});
+
+describe("WebDavConfigModal old-host inline errors", () => {
+  it("旧宿主没有 setErrorMessage 时仍保留同一句常驻状态行", async () => {
+    vi.mocked(requireApiVersion).mockReturnValue(false);
+    try {
+      trackButtons();
+      buttonInstances.length = 0;
+      const message = "这个文件夹已被另一个仓库使用。请换一个文件夹。";
+      const submit = vi.fn(async () => ({
+        ok: false as const,
+        message,
+        rootPrefixError: message,
+      }));
+      const { modal, closeSpy } = buildModal({
+        submit,
+        hasSavedPassword: true,
+        coordinates: {
+          url: "https://nas.example.com",
+          username: "alice",
+          rootPrefix: "EasySync",
+        },
+      });
+      buttonInstances[1].buttonEl.__click?.();
+      await flush();
+
+      const row = (
+        modal as unknown as { rootPrefixRow: { errorEl: unknown } }
+      ).rootPrefixRow;
+      expect(row.errorEl).toBeNull();
+      expect(statusText(modal)).toBe(message);
+      expect(closeSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.mocked(requireApiVersion).mockReturnValue(true);
+    }
   });
 });

@@ -247,14 +247,16 @@ export function mutationRecoveryStatusLabel(
   state: Readonly<MutationRecoveryDisplayState>,
   t: Translator,
 ): string {
-  switch (state.kind) {
-    case "checking":
-      return t("syncView.recovery.checking");
-    case "waiting-network":
-      return t("syncView.recovery.waitingNetwork");
-    case "blocked":
-      return t("syncView.recovery.blocked");
+  if (state.kind === "checking") return t("syncView.recovery.checking");
+  // The scheduler's `exhausted` state stops automatic retries. `main` keeps
+  // the legacy `waiting-network` kind for that snapshot (the sidebar already
+  // overrides it at the top slot), so every carrier must apply the same
+  // exhausted → blocked mapping here instead of promising a retry that will
+  // never happen.
+  if (state.exhausted === true || state.kind === "blocked") {
+    return t("syncView.recovery.blocked");
   }
+  return t("syncView.recovery.waitingNetwork");
 }
 
 export function mutationRecoveryTopStatusLabel(
@@ -404,6 +406,25 @@ export function mutationRecoveryStatusDetail(
   t: Translator,
   formatTime: (timestamp: number) => string,
 ): string {
+  if (state.exhausted === true && state.kind !== "checking") {
+    // A retry timestamp may still ride on the legacy waiting-network snapshot,
+    // but no automatic retry is scheduled after exhaustion: report the stable
+    // block reason and affected count, never "next check at …".
+    const reason = mutationRecoveryBlockReasonText(
+      state.blockReason ?? "automatic-budget-exhausted",
+      t,
+    );
+    return state.firstPath
+      ? t("syncView.recovery.detail.blockedPath", {
+          reason,
+          remaining: state.remaining,
+          path: state.firstPath,
+        })
+      : t("syncView.recovery.detail.blocked", {
+          reason,
+          remaining: state.remaining,
+        });
+  }
   if (state.kind === "waiting-network" && state.retryAt !== null) {
     return t("syncView.recovery.detail.retryAt", {
       remaining: state.remaining,

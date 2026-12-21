@@ -1,11 +1,13 @@
 /**
- * Executor error classes — moved verbatim out of `sync-executor.ts`
- * (分解刀 4, pure move + export). `sync-executor.ts` imports every member;
- * no logic, message text or field changed.
+ * Executor error classes and pure error-routing helpers — moved verbatim out
+ * of `sync-executor.ts` (分解刀 4, pure move + export; 2026-12-21 source
+ * health moved the 408 retry predicates here). `sync-executor.ts` imports
+ * every member; no logic, message text or field changed.
  */
 
 import type { SyncScope, MutationRecoveryRunSummary } from "./types";
 import type { RemoteVaultScopeIdentityFailureReason } from "../onedrive/types";
+import { RemoteError, RemoteErrorType } from "../remote/errors";
 
 export class IncrementalRemoteHierarchyError extends Error {
   constructor(message: string) {
@@ -137,4 +139,75 @@ export class LocalFolderCreateUnconfirmedError extends Error {
     super(`Local folder create read-back failed: ${path}`);
     this.name = "LocalFolderCreateUnconfirmedError";
   }
+}
+
+/** Bounded read-only observation retries for one failed upload intent. The
+ *  first probe after a failed PUT is the only step that can settle the
+ *  intent in the same round; a degraded link (2026-11-28 field: the tunnel
+ *  answered 530 on recovery probes) deserves two short re-reads before the
+ *  record is deferred, but an unreachable server must not hold the round. */
+const FAILED_UPLOAD_OBSERVATION_RETRY_DELAYS_MS = [500, 1_500] as const;
+/** A rate-limited probe honours Retry-After only while it stays short; a long
+ *  cooldown belongs to the cross-round recovery scheduler, not to one item. */
+const FAILED_UPLOAD_OBSERVATION_RETRY_AFTER_CAP_MS = 5_000;
+
+/**
+ * A transient Graph read failure proves nothing about the mutation outcome,
+ * but it also does not invalidate the independent evidence available for
+ * later ledger records. Keep the failed intent pending and continue read-only
+ * recovery. Request-level retry budgets are already exhausted before a 429 or
+ * retryable 5xx reaches this cross-round classifier.
+ */
+export function isRetryableMutationRecoveryObservationError(
+  error: unknown,
+): error is RemoteError {
+  return error instanceof RemoteError
+    && (
+      error.type === RemoteErrorType.NetworkError
+      || error.type === RemoteErrorType.RateLimited
+      || error.type === RemoteErrorType.ServerError
+      // 408 is classified as Unknown by HTTP status (see isNetworkClassFailure);
+      // the observation is transient just like a dropped link (review D4).
+      || error.statusCode === 408
+    );
+}
+
+/**
+ * Delay before re-reading the remote path of a failed upload, or null when
+ * this answer is final for the round.
+ *
+ * Retried: transport failure/timeout, a plain 5xx, and a WebDAV operation
+ * lock (423 — an OpenList/Quark lock is a transient server condition even
+ * for a read; delete/move recovery keeps its stricter contract). Rate limits
+ * are retried only while Retry-After stays under the in-round cap; a long
+ * cooldown belongs to the cross-round recovery scheduler. Permission and
+ * path answers are final.
+ */
+export function failedUploadObservationRetryDelayMs(
+  error: unknown,
+  attempt: number,
+): number | null {
+  const scheduleDelayMs = FAILED_UPLOAD_OBSERVATION_RETRY_DELAYS_MS[attempt];
+  if (scheduleDelayMs === undefined || !(error instanceof RemoteError)) {
+    return null;
+  }
+  if (error.statusCode === 423) return scheduleDelayMs;
+  // 408 is transient for the same reason it is network-class: the request
+  // never produced a remote answer (review D4).
+  if (error.statusCode === 408) return scheduleDelayMs;
+  if (
+    error.type === RemoteErrorType.NetworkError
+    || error.type === RemoteErrorType.ServerError
+  ) return scheduleDelayMs;
+  if (error.type !== RemoteErrorType.RateLimited) return null;
+  const retryAfter = error.retryAfterSeconds;
+  if (
+    retryAfter === null
+    || !Number.isFinite(retryAfter)
+    || retryAfter < 0
+  ) return scheduleDelayMs;
+  const retryAfterMs = retryAfter * 1_000;
+  return retryAfterMs <= FAILED_UPLOAD_OBSERVATION_RETRY_AFTER_CAP_MS
+    ? Math.max(scheduleDelayMs, retryAfterMs)
+    : null;
 }

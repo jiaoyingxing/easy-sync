@@ -459,6 +459,9 @@ export interface ProviderVaultNamingGroup {
   ): Promise<{ id: string; eTag: string }>;
   /** Enumerate vault folders (excludes the registry control folder). */
   listVaultDirectories(): Promise<DriveItem[]>;
+  /** Probe an exact-name repository without listing: `absent` covers a 404 or
+   *  a directory without a v2/v3 protocol slot; other failures are `unknown`. */
+  probeLiveRepositoryForVaultName(name: string): Promise<"live" | "absent" | "unknown">;
 }
 
 /** 可选能力组属性；v2 合同由 SyncProviderV2 以此并存。 */

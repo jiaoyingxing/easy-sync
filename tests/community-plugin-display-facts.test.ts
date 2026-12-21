@@ -433,6 +433,52 @@ describe("community plugin display facts", () => {
       "whole",
     ]);
   });
+
+  it("rotates past repeatedly failing candidates so later entries are not starved (M2)", async () => {
+    const ids = pluginIds(12);
+    const currentCatalog = catalog(ids.map((id) => completeEntry(id)));
+    const failing = new Set(ids.slice(0, 10));
+    const fetchManifestText = vi.fn(async (pluginId: string) =>
+      failing.has(pluginId) ? null : manifestText(pluginId)
+    );
+    const persisted: CommunityPluginManifestObservationV1[][] = [];
+    const persist = vi.fn(async (
+      observations: CommunityPluginManifestObservationV1[],
+    ) => {
+      persisted.push(structuredClone(observations));
+    });
+    const input = {
+      scope: SCOPE,
+      configDir: ".obsidian",
+      catalog: currentCatalog,
+      fetchManifestText,
+      persist,
+      now: 2000,
+    };
+
+    const first = await ensureCommunityPluginDisplayFacts({
+      ...input,
+      previousCatalog: null,
+      storedObservations: [],
+    });
+    expect(first).toEqual({ probed: 0, skipped: 0, failed: 10 });
+
+    // The second trigger rotates into the tail: p11/p12 are fetched even
+    // though the first ten candidates failed again.
+    const second = await ensureCommunityPluginDisplayFacts({
+      ...input,
+      previousCatalog: currentCatalog,
+      storedObservations: [],
+    });
+    expect(second).toEqual({ probed: 2, skipped: 0, failed: 8 });
+    expect(persisted).toHaveLength(1);
+    expect(persisted[0]!.map((observation) => observation.pluginId)).toEqual([
+      "p11",
+      "p12",
+    ]);
+    expect(fetchManifestText).toHaveBeenCalledWith("p11", expect.anything());
+    expect(fetchManifestText).toHaveBeenCalledWith("p12", expect.anything());
+  });
 });
 
 describe("mergeCommunityPluginManifestObservations", () => {

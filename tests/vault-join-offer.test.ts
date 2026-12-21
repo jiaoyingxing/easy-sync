@@ -141,7 +141,13 @@ vi.mock("../src/ui/rs-migration-failure-modal", () => ({
 
 import EasySyncPlugin from "../src/main";
 import { OneDriveDriveUnavailableError } from "../src/onedrive/types";
-import { VAULT_NAME_PENDING_ISSUE_PATH } from "../src/sync/vault-name-following";
+import {
+  VaultNameFollowingController,
+  createVaultNameEntry,
+  createVaultNameRegistry,
+  serializeVaultNameRegistry,
+  VAULT_NAME_PENDING_ISSUE_PATH,
+} from "../src/sync/vault-name-following";
 import { NOTICE_PRIORITY } from "../src/ui/notice-center";
 
 function makePlugin(): {
@@ -197,6 +203,59 @@ function attachDetection(
   return { detect };
 }
 
+function attachNamingController(
+  plugin: EasySyncPlugin,
+  probeStatus: "live" | "absent" | "unknown",
+  options: {
+    liveDirectory?: boolean;
+    reserved?: boolean;
+    registered?: boolean;
+    children?: Record<string, Array<{ name: string; folder?: boolean }>>;
+  } = {},
+) {
+  const registry = createVaultNameRegistry();
+  if (options.reserved) {
+    registry.vaults["other-vault"] = createVaultNameEntry("奇奇怪怪");
+  }
+  if (options.registered) {
+    registry.vaults["vault-a"] = createVaultNameEntry("奇奇怪怪");
+  }
+  const naming = {
+    probeLiveRepositoryForVaultName: vi.fn().mockResolvedValue(probeStatus),
+    listVaultDirectories: vi.fn().mockResolvedValue(
+      options.liveDirectory === false
+        ? []
+        : [{ id: "vault-a", name: "奇奇怪怪", folder: {} }],
+    ),
+    readVaultNameRegistry: vi.fn().mockResolvedValue(
+      options.reserved || options.registered
+        ? {
+            id: "registry",
+            eTag: "registry-e",
+            content: serializeVaultNameRegistry(registry),
+          }
+        : null,
+    ),
+    createVaultNameRegistry: vi.fn(),
+    updateVaultNameRegistry: vi.fn(),
+  };
+  const listFolderChildrenById = vi.fn(async (id: string) =>
+    (options.children?.[id] ?? []).map((child) => ({
+      id: `${id}/${child.name}`,
+      name: child.name,
+      ...(child.folder ? { folder: {} } : { file: {} }),
+    })));
+  const controller = new VaultNameFollowingController(
+    { vaultNaming: naming, listFolderChildrenById } as never,
+    () => "奇奇怪怪",
+    { read: async () => null, write: async () => {} },
+  );
+  plugin.vaultNameFollowing = controller;
+  return {
+    classify: vi.spyOn(controller, "classifyFirstSyncVaultName"),
+  };
+}
+
 function callOffer(plugin: EasySyncPlugin): Promise<string> {
   return (plugin as never as {
     maybeOfferExistingVaultJoin(): Promise<string>;
@@ -238,20 +297,14 @@ describe("maybeOfferExistingVaultJoin", () => {
     expect(vaultJoinArgs).toHaveLength(0);
   });
 
-  it("offers the join when the only repository differs by letter case", async () => {
+  it("continues join when the only live repository differs by letter case", async () => {
     const { plugin } = makePlugin();
     vi.spyOn(plugin.app.vault, "getName").mockReturnValue("Notes");
     attachDetection(plugin, ["notes"]);
-    vaultJoinAwaitAction.mockResolvedValue({ action: "dismiss" });
+    attachNamingController(plugin, "live");
 
-    await expect(callOffer(plugin)).resolves.toBe("abort");
-    expect(vaultJoinArgs).toHaveLength(1);
-    const views = vaultJoinArgs[0]?.[1] as Record<string, unknown>;
-    expect(views.title).toBe("vaultJoin.offerTitle");
-    expect(views.titleParams).toMatchObject({ vault: "Notes" });
-    expect(views.body).toBe("vaultJoin.offerBody");
-    expect(views.join).toMatchObject({ title: "vaultJoin.offerJoinTitle" });
-    expect(views.fresh).toMatchObject({ title: "vaultJoin.offerFreshTitle" });
+    await expect(callOffer(plugin)).resolves.toBe("continue");
+    expect(vaultJoinArgs).toHaveLength(0);
   });
 
   it("names this vault in the title and asks for the typed gate before a fresh sync", async () => {
@@ -317,17 +370,17 @@ describe("maybeOfferExistingVaultJoin", () => {
     expect(vaultJoinListAwaitAction).not.toHaveBeenCalled();
   });
 
-  it("blocks fresh creation when the local name is reserved or occupied in the shared registry", async () => {
+  it("blocks first sync when exact-name classification is unavailable", async () => {
     const { plugin, t } = makePlugin();
     attachDetection(plugin, []);
-    const isNewVaultNameAvailable = vi.fn().mockResolvedValue(false);
+    const classifyFirstSyncVaultName = vi.fn().mockResolvedValue("unavailable");
     (plugin as never as { vaultNameFollowing: unknown }).vaultNameFollowing = {
-      isNewVaultNameAvailable,
+      classifyFirstSyncVaultName,
     };
 
     await expect(callOffer(plugin)).resolves.toBe("abort");
 
-    expect(isNewVaultNameAvailable).toHaveBeenCalledWith("奇奇怪怪");
+    expect(classifyFirstSyncVaultName).toHaveBeenCalledWith("奇奇怪怪");
     expect(vaultJoinArgs).toHaveLength(0);
     expect(syncPlanAlertOpen).toHaveBeenCalledOnce();
     expect(t).toHaveBeenCalledWith("vaultJoin.nameUnavailableTitle");
@@ -345,8 +398,11 @@ describe("maybeOfferExistingVaultJoin", () => {
     const { plugin } = makePlugin();
     attachDetection(plugin, ["工作库"]);
     vaultJoinAwaitAction.mockResolvedValueOnce({ action: "fresh-sync" });
+    const classifyFirstSyncVaultName = vi.fn().mockResolvedValue("create-fresh");
+    const isNewVaultNameAvailable = vi.fn().mockResolvedValue(false);
     (plugin as never as { vaultNameFollowing: unknown }).vaultNameFollowing = {
-      isNewVaultNameAvailable: vi.fn().mockResolvedValue(false),
+      classifyFirstSyncVaultName,
+      isNewVaultNameAvailable,
     };
 
     await expect(callOffer(plugin)).resolves.toBe("abort");
@@ -356,11 +412,12 @@ describe("maybeOfferExistingVaultJoin", () => {
     expect(vaultJoinArgs).toHaveLength(1);
   });
 
-  it("blocks fresh creation after a detection failure when the shared registry says the name is unavailable", async () => {
+  it("blocks creation after a detection failure when the name is confirmed unavailable", async () => {
     const { plugin } = makePlugin();
     attachDetection(plugin, new Error("listing unavailable"));
+    const classifyFirstSyncVaultName = vi.fn().mockResolvedValue("unavailable");
     (plugin as never as { vaultNameFollowing: unknown }).vaultNameFollowing = {
-      isNewVaultNameAvailable: vi.fn().mockResolvedValue(false),
+      classifyFirstSyncVaultName,
     };
 
     await expect(callOffer(plugin)).resolves.toBe("abort");
@@ -388,9 +445,165 @@ describe("maybeOfferExistingVaultJoin", () => {
     expect(vaultJoinArgs).toHaveLength(0);
   });
 
+  it("continues join after a detection error when a live same-name repo is found", async () => {
+    const { plugin } = makePlugin();
+    attachDetection(plugin, new Error("listing unavailable"));
+    const { classify } = attachNamingController(plugin, "live");
+
+    await expect(callOffer(plugin)).resolves.toBe("continue");
+
+    expect(classify).toHaveBeenCalledWith("奇奇怪怪");
+    expect(syncPlanAlertOpen).not.toHaveBeenCalled();
+    expect(vaultJoinArgs).toHaveLength(0);
+  });
+
+  it("continues join when detection reports none despite a live same-name repo", async () => {
+    const { plugin } = makePlugin();
+    attachDetection(plugin, []);
+    attachNamingController(plugin, "live");
+
+    await expect(callOffer(plugin)).resolves.toBe("continue");
+
+    expect(syncPlanAlertOpen).not.toHaveBeenCalled();
+    expect(vaultJoinArgs).toHaveLength(0);
+  });
+
+  it("checks for a missed exact-name repo before offering fresh creation", async () => {
+    const { plugin } = makePlugin();
+    attachDetection(plugin, ["工作库"]);
+    attachNamingController(plugin, "live");
+    vaultJoinAwaitAction.mockResolvedValue({ action: "dismiss" });
+
+    await expect(callOffer(plugin)).resolves.toBe("continue");
+
+    expect(vaultJoinArgs).toHaveLength(0);
+    expect(syncPlanAlertOpen).not.toHaveBeenCalled();
+  });
+
+  it("does not offer fresh creation before resolving a same-name non-live occupation", async () => {
+    const { plugin } = makePlugin();
+    attachDetection(plugin, ["工作库"]);
+    attachNamingController(plugin, "absent", {
+      liveDirectory: true,
+      children: {
+        "vault-a": [{ name: "files", folder: true }],
+        "vault-a/files": [{ name: "note.md" }],
+      },
+    });
+    vaultJoinAwaitAction.mockResolvedValue({ action: "dismiss" });
+
+    await expect(callOffer(plugin)).resolves.toBe("abort");
+
+    expect(vaultJoinArgs).toHaveLength(0);
+    expect(syncPlanAlertOpen).toHaveBeenCalledOnce();
+  });
+
+  it("blocks a reserved-only name before offering fresh creation", async () => {
+    const { plugin } = makePlugin();
+    attachDetection(plugin, ["工作库"]);
+    attachNamingController(plugin, "absent", { liveDirectory: false, reserved: true });
+    vaultJoinAwaitAction.mockResolvedValue({ action: "dismiss" });
+
+    await expect(callOffer(plugin)).resolves.toBe("abort");
+
+    expect(vaultJoinArgs).toHaveLength(0);
+    expect(syncPlanAlertOpen).toHaveBeenCalledOnce();
+  });
+
+  it("stops without the occupied-name dialog when exact-name liveness is unknown", async () => {
+    const { plugin } = makePlugin();
+    attachDetection(plugin, new Error("listing unavailable"));
+    attachNamingController(plugin, "unknown", { liveDirectory: true });
+    const noticeShow = (plugin.noticeCenter as never as {
+      show: ReturnType<typeof vi.fn>;
+    }).show;
+
+    await expect(callOffer(plugin)).resolves.toBe("abort");
+
+    expect(syncPlanAlertOpen).not.toHaveBeenCalled();
+    expect(vaultJoinArgs).toHaveLength(0);
+    expect(noticeShow).toHaveBeenCalledWith(expect.objectContaining({
+      key: "first-sync-vault-name-unverified",
+    }));
+  });
+
+  it("keeps the normal fresh/join offer when the exact name is free", async () => {
+    const { plugin } = makePlugin();
+    attachDetection(plugin, ["工作库"]);
+    attachNamingController(plugin, "absent", { liveDirectory: false });
+    vaultJoinAwaitAction.mockResolvedValue({ action: "dismiss" });
+
+    await expect(callOffer(plugin)).resolves.toBe("abort");
+
+    expect(vaultJoinArgs).toHaveLength(1);
+    expect(syncPlanAlertOpen).not.toHaveBeenCalled();
+  });
+
+  it("resumes a registered unfinished repository when detection reports none", async () => {
+    const { plugin } = makePlugin();
+    attachDetection(plugin, []);
+    attachNamingController(plugin, "absent", {
+      registered: true,
+      children: {
+        "vault-a": [
+          { name: "files", folder: true },
+          { name: ".easy-sync", folder: true },
+        ],
+        "vault-a/files": [{ name: "note.md" }],
+      },
+    });
+
+    await expect(callOffer(plugin)).resolves.toBe("continue");
+
+    expect(syncPlanAlertOpen).not.toHaveBeenCalled();
+    expect(vaultJoinArgs).toHaveLength(0);
+    expect(createGateAwaitDecision).not.toHaveBeenCalled();
+  });
+
+  it("resumes a registered unfinished repository without the join offer when other repositories exist", async () => {
+    const { plugin } = makePlugin();
+    attachDetection(plugin, ["工作库"]);
+    attachNamingController(plugin, "absent", {
+      registered: true,
+      children: {
+        "vault-a": [
+          { name: "files", folder: true },
+          { name: ".easy-sync", folder: true },
+        ],
+        "vault-a/files": [{ name: "note.md" }],
+      },
+    });
+
+    await expect(callOffer(plugin)).resolves.toBe("continue");
+
+    expect(syncPlanAlertOpen).not.toHaveBeenCalled();
+    expect(vaultJoinArgs).toHaveLength(0);
+  });
+
+  it("resumes a registered unfinished repository after a detection error", async () => {
+    const { plugin } = makePlugin();
+    attachDetection(plugin, new Error("listing unavailable"));
+    attachNamingController(plugin, "absent", {
+      registered: true,
+      children: {
+        "vault-a": [
+          { name: "files", folder: true },
+          { name: ".easy-sync", folder: true },
+        ],
+        "vault-a/files": [{ name: "note.md" }],
+      },
+    });
+
+    await expect(callOffer(plugin)).resolves.toBe("continue");
+
+    expect(syncPlanAlertOpen).not.toHaveBeenCalled();
+    expect(vaultJoinArgs).toHaveLength(0);
+  });
+
   it("continues the plain first sync when detection fails, with a diagnostic note", async () => {
     const { plugin } = makePlugin();
     attachDetection(plugin, new Error("network down"));
+    attachNamingController(plugin, "absent", { liveDirectory: false });
 
     await expect(callOffer(plugin)).resolves.toBe("continue");
     expect(vaultJoinArgs).toHaveLength(0);
@@ -531,6 +744,33 @@ describe("startFirstSync join-offer wiring", () => {
     await plugin.startFirstSync();
 
     expect(harness.dispatch).not.toHaveBeenCalled();
+  });
+
+  it("joins through the real fallback after detection fails while a live same-name repo is found", async () => {
+    const { plugin } = makePlugin();
+    plugin.state = {
+      planReviewActive: false,
+      hasV2RemoteScopeRecovery: false,
+      lastSyncTime: 0,
+      baseSnapshot: [],
+    } as never;
+    plugin.syncExecutor = { isRunning: false } as never;
+    attachDetection(plugin, new Error("listing unavailable"));
+    (plugin.onedrive as never as { setAbortSignal: ReturnType<typeof vi.fn> })
+      .setAbortSignal = vi.fn();
+    attachNamingController(plugin, "live");
+    vi.spyOn(plugin as never, "ensureStateLoaded").mockResolvedValue(undefined);
+    vi.spyOn(plugin as never, "dispatchV2StateLoadBlockIfPresent").mockResolvedValue(false);
+    vi.spyOn(plugin as never, "checkAccountBindingForSync").mockResolvedValue(true);
+    vi.spyOn(plugin, "activateSyncView").mockResolvedValue(undefined);
+    vi.spyOn(plugin.rsMigrationController, "maybeRunOffer").mockResolvedValue("fresh");
+    const dispatch = vi.spyOn(plugin as never, "dispatchSyncRun").mockResolvedValue(undefined);
+
+    await plugin.startFirstSync();
+
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect(syncPlanAlertOpen).not.toHaveBeenCalled();
+    expect(vaultJoinArgs).toHaveLength(0);
   });
 
   it("does not replay entry inquiries when recalculating a pending review", async () => {

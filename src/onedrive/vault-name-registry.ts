@@ -8,6 +8,7 @@
 
 import { requestUrl, type RequestUrlResponse } from "obsidian";
 import { compatClearTimeout, compatSetTimeout } from "../obsidian-compat";
+import { resolveVaultDirectoryNaming } from "../sync/provider-naming-policy";
 import { rethrowUncancellableRequestTimeout } from "./download-stream-guards";
 import { assertDeclaredRemoteSize, assertResponseByteBudget } from "./response-capacity";
 import {
@@ -21,7 +22,15 @@ import {
 
 const VAULT_NAME_REGISTRY_MAX_BYTES = 512 * 1024;
 const VAULT_NAME_REGISTRY_READ_TIMEOUT_MS = 30_000;
+const EASYSYNC_CONTROL_SLOT_NAMES = ["protocol-v2.json", "protocol-v3.json"] as const;
 type RegistryDriveItem = DriveItem & { id: string; eTag: string };
+
+export function hasEasySyncControlSlot(children: readonly DriveItem[]): boolean {
+  return children.some((item) =>
+    (EASYSYNC_CONTROL_SLOT_NAMES as readonly string[]).includes(item.name));
+}
+
+export { resolveVaultDirectoryNaming } from "../sync/provider-naming-policy";
 
 function registryContentText(
   response: RequestUrlResponse,
@@ -300,5 +309,38 @@ export class OneDriveVaultNameRegistry {
       }
     }
     return items;
+  }
+
+  async probeLiveRepositoryForVaultName(
+    vaultName: string,
+  ): Promise<"live" | "absent" | "unknown"> {
+    const displayName = resolveVaultDirectoryNaming(vaultName).display;
+    const canonicalStorage = encodeURIComponent(displayName);
+    const legacyStorage = encodeURIComponent(canonicalStorage);
+    const storageCandidates = legacyStorage === canonicalStorage
+      ? [canonicalStorage]
+      : [canonicalStorage, legacyStorage];
+    let sawUnknown = false;
+    for (const storage of storageCandidates) {
+      try {
+        const response = await this.host.request(
+          "GET",
+          `/me/drive/special/approot:/vaults/${storage}/.easy-sync:/children?$select=id,name`,
+          undefined,
+          undefined,
+          { expectedNotFound: true, suppressMetrics: true },
+        );
+        const children = (response.json as { value?: DriveItem[] }).value ?? [];
+        if (hasEasySyncControlSlot(children)) return "live";
+      } catch (error) {
+        if (!(
+          error instanceof OneDriveError
+          && error.type === OneDriveErrorType.NotFound
+        )) {
+          sawUnknown = true;
+        }
+      }
+    }
+    return sawUnknown ? "unknown" : "absent";
   }
 }

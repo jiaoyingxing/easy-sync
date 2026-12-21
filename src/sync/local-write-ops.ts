@@ -18,7 +18,7 @@ export interface LocalRenameDeps {
   platform: HostPlatformFacts;
   inspectLocalFolder(path: string): Promise<{ status: string }>;
   ensureParentDirs(path: string): Promise<void>;
-  noteSelfLocalOperation(path: string): void;
+  noteSelfLocalOperation(path: string | readonly string[]): void;
 }
 
 /** 仅本机文件夹改名；调用方负责同步范围内的身份与读回判定。 */
@@ -32,8 +32,7 @@ export async function renameLocalFolder(
     (path) => path === configDir || path.startsWith(`${configDir}/`),
   );
   await deps.ensureParentDirs(targetPath);
-  deps.noteSelfLocalOperation(sourcePath);
-  deps.noteSelfLocalOperation(targetPath);
+  deps.noteSelfLocalOperation([sourcePath, targetPath]);
   if (touchesConfig) {
     const adapter = deps.vault.adapter as typeof deps.vault.adapter & {
       rename?: (from: string, to: string) => Promise<void>;
@@ -74,8 +73,7 @@ export async function renameLocalFile(
   );
   await deps.ensureParentDirs(targetPath);
   // The host reports the event once, under whichever spelling it resolves.
-  deps.noteSelfLocalOperation(sourcePath);
-  deps.noteSelfLocalOperation(targetPath);
+  deps.noteSelfLocalOperation([sourcePath, targetPath]);
   if (touchesConfig) {
     const adapter = deps.vault.adapter as typeof deps.vault.adapter & {
       rename?: (from: string, to: string) => Promise<void>;
@@ -146,7 +144,14 @@ export async function deleteLocalPath(
   await deps.vault.adapter.remove(path);
 }
 
-/** 逐级补齐目标文件的父目录；每一级都先登记为自身操作。 */
+/**
+ * 逐级补齐目标文件的父目录。
+ *
+ * Only directories this call actually creates are registered as plugin self
+ * operations. Pre-registering every ancestor (including existing folders) left
+ * claims that swallowed a real user folder edit within the TTL even though no
+ * mkdir event was ever coming for that directory.
+ */
 export async function ensureParentDirs(
   deps: LocalRenameDeps,
   filePath: string,
@@ -156,9 +161,23 @@ export async function ensureParentDirs(
   const segments = dir.split("/");
   for (let i = 1; i <= segments.length; i++) {
     const partial = segments.slice(0, i).join("/");
-    deps.noteSelfLocalOperation(partial);
+    let existed = false;
+    let existenceKnown = false;
+    const adapter = deps.vault.adapter as typeof deps.vault.adapter & {
+      exists?: (path: string) => Promise<boolean>;
+    };
+    if (typeof adapter.exists === "function") {
+      try {
+        existed = await adapter.exists(partial);
+        existenceKnown = true;
+      } catch {
+        // Unknown existence: keep the conservative pre-registration below.
+        existenceKnown = false;
+      }
+    }
+    if (!existenceKnown || !existed) deps.noteSelfLocalOperation(partial);
     try {
-      await deps.vault.adapter.mkdir(partial);
+      await adapter.mkdir(partial);
     } catch {
       // Directory might already exist — continue to next segment
     }

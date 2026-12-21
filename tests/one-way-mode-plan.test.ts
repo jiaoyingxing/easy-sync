@@ -1769,6 +1769,8 @@ describe("one-way config whitelist directory owners (themes/ snippets/)", () => 
 
   it("recognizes the whole config-whitelist owner surface", () => {
     const expected: ReadonlyArray<readonly [string, boolean]> = [
+      [".obsidian", true],
+      [".obsidian/plugins", true],
       [".obsidian/app.json", true],
       [".obsidian/appearance.json", true],
       [".obsidian/hotkeys.json", true],
@@ -2022,5 +2024,35 @@ describe("one-way remote delete confirmation on path-identity clouds (2026-11-28
     ]);
     expect(oneWay.items.map((item) => item.requiresConfirmation))
       .toEqual([true, true]);
+  });
+
+  it("keeps config and plugins container folders when one-way sync creates them", async () => {
+    const state = envelope({ folderAnchors: [] });
+    const candidate = build({
+      state,
+      localFiles: [
+        localFile(".obsidian/app.json", hashB),
+        localFile(".obsidian/plugins/calendar/main.js", hashB),
+      ],
+      localFolders: localFolders(
+        ".obsidian",
+        ".obsidian/plugins",
+        ".obsidian/plugins/calendar",
+      ),
+    });
+
+    const oneWay = await finalizeCanonicalPlan({
+      candidate,
+      envelope: state,
+      direction: "one-way",
+    });
+
+    expect(itemKeys(oneWay.items)).toEqual(expect.arrayContaining([
+      "createRemoteFolder:.obsidian",
+      "createRemoteFolder:.obsidian/plugins",
+      "createRemoteFolder:.obsidian/plugins/calendar",
+      "upload:.obsidian/app.json",
+      "upload:.obsidian/plugins/calendar/main.js",
+    ]));
   });
 });

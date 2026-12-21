@@ -78,6 +78,10 @@
   color: var(--text-error);
 }
 
+.easy-sync-history-status.is-paused {
+  color: var(--text-warning);
+}
+
 /* ---- EasySync Modal backdrop ---- */
 
 /* Obsidian dims `.modal-bg` with `--background-modifier-cover` (0.15 light /
@@ -2184,14 +2188,6 @@ body.is-mobile .easy-sync-local-only-batch-actions button {
   animation: easy-sync-spin 1s linear infinite;
 }
 
-/* Settings tab: Obsidian spaces consecutive .setting-group siblings by 1.5em.
-   EasySync wraps each group in a host div for local refresh, which breaks the
-   native adjacent-sibling chain. We restore the same gap on the host divs. */
-.easy-sync-settings-tab .easy-sync-settings-account + .easy-sync-settings-group-host,
-.easy-sync-settings-tab .easy-sync-settings-group-host + .easy-sync-settings-group-host {
-  margin-top: var(--size-4-6);
-}
-
 /* 设置窗左栏：宿主对第三方插件整栏隐藏页签图标（1.14 asar 规则原文
    `.vertical-tab-header-group-items[data-section="community-plugins"]
    .vertical-tab-nav-item-icon{display:none}`）。这里只放开本插件自己那一行（按
@@ -2251,6 +2247,91 @@ body.is-phone .easy-sync-settings-root-icon {
 .easy-sync-settings-row-chevron svg {
   width: var(--icon-s);
   height: var(--icon-s);
+}
+
+/* 1.11.4–1.12.x 的设置页由插件回退渲染（宿主没有 1.13 的声明式树）：
+   入口行行尾现值、子页返回行与旧宿主破坏性按钮的插件自有着色。只服务
+   回退路径，1.13+ 仍走宿主原生类。 */
+.easy-sync-settings-legacy-value {
+  color: var(--text-muted);
+  margin-inline-start: auto;
+  white-space: nowrap;
+}
+
+.easy-sync-settings-legacy-title {
+  color: var(--text-muted);
+  margin-inline-start: auto;
+}
+
+.easy-sync-settings-tab .easy-sync-settings-legacy-back {
+  cursor: pointer;
+  /* 1.11.4 Android 的 Setting 行默认纵向堆叠（info 与 control 分两行）；
+     宿主手机规则 `.is-phone .modal .setting-item:not():not()` 的权重高于
+     单个回退类，因此这两条只在这一回退行用 !important 保持旧方案 A
+     「‹ 返回」在左、页名在右同一行；1.12 桌面若本来就是横向，同形。 */
+  align-items: center !important;
+  flex-direction: row !important;
+}
+
+.easy-sync-settings-tab .easy-sync-settings-legacy-back .setting-item-info {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.easy-sync-settings-tab .easy-sync-settings-legacy-back .setting-item-control {
+  flex: 0 0 auto;
+  margin-inline-start: auto;
+  /* 1.11.4 手机端宿主把 control 撑到整行宽，横向后会挤掉返回文案。 */
+  width: auto !important;
+}
+
+.easy-sync-settings-legacy-back .setting-item-name {
+  color: var(--text-accent);
+  white-space: nowrap;
+}
+
+/* 1.11.4 手机宿主把设置行统一改成纵向卡片（.is-phone .modal .setting-item
+   :not(.mod-toggle):not(.setting-item-heading) 为 column，control 宽 100%）。
+   根级窄列表是导航行，必须保持 [图标] [行名] [现值／箭头] 同一行；只收窄
+   回退根页的 mod-list 组，子页的说明和控件仍沿宿主手机纵向版式。 */
+.easy-sync-settings-legacy-root .setting-group.mod-list .setting-item {
+  align-items: center !important;
+  flex-direction: row !important;
+  flex-wrap: nowrap !important;
+  gap: var(--size-4-2);
+}
+
+.easy-sync-settings-legacy-root .setting-group.mod-list .setting-item > .setting-item-info {
+  flex: 1 1 auto !important;
+  width: auto !important;
+  min-width: 0;
+}
+
+.easy-sync-settings-legacy-root .setting-group.mod-list .setting-item > .setting-item-control {
+  flex: 0 0 auto !important;
+  width: auto !important;
+  margin-inline-start: auto;
+}
+
+/* 1.15 的手机列规则把 `.mod-navigable`（整行链接）排除在纵向卡片之外；
+   1.11.4 的同名规则还没排除它。支持页的 GitHub／小红书／插件行走
+   makeRowActivatable（mod-navigable）且自建 icon→info→chevron 三个直接子节点，
+   在 1.11.4 会被宿主手机规则压成竖排。只对旧宿主回退子页恢复 1.15 已有的
+   navigable 行横向规则；普通说明/按钮行仍按手机列卡片。 */
+.easy-sync-settings-legacy-page .setting-item.mod-navigable {
+  align-items: center !important;
+  flex-direction: row !important;
+  flex-wrap: nowrap !important;
+}
+
+.easy-sync-destructive-legacy:not(.mod-cta) {
+  background-color: rgba(var(--background-modifier-error-rgb, 233, 49, 71), 0.1);
+  color: var(--text-error);
+}
+
+.easy-sync-destructive-legacy.mod-cta {
+  background-color: var(--background-modifier-error);
+  color: var(--text-on-accent);
 }
 
 /* 根级窄列表悬停底纹（2026-11-10 用户反馈「鼠标悬停没有底纹」，照 Resojot）：
@@ -3189,45 +3270,6 @@ body.is-mobile
   .easy-sync-recovery-layout:not(.is-detail-open)
   .easy-sync-recovery-detail-pane {
   display: none;
-}
-
-/* Dev-only LAN session modal (S2a/S2b2): temporary; remove with the dev bridge. */
-.easy-sync-lan-session-body {
-  max-height: 70vh;
-  overflow-y: auto;
-  padding-right: 4px;
-}
-
-.easy-sync-lan-session-role-row {
-  display: flex;
-  gap: 8px;
-  margin-bottom: 8px;
-}
-
-.easy-sync-lan-session-status {
-  white-space: pre-wrap;
-  min-height: 2.5em;
-}
-
-.easy-sync-lan-session-textarea {
-  width: 100%;
-  box-sizing: border-box;
-  font-family: monospace;
-  font-size: 11px;
-  resize: vertical;
-}
-
-.easy-sync-lan-session-hidden {
-  display: none;
-}
-
-.easy-sync-lan-session-manual {
-  margin-top: 12px;
-}
-
-.easy-sync-lan-session-manual > summary {
-  cursor: pointer;
-  color: var(--text-muted);
 }
 
 /* 「仅云端」虚拟行的状态图标。

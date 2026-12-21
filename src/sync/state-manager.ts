@@ -76,6 +76,7 @@ import {
   type StatePathViewV2,
 } from "./file-state-controller-v2";
 import {
+  buildFileConsolidationCommitV1,
   inspectReceiptedRenameAnchorCollisionV2,
   reduceFileStateEnvelopeV2,
   reduceFileStateEnvelopeV2Deletions,
@@ -93,6 +94,7 @@ import {
 } from "./skip-baseline";
 import {
   areIndependentConservativeResetRecords,
+  conservativeResetAnchorMatchesHintProvenMove,
   conservativeResetRecordPaths,
   conservativeResetRecordRemoteIds,
   isConservativeResetOrdinaryRecord,
@@ -254,9 +256,9 @@ import {
   deletionLedgerEntryLineV1,
   deletionLedgerLogHeaderLineV1,
   emptyDeletionLedgerV1,
-  parseDeletionLedgerLogV1,
   pruneDeletionLedgerV1,
   readDeletionLedgerV1,
+  readDeletionLedgerSidecarV1,
   serializeDeletionLedgerLogV1,
   type DeletionLedgerEntryV1,
   type DeletionLedgerV1,
@@ -350,7 +352,7 @@ import type {
 import type {
   CanonicalPlannerStateV2,
 } from "./canonical-planner-state-v2";
-import { LocalRecoveryJournal } from "./local-recovery-journal";
+import { hasPendingLocalRecoveryJournal } from "./local-recovery-journal";
 import { MergeReadyStore } from "./merge-ready-store";
 
 /** M14: minimal plugin-data store contract — EasySyncPlugin satisfies this. */
@@ -566,7 +568,6 @@ import {
   type MutationIntent,
   type MutationIntentV1,
   type MutationReceiptV1,
-  type MutationCheckpointV1,
   type MutationLedgerEntryV1,
   type ManualMutationResolutionV1,
   type FileConsolidationStepV2,
@@ -883,7 +884,7 @@ const KEY_SYNC_PATH_SETTINGS_FINGERPRINT =
   "easy-sync-sync-path-settings-fingerprint";
 const KEY_SYNC_SCOPE_EXPANSION =
   "easy-sync-sync-scope-expansion";
-export type SyncHistoryStatus = "success" | "partial" | "cancelled" | "authExpired" | "failed" | "retry-pending";
+export type SyncHistoryStatus = "success" | "partial" | "cancelled" | "authExpired" | "failed" | "retry-pending" | "paused";
 
 /**
  * Persisted progress of one partially-read remote delta enumeration
@@ -1214,6 +1215,7 @@ interface PluginData {
 
 const DEFAULT_DATA: PluginData = {
   [KEY_BASE_SNAPSHOT]: {},
+  [KEY_SIZE_EXCLUSION_BASELINE]: [],
   [KEY_PENDING_CONFLICTS]: [],
   [KEY_PENDING_DELETES]: [],
   [KEY_PENDING_ISSUES]: [],
@@ -1238,8 +1240,11 @@ const DEFAULT_DATA: PluginData = {
     [KEY_LOCAL_FOLDER_DELETE_HINTS]: [],
     [KEY_LOCAL_DELETE_DECISIONS]: [],
     [KEY_LOCAL_ONLY_COPIES]: emptyLocalOnlyCopiesV1(),
-    [KEY_CLOUD_ONLY_RECORDS]: null,
-    [KEY_DELETION_LEDGER]: emptyDeletionLedgerV1(),
+  [KEY_CLOUD_ONLY_RECORDS]: null,
+  // Device-local proof memory for F49/F56. Reset clears it; a normal load
+  // preserves it so the two-round contradiction survives a reload.
+  [KEY_REMOTE_IDENTITY_DISPUTES]: undefined,
+  [KEY_DELETION_LEDGER]: emptyDeletionLedgerV1(),
     [KEY_LOCAL_ONLY_IGNORE_MEMORY]: createEmptyLocalOnlyIgnoreMemory(),
     [KEY_RETAINED_EMPTY_COLLECTIONS]: createEmptyRetainedEmptyCollections(),
     [KEY_PENDING_PATH_IDENTITY_FOLDER_MOVES]:
@@ -1261,6 +1266,7 @@ function createDefaultData(generation = 0, planRevision = 0): PluginData {
   return {
     ...DEFAULT_DATA,
     [KEY_BASE_SNAPSHOT]: {},
+    [KEY_SIZE_EXCLUSION_BASELINE]: [],
     [KEY_PENDING_CONFLICTS]: [],
     [KEY_PENDING_DELETES]: [],
     [KEY_PENDING_ISSUES]: [],
@@ -1282,6 +1288,7 @@ function createDefaultData(generation = 0, planRevision = 0): PluginData {
     [KEY_LOCAL_DELETE_DECISIONS]: [],
     [KEY_LOCAL_ONLY_COPIES]: emptyLocalOnlyCopiesV1(),
     [KEY_CLOUD_ONLY_RECORDS]: null,
+    [KEY_REMOTE_IDENTITY_DISPUTES]: undefined,
     [KEY_DELETION_LEDGER]: emptyDeletionLedgerV1(),
     [KEY_LOCAL_ONLY_IGNORE_MEMORY]: createEmptyLocalOnlyIgnoreMemory(),
     [KEY_RETAINED_EMPTY_COLLECTIONS]: createEmptyRetainedEmptyCollections(),
@@ -1487,6 +1494,13 @@ export class StateManager {
   private v2AuthorityWitnessStore: StateV2AuthorityWitnessStore | null = null;
   private v2ScopeTransitionStore: StateV2ScopeTransitionStore | null = null;
   private v2StateCommitQueue: Promise<void> = Promise.resolve();
+  /**
+   * 仅云端记录族的一次读改写必须独占当前快照：侧栏释放、轮末对账与
+   * 执行器清理会并发调用，若各自从旧 `this.data` 计算再写盘，后写者会静默
+   * 盖掉先写者的记录（下一轮可能把已释放文件的云端副本当普通删除处理）。
+   * 队列覆盖所有公开变更入口；内部实现只在队内调用。
+   */
+  private cloudOnlyRecordsMutationQueue: Promise<void> = Promise.resolve();
   private migrationHoldStore: MigrationHoldV2Store | null = null;
   private migrationHold: MigrationHoldV2 | null = null;
   private v2CorruptRecoveryHoldStore:
@@ -1788,6 +1802,23 @@ export class StateManager {
   }
 
   /**
+   * Run one family read-modify-write after every previously queued family
+   * mutation has settled. The returned promise still rejects for its caller;
+   * the tail itself always resolves so one failed write cannot wedge later
+   * operations.
+   */
+  private enqueueCloudOnlyRecordsMutation<T>(
+    task: () => Promise<T>,
+  ): Promise<T> {
+    const run = this.cloudOnlyRecordsMutationQueue.then(task);
+    this.cloudOnlyRecordsMutationQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  /**
    * Record one released file. The sidecar write happens before anything is
    * deleted locally, so a failure here must abort the release instead of
    * leaving an unrecorded absent file.
@@ -1807,44 +1838,58 @@ export class StateManager {
     entries: readonly CloudOnlyEntryV1[],
   ): Promise<void> {
     if (entries.length === 0) return;
-    const scope = this.v2Envelope?.scope ?? this.remoteState?.scope ?? null;
-    if (!scope) throw new Error("Cannot record cloud-only files without an active scope");
-    if (this.cloudOnlyRecordsCorruptThisLoad) {
-      throw new Error("Cloud-only records are unreadable; refusing to add releases");
-    }
-    const current = this.data[KEY_CLOUD_ONLY_RECORDS]
-      ?? emptyCloudOnlyRecordsV1(scope);
-    const next = upsertCloudOnlyEntriesV1(current, entries);
-    if (!next) {
-      throw new Error(
-        "Cloud-only records rejected: a path is not eligible or the family is full",
-      );
-    }
-    if (sameCloudOnlyRecordsV1(current, next)) return;
-    await this.commitCloudOnlyRecordsChange(current, next);
-    this.cloudOnlyRecordsNeverSeenThisLoad = false;
+    await this.enqueueCloudOnlyRecordsMutation(async () => {
+      const scope = this.v2Envelope?.scope ?? this.remoteState?.scope ?? null;
+      if (!scope) throw new Error("Cannot record cloud-only files without an active scope");
+      if (this.cloudOnlyRecordsCorruptThisLoad) {
+        throw new Error("Cloud-only records are unreadable; refusing to add releases");
+      }
+      const current = this.data[KEY_CLOUD_ONLY_RECORDS]
+        ?? emptyCloudOnlyRecordsV1(scope);
+      const next = upsertCloudOnlyEntriesV1(current, entries);
+      if (!next) {
+        throw new Error(
+          "Cloud-only records rejected: a path is not eligible or the family is full",
+        );
+      }
+      if (sameCloudOnlyRecordsV1(current, next)) return;
+      await this.commitCloudOnlyRecordsChange(current, next);
+      this.cloudOnlyRecordsNeverSeenThisLoad = false;
+    });
   }
 
   /** Drop release records by path (hydration, local recovery, subtree delete). */
   async removeCloudOnlyFiles(paths: readonly string[]): Promise<void> {
-    const current = this.data[KEY_CLOUD_ONLY_RECORDS];
-    if (!current) return;
-    const next = removeCloudOnlyEntriesV1(current, paths);
-    if (next === current) return;
-    await this.commitCloudOnlyRecordsChange(current, next);
+    await this.enqueueCloudOnlyRecordsMutation(async () => {
+      const current = this.data[KEY_CLOUD_ONLY_RECORDS];
+      if (!current) return;
+      const next = removeCloudOnlyEntriesV1(current, paths);
+      if (next === current) return;
+      await this.commitCloudOnlyRecordsChange(current, next);
+    });
   }
 
   /** Drop release records by cloud identity (rename follow, deleted remotely). */
   async removeCloudOnlyFilesByRemoteId(remoteIds: readonly string[]): Promise<void> {
-    const current = this.data[KEY_CLOUD_ONLY_RECORDS];
-    if (!current) return;
-    const next = removeCloudOnlyEntriesByRemoteIdV1(current, remoteIds);
-    if (next === current) return;
-    await this.commitCloudOnlyRecordsChange(current, next);
+    await this.enqueueCloudOnlyRecordsMutation(async () => {
+      const current = this.data[KEY_CLOUD_ONLY_RECORDS];
+      if (!current) return;
+      const next = removeCloudOnlyEntriesByRemoteIdV1(current, remoteIds);
+      if (next === current) return;
+      await this.commitCloudOnlyRecordsChange(current, next);
+    });
   }
 
   /** Replace the whole family (reconcile results, scope adoption). */
   async replaceCloudOnlyRecords(family: CloudOnlyRecordsV1): Promise<void> {
+    await this.enqueueCloudOnlyRecordsMutation(
+      () => this.replaceCloudOnlyRecordsUnlocked(family),
+    );
+  }
+
+  private async replaceCloudOnlyRecordsUnlocked(
+    family: CloudOnlyRecordsV1,
+  ): Promise<void> {
     const current = this.data[KEY_CLOUD_ONLY_RECORDS];
     if (current && sameCloudOnlyRecordsV1(current, family)) return;
     // Reconcile results describe the same facts, so they must not be able to
@@ -1886,9 +1931,10 @@ export class StateManager {
     isLocalFile: (path: string) => boolean,
     isReleasing?: (path: string) => boolean,
   ): Promise<boolean> {
-    const current = this.data[KEY_CLOUD_ONLY_RECORDS];
-    if (!current || this.cloudOnlyRecordsCorruptThisLoad) return false;
-    const remoteSnapshot = this.remoteSnapshot;
+    return this.enqueueCloudOnlyRecordsMutation(async () => {
+      const current = this.data[KEY_CLOUD_ONLY_RECORDS];
+      if (!current || this.cloudOnlyRecordsCorruptThisLoad) return false;
+      const remoteSnapshot = this.remoteSnapshot;
     const remoteById = new Map<string, RemoteFileEntry>();
     for (const remote of remoteSnapshot) {
       remoteById.set(remote.driveId, remote);
@@ -2012,11 +2058,12 @@ export class StateManager {
         ...(entry.unresolved ? { unresolved: entry.unresolved } : {}),
       });
     }
-    if (!changed) return false;
-    entries.sort((left, right) =>
-      left.path < right.path ? -1 : left.path > right.path ? 1 : 0);
-    await this.replaceCloudOnlyRecords({ ...current, entries });
-    return true;
+      if (!changed) return false;
+      entries.sort((left, right) =>
+        left.path < right.path ? -1 : left.path > right.path ? 1 : 0);
+      await this.replaceCloudOnlyRecordsUnlocked({ ...current, entries });
+      return true;
+    });
   }
 
   /**
@@ -2734,6 +2781,7 @@ export class StateManager {
   private async applyLoadedPluginData(
     saved: Record<string, unknown>,
   ): Promise<void> {
+    const savedRemoteIdentityDisputes = saved[KEY_REMOTE_IDENTITY_DISPUTES];
     const rawPublicMutationLedger = saved[KEY_PUBLIC_MUTATION_LEDGER];
     const publicMutationLedger = parseMutationLedger(
       rawPublicMutationLedger,
@@ -2923,6 +2971,11 @@ export class StateManager {
       // step either recovers from the sidecar or marks the session corrupt.
       [KEY_CLOUD_ONLY_RECORDS]:
         readCloudOnlyRecordsV1(saved[KEY_CLOUD_ONLY_RECORDS]),
+      [KEY_REMOTE_IDENTITY_DISPUTES]:
+        savedRemoteIdentityDisputes
+        && typeof savedRemoteIdentityDisputes === "object"
+          ? savedRemoteIdentityDisputes as RemoteIdentityDisputeStoreV1
+          : undefined,
       [KEY_DELETION_LEDGER]:
         readDeletionLedgerV1(saved[KEY_DELETION_LEDGER])
         ?? emptyDeletionLedgerV1(),
@@ -3203,8 +3256,9 @@ export class StateManager {
   /**
    * Ancestor cleanup runs only at the healthy-round tail. Any unresolved
    * authority artifact (journal, publication slot, pending mutation, recovery
-   * hold, uncommitted ancestor) blocks the sweep; a pending conflict is handled
-   * by protecting its recorded ancestor hashes instead.
+   * hold, uncommitted ancestor) blocks the sweep; terminal migration holds are
+   * inert. A pending conflict is handled by protecting its recorded ancestor
+   * hashes instead.
    */
   private async ancestorCleanupSkipReason(): Promise<string | null> {
     const envelope = this.v2Envelope;
@@ -3222,7 +3276,7 @@ export class StateManager {
     if (this.planReviewActive) return "plan-review";
     if (this.pendingV2AncestorContent.size > 0) return "pending-ancestor";
     if (
-      this.migrationHold
+      isActiveMigrationHoldV2(this.migrationHold)
       || this.v2CorruptRecoveryHold
       || this.v2CorruptionEvidence
       || envelope.remoteScopeRecovery
@@ -3253,23 +3307,24 @@ export class StateManager {
       }
     }
 
-    const shared = getEasySyncPaths(
-      this.plugin.app.vault,
-      this.plugin.manifest.id,
-    );
-    for (const tmpDir of new Set([shared.tmpDir, paths.tmpDir])) {
-      try {
-        if (
-          await new LocalRecoveryJournal(adapter, tmpDir)
-            .hasPendingRecovery()
-        ) {
-          return "local-recovery";
-        }
-      } catch {
-        return "local-recovery-unreadable";
-      }
+    try {
+      if (await this.hasPendingLocalRecovery(paths)) return "local-recovery";
+    } catch {
+      return "local-recovery-unreadable";
     }
     return null;
+  }
+
+  /** The executor journals under the shared runtime tmpDir; a WebDAV book's
+   * tmpDir follows the active book, and maintenance must see either slot. */
+  private async hasPendingLocalRecovery(
+    paths: ReturnType<typeof getEasySyncPaths>,
+  ): Promise<boolean> {
+    return hasPendingLocalRecoveryJournal(
+      this.plugin.app.vault.adapter,
+      getEasySyncPaths(this.plugin.app.vault, this.plugin.manifest.id).tmpDir,
+      paths.tmpDir,
+    );
   }
 
   /** Record one fully healthy round and retire old layout files after the
@@ -3288,13 +3343,8 @@ export class StateManager {
     this.scheduleLocalStorageCleanup("healthy");
   }
 
-  /**
-   * 健康轮的 30 天摘除：删除记录簿条目与留档夹目录都已出（或即将出）官方回收站
-   * 的留存窗口。两步各自独立、任何失败都不上抛——housekeeping 不得影响同步。
-   *
-   * 记录簿是追加式日志：本方法只更新内存并**按阈值**压实（过期 ≥1,000 条或
-   * 死行 ≥200 行），不再每轮重写整本；无阈值命中时零写盘。
-   */
+  /** 健康轮 30 天摘除：记录簿条目与留档夹目录各自独立、失败不上抛。记录簿只更新
+   *  内存并按阈值压实（过期 ≥1,000 条或死行 ≥200 行），无阈值命中时零写盘。 */
   private async pruneExpiredRecoveryClues(now = Date.now()): Promise<void> {
     try {
       await this.ensureDeletionLedgerLoaded();
@@ -3352,70 +3402,51 @@ export class StateManager {
     }
   }
 
-  /**
-   * Load the append-only deletion-ledger log once per state load. The recovery
-   * index and the delete path await this before reading; the sync plan never
-   * reads the ledger, so a vault that never deletes never parses it.
-   */
+  /** Load the append-only deletion-ledger log once per state load; the
+   *  recovery index and delete path await this, and the sync plan never reads it.
+   *  A complete `.next` compaction snapshot is merged in (newer `deletedAt`
+   *  wins); a torn or invalid one is ignored. */
   async ensureDeletionLedgerLoaded(): Promise<void> {
     if (this.deletionLedgerLoaded) return;
     if (this.deletionLedgerLoadPromise) return this.deletionLedgerLoadPromise;
     const epoch = this.deletionLedgerEpoch;
     const task = (async () => {
-      const adapter = this.plugin.app.vault.adapter;
-      const path = this.deletionLedgerPath();
-      const hasExists = typeof (adapter as { exists?: unknown }).exists
-        === "function";
-      let raw: string | null = null;
-      try {
-        if (hasExists && !await adapter.exists(path)) {
-          raw = null;
-        } else {
-          raw = await adapter.read(path);
-        }
-      } catch (error) {
-        if (epoch !== this.deletionLedgerEpoch) return;
-        if (!hasExists) {
-          // A narrow adapter without exists() cannot distinguish "missing"
-          // from "unreadable"; keep the legacy "missing" contract for tests,
-          // but never overwrite an unreadable file (the append fallback
-          // re-reads before writing and fails closed instead).
-          raw = null;
-        } else {
-          this.deletionLedger = emptyDeletionLedgerV1();
-          this.deletionLedgerLineCount = 0;
-          this.deletionLedgerLoaded = true;
-          this.deletionLedgerWriteBlocked = true;
-          this.plugin.diag?.warn(
-            "state",
-            "deletion ledger sidecar could not be read; writes are blocked for this session",
-            { error: describeError(error) },
-          );
-          return;
-        }
-      }
+      const read = await readDeletionLedgerSidecarV1(
+        this.plugin.app.vault.adapter,
+        this.deletionLedgerPath(),
+      );
       if (epoch !== this.deletionLedgerEpoch) return;
-      if (raw === null) {
+      if (read.status === "unreadable") {
         this.deletionLedger = emptyDeletionLedgerV1();
         this.deletionLedgerLineCount = 0;
-        this.deletionLedgerNeedsNewline = false;
-      } else {
-        const parsed = parseDeletionLedgerLogV1(raw);
-        this.deletionLedger = {
-          schemaVersion: 1,
-          kind: "easy-sync-deletion-ledger",
-          entries: parsed.entries,
-        };
-        this.deletionLedgerLineCount = parsed.lines;
-        this.deletionLedgerNeedsNewline = raw.length > 0
-          && !raw.endsWith("\n");
-        if (parsed.malformedLines > 0) {
-          this.plugin.diag?.warn(
-            "state",
-            "deletion ledger sidecar skipped malformed lines",
-            { malformedLines: parsed.malformedLines, mutations: 0 },
-          );
-        }
+        this.deletionLedgerLoaded = true;
+        this.deletionLedgerWriteBlocked = true;
+        this.plugin.diag?.warn(
+          "state",
+          "deletion ledger sidecar could not be read; writes are blocked for this session",
+          { error: describeError(read.error) },
+        );
+        return;
+      }
+      const loaded = read.log ?? {
+        entries: [],
+        lines: 0,
+        malformedLines: 0,
+        needsNewline: false,
+      };
+      this.deletionLedger = {
+        schemaVersion: 1,
+        kind: "easy-sync-deletion-ledger",
+        entries: loaded.entries,
+      };
+      this.deletionLedgerLineCount = loaded.lines;
+      this.deletionLedgerNeedsNewline = loaded.needsNewline;
+      if (loaded.malformedLines > 0) {
+        this.plugin.diag?.warn(
+          "state",
+          "deletion ledger sidecar skipped malformed lines",
+          { malformedLines: loaded.malformedLines, mutations: 0 },
+        );
       }
       this.deletionLedgerLoaded = true;
     })();
@@ -3429,10 +3460,8 @@ export class StateManager {
     }
   }
 
-  /**
-   * 删除记录簿：本设备每执行一次「删除云端内容」记一条可恢复线索（远端 item id
-   * 是官方回收站里唯一可用的入口）。身份＝远端 id，重放＝更新。
-   */
+  /** 删除记录簿：每执行一次「删除云端内容」记一条可恢复线索（远端 item id
+   *  是官方回收站唯一入口）。身份＝远端 id，重放＝更新。 */
   get deletionLedgerEntries(): readonly DeletionLedgerEntryV1[] {
     return this.deletionLedger.entries;
   }
@@ -3492,11 +3521,8 @@ export class StateManager {
     return run;
   }
 
-  /** Append the entries as JSONL in one I/O call, then publish them to the
-   *  in-memory family. A failed append leaves memory unchanged: the caller's
-   *  existing "clue lost" contract applies, and the delete itself is already
-   *  applied. All appends are serialized: folder deletes run concurrently and
-   *  two first-time writers must not race the header. */
+  /** Append entries as JSONL in one I/O call, then publish to memory. A failed
+   *  append leaves memory unchanged ("clue lost"); all appends are serialized. */
   private async appendDeletionLedgerEntries(
     entries: readonly DeletionLedgerEntryV1[],
   ): Promise<void> {
@@ -3541,37 +3567,44 @@ export class StateManager {
       const lines = `${this.deletionLedgerNeedsNewline ? "\n" : ""}${
         pending.map(deletionLedgerEntryLineV1).join("\n")
       }\n`;
-      if (typeof adapter.append === "function") {
-        if (hasExists && !exists) {
-          // append creates the file; the header and the first batch are one
-          // write, so no two writers can race a separate header write.
-          await adapter.append(
-            path,
-            `${deletionLedgerLogHeaderLineV1()}\n${lines}`,
-          );
+      try {
+        if (typeof adapter.append === "function") {
+          if (hasExists && !exists) {
+            // append creates the file; the header and the first batch are one
+            // write, so no two writers can race a separate header write.
+            await adapter.append(
+              path,
+              `${deletionLedgerLogHeaderLineV1()}\n${lines}`,
+            );
+          } else {
+            await adapter.append(path, lines);
+          }
         } else {
-          await adapter.append(path, lines);
+          if (!this.deletionLedgerAppendFallbackWarned) {
+            this.deletionLedgerAppendFallbackWarned = true;
+            this.plugin.diag?.warn(
+              "state",
+              "host adapter has no append(); deletion ledger falls back to a rewrite per wave",
+              { mutations: 0 },
+            );
+          }
+          // A failed read must fail this append: treating it as an empty file
+          // would overwrite every recoverable clue. Only a proven-absent file
+          // starts from an empty snapshot.
+          const existing = exists ? await adapter.read(path) : "";
+          const header = existing.length === 0
+            ? `${deletionLedgerLogHeaderLineV1()}\n`
+            : "";
+          const separator = existing.length > 0 && !existing.endsWith("\n")
+            ? "\n"
+            : "";
+          await adapter.write(path, `${existing}${header}${separator}${lines}`);
         }
-      } else {
-        if (!this.deletionLedgerAppendFallbackWarned) {
-          this.deletionLedgerAppendFallbackWarned = true;
-          this.plugin.diag?.warn(
-            "state",
-            "host adapter has no append(); deletion ledger falls back to a rewrite per wave",
-            { mutations: 0 },
-          );
-        }
-        // A failed read must fail this append: treating it as an empty file
-        // would overwrite every recoverable clue. Only a proven-absent file
-        // starts from an empty snapshot.
-        const existing = exists ? await adapter.read(path) : "";
-        const header = existing.length === 0
-          ? `${deletionLedgerLogHeaderLineV1()}\n`
-          : "";
-        const separator = existing.length > 0 && !existing.endsWith("\n")
-          ? "\n"
-          : "";
-        await adapter.write(path, `${existing}${header}${separator}${lines}`);
+      } catch (error) {
+        // A failed append may have landed a torn tail; force a leading newline
+        // next time so a later batch can never glue onto those bytes.
+        this.deletionLedgerNeedsNewline = true;
+        throw error;
       }
       this.deletionLedgerNeedsNewline = false;
       // A load() that ran while the write was in flight owns the new session;
@@ -3586,9 +3619,8 @@ export class StateManager {
     });
   }
 
-  /** Windows desktop refuses an overwrite rename. The staged snapshot is
-   *  read-back-verified, so the write channel lands the identical bytes without
-   *  ever leaving `path` absent; a failed fallback keeps the old log intact. */
+  /** Windows refuses an overwrite rename; the verified `.next` snapshot lands
+   *  through write(), and a failed fallback keeps `.next` for the next load. */
   private async compactDeletionLedgerUnqueued(family: DeletionLedgerV1): Promise<void> {
     const adapter = this.plugin.app.vault.adapter;
     const path = this.deletionLedgerPath();
@@ -6460,13 +6492,9 @@ export class StateManager {
     );
   }
 
-  /**
-   * User-authorized forced reset (the single last-resort escape; the
-   * abandoned-operation exit was retired, DECISIONS 2026-08-29 提示与出口收束).
-   * Terminates tracking of all unresolved mutation evidence, then rebuilds
-   * default local state through the same cleanup as the conservative reset.
-   * No vault file is touched; a lightweight audit records what was terminated.
-   */
+  /** User-authorized forced reset (last-resort escape; DECISIONS 2026-08-29).
+   *  Ledger-independent preconditions run before evidence is cleared; a failed
+   *  reset restores the evidence without writing an audit. */
   async forceReset(): Promise<MutationForceResetAuditV1> {
     const audit: MutationForceResetAuditV1 = {
       at: Date.now(),
@@ -6476,19 +6504,42 @@ export class StateManager {
         this.mutationLedgerCorrupt
         || this.mutationRecoveryQuarantineCorrupt,
     };
+    // A pending local recovery journal blocks reset independently of the ledger.
+    if (await this.hasPendingLocalRecovery(this.bookPaths())) {
+      throw new ConservativeResetBlockedError(
+        "Cannot reset while a local file recovery journal is pending",
+      );
+    }
+    const evidence = structuredClone({
+      publicLedger: this.data[KEY_PUBLIC_MUTATION_LEDGER],
+      ledger: this.data[KEY_MUTATION_LEDGER],
+      quarantine: this.data[KEY_V2_RECOVERY_QUARANTINE],
+      ledgerCorrupt: this.mutationLedgerCorrupt,
+      quarantineCorrupt: this.mutationRecoveryQuarantineCorrupt,
+    });
     await this.commitPluginData((current) => ({
       ...current,
-      // Both ledger slots are terminated: a device that never selected V2
-      // authority keeps its evidence in the public key, and the reset guard
-      // reads whichever slot the `mutationLedger` getter selects (F23:
-      // clearing only the V2 key left a legacy device with no reset exit).
+      // Both ledger slots are terminated: legacy evidence lives in the public
+      // key and the reset guard reads whichever slot `mutationLedger` selects.
       [KEY_PUBLIC_MUTATION_LEDGER]: [],
       [KEY_MUTATION_LEDGER]: [],
       [KEY_V2_RECOVERY_QUARANTINE]: [],
     }));
     this.mutationLedgerCorrupt = false;
     this.mutationRecoveryQuarantineCorrupt = false;
-    await this.reset();
+    try {
+      await this.reset();
+    } catch (error) {
+      await this.commitPluginData((current) => ({
+        ...current,
+        [KEY_PUBLIC_MUTATION_LEDGER]: evidence.publicLedger,
+        [KEY_MUTATION_LEDGER]: evidence.ledger,
+        [KEY_V2_RECOVERY_QUARANTINE]: evidence.quarantine,
+      })).catch(() => undefined);
+      this.mutationLedgerCorrupt = evidence.ledgerCorrupt;
+      this.mutationRecoveryQuarantineCorrupt = evidence.quarantineCorrupt;
+      throw error;
+    }
     await this.commitPluginData((current) => ({
       ...current,
       [KEY_FORCE_RESET_AUDIT]: audit,
@@ -7134,144 +7185,6 @@ export class StateManager {
     });
   }
 
-  /**
-   * Synthesize the single converged-move commit for a two-step settlement:
-   * the winner's receipt proves the created side, the loser's receipt proves
-   * the retired side, and the reducer sees one upload-with-source checkpoint.
-   */
-  private buildFileConsolidationCommit(
-    record: Readonly<MutationLedgerEntryV1>,
-    manual: Readonly<FileConsolidationSettlementV2>,
-  ): { intent: MutationIntentV1; receipt: MutationReceiptV1 } {
-    const [first, second] = manual.steps;
-    if (!first.receipt || !second.receipt) {
-      throw new Error(
-        `File consolidation steps are incomplete: ${record.intent.operationId}`,
-      );
-    }
-    const keepLocal = manual.choice === "keep-local";
-    const winnerPath = keepLocal ? record.intent.path : record.intent.sourcePath;
-    const loserPath = keepLocal ? record.intent.sourcePath : record.intent.path;
-    if (!winnerPath || !loserPath) {
-      throw new Error(
-        `File consolidation paths are incomplete: ${record.intent.operationId}`,
-      );
-    }
-    const winnerBase = first.receipt.checkpoint.baseUpserts[0];
-    if (!winnerBase || winnerBase.path !== winnerPath) {
-      throw new Error(
-        `File consolidation create receipt is missing: ${record.intent.operationId}`,
-      );
-    }
-    const checkpoint: MutationCheckpointV1 = {
-      baseUpserts: [winnerBase],
-      baseRemovals: keepLocal
-        ? [...second.receipt.checkpoint.baseRemovals]
-        : [loserPath],
-      remoteUpserts: [],
-      remoteDeletes: keepLocal
-        ? [...second.receipt.checkpoint.remoteDeletes]
-        : [loserPath],
-      pendingConflictRemovals: [
-        ...first.receipt.checkpoint.pendingConflictRemovals,
-        ...second.receipt.checkpoint.pendingConflictRemovals,
-      ],
-      pendingDeleteRemovals: [
-        ...first.receipt.checkpoint.pendingDeleteRemovals,
-        ...second.receipt.checkpoint.pendingDeleteRemovals,
-      ],
-    };
-    let expectedRemote: MutationIntentV1["expectedRemote"];
-    if (keepLocal) {
-      const winnerRemote = first.receipt.checkpoint.remoteUpserts[0];
-      if (!winnerRemote || winnerRemote.path !== winnerPath) {
-        throw new Error(
-          `File consolidation upload receipt is missing: ${record.intent.operationId}`,
-        );
-      }
-      checkpoint.remoteUpserts.push(winnerRemote);
-      expectedRemote = {
-        exists: true,
-        driveId: winnerRemote.driveId,
-        eTag: winnerRemote.eTag,
-        size: winnerRemote.size,
-        ...(winnerRemote.sha256Hash
-          ? { sha256Hash: winnerRemote.sha256Hash }
-          : {}),
-      };
-    } else {
-      const envelope = this.v2Envelope;
-      if (!envelope) {
-        throw new Error("File consolidation requires active V2 authority");
-      }
-      const pathById = projectRemoteIndexV2(envelope.remoteIndex);
-      const remoteId = [...pathById.entries()].find(
-        ([, path]) => path === winnerPath,
-      )?.[0];
-      const node = remoteId
-        ? envelope.remoteIndex.itemsById[remoteId]
-        : undefined;
-      if (
-        !node
-        || node.kind !== "file"
-        || node.eTag === undefined
-        || node.cTag === undefined
-        || node.size === undefined
-        || node.mtime === undefined
-      ) {
-        throw new Error(
-          `File consolidation remote winner is missing: ${winnerPath}`,
-        );
-      }
-      checkpoint.remoteUpserts.push({
-        path: winnerPath,
-        driveId: node.id,
-        parentId: node.parentId,
-        size: node.size,
-        mtime: node.mtime,
-        eTag: node.eTag,
-        cTag: node.cTag,
-        ...(node.contentHash ? { sha256Hash: node.contentHash } : {}),
-        ...(node.quickXorHash ? { quickXorHash: node.quickXorHash } : {}),
-      });
-      expectedRemote = {
-        exists: true,
-        driveId: node.id,
-        eTag: node.eTag,
-        size: node.size,
-        ...(node.contentHash ? { sha256Hash: node.contentHash } : {}),
-      };
-    }
-    const intent: MutationIntentV1 = {
-      version: 1,
-      operationId: `${record.intent.operationId}-consolidation`,
-      planRevision: record.intent.planRevision,
-      scope: { ...record.intent.scope },
-      action: "upload",
-      path: winnerPath,
-      sourcePath: loserPath,
-      expectedLocal: {
-        exists: true,
-        hash: winnerBase.hash,
-        size: winnerBase.size,
-      },
-      expectedRemote,
-      createdAt: manual.selectedAt,
-    };
-    return {
-      intent,
-      receipt: {
-        version: 1,
-        operationId: intent.operationId,
-        completedAt: Math.max(
-          first.receipt.completedAt,
-          second.receipt.completedAt,
-        ),
-        checkpoint,
-      },
-    };
-  }
-
   /** Publish a reviewed continuation checkpoint, then retire its outer block. */
   async commitManualMutationResolutionCheckpoint(
     sourceOperationId: string,
@@ -7302,7 +7215,7 @@ export class StateManager {
       commitIntent = manual.intent;
       commitReceipt = manual.receipt;
     } else if (manual.kind === "file-consolidation") {
-      const commit = this.buildFileConsolidationCommit(record, manual);
+      const commit = buildFileConsolidationCommitV1(record, manual, this.v2Envelope);
       commitIntent = commit.intent;
       commitReceipt = commit.receipt;
     } else {
@@ -13782,9 +13695,10 @@ export class StateManager {
    * Clear this device's complete sync authority, baselines and records.
    *
    * Main drains and invalidates live work before entering here. A local file
-   * replacement journal remains owned by the normal executor, and unresolved
-   * mutation evidence continues to block reset. Diagnostic logs, plugin
-   * assets, user files and all cloud objects stay outside this cleanup.
+   * replacement journal (shared runtime or active-book tmpDir) remains owned
+   * by the normal executor, and unresolved mutation evidence continues to block
+   * reset. Diagnostic logs, plugin assets, user files and all cloud objects
+   * stay outside this cleanup.
    */
   async reset(): Promise<void> {
     if (
@@ -13801,12 +13715,15 @@ export class StateManager {
     // owned here instead of by caller discipline.
     await this.v2StateCommitQueue;
     await this.pluginDataCommitQueue;
+    // Cloud-only family mutations share one serialized tail; drain it too so
+    // a queued release record cannot persist after reset deleted the family.
+    await this.cloudOnlyRecordsMutationQueue;
     // An in-flight deletion-ledger append must not recreate the sidecar after
     // the artifact cleanup below deletes it.
     await this.deletionLedgerWriteQueue.catch(() => undefined);
     const paths = this.bookPaths();
     const adapter = this.plugin.app.vault.adapter;
-    if (await new LocalRecoveryJournal(adapter, paths.tmpDir).hasPendingRecovery()) {
+    if (await this.hasPendingLocalRecovery(paths)) {
       throw new ConservativeResetBlockedError(
         "Cannot reset while a local file recovery journal is pending",
       );
@@ -13961,10 +13878,7 @@ export class StateManager {
     }
     const paths = this.bookPaths();
     const adapter = this.plugin.app.vault.adapter;
-    if (await new LocalRecoveryJournal(
-      adapter,
-      paths.tmpDir,
-    ).hasPendingRecovery()) {
+    if (await this.hasPendingLocalRecovery(paths)) {
       throw new ConservativeResetBlockedError(
         "Cannot reset while a local file recovery journal is pending",
       );
@@ -13978,6 +13892,9 @@ export class StateManager {
       );
     await this.v2StateCommitQueue;
     await this.pluginDataCommitQueue;
+    // Symmetric with reset(): do not let a queued cloud-only family write
+    // resurrect its sidecar after the conservative cleanup below.
+    await this.cloudOnlyRecordsMutationQueue;
     // Same reason as reset(): settle an in-flight ledger append before the
     // artifact cleanup deletes the sidecar.
     await this.deletionLedgerWriteQueue.catch(() => undefined);
@@ -14923,6 +14840,9 @@ function anchorMatchesConservativeResetRecord(
   }
   if (preState) return true;
   if (!record.receipt) return false;
+  // F46 hint-proven move: the base lives at the target path while the
+  // committed anchor still sits at the source.
+  if (conservativeResetAnchorMatchesHintProvenMove(anchor, record)) return true;
 
   const base = record.receipt.checkpoint.baseUpserts.find((entry) =>
     pathMatches(entry.path, anchor.lastPath));
@@ -15373,9 +15293,11 @@ function isMutationLedgerEntry(value: unknown): value is MutationLedgerEntryV1 {
 
 /**
  * Ordered two-step settlement for a content-diverged move record
- * (2026-10-31). Step 1 creates the winning content on the losing side; step 2
- * retires the losing copy. Both intents must reference the record's two
- * paths, and their operation ids must be distinct from the outer record.
+ * (2026-10-31). Step 1 creates the winning content at the kept copy's actual
+ * path; step 2 retires the losing copy at its actual path. Both intents must
+ * reference the record's two paths (either orientation: `renameRemote` has the
+ * local copy at `path`, `moveLocal` has it at `sourcePath`), and their
+ * operation ids must be distinct from the outer record.
  */
 function isFileConsolidationSettlementV2(
   value: unknown,
@@ -15397,7 +15319,8 @@ function isFileConsolidationSettlementV2(
   ) return false;
   if (
     sourceIntent.version !== 1
-    || sourceIntent.action !== "renameRemote"
+    || (sourceIntent.action !== "renameRemote"
+      && sourceIntent.action !== "moveLocal")
     || typeof sourceIntent.sourcePath !== "string"
     || sourceIntent.sourcePath === sourceIntent.path
     || (sourceReceipt !== null && sourceReceipt !== undefined)
@@ -15433,24 +15356,35 @@ function isFileConsolidationSettlementV2(
   if (new Set(operationIds).size !== operationIds.length) return false;
   const sourcePath = sourceIntent.sourcePath;
   const targetPath = sourceIntent.path;
+  // The steps carry the actually kept / retired paths. They must be exactly
+  // the record's two paths, in the orientation the current facts produced
+  // (2026-12-21 review, P1 executor-a: a content-diverged moveLocal record
+  // keeps the local copy at sourcePath and the remote copy at path).
+  const winnerPath = stepOne.path;
+  const loserPath = stepTwo.path;
+  const stepPaths = new Set([winnerPath, loserPath]);
+  if (
+    winnerPath === loserPath
+    || stepPaths.size !== 2
+    || !stepPaths.has(sourcePath)
+    || !stepPaths.has(targetPath)
+  ) return false;
   if (value.choice === "keep-local") {
-    // Upload the local target to the cloud target, then delete the cloud source.
+    // Upload the local copy at its own path, then delete the remote copy at
+    // the other path.
     return stepOne.action === "upload"
-      && stepOne.path === targetPath
       && stepOne.expectedLocal.exists
       && !stepOne.expectedRemote.exists
       && stepTwo.action === "deleteRemote"
-      && stepTwo.path === sourcePath
       && !stepTwo.expectedLocal.exists
       && stepTwo.expectedRemote.exists;
   }
-  // Download the cloud source to the local source, then delete the local target.
+  // Download the remote copy to its own path, then delete the local copy at
+  // the other path.
   return stepOne.action === "download"
-    && stepOne.path === sourcePath
     && !stepOne.expectedLocal.exists
     && stepOne.expectedRemote.exists
     && stepTwo.action === "deleteLocal"
-    && stepTwo.path === targetPath
     && stepTwo.expectedLocal.exists
     && !stepTwo.expectedRemote.exists;
 }

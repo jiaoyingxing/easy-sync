@@ -11,6 +11,9 @@ import {
   deletionLedgerEntryLineV1,
   deletionLedgerLogHeaderLineV1,
   emptyDeletionLedgerV1,
+  loadDeletionLedgerLogV1,
+  mergeDeletionLedgerEntriesV1,
+  parseDeletionLedgerNextSnapshotV1,
   parseDeletionLedgerLogV1,
   pruneDeletionLedgerV1,
   readDeletionLedgerV1,
@@ -198,5 +201,61 @@ describe("append-only deletion-ledger log", () => {
     expect(parsed.entries).toHaveLength(1);
     expect(parsed.entries[0].deletedAt).toBe(2000);
     expect(parsed.entries[0].path).toBe("new.md");
+  });
+
+  it("accepts only a complete compaction snapshot as .next", () => {
+    const fresh = entry({ remoteId: "fresh", deletedAt: 2000 });
+    const snapshot = serializeDeletionLedgerLogV1(container([fresh]));
+    expect(parseDeletionLedgerNextSnapshotV1(snapshot)).toEqual([fresh]);
+    // Header-only snapshots are valid after every clue was pruned.
+    expect(parseDeletionLedgerNextSnapshotV1(
+      `${deletionLedgerLogHeaderLineV1()}\n`,
+    )).toEqual([]);
+    // Torn, headerless, malformed or duplicate-header snapshots are ignored.
+    for (const invalid of [
+      "",
+      snapshot.slice(0, -1),
+      `${deletionLedgerEntryLineV1(fresh)}\n`,
+      `${deletionLedgerLogHeaderLineV1()}\nnot-json\n`,
+      `${deletionLedgerLogHeaderLineV1()}\n${deletionLedgerLogHeaderLineV1()}\n`,
+    ]) {
+      expect(parseDeletionLedgerNextSnapshotV1(invalid)).toBeNull();
+    }
+  });
+
+  it("loads a main log plus .next as an additive newer-wins union", () => {
+    const shared = entry({ remoteId: "shared", deletedAt: 3000 });
+    const mainOnly = entry({ remoteId: "main-only", deletedAt: 1000 });
+    const nextOnly = entry({ remoteId: "next-only", deletedAt: 2000 });
+    const stale = entry({ remoteId: "shared", deletedAt: 500 });
+    const loaded = loadDeletionLedgerLogV1(
+      serializeDeletionLedgerLogV1(container([shared, mainOnly])),
+      serializeDeletionLedgerLogV1(container([stale, nextOnly])),
+    );
+    expect(loaded.entries.map((item) => item.remoteId).sort()).toEqual([
+      "main-only",
+      "next-only",
+      "shared",
+    ]);
+    expect(loaded.entries.find((item) => item.remoteId === "shared")!.deletedAt)
+      .toBe(3000);
+    expect(loaded.lines).toBe(3);
+    expect(loaded.needsNewline).toBe(false);
+  });
+
+  it("keeps the main log when .next is invalid and recovers from .next when main is missing", () => {
+    const kept = entry({ remoteId: "kept", deletedAt: 1000 });
+    const recovered = entry({ remoteId: "recovered", deletedAt: 2000 });
+    const main = serializeDeletionLedgerLogV1(container([kept]));
+    const next = serializeDeletionLedgerLogV1(container([recovered]));
+    expect(loadDeletionLedgerLogV1(main, "torn").entries).toEqual([kept]);
+    expect(loadDeletionLedgerLogV1(null, next).entries).toEqual([recovered]);
+    expect(loadDeletionLedgerLogV1(null, "torn").entries).toEqual([]);
+  });
+
+  it("lets the main log win an equal-deletedAt tie over a stale .next record", () => {
+    const main = entry({ remoteId: "tie", path: "main.md", deletedAt: 1000 });
+    const stale = entry({ remoteId: "tie", path: "stale.md", deletedAt: 1000 });
+    expect(mergeDeletionLedgerEntriesV1([main], [stale])).toEqual([main]);
   });
 });

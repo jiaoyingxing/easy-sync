@@ -1407,8 +1407,10 @@ type VerifiedRecoveryRecord =
  * Rollback-form signatures: the active database provably sits behind a fully
  * witnessed journal — stale bytes, not divergent content. Only these forms
  * are eligible for automatic journal rebuild; divergence ("does not bind")
- * forms stay fail-closed. Kept beside the throw sites so the vocabulary
- * cannot drift.
+ * forms stay fail-closed. A complete checkpoint ahead of the active store is
+ * also a witnessed rollback form: the journal already validated that checkpoint
+ * and can rebuild the exact head from it. Kept beside the throw sites so the
+ * vocabulary cannot drift.
  */
 export function isIndexedDbRollbackFormRecoveryError(error: unknown): boolean {
   const message = describeError(error);
@@ -1416,6 +1418,8 @@ export function isIndexedDbRollbackFormRecoveryError(error: unknown): boolean {
     message === "IndexedDB recovery future delta contains a gap or branch"
     || message
       === "IndexedDB recovery future commit witness blocks delta retirement"
+    || message
+      === "IndexedDB recovery future checkpoint blocks delta retirement"
   );
 }
 

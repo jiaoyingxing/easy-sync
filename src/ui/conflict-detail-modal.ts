@@ -48,6 +48,51 @@ import { ConfirmModal } from "./confirm-modal";
  *  original; below it the explicit click is the confirmation. */
 const KEEP_BOTH_CONFIRM_BYTES = 8 * 1024 * 1024;
 
+/** The active cloud's read port for one conflict-detail comparison.
+ *  OneDrive and WebDAV take the same five positional arguments but interpret
+ *  `downloadUrl`/`driveItemId` differently, so the *provider* must match the
+ *  active cloud. */
+interface ConflictRemoteDownloader {
+  downloadFile(
+    vaultName: string,
+    filePath: string,
+    downloadUrl?: string,
+    driveItemId?: string,
+    fileSize?: number,
+  ): Promise<ArrayBuffer>;
+}
+
+type ConflictRemoteSourcePlugin = Pick<
+  EasySyncPlugin,
+  "activeCloudReadiness" | "onedrive"
+> & {
+  /** WebDAV runtime handle owned by the assembly root. It is read
+   *  structurally because no public getter is exposed yet; invalidating the
+   *  runtime clears it, so it is always the live provider once connected. */
+  webdavRuntime?: {
+    peek(): { provider?: ConflictRemoteDownloader } | null;
+  } | null;
+};
+
+/**
+ * Resolve the content-read port for the active cloud.
+ *
+ * OneDrive keeps its existing client and download-url route. WebDAV must read
+ * through the active runtime's provider by path — feeding WebDAV conflict rows
+ * to the OneDrive client used to query the wrong thing and stay on "could not
+ * compare" forever. Deliberately no cross-provider fallback: if the WebDAV
+ * runtime has not been bootstrapped, the comparison fails honestly instead of
+ * sending the request to OneDrive.
+ */
+export function resolveConflictRemoteDownloader(
+  plugin: ConflictRemoteSourcePlugin,
+): ConflictRemoteDownloader | null {
+  if (plugin.activeCloudReadiness().provider === "webdav") {
+    return plugin.webdavRuntime?.peek()?.provider ?? null;
+  }
+  return plugin.onedrive ?? null;
+}
+
 // Keep both line-number columns only as wide as the largest number in this diff.
 // Re-exported from the shared renderer for callers/tests that import it here.
 export { getDiffLineNumberWidth } from "./diff-view-renderer";
@@ -466,7 +511,15 @@ export class ConflictDetailModal extends FileComparisonModal {
 
     loadingEl.setText(t("conflictDetail.fetchingRemote"));
     const vaultName = this.plugin.app.vault.getName();
-    const remoteRaw = await this.plugin.onedrive!.downloadFile(
+    // `EasySyncPlugin` keeps its WebDAV runtime private; the resolver reads it
+    // structurally through this narrow view instead of widening main's API.
+    const remoteDownloader = resolveConflictRemoteDownloader(
+      this.plugin as unknown as ConflictRemoteSourcePlugin,
+    );
+    if (!remoteDownloader) {
+      throw new Error("Active cloud has no content read port for conflict detail");
+    }
+    const remoteRaw = await remoteDownloader.downloadFile(
       vaultName,
       this.item.path,
       remote.downloadUrl,

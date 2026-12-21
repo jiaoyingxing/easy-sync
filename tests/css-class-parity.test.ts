@@ -47,8 +47,8 @@ const STRUCTURAL_HOOKS = new Set([
   "easy-sync-notice-action",
   "easy-sync-notice-result",
   // easy-sync-automatic-handling / easy-sync-auto-sync 与 easy-sync-settings-*
-  // 组宿主（range/automatic/display/maintenance/maintenance-advanced）是 <1.13
-  // 弹框与 display() 六块的纯结构钩子，随 minAppVersion 1.13.4 退场（2026-11-07）。
+  // 组宿主（range/automatic/display/maintenance/maintenance-advanced）的旧命令式
+  // 轨道已退场（2026-11-07）；类名保留为样式合同，1.11.4–1.12.x 回退渲染器复用。
 ]);
 
 /**

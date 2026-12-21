@@ -435,4 +435,31 @@ describe("cold start and skipped-round scheduling", () => {
       ),
     ).toBe(UPDATE_CHECK_COLD_START_INTERVAL_MS);
   });
+
+  it("caps the skipped-round delay at one interval when lastCheckAt is in the future (M4)", () => {
+    const now = 10_000 * DAY;
+    // A clock rollback or corrupt key far in the future used to overflow
+    // setTimeout (> 2^31-1 ms fires immediately) and spin a re-schedule loop.
+    expect(
+      resolveSkippedUpdateCheckDelay(now + 365 * DAY, now),
+    ).toBe(UPDATE_CHECK_INTERVAL_MS);
+    expect(
+      resolveSkippedUpdateCheckDelay(now + 10 * 60 * 1000, now),
+    ).toBe(UPDATE_CHECK_INTERVAL_MS);
+    // The cold-start cadence is shorter, so its bound is shorter too.
+    expect(
+      resolveSkippedUpdateCheckDelay(
+        now + 10 * 60 * 1000,
+        now,
+        UPDATE_CHECK_COLD_START_INTERVAL_MS,
+      ),
+    ).toBe(UPDATE_CHECK_COLD_START_INTERVAL_MS);
+    // Non-finite arithmetic falls back to the interval instead of NaN.
+    expect(resolveSkippedUpdateCheckDelay(Number.NaN, now)).toBe(
+      UPDATE_CHECK_INTERVAL_MS,
+    );
+    // The result is always representable by setTimeout.
+    expect(resolveSkippedUpdateCheckDelay(now + 365 * DAY, now))
+      .toBeLessThanOrEqual(2_147_483_647);
+  });
 });

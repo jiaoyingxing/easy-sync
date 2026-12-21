@@ -13,6 +13,9 @@
  * Plugin-bundle errors keep their parameterized English templates in both
  * locales, so the English locale never displays template placeholders or
  * fabricated copy.
+ * Explicit recovery-drift entries below are the deliberate exception: their
+ * raw messages are internal diagnostics, so both locales receive the
+ * actionable sync-again instruction instead of the raw sentence.
  */
 
 import type { LocaleStrings } from "./types";
@@ -44,7 +47,12 @@ export function webDavFailureReasonKey(
   graphCode: string | null | undefined,
 ): keyof LocaleStrings | null {
   if (typeof graphCode !== "string") return null;
-  return WEBDAV_FAILURE_REASON_KEYS[graphCode] ?? null;
+  return Object.prototype.hasOwnProperty.call(
+    WEBDAV_FAILURE_REASON_KEYS,
+    graphCode,
+  )
+    ? WEBDAV_FAILURE_REASON_KEYS[graphCode]
+    : null;
 }
 
 interface KnownErrorPattern {
@@ -109,6 +117,22 @@ const INCOMPATIBLE_PREFIX = "Selected plugin bundle is incompatible (";
  */
 const INDEXED_DB_CONNECTION_LOST_MESSAGE =
   "Connection to Indexed Database server lost";
+
+/**
+ * High-frequency recovery failures whose raw English is not an actionable
+ * user instruction (2026-12-20 field reports: both left users resetting sync
+ * state). They are matched before the generic internal-error pass-through
+ * and presented in the active locale; logs keep the exact raw message.
+ */
+const MIGRATION_INPUT_CHANGED_PREFIXES = [
+  "Public 1.1.3 input changed",
+  "Public 1.1.3 migration input changed",
+  "V2 migration hold cannot commit after",
+  "V2 migration hold source changed",
+] as const;
+
+const MUTATION_RECOVERY_UNRESOLVED_PREFIX =
+  "Mutation recovery is unresolved";
 
 /** Whether a raw error message names the host's lost IndexedDB connection. */
 export function isIndexedDbConnectionLostMessage(message: string): boolean {
@@ -283,6 +307,13 @@ export function presentKnownError(
   t: PresentT,
   locale: PresentLocale,
 ): string | null {
+  if (MIGRATION_INPUT_CHANGED_PREFIXES.some((prefix) =>
+    message.startsWith(prefix))) {
+    return t("error.present.migrationInputChanged");
+  }
+  if (message.startsWith(MUTATION_RECOVERY_UNRESOLVED_PREFIX)) {
+    return t("error.present.mutationRecoveryUnresolved");
+  }
   if (isIndexedDbConnectionLostMessage(message)) {
     return t("error.present.storage.indexedDbConnectionLost");
   }

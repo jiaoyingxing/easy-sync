@@ -597,6 +597,98 @@ describe("OneDriveClient LAN provider seam (S5a)", () => {
     expect(a.size).toBe(lanA.byteLength);
   });
 
+  it("keeps a cached healthy source out of a second temp-file download while the channel is busy", async () => {
+    // P2 IO2: the cached-source shortcut skipped the `lanTransfersInFlight`
+    // gate, so two concurrent files both entered LAN and the second queued on
+    // the first one's wire. The second must stay on the cloud until the
+    // channel is free.
+    const lanA = bytes("lan payload a");
+    const cloudB = bytes("cloud payload b");
+    const client = new OneDriveClient(async () => "token");
+    const adapter = {
+      remove: vi.fn().mockResolvedValue(undefined),
+      stat: vi.fn().mockResolvedValue(null),
+      writeBinary: vi.fn().mockResolvedValue(undefined),
+      appendBinary: vi.fn().mockResolvedValue(undefined),
+    } as never;
+    const source = sourceFor(lanA);
+    let releaseLanA:
+      | ((value: { size: number; hash: string }) => void)
+      | null = null;
+    (source.downloadFileToPath as ReturnType<typeof vi.fn>)
+      .mockImplementationOnce(() => new Promise((resolve) => {
+        releaseLanA = resolve;
+      }));
+    client.setLanContentSource(source);
+    client.setLanAcceleration({ enabled: true, thresholdBytes: 0 });
+    const cloudPaths: string[] = [];
+    vi.spyOn(client, "downloadFileToPath").mockImplementation(
+      (async (...args: unknown[]) => {
+        cloudPaths.push(String(args[1]));
+        return { size: cloudB.byteLength, hash: "cloud-hash-b" };
+      }) as never,
+    );
+
+    const first = client.downloadFileToPathWithLan(
+      "vault", "a.bin", "tmp/a.part", adapter,
+      undefined, undefined, lanA.byteLength, undefined, undefined,
+      { path: "a.bin", eTag: "e1", size: lanA.byteLength },
+    );
+    const second = client.downloadFileToPathWithLan(
+      "vault", "b.bin", "tmp/b.part", adapter,
+      undefined, undefined, cloudB.byteLength, undefined, undefined,
+      { path: "b.bin", eTag: "e2", size: cloudB.byteLength },
+    );
+
+    const b = await second;
+    expect(b.hash).toBe("cloud-hash-b");
+    expect(cloudPaths).toEqual(["b.bin"]);
+    // B never joined the LAN queue behind A.
+    expect(source.downloadFileToPath).toHaveBeenCalledTimes(1);
+
+    releaseLanA!({ size: lanA.byteLength, hash: await sha256Hex(lanA) });
+    const a = await first;
+    expect(a.size).toBe(lanA.byteLength);
+    expect(source.downloadFileToPath).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a buffered download on the cloud while a cached healthy source is busy", async () => {
+    const lanA = bytes("lan payload a");
+    const cloudB = bytes("cloud payload b");
+    const client = new OneDriveClient(async () => "token");
+    const source = sourceFor(lanA);
+    let releaseLanA:
+      | ((value: { bytes: ArrayBuffer; sha256: string }) => void)
+      | null = null;
+    (source.downloadFile as ReturnType<typeof vi.fn>)
+      .mockImplementationOnce(() => new Promise((resolve) => {
+        releaseLanA = resolve;
+      }));
+    client.setLanContentSource(source);
+    client.setLanAcceleration({ enabled: true, thresholdBytes: 0 });
+    const cloudSpy = vi.spyOn(client, "downloadFile").mockResolvedValue(cloudB);
+
+    const first = client.downloadFileWithLan(
+      "vault", "a.bin", undefined, undefined, lanA.byteLength, undefined,
+      { path: "a.bin", eTag: "e1", size: lanA.byteLength },
+    );
+    const second = client.downloadFileWithLan(
+      "vault", "b.bin", undefined, undefined, cloudB.byteLength, undefined,
+      { path: "b.bin", eTag: "e2", size: cloudB.byteLength },
+    );
+
+    const b = await second;
+    expect(new Uint8Array(b)).toEqual(new Uint8Array(cloudB));
+    expect(cloudSpy).toHaveBeenCalledTimes(1);
+    expect(source.downloadFile).toHaveBeenCalledTimes(1);
+
+    releaseLanA!({ bytes: lanA, sha256: await sha256Hex(lanA) });
+    const a = await first;
+    expect(new Uint8Array(a)).toEqual(new Uint8Array(lanA));
+    expect(source.downloadFile).toHaveBeenCalledTimes(1);
+    expect(cloudSpy).toHaveBeenCalledTimes(1);
+  });
+
   it("continues the cloud from the bytes a failed LAN attempt already wrote", async () => {
     const client = new OneDriveClient(async () => "token");
     let onDisk = 0;

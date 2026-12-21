@@ -9,7 +9,8 @@
  *   执行**，不退化为 HEAD＋COPY；
  * - DELETE 对不存在的 key 也返回 204，所以 `deleteObjectVerified` 用 HEAD
  *   复核，204 本身不算删除证据；
- * - multipart 的 ETag 形如 `md5-of-md5s-N`，永不当作内容哈希。
+ * - multipart 的 ETag 形如 `md5-of-md5s-N`，永不当作内容哈希；Complete
+ *   恢复时只用「本次 parts 的 ETag 推导值」与 HEAD 比对来证明身份。
  *
  * 传输通过 `S3Transport` 注入；生产实现见 `s3-transport.ts`，测试注入 Node
  * `fetch`。本模块不直接 import 宿主 API。
@@ -182,6 +183,26 @@ export interface S3MultipartPart {
   readonly size?: number;
 }
 
+interface S3CompleteMultipartOptions {
+  /** 预期最终对象字节数；缺省时由本客户端的 Create／UploadPart 回执求和。 */
+  readonly expectedSize?: number;
+  /** 可选的整对象 SHA-256（小写或大写十六进制）；提供时恢复路径必须 GET 验证。 */
+  readonly expectedSha256?: string;
+  /** 可选的 `x-amz-meta-*` 预期；与 CreateMultipartUpload 时提交的元数据核对。 */
+  readonly metadata?: Readonly<Record<string, string>>;
+}
+
+interface S3UploadedPartReceipt {
+  readonly eTag: string | null;
+  readonly size: number;
+}
+
+interface S3MultipartUploadSession {
+  readonly key: string;
+  readonly metadata: Readonly<Record<string, string>>;
+  readonly parts: Map<number, S3UploadedPartReceipt>;
+}
+
 export class S3Client {
   private readonly config: S3ClientConfig;
   private readonly retry: Required<Pick<S3RetryOptions, "maxAttempts" | "backoffBaseMs" | "maxBackoffMs">> & {
@@ -191,6 +212,8 @@ export class S3Client {
   private readonly deadlineMs: number;
   private readonly maxSinglePutBytes: number;
   private readonly maxSingleGetBytes: number;
+  /** Create／UploadPart 的本地回执：Complete 恢复时证明目标对象就是本次写入。 */
+  private readonly multipartSessions = new Map<string, S3MultipartUploadSession>();
 
   constructor(config: S3ClientConfig) {
     this.config = config;
@@ -239,8 +262,22 @@ export class S3Client {
       operation: "ListObjectsV2",
     });
     const root = this.parseXmlResponse(response, "ListObjectsV2", "ListBucketResult");
-    const isTruncated = (childText(root, "IsTruncated") ?? "false").trim().toLowerCase() === "true";
+    const isTruncatedText = childText(root, "IsTruncated")?.trim().toLowerCase();
+    if (isTruncatedText !== "true" && isTruncatedText !== "false") {
+      throw s3ProtocolError("ListObjectsV2 response has missing or invalid IsTruncated");
+    }
+    const isTruncated = isTruncatedText === "true";
     const nextContinuationToken = childText(root, "NextContinuationToken")?.trim() || undefined;
+    if (!isTruncated && nextContinuationToken !== undefined) {
+      throw s3ProtocolError(
+        "ListObjectsV2 response has NextContinuationToken while IsTruncated=false",
+      );
+    }
+    if (isTruncated && nextContinuationToken === undefined) {
+      throw s3ProtocolError(
+        "ListObjectsV2 response is truncated without NextContinuationToken",
+      );
+    }
     const objects: S3ListedObject[] = findChildren(root, "Contents").map((contents) => {
       const rawKey = childText(contents, "Key");
       if (rawKey === null) throw s3ProtocolError("ListObjectsV2 response contains Contents without a Key");
@@ -370,8 +407,9 @@ export class S3Client {
       });
       return { eTag: headerValue(response.headers, "etag") ?? null };
     } catch (error) {
-      // 重试前一次尝试是网络错误／5xx 时，412 可能表示「上次其实已经成功」。
-      // 不用 412 直接判失败：HEAD＋内容哈希证明目标就是本次上传的字节。
+      // 重试前一次尝试是网络错误／5xx／限流／可重试冲突时，412 可能表示
+      // 「上次其实已经成功」。不用 412 直接判失败：HEAD＋内容哈希证明目标
+      // 就是本次上传的字节。
       if (
         error instanceof S3Error &&
         (error.type === RemoteErrorType.PreconditionFailed || error.type === RemoteErrorType.Conflict) &&
@@ -498,6 +536,11 @@ export class S3Client {
     const root = this.parseXmlResponse(response, "CreateMultipartUpload", "InitiateMultipartUploadResult");
     const uploadId = childText(root, "UploadId");
     if (!uploadId) throw s3ProtocolError("CreateMultipartUpload response is missing UploadId");
+    this.multipartSessions.set(uploadId, {
+      key,
+      metadata: normalizeMetadata(options.metadata),
+      parts: new Map(),
+    });
     return { uploadId };
   }
 
@@ -520,13 +563,19 @@ export class S3Client {
       retryable: true,
       operation: "UploadPart",
     });
-    return { eTag: headerValue(response.headers, "etag") ?? null };
+    const eTag = headerValue(response.headers, "etag") ?? null;
+    const session = this.multipartSessions.get(uploadId);
+    if (session && session.key === key) {
+      session.parts.set(partNumber, { eTag, size: body.byteLength });
+    }
+    return { eTag };
   }
 
   async completeMultipartUpload(
     key: string,
     uploadId: string,
     parts: readonly S3MultipartPart[],
+    options: S3CompleteMultipartOptions = {},
   ): Promise<{ eTag: string | null; recovered: boolean }> {
     const normalized = normalizeParts(parts);
     const body = new TextEncoder().encode(completeMultipartXml(normalized)).buffer;
@@ -542,17 +591,23 @@ export class S3Client {
         operation: "CompleteMultipartUpload",
       });
       const root = this.parseXmlResponse(response, "CompleteMultipartUpload", "CompleteMultipartUploadResult");
-      return { eTag: childText(root, "ETag"), recovered: false };
+      const eTag = childText(root, "ETag");
+      this.multipartSessions.delete(uploadId);
+      return { eTag, recovered: false };
     } catch (error) {
-      // Complete 已成功但响应丢失时，重试会得到 NoSuchUpload；HEAD 目标对象
-      // 存在才把它当作「上一次其实成功了」，不盲目重传。
+      // Complete 已成功但响应丢失时，重试会得到 NoSuchUpload。目标对象存在
+      // 本身不是证据：必须用本次上传的 parts 回执／预期大小／元数据或显式
+      // 内容哈希证明 HEAD 到的对象就是本次写入，否则失败关闭、不盲目重传。
       if (
         error instanceof S3Error &&
-        error.code === "NoSuchUpload" &&
-        error.ambiguousPreviousAttempt
+        error.code === "NoSuchUpload"
       ) {
-        const head = await this.headObject(key);
-        if (head.exists) return { eTag: head.eTag, recovered: true };
+        const provenETag = error.ambiguousPreviousAttempt
+          ? await this.proveCompletedMultipartObject(key, uploadId, normalized, options)
+          : null;
+        // 会话已不存在（NoSuchUpload）；无论恢复是否成功都不再保留本地回执。
+        this.multipartSessions.delete(uploadId);
+        if (provenETag !== null) return { eTag: provenETag, recovered: true };
       }
       throw error;
     }
@@ -567,6 +622,7 @@ export class S3Client {
       retryable: true,
       operation: "AbortMultipartUpload",
     });
+    this.multipartSessions.delete(uploadId);
   }
 
   async listParts(
@@ -628,16 +684,103 @@ export class S3Client {
 
   /**
    * 条件创建重试后遇到 412 时，用 HEAD（长度）＋ GET（SHA-256）证明目标就是
-   * 本次要写的字节。超过单次 GET 上限时不做证明，调用方仍拿到原始 412。
+   * 本次要写的字节。HEAD 与 GET 的 ETag 必须一致（对象在两读之间变化时不能
+   * 留下错误收据）；超过单次 GET 上限或任一证据缺失时不做证明，调用方仍拿到
+   * 原始 412。
    */
   private async proveObjectContent(key: string, body: ArrayBuffer): Promise<string | null> {
     if (body.byteLength > this.maxSingleGetBytes) return null;
     try {
       const head = await this.headObject(key);
-      if (!head.exists || head.contentLength !== body.byteLength) return null;
+      if (!head.exists || head.contentLength !== body.byteLength || head.eTag === null) return null;
       const fetched = await this.getObject(key);
+      if (fetched.eTag !== head.eTag) return null;
+      if (fetched.body.byteLength !== body.byteLength) return null;
+      if (fetched.contentLength !== null && fetched.contentLength !== body.byteLength) return null;
       const [actual, expected] = await Promise.all([sha256Hex(fetched.body), sha256Hex(body)]);
-      return actual === expected ? head.eTag : null;
+      return actual === expected ? fetched.eTag : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Complete 恢复的写入证明。对象存在不等于本次写入成功，必须同时满足：
+   * - 预期大小可知且与 HEAD 长度一致；
+   * - 若知道预期元数据（会话或调用方给出），与 HEAD 的 `x-amz-meta-*` 完全一致；
+   * - 至少有一种身份证据：由本次 parts ETag 推导的 multipart ETag 与 HEAD 的
+   *   ETag 相等、调用方提供的整对象 SHA-256 经 GET 验证一致、或调用方／会话
+   *   给出了非空元数据并与 HEAD 完全一致。
+   * 会话中的 parts 回执与此次提交的 parts 不一致、缺少大小或没有任何身份证据
+   * 时 fail-closed 返回 null（调用方重抛原始 NoSuchUpload，绝不返回外界 ETag）。
+   */
+  private async proveCompletedMultipartObject(
+    key: string,
+    uploadId: string,
+    parts: readonly S3MultipartPart[],
+    options: S3CompleteMultipartOptions,
+  ): Promise<string | null> {
+    try {
+      const session = this.multipartSessions.get(uploadId);
+      let sessionSize: number | null = null;
+      let sessionMetadata: Record<string, string> | null = null;
+      if (session) {
+        if (session.key !== key) return null;
+        sessionSize = 0;
+        for (const part of parts) {
+          const receipt = session.parts.get(part.partNumber);
+          if (!receipt) return null;
+          if (receipt.eTag !== null && receipt.eTag.trim() !== part.eTag.trim()) return null;
+          if (part.size !== undefined && part.size !== receipt.size) return null;
+          sessionSize += receipt.size;
+        }
+        sessionMetadata = normalizeMetadata(session.metadata);
+      }
+      let expectedSize: number | null = sessionSize;
+      if (options.expectedSize !== undefined) {
+        if (!Number.isInteger(options.expectedSize) || options.expectedSize < 0) return null;
+        if (expectedSize !== null && expectedSize !== options.expectedSize) return null;
+        expectedSize = options.expectedSize;
+      }
+      if (expectedSize === null && parts.every((part) => part.size !== undefined)) {
+        expectedSize = parts.reduce((total, part) => total + (part.size ?? 0), 0);
+      }
+      if (expectedSize === null) return null;
+
+      let expectedMetadata: Record<string, string> | null = sessionMetadata;
+      if (options.metadata !== undefined) {
+        const optionMetadata = normalizeMetadata(options.metadata);
+        if (expectedMetadata !== null && !metadataEquals(expectedMetadata, optionMetadata)) return null;
+        expectedMetadata = optionMetadata;
+      }
+      const expectedSha256 = options.expectedSha256?.trim().toLowerCase() ?? null;
+      const expectedMultipartETag = deriveMultipartETag(parts);
+      const hasMetadataEvidence = expectedMetadata !== null
+        && Object.keys(expectedMetadata).length > 0;
+      if (expectedMultipartETag === null && expectedSha256 === null && !hasMetadataEvidence) {
+        return null;
+      }
+
+      const head = await this.headObject(key);
+      if (!head.exists || head.eTag === null || head.contentLength !== expectedSize) return null;
+      const headMetadata = normalizeMetadata(head.metadata);
+      if (expectedMetadata !== null && !metadataEquals(expectedMetadata, headMetadata)) return null;
+
+      if (expectedSha256 !== null) {
+        if (!/^[0-9a-f]{64}$/.test(expectedSha256)) return null;
+        if (expectedSize > this.maxSingleGetBytes) return null;
+        const fetched = await this.getObject(key);
+        if (fetched.body.byteLength !== expectedSize) return null;
+        if (fetched.eTag !== head.eTag) return null;
+        if (fetched.contentLength !== null && fetched.contentLength !== expectedSize) return null;
+        const actualSha256 = await sha256Hex(fetched.body);
+        return actualSha256 === expectedSha256 ? fetched.eTag : null;
+      }
+      if (expectedMultipartETag !== null && head.eTag === expectedMultipartETag) {
+        return head.eTag;
+      }
+      if (hasMetadataEvidence) return head.eTag;
+      return null;
     } catch {
       return null;
     }
@@ -665,7 +808,9 @@ export class S3Client {
 
   /**
    * 发送一次逻辑请求。重试只依据分类表的指令与 `retryable`，条件头在每次
-   * 尝试中原样保留；任何一次尝试的歧义（网络错误／5xx）会标记到最终错误上。
+   * 尝试中原样保留。所有可重试的临时失败（网络错误、5xx、限流、可重试的
+   * 409 冲突）在进入下一次尝试前都会保守标记为歧义，并锁存到最终错误上；
+   * `AuthExpired` 是确定的「未授权、未执行」拒绝，刷新后重试仍不标歧义。
    */
   private async send(plan: RequestPlan): Promise<S3HttpResponse> {
     const address = resolveS3Address(
@@ -722,9 +867,7 @@ export class S3Client {
         }
       }
       if (attempt >= this.retry.maxAttempts || !plan.retryable || error.retry === "none") break;
-      if (error.type === RemoteErrorType.NetworkError || error.type === RemoteErrorType.ServerError) {
-        ambiguousPreviousAttempt = true;
-      }
+      if (isAmbiguousRetryFailure(error.type)) ambiguousPreviousAttempt = true;
       const delay = error.retry === "respect-retry-after" && error.retryAfterMs !== undefined
         ? error.retryAfterMs
         : this.backoffDelay(attempt);
@@ -888,4 +1031,151 @@ function escapeXmlText(value: string): string {
 /** multipart ETag 形如 `md5-of-md5s-N`；只用于条件比较，永不当作内容哈希。 */
 export function isMultipartETag(eTag: string): boolean {
   return /^"[0-9a-f]{32}-\d+"$/i.test(eTag);
+}
+
+/**
+ * 重试前是否必须保守认为「上一次尝试可能已经落地」：网络中断、5xx、限流与
+ * 可重试的 409 冲突都可能是代理在上游提交后才返回的失败；AuthExpired 则是
+ * 请求明确未获授权（未执行），刷新凭据后的重试不构成歧义。
+ */
+function isAmbiguousRetryFailure(type: RemoteErrorType): boolean {
+  return type === RemoteErrorType.NetworkError
+    || type === RemoteErrorType.ServerError
+    || type === RemoteErrorType.RateLimited
+    || type === RemoteErrorType.Conflict;
+}
+
+function normalizeMetadata(
+  metadata: Readonly<Record<string, string>> | undefined,
+): Record<string, string> {
+  const normalized: Record<string, string> = {};
+  for (const [name, value] of Object.entries(metadata ?? {})) {
+    normalized[name.toLowerCase()] = value;
+  }
+  return normalized;
+}
+
+function metadataEquals(
+  left: Readonly<Record<string, string>>,
+  right: Readonly<Record<string, string>>,
+): boolean {
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
+  if (leftKeys.length !== rightKeys.length) return false;
+  return leftKeys.every((key) =>
+    Object.prototype.hasOwnProperty.call(right, key) && left[key] === right[key],
+  );
+}
+
+/**
+ * 由本次上传各 part 的 MD5 ETag 推导标准 S3 multipart ETag（`md5-of-md5s-N`）。
+ * 任何 part 的 ETag 不是带引号的 32 位十六进制 MD5 时返回 null：此时不能把
+ * ETag 当校验证据，恢复只能依赖显式内容哈希或非空元数据。
+ */
+function deriveMultipartETag(parts: readonly S3MultipartPart[]): string | null {
+  if (parts.length === 0) return null;
+  const digests: Uint8Array[] = [];
+  for (const part of parts) {
+    const match = /^"([0-9a-f]{32})"$/i.exec(part.eTag.trim());
+    if (!match) return null;
+    digests.push(hexToBytes(match[1]));
+  }
+  const concatenated = new Uint8Array(digests.length * 16);
+  digests.forEach((digest, index) => concatenated.set(digest, index * 16));
+  return `"${md5Hex(concatenated)}-${parts.length}"`;
+}
+
+function hexToBytes(hex: string): Uint8Array {
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let index = 0; index < bytes.length; index += 1) {
+    bytes[index] = Number.parseInt(hex.slice(index * 2, index * 2 + 2), 16);
+  }
+  return bytes;
+}
+
+function md5Hex(input: Uint8Array): string {
+  let hex = "";
+  for (const byte of md5Bytes(input)) hex += byte.toString(16).padStart(2, "0");
+  return hex;
+}
+
+/** RFC 1321 MD5（WebCrypto 不提供 MD5；这里只用于推导 S3 multipart ETag）。 */
+function md5Bytes(input: Uint8Array): Uint8Array {
+  const shifts = [
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+    5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+  ];
+  const constants = new Uint32Array(64);
+  for (let index = 0; index < 64; index += 1) {
+    constants[index] = Math.floor(Math.abs(Math.sin(index + 1)) * 0x100000000) >>> 0;
+  }
+  const paddedLength = Math.ceil((input.length + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLength);
+  padded.set(input);
+  padded[input.length] = 0x80;
+  const bitLength = BigInt(input.length) * 8n;
+  for (let offset = 0; offset < 8; offset += 1) {
+    padded[paddedLength - 8 + offset] = Number((bitLength >> BigInt(offset * 8)) & 0xffn);
+  }
+  let a0 = 0x67452301;
+  let b0 = 0xefcdab89;
+  let c0 = 0x98badcfe;
+  let d0 = 0x10325476;
+  const words = new Uint32Array(16);
+  for (let chunk = 0; chunk < paddedLength; chunk += 64) {
+    for (let index = 0; index < 16; index += 1) {
+      const base = chunk + index * 4;
+      words[index] = (padded[base]
+        | (padded[base + 1] << 8)
+        | (padded[base + 2] << 16)
+        | (padded[base + 3] << 24)) >>> 0;
+    }
+    let a = a0;
+    let b = b0;
+    let c = c0;
+    let d = d0;
+    for (let index = 0; index < 64; index += 1) {
+      let mixed: number;
+      let wordIndex: number;
+      if (index < 16) {
+        mixed = (b & c) | (~b & d);
+        wordIndex = index;
+      } else if (index < 32) {
+        mixed = (d & b) | (~d & c);
+        wordIndex = (5 * index + 1) % 16;
+      } else if (index < 48) {
+        mixed = b ^ c ^ d;
+        wordIndex = (3 * index + 5) % 16;
+      } else {
+        mixed = c ^ (b | ~d);
+        wordIndex = (7 * index) % 16;
+      }
+      const rotated = rotl32(
+        (a + mixed + constants[index] + words[wordIndex]) >>> 0,
+        shifts[index],
+      );
+      const previousD = d;
+      d = c;
+      c = b;
+      b = (b + rotated) >>> 0;
+      a = previousD;
+    }
+    a0 = (a0 + a) >>> 0;
+    b0 = (b0 + b) >>> 0;
+    c0 = (c0 + c) >>> 0;
+    d0 = (d0 + d) >>> 0;
+  }
+  const result = new Uint8Array(16);
+  [a0, b0, c0, d0].forEach((word, wordIndex) => {
+    for (let offset = 0; offset < 4; offset += 1) {
+      result[wordIndex * 4 + offset] = (word >>> (offset * 8)) & 0xff;
+    }
+  });
+  return result;
+}
+
+function rotl32(value: number, shift: number): number {
+  return ((value << shift) | (value >>> (32 - shift))) >>> 0;
 }

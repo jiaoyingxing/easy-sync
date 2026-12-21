@@ -7,15 +7,18 @@
  */
 
 import { setIcon, type App } from "obsidian";
+import { describeError } from "../obsidian-compat";
 import type { LocaleStrings } from "../i18n/types";
 import type { PendingIssue } from "../sync/state-manager";
 import type { SyncScope } from "../sync/types";
 import {
   isVaultNameBlockingIssueCode,
   VAULT_NAME_PENDING_ISSUE_PATH,
+  type FirstSyncVaultNameDecision,
   type VaultNameFollowingController,
 } from "../sync/vault-name-following";
 import { SyncPlanAlertModal } from "./confirm-modal";
+import { NOTICE_PRIORITY } from "./notice-center";
 
 type BoundTranslator = (
   key: keyof LocaleStrings,
@@ -79,6 +82,50 @@ export function presentVaultNameUnavailableModal(
     t("syncView.vaultRename.goRename"),
     () => openHostVaultManager(app),
   ).open();
+}
+
+interface FirstSyncVaultNameEntryDeps {
+  controller: VaultNameFollowingController | null;
+  app: App;
+  name: string;
+  t: BoundTranslator;
+  noticeCenter: RenameNoticeCenter | null;
+  diag: {
+    warn(category: string, message: string, detail: unknown): void;
+  };
+  isCancelled?: () => boolean;
+}
+
+/** First-sync fallback/offer decision: a live same-name repository means
+ *  join, while `unverified` stops this round without the occupied-name modal. */
+export async function resolveFirstSyncVaultNameForEntry(
+  deps: FirstSyncVaultNameEntryDeps,
+): Promise<FirstSyncVaultNameDecision> {
+  if (!deps.controller) return "create-fresh";
+  if (deps.isCancelled?.()) return "unverified";
+  let decision: FirstSyncVaultNameDecision = "unverified";
+  let failure: unknown;
+  try {
+    decision = await deps.controller.classifyFirstSyncVaultName(deps.name);
+  } catch (error) {
+    failure = error;
+  }
+  if (deps.isCancelled?.()) return "unverified";
+  if (decision === "unavailable") {
+    presentVaultNameUnavailableModal(deps.app, deps.t, deps.name);
+  } else if (decision === "unverified") {
+    deps.diag.warn(
+      "state",
+      "EasySync repository name could not be verified; first sync deferred",
+      failure === undefined ? { mutations: 0 } : describeError(failure),
+    );
+    deps.noticeCenter?.show({
+      key: "first-sync-vault-name-unverified",
+      message: deps.t("notice.vaultRename.actionFailed"),
+      priority: NOTICE_PRIORITY.failure,
+    });
+  }
+  return decision;
 }
 
 interface VaultRenameExternalChoiceDeps {

@@ -61,6 +61,11 @@ const NOT_PROJECTED_TESTS = new Set([
   // MODULE_NOT_FOUND；下面的扫描同时改为递归 tests/。
   "tests/scripts/doc-release-status.test.ts",
   "tests/scripts/doc-write-gate.test.ts",
+  // 2026-12-21 补入：第三轮 Review 修复新增的文档/工具链行为测试，直接读取
+  // 源码仓才有的 scripts/docs、scripts/dev 与 vendor 检查器；公开仓不投影这些
+  // 脚本，两件测试同样不进公开面。
+  "tests/scripts/doc-gates.test.ts",
+  "tests/scripts/tooling-gates.test.ts",
 ]);
 
 /** 引号里出现的 scripts 路径（够用的启发式：不走注释与正则误伤）。 */

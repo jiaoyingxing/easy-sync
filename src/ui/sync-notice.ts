@@ -2,6 +2,7 @@ import { ProgressBarComponent } from "obsidian";
 import type { SyncResult } from "../sync/sync-executor";
 import {
   isSyncResultFullyComplete,
+  isMissingCloudRepositoryPausedResult,
   resolveSyncPendingAttentionCounts,
 } from "./sync-result-presentation";
 import {
@@ -36,6 +37,7 @@ export type SyncNoticeOutcomeKind =
   | "mixedPending"
   | "review"
   | "cancelled"
+  | "paused"
   | "failed"
   | "authExpired";
 
@@ -199,6 +201,13 @@ export function resolveSyncNoticeOutcome(
   if (context.pausedForReview) return { kind: "review", count: 0 };
   if (context.cancelled) return { kind: "cancelled", count: 0 };
   if (result.vaultNameFollowingPending === true) return null;
+  if (isMissingCloudRepositoryPausedResult(result)) {
+    return {
+      kind: "paused",
+      count: 0,
+      ...(result.message ? { message: result.message } : {}),
+    };
+  }
   if (result.errors > 0 || !result.success) {
     return {
       kind: "failed",

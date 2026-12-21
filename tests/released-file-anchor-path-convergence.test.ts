@@ -156,10 +156,9 @@ describe("released file anchor path convergence", () => {
       .toBe("Notes/A.md");
   });
 
-  it("leaves the anchor untouched when a real local file occupies either path", () => {
+  it("leaves the anchor untouched when a real local file occupies the current remote path", () => {
     const remote = envelope();
     for (const local of [
-      localFile("Notes/a.md"),
       localFile("Archive/b.md"),
       localFile("ARCHIVE/B.MD"),
     ]) {
@@ -168,6 +167,19 @@ describe("released file anchor path convergence", () => {
       expect(result.envelope.anchors.byAnchorId["file:file-a"]?.lastPath)
         .toBe("Notes/a.md");
     }
+  });
+
+  it("rebinds the released anchor when a real local file occupies only the old anchor path", () => {
+    // The cloud renamed the released file, so the base committed at the old
+    // path belongs to the moved identity. Rebind it so the old path is planned
+    // as an ordinary local file instead of a remote deletion (NP-3).
+    const result = converge(envelope(), [localFile("Notes/a.md")]);
+    expect(result.status).toBe("converged");
+    if (result.status !== "converged") throw new Error("expected convergence");
+    expect(result.envelope.anchors.byAnchorId["file:file-a"]).toMatchObject({
+      lastPath: "Archive/b.md",
+      confirmedBy: "released-file-path-convergence",
+    });
   });
 
   it("does nothing without a released identity", () => {

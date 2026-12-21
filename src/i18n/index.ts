@@ -76,9 +76,18 @@ export class I18n {
     let template: string = localeStr[key] ?? enStr[key] ?? key;
 
     if (params) {
-      for (const [k, v] of Object.entries(params)) {
-        template = template.split(`{${k}}`).join(String(v));
-      }
+      // One pass over the template's own tokens: a substituted value must be
+      // data, never template text. Sequential split/join re-expanded a user
+      // value containing a later `{token}` (e.g. a path with `{reason}`) with
+      // the next parameter. The replacer function also keeps `$&`/`$1` in
+      // values literal.
+      template = template.replace(
+        /\{([A-Za-z0-9_]+)\}/g,
+        (token, name: string) =>
+          Object.prototype.hasOwnProperty.call(params, name)
+            ? String(params[name])
+            : token,
+      );
     }
 
     return template;

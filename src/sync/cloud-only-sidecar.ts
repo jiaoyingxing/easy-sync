@@ -224,7 +224,7 @@ export async function removeCloudOnlyRecordsSidecarV1(args: {
   adapter: DataAdapter;
   paths: CloudOnlySidecarPathsV1;
 }): Promise<void> {
-  for (const path of [args.paths.nextFile, args.paths.file]) {
+  for (const path of [args.paths.nextFile, args.paths.file, args.paths.previousFile]) {
     try {
       if (typeof args.adapter.exists === "function" && !await args.adapter.exists(path)) {
         continue;

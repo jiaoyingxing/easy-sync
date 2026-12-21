@@ -5,13 +5,54 @@
 // 自动恢复不跨云端与 `.obsidian` 候选过滤。
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { Notice, TFile, TFolder } from "obsidian";
+import { Menu, Notice, TFile, TFolder } from "obsidian";
 import { I18n } from "../src/i18n";
 import {
   CloudOnlyController,
   cloudOnlyFolderMarks,
   cloudOnlyRemoteIsMissing,
 } from "../src/ui/cloud-only-controller";
+
+// The controller opens real host menus from the row context menu; record the
+// items so the missing-row download contract can be asserted without a DOM.
+vi.mock("obsidian", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("obsidian")>();
+  class TestMenu {
+    static instances: TestMenu[] = [];
+    items: Array<Record<string, unknown>> = [];
+    separators = 0;
+    shownAt: MouseEvent | null = null;
+    constructor() {
+      TestMenu.instances.push(this);
+    }
+    addItem(callback: (item: Record<string, unknown>) => void): this {
+      const record: Record<string, unknown> = {
+        title: "",
+        icon: "",
+        disabled: false,
+      };
+      const item: Record<string, unknown> = {
+        setTitle(value: string) { record.title = value; return item; },
+        setIcon(value: string) { record.icon = value; return item; },
+        setWarning(value: boolean) { record.warning = value; return item; },
+        setDisabled(value: boolean) { record.disabled = value; return item; },
+        onClick(handler: () => void) { record.click = handler; return item; },
+      };
+      callback(item);
+      this.items.push(record);
+      return this;
+    }
+    addSeparator(): this {
+      this.separators += 1;
+      return this;
+    }
+    showAtMouseEvent(event: MouseEvent): this {
+      this.shownAt = event;
+      return this;
+    }
+  }
+  return { ...actual, Menu: TestMenu };
+});
 
 // The release actions open a destructive confirmation; these tests exercise
 // what happens after the user confirms.
@@ -164,6 +205,117 @@ describe("已释放文件直接下载的大文件分流", () => {
       );
     });
     expect(harness.details).toEqual([]);
+  });
+});
+
+describe("已释放行的右键菜单", () => {
+  const path = "attachments/report.pdf";
+  const event = { clientX: 10, clientY: 20 } as MouseEvent;
+
+  function lastMenu() {
+    const instances = (Menu as unknown as {
+      instances: Array<{
+        items: Array<Record<string, unknown>>;
+        separators: number;
+        shownAt: MouseEvent | null;
+      }>;
+    }).instances;
+    const menu = instances.at(-1);
+    if (!menu) throw new Error("context menu was not opened");
+    return menu;
+  }
+
+  beforeEach(() => {
+    (Menu as unknown as { instances: unknown[] }).instances.length = 0;
+  });
+
+  it("keeps download actionable for a row whose cloud copy is still present", async () => {
+    const harness = makeController({
+      state: {
+        cloudOnlyRecords: { entries: [releasedRecord(path, 1024)] },
+        cloudOnlyPaths: [path],
+        remoteSnapshot: [{ path, driveId: "id-report", size: 1024, eTag: "e1" }],
+        hasCompleteRemoteFileIndex: true,
+      },
+    });
+
+    harness.controller.openCloudOnlyContextMenu(path, event);
+
+    const menu = lastMenu();
+    const download = menu.items.find(
+      (item) => item.title === harness.i18n.t("cloudOnly.menu.download"),
+    );
+    expect(download).toMatchObject({ disabled: false });
+    expect(menu.items.some(
+      (item) => item.title === harness.i18n.t("cloudOnly.menu.removeRecord"),
+    )).toBe(false);
+    (download!.click as () => void)();
+    await vi.waitFor(() => {
+      expect(harness.executor.fetchReleasedFile).toHaveBeenCalledWith(path);
+    });
+  });
+
+  it("does not offer a download when the cloud copy is proven missing", () => {
+    const harness = makeController({
+      state: {
+        cloudOnlyRecords: { entries: [releasedRecord(path, 1024)] },
+        cloudOnlyPaths: [path],
+        remoteSnapshot: [],
+        hasCompleteRemoteFileIndex: true,
+      },
+    });
+
+    harness.controller.openCloudOnlyContextMenu(path, event);
+
+    const menu = lastMenu();
+    const titles = menu.items.map((item) => item.title);
+    expect(titles).not.toContain(harness.i18n.t("cloudOnly.menu.download"));
+    expect(titles).not.toContain(harness.i18n.t("cloudOnly.menu.downloading"));
+    expect(titles).toContain(harness.i18n.t("cloudOnly.menu.showDetails"));
+    expect(titles).toContain(harness.i18n.t("cloudOnly.menu.copyPath"));
+    expect(titles).toContain(harness.i18n.t("cloudOnly.menu.removeRecord"));
+    expect(menu.separators).toBe(1);
+    expect(harness.executor.fetchReleasedFile).not.toHaveBeenCalled();
+  });
+
+  it("reports a failed record removal from the menu instead of rejecting unhandled", async () => {
+    Notice.created = [];
+    try {
+      const harness = makeController({
+        state: {
+          cloudOnlyRecords: { entries: [releasedRecord(path, 1024)] },
+          cloudOnlyPaths: [path],
+          remoteSnapshot: [],
+          hasCompleteRemoteFileIndex: true,
+          removeCloudOnlyFiles: vi
+            .fn()
+            .mockRejectedValue(new Error("disk full")),
+        },
+      });
+
+      harness.controller.openCloudOnlyContextMenu(path, event);
+      const menu = lastMenu();
+      const remove = menu.items.find(
+        (item) => item.title === harness.i18n.t("cloudOnly.menu.removeRecord"),
+      );
+      expect(remove?.click).toEqual(expect.any(Function));
+      // The menu handler must not create an unhandled rejection; the failure
+      // has to become visible feedback and the row stays in place.
+      (remove!.click as () => void)();
+      await vi.waitFor(() => {
+        expect(harness.state.removeCloudOnlyFiles).toHaveBeenCalledWith([path]);
+        expect(
+          Notice.created.some((notice) =>
+            notice.message === harness.i18n.t(
+              "cloudOnly.notice.removeRecordFailed",
+              { name: path },
+            )),
+        ).toBe(true);
+      });
+      expect(harness.diag.warn).toHaveBeenCalled();
+    } finally {
+      Notice.created = [];
+    }
   });
 });
 

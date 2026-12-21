@@ -55,3 +55,26 @@ export function findOneDriveInvalidNameIssue(
 ): RemoteNamingIssue | null {
   return findInvalidNameIssue(name);
 }
+
+/**
+ * Split a cloud vault directory name into its URL path segment and logical
+ * display name. Canonical directories use the display name as storage; legacy
+ * directories were created with a literal percent-encoded folder name, so they
+ * must be encoded a second time for the request path while the user-facing
+ * name stays decoded. This is pure naming policy shared by the engine and
+ * cloud adapters; it performs no I/O.
+ */
+export function resolveVaultDirectoryNaming(name: string): {
+  storage: string;
+  display: string;
+} {
+  try {
+    const decoded = decodeURIComponent(name);
+    if (decoded !== name && encodeURIComponent(decoded) === name) {
+      return { storage: encodeURIComponent(name), display: decoded };
+    }
+  } catch {
+    // Not percent-encoded: treat it as canonical.
+  }
+  return { storage: encodeURIComponent(name), display: name };
+}

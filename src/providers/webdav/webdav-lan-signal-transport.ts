@@ -164,9 +164,10 @@ export function createWebDavLanSignalTransport(
         if (!listing.complete) {
           throw new Error(`LAN signal listing is incomplete: ${prefix}`);
         }
-        return listing
-          .filter((entry) => entry.kind === "file")
-          .map((entry) => entry.relativePath);
+        // Cleanup derives session ids from the immediate `<sessionId>`
+        // collection paths and then deletes their nested files by exact path;
+        // filtering to files here would hide every session directory.
+        return listing.map((entry) => entry.relativePath);
       } catch (error) {
         if (isNotFoundError(error)) return [];
         throw error;
