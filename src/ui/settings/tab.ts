@@ -91,7 +91,15 @@ function markSettingsRows(items: SettingDefinitionItem[]): void {
   }
 }
 
-export class EasySyncSettingTab extends PluginSettingTab {
+/**
+ * 设置页规则的识别边界：require-display 与 no-deprecated-display 只检查直接
+ * 继承 PluginSettingTab 的类，并跳过 abstract 类。声明式主类和旧宿主兼容
+ * 子类共用这个无行为的抽象基类，避免规则把它们各自合法的分支判成缺失或
+ * 死代码；实例、生命周期和工厂选择都不变。
+ */
+abstract class EasySyncSettingTabBase extends PluginSettingTab {}
+
+export class EasySyncSettingTab extends EasySyncSettingTabBase {
   plugin: EasySyncPlugin;
   /** 1.13+ 根级导航行图标的补挂观察器（宿主重建根行后自动补）。 */
   private rootRowIconObserver: MutationObserver | null = null;

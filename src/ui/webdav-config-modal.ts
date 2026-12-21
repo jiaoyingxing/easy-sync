@@ -60,7 +60,7 @@ type WebDavConfigSubmitResult =
      * 可选：这句话属于「根路径」字段本身（例如这个文件夹已经被占用）。
      *
      * 给了它就挂到该行的宿主原生错误态（`Setting.setErrorMessage`，1.13.0
-     * 起提供、本插件底线 1.13.4）——标红那一行＋下方红字。状态行同时保留
+     * 起提供，调用处按该版本守卫）——标红那一行＋下方红字。状态行同时保留
      * 同一句话，即时可见。
      */
     readonly rootPrefixError?: string;
@@ -344,8 +344,11 @@ export class WebDavConfigModal extends EasySyncModal<boolean> {
   }
 
   private setRootPrefixError(message: string | null): void {
-    if (!requireApiVersion("1.13.0")) return;
-    this.rootPrefixRow?.setErrorMessage(message);
+    // 商店 no-unsupported-api 只认可包住调用的正向守卫；改回早退会让静态
+    // Error 复发。1.13 以下的宿主不会走到 setErrorMessage。
+    if (requireApiVersion("1.13.0")) {
+      this.rootPrefixRow?.setErrorMessage(message);
+    }
   }
 
   /** 状态行是提交期与失败原因的唯一常驻载体；空串＝清空。 */

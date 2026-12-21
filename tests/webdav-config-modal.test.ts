@@ -284,8 +284,8 @@ describe("根路径默认值与字段提示（F4/S2＋A9）", () => {
 
   it("根路径被占用时：红框挂在该字段上，而不是只弹一个会消失的提示", async () => {
     // 用户 2026-11-23：「⑨这个输入框标红+红字的提醒报错机制非常好」。宿主
-    // 1.13.0 起提供 `Setting.setErrorMessage`（本插件底线 1.13.4），所以它
-    // 是原生能力而不是新样式。
+    // 1.13.0 起提供 `Setting.setErrorMessage`，调用处按该版本守卫，所以它
+    // 在支持的宿主上是原生能力而不是新样式。
     trackButtons();
     buttonInstances.length = 0;
     const submit = vi.fn(async () => ({
