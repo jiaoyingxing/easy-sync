@@ -117,8 +117,8 @@ describe("public persistent-format compatibility policy", () => {
     expect(fixture.schemaVersion).toBe(1);
     expect(fixture.releases.map((entry) => entry.version)).toEqual(supportedReleases);
     expect(fixture.policy).toMatchObject({
-      currentPublicRelease: "1.8.5",
-      directUpgradeBaseline: "1.8.5",
+      currentPublicRelease: "1.8.6",
+      directUpgradeBaseline: "1.8.6",
       historicalMigrationFloor: "1.1.3",
       unpublishedBuildsArePermanentInputs: false,
       breakingChangesRequireAdjacentMigration: true,
