@@ -18,14 +18,16 @@ EasySync 让你在电脑、手机和平板之间轻松同步 Obsidian 仓库。
 
 ## 目录
 
-- [1. 安装与首次配置](#1-安装与首次配置)
-- [2. 数据与隐私](#2-数据与隐私)
-- [3. 按需配置与同步范围](#3-按需配置与同步范围)
-- [4. 冲突如何处理](#4-冲突如何处理)
-- [5. 从其他方式迁移](#5-从其他方式迁移)
-- [6. 使用边界](#6-使用边界)
-- [7. 常见问题](#7-常见问题)
-- [8. 许可与支持](#8-许可与支持)
+| 中文 | English |
+| --- | --- |
+| [1. 安装与首次配置](#1-安装与首次配置) | [1. Installation and usage](#1-installation-and-usage) |
+| [2. 数据与隐私](#2-数据与隐私) | [2. Data and privacy](#2-data-and-privacy) |
+| [3. 按需配置与同步范围](#3-按需配置与同步范围) | [3. Configuration and sync scope](#3-configuration-and-sync-scope) |
+| [4. 冲突如何处理](#4-冲突如何处理) | [4. How conflicts are handled](#4-how-conflicts-are-handled) |
+| [5. 从其他方式迁移](#5-从其他方式迁移) | [5. Migrating from other sync methods](#5-migrating-from-other-sync-methods) |
+| [6. 使用边界](#6-使用边界) | [6. Usage boundaries](#6-usage-boundaries) |
+| [7. 常见问题](#7-常见问题) | [7. FAQ](#7-faq) |
+| [8. 许可与支持](#8-许可与支持) | [8. License and support](#8-license-and-support) |
 
 ## 1. 安装与首次配置
 
@@ -307,11 +309,6 @@ EasySync 采用 [MIT License](LICENSE) 开源。
 ---
 
 # EasySync
-
-<p>
-  <a href="#易同步easysync"><img alt="CN 中文版" src="https://img.shields.io/badge/CN-%E4%B8%AD%E6%96%87%E7%89%88-d32f2f?style=flat-square" height="24" /></a>
-  <a href="#easysync"><img alt="EN English" src="https://img.shields.io/badge/EN-English-2f6fed?style=flat-square" height="24" /></a>
-</p>
 
 EasySync keeps your Obsidian vault in sync across your computer, phone, and tablet.
 
