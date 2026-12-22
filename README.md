@@ -21,26 +21,32 @@ EasySync 让你在电脑、手机和平板之间轻松同步 Obsidian 仓库。
 > [!WARNING]
 > | 用前必读 | Read this first |
 > | --- | --- |
-> | 1. **不要和其他同步方式混用。** 不要把仓库放进 iCloud、OneDrive 客户端等云盘的同步目录，也不要让 Obsidian Sync、Remotely Save 等其他同步工具管理同一个仓库。两个同步程序同时改同一批文件，会互相冲突，甚至出现文件删了又传、传了又删的“回流”现象。你的仓库放在一个普通本地文件夹里，只交给 EasySync 管理即可。 | 1. **Don't mix it with other sync methods.** Don't put your vault inside a cloud-synced folder such as iCloud or the OneDrive client, and don't let other sync tools such as Obsidian Sync or Remotely Save manage the same vault. When two sync programs change the same files, they conflict with each other — files can even end up deleted, re-uploaded, and deleted again in a loop. Keep your vault in a plain local folder and let EasySync be the only tool managing it. |
-> | 2. **每台设备都要分别设置。** 同步不是在一边设置好就自动生效的：每台设备上都要安装 EasySync、登录同一个 OneDrive 账号，并各自完成设置、执行同步。 | 2. **Set up every device separately.** Setting it up on one device doesn't make sync work everywhere: on each device you need to install EasySync, sign in to the same OneDrive account, configure its own settings, and run the sync. |
-> | 3. **不需要安装 OneDrive。** 插件直接连接你的 OneDrive 账号，安装插件、登录就够了，不依赖 OneDrive 客户端。 | 3. **You don't need the OneDrive app.** The plugin connects to your OneDrive account directly — installing EasySync and signing in is all it takes; it doesn't rely on the OneDrive client. |
-> | 4. **各设备的仓库名必须一致。** EasySync 按仓库名识别同步范围，名字不同的仓库会被当成两个互不相干的仓库，不会互相同步。 | 4. **Use the same vault name on every device.** EasySync identifies the sync scope by vault name; vaults with different names are treated as two unrelated vaults and never sync with each other. |
-> | 5. **先在内容最全的设备上做首次同步，确认插件给出的同步计划后再继续；其他设备之后同步即可拉取全部内容。** 首次同步会建立基线，比日常同步慢，是正常的。 | 5. **Run the first sync on the device with the most complete content, review the sync plan the plugin shows, and confirm it before continuing; your other devices can then sync and pull down everything.** The first sync builds the baseline and is slower than everyday syncs — that's normal. |
+> | 1. **不要和其他同步方式混用** | 1. **Don't mix it with other sync methods** |
+> | 2. **每台设备都要分别设置** | 2. **Set up every device separately** |
+> | 3. **不需要安装 OneDrive 客户端** | 3. **You don't need the OneDrive app** |
+> | 4. **各设备的仓库名必须一致** | 4. **Use the same vault name on every device** |
+> | 5. **先在内容最全的设备上做首次同步** | 5. **Start the first sync on the most complete device** |
 
 ## 目录 / Table of contents
 
-| 中文 | English |
-| --- | --- |
-| [1. 安装与首次配置](#1-安装与首次配置) | [1. Installation and usage](#1-installation-and-usage) |
-| [2. 数据与隐私](#2-数据与隐私) | [2. Data and privacy](#2-data-and-privacy) |
-| [3. 按需配置与同步范围](#3-按需配置与同步范围) | [3. Configuration and sync scope](#3-configuration-and-sync-scope) |
-| [4. 冲突如何处理](#4-冲突如何处理) | [4. How conflicts are handled](#4-how-conflicts-are-handled) |
-| [5. 从其他方式迁移](#5-从其他方式迁移) | [5. Migrating from other sync methods](#5-migrating-from-other-sync-methods) |
-| [6. 使用边界](#6-使用边界) | [6. Usage boundaries](#6-usage-boundaries) |
-| [7. 常见问题](#7-常见问题) | [7. FAQ](#7-faq) |
-| [8. 许可与支持](#8-许可与支持) | [8. License and support](#8-license-and-support) |
+1. [安装与首次配置](#1-安装与首次配置) / [Installation and usage](#1-installation-and-usage)
+2. [数据与隐私](#2-数据与隐私) / [Data and privacy](#2-data-and-privacy)
+3. [按需配置与同步范围](#3-按需配置与同步范围) / [Configuration and sync scope](#3-configuration-and-sync-scope)
+4. [冲突如何处理](#4-冲突如何处理) / [How conflicts are handled](#4-how-conflicts-are-handled)
+5. [从其他方式迁移](#5-从其他方式迁移) / [Migrating from other sync methods](#5-migrating-from-other-sync-methods)
+6. [使用边界](#6-使用边界) / [Usage boundaries](#6-usage-boundaries)
+7. [常见问题](#7-常见问题) / [FAQ](#7-faq)
+8. [许可与支持](#8-许可与支持) / [License and support](#8-license-and-support)
 
 ## 1. 安装与首次配置
+
+> [!WARNING]
+> **⚠️ 用前必读**
+> 1. **不要和其他同步方式混用。** 不要把仓库放进 iCloud、OneDrive 客户端等云盘的同步目录，也不要让 Obsidian Sync、Remotely Save 等其他同步工具管理同一个仓库。两个同步程序同时改同一批文件，会互相冲突，甚至出现文件删了又传、传了又删的“回流”现象。你的仓库放在一个普通本地文件夹里，只交给 EasySync 管理即可。
+> 2. **每台设备都要分别设置。** 同步不是在一边设置好就自动生效的：每台设备上都要安装 EasySync、登录同一个 OneDrive 账号，并各自完成设置、执行同步。
+> 3. **不需要安装 OneDrive。** 插件直接连接你的 OneDrive 账号，安装插件、登录就够了，不依赖 OneDrive 客户端。
+> 4. **各设备的仓库名必须一致。** EasySync 按仓库名识别同步范围，名字不同的仓库会被当成两个互不相干的仓库，不会互相同步。
+> 5. **先在内容最全的设备上做首次同步，确认插件给出的同步计划后再继续；其他设备之后同步即可拉取全部内容。** 首次同步会建立基线，比日常同步慢，是正常的。
 
 ### 1.1 安装插件
 
@@ -331,6 +337,14 @@ Two-way and one-way sync modes are both supported.
 - [8. License and support](#8-license-and-support)
 
 ## 1. Installation and usage
+
+> [!WARNING]
+> **Read this first**
+> 1. **Don't mix it with other sync methods.** Don't put your vault inside a cloud-synced folder such as iCloud or the OneDrive client, and don't let other sync tools such as Obsidian Sync or Remotely Save manage the same vault. When two sync programs change the same files, they conflict with each other — files can even end up deleted, re-uploaded, and deleted again in a loop. Keep your vault in a plain local folder and let EasySync be the only tool managing it.
+> 2. **Set up every device separately.** Setting it up on one device doesn't make sync work everywhere: on each device you need to install EasySync, sign in to the same OneDrive account, configure its own settings, and run the sync.
+> 3. **You don't need the OneDrive app.** The plugin connects to your OneDrive account directly — installing EasySync and signing in is all it takes; it doesn't rely on the OneDrive client.
+> 4. **Use the same vault name on every device.** EasySync identifies the sync scope by vault name; vaults with different names are treated as two unrelated vaults and never sync with each other.
+> 5. **Run the first sync on the device with the most complete content, review the sync plan the plugin shows, and confirm it before continuing; your other devices can then sync and pull down everything.** The first sync builds the baseline and is slower than everyday syncs — that's normal.
 
 ### 1.1 Install the plugin
 
