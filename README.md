@@ -16,27 +16,18 @@ EasySync 让你在电脑、手机和平板之间轻松同步 Obsidian 仓库。
 
 支持双向与单向同步两种模式。
 
-<a id="用前必读--read-this-first"></a>
-
-> [!WARNING]
-> | 用前必读 | Read this first |
-> | --- | --- |
-> | 1. **不要和其他同步方式混用** | 1. **Don't mix it with other sync methods** |
-> | 2. **每台设备都要分别设置** | 2. **Set up every device separately** |
-> | 3. **不需要安装 OneDrive 客户端** | 3. **You don't need the OneDrive app** |
-> | 4. **各设备的仓库名必须一致** | 4. **Use the same vault name on every device** |
-> | 5. **先在内容最全的设备上做首次同步** | 5. **Start the first sync on the most complete device** |
-
 ## 目录 / Table of contents
 
-1. [安装与首次配置](#1-安装与首次配置) / [Installation and usage](#1-installation-and-usage)
-2. [数据与隐私](#2-数据与隐私) / [Data and privacy](#2-data-and-privacy)
-3. [按需配置与同步范围](#3-按需配置与同步范围) / [Configuration and sync scope](#3-configuration-and-sync-scope)
-4. [冲突如何处理](#4-冲突如何处理) / [How conflicts are handled](#4-how-conflicts-are-handled)
-5. [从其他方式迁移](#5-从其他方式迁移) / [Migrating from other sync methods](#5-migrating-from-other-sync-methods)
-6. [使用边界](#6-使用边界) / [Usage boundaries](#6-usage-boundaries)
-7. [常见问题](#7-常见问题) / [FAQ](#7-faq)
-8. [许可与支持](#8-许可与支持) / [License and support](#8-license-and-support)
+| 中文 | English |
+| --- | --- |
+| [1. 安装与首次配置](#1-安装与首次配置) | [1. Installation and usage](#1-installation-and-usage) |
+| [2. 数据与隐私](#2-数据与隐私) | [2. Data and privacy](#2-data-and-privacy) |
+| [3. 按需配置与同步范围](#3-按需配置与同步范围) | [3. Configuration and sync scope](#3-configuration-and-sync-scope) |
+| [4. 冲突如何处理](#4-冲突如何处理) | [4. How conflicts are handled](#4-how-conflicts-are-handled) |
+| [5. 从其他方式迁移](#5-从其他方式迁移) | [5. Migrating from other sync methods](#5-migrating-from-other-sync-methods) |
+| [6. 使用边界](#6-使用边界) | [6. Usage boundaries](#6-usage-boundaries) |
+| [7. 常见问题](#7-常见问题) | [7. FAQ](#7-faq) |
+| [8. 许可与支持](#8-许可与支持) | [8. License and support](#8-license-and-support) |
 
 ## 1. 安装与首次配置
 
@@ -66,7 +57,7 @@ EasySync 让你在电脑、手机和平板之间轻松同步 Obsidian 仓库。
 
 ### 1.2 准备本地仓库
 
-首次使用前，为重要仓库保留一份独立备份。仓库放在哪里、各设备如何命名，见上面[“用前必读”](#用前必读--read-this-first)的第 1、4 条。
+首次使用前，为重要仓库保留一份独立备份。仓库放在哪里、各设备如何命名，见上面[“用前必读”](#1-安装与首次配置)的第 1、4 条。
 
 ### 1.3 登录 OneDrive
 
@@ -265,7 +256,7 @@ EasySync 不会因为某个文件“看起来更新”就直接覆盖另一端�
 
 EasySync 是跨设备文件同步工具，不是多人实时协作系统，也不要在多台设备上同时编辑同一个文件。
 
-其余两条长期边界这里不再重复：不与其他同步工具混用，见开头[“用前必读”](#用前必读--read-this-first)第 1 条；同步不能替代独立备份，见[第 2.3 节](#23-找回文件与备份边界)。
+其余两条长期边界这里不再重复：不与其他同步工具混用，见开头[“用前必读”](#1-安装与首次配置)第 1 条；同步不能替代独立备份，见[第 2.3 节](#23-找回文件与备份边界)。
 
 ## 7. 常见问题
 
@@ -364,7 +355,7 @@ Then enable EasySync in Obsidian.
 
 ### 1.2 Prepare your vault
 
-Keep an independent backup of important vaults before you start. Where the vault should live and how to name it on each device: see items 1 and 4 of [**Read this first**](#用前必读--read-this-first) at the top.
+Keep an independent backup of important vaults before you start. Where the vault should live and how to name it on each device: see items 1 and 4 of [**Read this first**](#1-installation-and-usage) at the top.
 
 ### 1.3 Sign in to OneDrive
 
@@ -567,7 +558,7 @@ Reopen Obsidian and verify that notes, attachments, and folders are complete bef
 
 EasySync is a cross-device file sync tool, not a real-time collaboration service; do not edit the same file on several devices at the same time either.
 
-The other two long-standing boundaries are not repeated here: do not mix EasySync with other sync tools (see item 1 of [**Read this first**](#用前必读--read-this-first) at the top), and sync is not a substitute for an independent backup (see [section 2.3](#23-recovering-files-and-the-backup-boundary)).
+The other two long-standing boundaries are not repeated here: do not mix EasySync with other sync tools (see item 1 of [**Read this first**](#1-installation-and-usage) at the top), and sync is not a substitute for an independent backup (see [section 2.3](#23-recovering-files-and-the-backup-boundary)).
 
 ## 7. FAQ
 
