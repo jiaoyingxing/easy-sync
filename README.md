@@ -16,10 +16,10 @@ EasySync 让你在电脑、手机和平板之间轻松同步 Obsidian 仓库。
 
 支持双向与单向同步两种模式。
 
+<a id="用前必读--read-this-first"></a>
+
 > [!WARNING]
-> ### 用前必读 / Read this first
->
-> | 中文 | English |
+> | 用前必读 | Read this first |
 > | --- | --- |
 > | 1. **不要和其他同步方式混用。** 不要把仓库放进 iCloud、OneDrive 客户端等云盘的同步目录，也不要让 Obsidian Sync、Remotely Save 等其他同步工具管理同一个仓库。两个同步程序同时改同一批文件，会互相冲突，甚至出现文件删了又传、传了又删的“回流”现象。你的仓库放在一个普通本地文件夹里，只交给 EasySync 管理即可。 | 1. **Don't mix it with other sync methods.** Don't put your vault inside a cloud-synced folder such as iCloud or the OneDrive client, and don't let other sync tools such as Obsidian Sync or Remotely Save manage the same vault. When two sync programs change the same files, they conflict with each other — files can even end up deleted, re-uploaded, and deleted again in a loop. Keep your vault in a plain local folder and let EasySync be the only tool managing it. |
 > | 2. **每台设备都要分别设置。** 同步不是在一边设置好就自动生效的：每台设备上都要安装 EasySync、登录同一个 OneDrive 账号，并各自完成设置、执行同步。 | 2. **Set up every device separately.** Setting it up on one device doesn't make sync work everywhere: on each device you need to install EasySync, sign in to the same OneDrive account, configure its own settings, and run the sync. |
@@ -27,7 +27,7 @@ EasySync 让你在电脑、手机和平板之间轻松同步 Obsidian 仓库。
 > | 4. **各设备的仓库名必须一致。** EasySync 按仓库名识别同步范围，名字不同的仓库会被当成两个互不相干的仓库，不会互相同步。 | 4. **Use the same vault name on every device.** EasySync identifies the sync scope by vault name; vaults with different names are treated as two unrelated vaults and never sync with each other. |
 > | 5. **先在内容最全的设备上做首次同步，确认插件给出的同步计划后再继续；其他设备之后同步即可拉取全部内容。** 首次同步会建立基线，比日常同步慢，是正常的。 | 5. **Run the first sync on the device with the most complete content, review the sync plan the plugin shows, and confirm it before continuing; your other devices can then sync and pull down everything.** The first sync builds the baseline and is slower than everyday syncs — that's normal. |
 
-## 目录
+## 目录 / Table of contents
 
 | 中文 | English |
 | --- | --- |
