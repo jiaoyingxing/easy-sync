@@ -12,7 +12,7 @@
 
 EasySync 让你在电脑、手机和平板之间轻松同步 Obsidian 仓库。
 
-不设服务器，无需复杂配置，登录 OneDrive 直接同步。目前正式支持 OneDrive；另提供**实验性 WebDAV** 入口，仍在测试阶段，不建议作为日常主力。
+不设服务器，无需复杂配置，登录 OneDrive 直接同步。
 
 支持双向与单向同步两种模式。
 
@@ -274,9 +274,9 @@ EasySync 不提供端到端加密：云端副本是原始文件，保存在你�
 
 ### 7.3 为什么不支持 S3、Google Drive 等其他云端？
 
-EasySync 目前正式支持 OneDrive：增量核对、分片上传、变更检测都基于 OneDrive 官方接口的机制实现，不是换个服务器地址就能支持的。
+EasySync 以 OneDrive 为主：增量核对、分片上传、变更检测都基于 OneDrive 官方接口的机制实现，不是换个服务器地址就能支持的。
 
-WebDAV 仅作为**实验性**入口提供，仍在测试阶段，稳定性和功能都不如 OneDrive（例如删除后不进回收站，也没有历史版本），不建议作为日常主力。使用前请先备份，并留意[使用边界](#6-使用边界)与后续发布说明。
+WebDAV 目前只有试验性支持，仍在测试阶段，稳定性和功能都不如 OneDrive（例如删除后不进回收站，也没有历史版本），不建议作为日常主力。
 
 如果你正在使用其他同步方案，[第 5 节](#5-从其他方式迁移)的迁移指南覆盖了从 OneDrive 目录、Remotely Save 和 iCloud 转入的路径。
 
@@ -312,7 +312,7 @@ EasySync 采用 [MIT License](LICENSE) 开源。
 
 EasySync keeps your Obsidian vault in sync across your computer, phone, and tablet.
 
-No server, no complex setup — sign in to OneDrive and sync. OneDrive is the officially supported cloud today; an **experimental WebDAV** entry is also available, still in testing and not recommended as your everyday option.
+No server, no complex setup — sign in to OneDrive and sync.
 
 Two-way and one-way sync modes are both supported.
 
@@ -576,9 +576,9 @@ If you need end-to-end encryption where even the cloud provider cannot read the 
 
 ### 7.3 Why no S3, Google Drive, or other backends?
 
-OneDrive is the officially supported cloud today: incremental checking, chunked uploads, and change detection rely on mechanisms that OneDrive's official API provides — they cannot be added by swapping in a different server address.
+EasySync is built primarily around OneDrive: incremental checking, chunked uploads, and change detection rely on mechanisms that OneDrive's official API provides — they cannot be added by swapping in a different server address.
 
-WebDAV is available only as an **experimental** entry and is still in testing; it is less stable and less capable than OneDrive (for example, deletions do not go to a recycle bin and there is no version history), so it is not recommended as your everyday option. Back up first and take the usage boundaries and later release notes into account.
+WebDAV has experimental support only and is still in testing; it is less stable and less capable than OneDrive (for example, deletions do not go to a recycle bin and there is no version history), so it is not recommended as your everyday option.
 
 If you are coming from another sync setup, [section 5](#5-migrating-from-other-sync-methods) covers migration paths from a OneDrive folder, Remotely Save, and iCloud.
 
