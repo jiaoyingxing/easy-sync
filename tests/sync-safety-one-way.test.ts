@@ -399,7 +399,7 @@ describe("one-way outbound suppression (仅接收片①)", () => {
       const executor = new SyncExecutor(
         makeMockOneDrive({
           // The follow path re-reads the folder identity before deleting.
-          getDriveItemMetadata: vi.fn().mockResolvedValue(null),
+          getRemoteItemMetadata: vi.fn().mockResolvedValue(null),
         }),
         scanner,
         state,
@@ -529,7 +529,7 @@ describe("one-way outbound suppression (仅接收片①)", () => {
     } as unknown as LocalScanner;
     const executor = new SyncExecutor(
       makeMockOneDrive({
-        getDriveItemMetadata: vi.fn().mockResolvedValue(null),
+        getRemoteItemMetadata: vi.fn().mockResolvedValue(null),
       }),
       scanner,
       state,
@@ -1524,7 +1524,7 @@ describe("one-way local-only upload action (片④)", () => {
           };
         }),
         // 现有目录的按路径查身份（inspectRemoteFolder / 409 放行；DriveItem 形状）。
-        getDriveItemMetadata: vi.fn(async (_vault: string, path: string) => {
+        getRemoteItemMetadata: vi.fn(async (_vault: string, path: string) => {
           if (!options.existingParents?.includes(path)) return null;
           const id = `remote-folder-${path}`;
           const parentPath = path.includes("/")
@@ -1575,9 +1575,9 @@ describe("one-way local-only upload action (片④)", () => {
       createFolderPath,
       onedriveMetadata: () => (
         executor as unknown as {
-          provider: { getDriveItemMetadata: ReturnType<typeof vi.fn> };
+          provider: { getRemoteItemMetadata: ReturnType<typeof vi.fn> };
         }
-      ).provider.getDriveItemMetadata,
+      ).provider.getRemoteItemMetadata,
       callOrder,
       initVaultScope,
       retireLocalOnlyEntries,

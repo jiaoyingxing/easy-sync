@@ -104,7 +104,9 @@ describe("optional capability groups", () => {
     expect(provider.identityLedger.identityLedgerConfirmed).toBe(false);
     provider.identityLedger.setIdentityLedgerTrust(true);
     expect(provider.identityLedger.identityLedgerConfirmed).toBe(true);
-    expect(provider.diagnostics.capabilities).toBe(capabilities);
+    expect(provider.profile.capabilities).toBe(capabilities);
+    expect(provider.diagnostics).not.toHaveProperty("capabilities");
+    expect(Object.keys(provider.diagnostics)).toEqual(["roundStats"]);
     expect(typeof provider.diagnostics.roundStats).toBe("function");
   });
 });

@@ -33,6 +33,7 @@ import {
 } from "../src/providers/webdav/webdav-identity-ledger";
 import { webdavCapabilities } from "../src/providers/webdav/webdav-probe";
 import type { WebDavTransport } from "../src/providers/webdav/webdav-probe";
+import { WebDavProvider } from "../src/providers/webdav/webdav-provider";
 import type { FakeWebDavProfile } from "./helpers/fake-webdav";
 import {
   installWebDavProbeFixture,
@@ -118,6 +119,14 @@ function withoutETags(transport: WebDavTransport): WebDavTransport {
 
 function credentialObject(): WebDavClientCredentials {
   return { ...credentials };
+}
+
+function textBuffer(text: string): ArrayBuffer {
+  const bytes = new TextEncoder().encode(text);
+  return bytes.buffer.slice(
+    bytes.byteOffset,
+    bytes.byteOffset + bytes.byteLength,
+  ) as ArrayBuffer;
 }
 
 describe("WebDAV W1.6 身份账本格式与纯函数", () => {
@@ -571,5 +580,107 @@ describe("WebDAV W1.6 身份账本重建与确认", () => {
       rebuildIdentityLedger(client, ["Notes/a.md"], { confirmedReset: true }),
     ).rejects.toBeInstanceOf(IdentityLedgerUnsafeWriteError);
     expect(fixture.fake.readText(LEDGER_PATH)).toBe(validJson());
+  });
+});
+
+describe("WebDAV 身份账本增量维护（S7）", () => {
+  function ledgerUpdates(): number {
+    return requestsTo("PUT", LEDGER_PATH).filter(
+      (request) => request.ifMatch !== null,
+    ).length;
+  }
+
+  it("上传一批后只写一次账本；删除文件同样在下次读取时收敛", async () => {
+    const client = await makeClient();
+    await saveIdentityLedger(
+      client,
+      ledgerOf({ [ID_A]: "Notes/a.md" }),
+      { kind: "create" },
+    );
+    const provider = new WebDavProvider({ client });
+    provider.identityLedger.setIdentityLedgerTrust(true);
+
+    await provider.uploadFile("vault", "Notes/b.md", textBuffer("b"));
+    const uploadedC = await provider.uploadFile(
+      "vault",
+      "Notes/c.md",
+      textBuffer("c"),
+    );
+    // 上传成功本身不逐文件写账本：远端仍是旧账本，下一轮读取才批量补绑。
+    expect(ledgerUpdates()).toBe(0);
+    expect((await loadIdentityLedger(client)).ledger?.entries).toEqual({
+      [ID_A]: "Notes/a.md",
+    });
+
+    const entries = await provider.identityLedger.readVerifiedIdentityLedger();
+    expect(entries).not.toBeNull();
+    expect(Object.values(entries ?? {})).toEqual(
+      expect.arrayContaining(["Notes/a.md", "Notes/b.md", "Notes/c.md"]),
+    );
+    expect(ledgerUpdates()).toBe(1);
+    const afterUploads = (await loadIdentityLedger(client)).ledger?.entries ?? {};
+    expect(Object.entries(afterUploads).filter(([, path]) => path === "Notes/a.md"))
+      .toEqual([[ID_A, "Notes/a.md"]]);
+    expect(idForPath({ ...ledgerOf(afterUploads) }, "Notes/b.md")).not.toBeNull();
+
+    // 读取已刷新缓存；再读一次不应再写账本。
+    await provider.identityLedger.readVerifiedIdentityLedger();
+    expect(ledgerUpdates()).toBe(1);
+
+    await provider.deleteItem("vault", "Notes/c.md", uploadedC.eTag);
+    const afterDelete = await provider.identityLedger.readVerifiedIdentityLedger();
+    expect(Object.values(afterDelete ?? {})).toEqual(
+      expect.arrayContaining(["Notes/a.md", "Notes/b.md"]),
+    );
+    expect(Object.values(afterDelete ?? {})).not.toContain("Notes/c.md");
+    expect(ledgerUpdates()).toBe(2);
+  });
+
+  it("未刷新的新文件绑随后 MOVE：目标路径拿到 uuid，旧路径不残留", async () => {
+    const client = await makeClient();
+    await saveIdentityLedger(client, ledgerOf({}), { kind: "create" });
+    const provider = new WebDavProvider({ client });
+    provider.identityLedger.setIdentityLedgerTrust(true);
+
+    const uploaded = await provider.uploadFile(
+      "vault",
+      "Notes/b.md",
+      textBuffer("b"),
+    );
+    // 此时绑定还在 provider 的待刷集合里，MOVE 必须把它改到新路径。
+    await provider.renameItem("vault", "Notes/b.md", "Notes/d.md", "Notes/b.md", uploaded.eTag);
+    const entries = await provider.identityLedger.readVerifiedIdentityLedger();
+    expect(Object.values(entries ?? {})).toEqual(["Notes/d.md"]);
+    expect(Object.keys(entries ?? {})).toHaveLength(1);
+  });
+
+  it("延迟移除只删当时观察到的 uuid，不误删同路径上其他设备的新绑定", async () => {
+    const client = await makeClient();
+    const provider = new WebDavProvider({ client });
+    provider.identityLedger.setIdentityLedgerTrust(true);
+    const uploaded = await provider.uploadFile(
+      "vault",
+      "Notes/a.md",
+      textBuffer("old"),
+    );
+    await saveIdentityLedger(
+      client,
+      ledgerOf({ [ID_A]: "Notes/a.md" }),
+      { kind: "create" },
+    );
+    expect(await provider.identityLedger.readVerifiedIdentityLedger())
+      .toEqual({ [ID_A]: "Notes/a.md" });
+
+    // 另一台设备先删掉旧文件，再在同一个路径放了一个新文件并写入新 uuid。
+    const loaded = await loadIdentityLedger(client);
+    await saveIdentityLedger(
+      client,
+      ledgerOf({ [ID_B]: "Notes/a.md" }),
+      { kind: "update", eTag: loaded.eTag! },
+    );
+
+    await provider.deleteItem("vault", "Notes/a.md", uploaded.eTag);
+    const after = await provider.identityLedger.readVerifiedIdentityLedger();
+    expect(after).toEqual({ [ID_B]: "Notes/a.md" });
   });
 });

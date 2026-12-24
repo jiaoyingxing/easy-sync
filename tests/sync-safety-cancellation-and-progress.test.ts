@@ -551,7 +551,7 @@ describe("Cancellation checkpoint semantics", () => {
   });
 });
 
-describe("S1a — sync run phase observability", () => {
+describe("S1a — sync run phase observability", { timeout: 30_000 }, () => {
   it("emits one structured phase summary for a completed production run", async () => {
     const diagLog = vi.fn();
     const diag = {

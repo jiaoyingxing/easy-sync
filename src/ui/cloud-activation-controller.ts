@@ -81,6 +81,8 @@ export interface CloudActivationControllerPorts {
 export class CloudActivationController {
   /** 执行器当前挂的 provider 窄标记；只有 setProvider 成功后才写。 */
   private activeSyncProviderKind: "onedrive" | "webdav" | null = null;
+  /** 执行器上实际安装的 WebDAV runtime；runtime 被替换后不再与 `webdavRuntime` 相同。 */
+  private activeWebDavRuntime: WebDavRuntime | null = null;
   /** 已确认“登录 OneDrive 后切回”，等登录成功兑换。 */
   private pendingOneDriveActivation = false;
   /**
@@ -321,6 +323,7 @@ export class CloudActivationController {
           transport: createRequestUrlWebDavTransport(),
           vaultName: this.app.vault.getName(),
           localStatePresent: () => this.hasCompletedSyncState(),
+          readCommittedScope: () => this.ports.getState()?.remoteScope ?? null,
           // 2026-11-29：保存配置时已经完整探测过；同一份服务器结论在画像
           // 有效期内直接复用，首次同步不再重复整套探测请求。
           readCapabilityProfile: () =>
@@ -357,7 +360,10 @@ export class CloudActivationController {
       return false;
     }
 
-    if (this.activeSyncProviderKind === "webdav") {
+    if (
+      this.activeSyncProviderKind === "webdav"
+      && this.activeWebDavRuntime === runtime
+    ) {
       // C4：首次绑定失败后，早退分支仍要每轮重试把身份写进账本；否则
       // `boundAccountId` 永远为空，每一轮都被自己的绑定闸拒绝直到重启。
       // 账本被重置清空 `boundAccountId` 后同样要重绑：latch 记的是上次成功
@@ -394,6 +400,7 @@ export class CloudActivationController {
       ? connection.scope.accountId
       : null;
     this.activeSyncProviderKind = "webdav";
+    this.activeWebDavRuntime = runtime;
     this.diag.log("execute", "sync provider switched to webdav", {
       root: connection.rootLabel,
       identityState: connection.identityState,
@@ -407,6 +414,7 @@ export class CloudActivationController {
   /** 丢弃 WebDAV 运行时与执行器上的 provider（改配置／切回 OneDrive 时）。 */
   invalidateWebDavRuntime(): void {
     this.webDavIdentityBoundAccountId = null;
+    this.activeWebDavRuntime = null;
     this.webdavRuntime?.invalidate();
     this.webdavRuntime = null;
     if (this.activeSyncProviderKind === "webdav") {
@@ -422,6 +430,7 @@ export class CloudActivationController {
     if (!executor.setProvider(onedrive, undefined)) return;
     this.webDavIdentityBoundAccountId = null;
     this.activeSyncProviderKind = "onedrive";
+    this.activeWebDavRuntime = null;
     this.diag.log("execute", "sync provider restored to onedrive");
     // S2（2026-11-29）：LAN 加速装回 OneDrive，并清掉 WebDAV 侧的源。
     this.lanController.applySourceOwnership();

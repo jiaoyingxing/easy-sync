@@ -3,9 +3,14 @@
  *
  * 执行器的下载路由只在这里判一次：非移动端、远端声明大小 ≥ 8 MiB、且
  * 提供方实现了 `downloadFileResumableToPath` 时走 `.part` 续传分支；其余
- * 情形保持原整包／移动端单流路径。纯函数，无 I/O、无副作用。
+ * 情形保持原整包／移动端单流路径。成功收口后的续传侧车清理也归这里：
+ * provider 成功返回时保留 `.part` 与侧车，执行器真正落位后再调用 cleanup；
+ * 清理失败只回报警告，不得把已成功的落位改判失败。
  */
 
+import type { DataAdapter } from "obsidian";
+import type { DiagnosticLogger } from "./diagnostic-logger";
+import type { ProviderResumableDownloadGroup } from "./sync-provider";
 import { stableHash64 } from "./sync-idle-observation";
 
 /** 桌面续传分支的最小文件大小：小文件的固定分块请求成本高于整包收益。 */
@@ -57,4 +62,28 @@ export function shouldUseDesktopResumableDownload(input: {
   return !input.isMobileApp
     && input.size >= DESKTOP_RESUMABLE_DOWNLOAD_MIN_BYTES
     && input.hasResumableDownload;
+}
+
+/**
+ * 执行器成功收口后调用：provider 成功返回时保留的 `.part` 已由提交门消费／
+ * 清理，这里补删续传侧车。清理失败只回报警告，不把已成功的落位改判失败；
+ * 陈旧侧车下次会被 provider 的 reset 路径清掉。
+ */
+export async function cleanupResumableSidecarAfterSuccess(input: {
+  readonly group: Pick<ProviderResumableDownloadGroup, "cleanupResumeSidecar"> | undefined;
+  readonly localPath: string | null;
+  readonly adapter: DataAdapter;
+  readonly diag?: DiagnosticLogger;
+}): Promise<void> {
+  const cleanup = input.group?.cleanupResumeSidecar;
+  if (!cleanup || !input.localPath) return;
+  try {
+    await cleanup.call(input.group, input.localPath, input.adapter);
+  } catch (error) {
+    input.diag?.warn(
+      "execute",
+      `resumable sidecar cleanup failed — ${input.localPath}`,
+      error,
+    );
+  }
 }

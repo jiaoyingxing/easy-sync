@@ -58,15 +58,6 @@ const transport: WebDavTransport = async (request) => {
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-function retryAfterMs(headers: Record<string, string>): number {
-  const raw = headers["retry-after"];
-  if (!raw) return 30 * 60 * 1000;
-  const seconds = Number(raw);
-  if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000;
-  const date = Date.parse(raw);
-  return Number.isFinite(date) ? Math.max(0, date - Date.now()) : 30 * 60 * 1000;
-}
-
 async function withRateLimitRetry<T>(
   operation: () => Promise<T>,
   isRateLimited: (error: unknown) => boolean,

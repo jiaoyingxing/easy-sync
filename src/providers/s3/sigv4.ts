@@ -29,7 +29,7 @@ export interface AwsCredentials {
 export type QueryPairs = ReadonlyArray<readonly [string, string]>;
 
 /** 签名输入。`path` 是未编码的原始路径，必须以 `/` 开头。 */
-export interface SignS3RequestInput {
+interface SignS3RequestInput {
   readonly method: string;
   readonly host: string;
   readonly path: string;
@@ -44,7 +44,7 @@ export interface SignS3RequestInput {
   readonly now?: Date;
 }
 
-export interface SignedS3Request {
+interface SignedS3Request {
   /** 可直接交给传输层的头（`authorization` 在最后）。 */
   readonly headers: Record<string, string>;
   readonly canonicalRequest: string;
@@ -55,7 +55,7 @@ export interface SignedS3Request {
   readonly signedHeaders: readonly string[];
 }
 
-export interface CanonicalRequestInput {
+interface CanonicalRequestInput {
   readonly method: string;
   readonly path: string;
   readonly query?: string | QueryPairs;

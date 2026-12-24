@@ -14,7 +14,9 @@
  * 失败语义（全部 fail-closed，不猜）：
  * - 标记需要「接管」或远端已有内容需要确认：抛 `WebDavRuntimeNeedsConfirmationError`，
  *   由调用方提示用户；本切片不提供自助接管界面。
- * - 根不可写、账本无法安全重建、能力不足：抛 `WebDavRuntimeError`，不返回可同步状态。
+ * - 根不可写、远端根属于其他仓库、账本无法安全重建、能力不足：抛
+ *   `WebDavRuntimeError`，不返回可同步状态；每个原因保留自己的短码，界面不得
+ *   把它们混成「原因未知」。
  * - 密码缺失：抛 `WebDavRuntimeError`，提示先去配置。
  */
 import {
@@ -22,8 +24,15 @@ import {
   WebDavSyncBootstrapRefusedError,
   type WebDavSyncBootstrapResult,
 } from "../providers/webdav/webdav-sync-bootstrap";
-import type { WebDavTransport } from "../providers/webdav/webdav-probe";
-import type { WebDavCapabilityProfile } from "../providers/webdav/webdav-probe";
+import {
+  WebDavRootMissingError,
+  WebDavRootNotWritableError,
+} from "../providers/webdav/webdav-client";
+import {
+  buildWebDavCapabilityIdentity,
+  type WebDavCapabilityProfile,
+  type WebDavTransport,
+} from "../providers/webdav/webdav-probe";
 import type { SyncScope } from "../sync/types";
 import { RemoteError, RemoteErrorType } from "../remote/errors";
 import type { WebDavCloudCoordinatesV1 } from "./cloud-settings";
@@ -53,6 +62,8 @@ export class WebDavRuntimeError extends Error {
       | "not-configured"
       | "no-password"
       | "root-unwritable"
+      | "root-missing"
+      | "other-vault"
       | "ledger-unrebuildable"
       | "capability-missing"
       | "rate-limited"
@@ -71,6 +82,11 @@ interface WebDavRuntimeOptions {
   readonly transport: WebDavTransport;
   readonly vaultName: string;
   readonly localStatePresent: () => boolean;
+  /**
+   * 本地已提交的同步 scope；用于把「同 scopeId、不同库名」按本机仓库改名
+   * 接纳。缺省 null＝不接纳（旧行为）。
+   */
+  readonly readCommittedScope?: () => SyncScope | null;
   readonly now?: () => Date;
   /**
    * 本机信任锚点（W2b-2）。缺省＝没有锚点端口：一律按未确认处理
@@ -138,6 +154,8 @@ interface WebDavRuntime {
 export function createWebDavRuntime(options: WebDavRuntimeOptions): WebDavRuntime {
   let cached: WebDavRuntimeConnection | null = null;
   let pending: Promise<WebDavRuntimeConnection> | null = null;
+  /** Invalidates callbacks/profile writes from connections discarded by invalidate(). */
+  let generation = 0;
 
   /**
    * 这份 scope 上的账本此刻能不能用于身份推断。
@@ -171,7 +189,10 @@ export function createWebDavRuntime(options: WebDavRuntimeOptions): WebDavRuntim
     });
   };
 
-  const build = async (): Promise<WebDavRuntimeConnection> => {
+  const build = async (
+    buildGeneration: number,
+  ): Promise<WebDavRuntimeConnection> => {
+    const isCurrent = (): boolean => generation === buildGeneration;
     const coordinates = options.coordinates;
     if (!coordinates) {
       throw new WebDavRuntimeError("not-configured", "no WebDAV coordinates");
@@ -182,11 +203,54 @@ export function createWebDavRuntime(options: WebDavRuntimeOptions): WebDavRuntim
     }
     let bootstrapped: WebDavSyncBootstrapResult;
     let ledgerTrusted = false;
+    let cachedCapabilityProfile: WebDavCapabilityProfile | null = null;
+    let initialLearnedSinglePutLimitBytes: number | undefined;
+    let activeCapabilityProfile: WebDavCapabilityProfile | null = null;
+    let profileWriteChain: Promise<void> = Promise.resolve();
+    const writeCapabilityProfile = options.writeCapabilityProfile;
+    const persistCapabilityProfile = (
+      profile: WebDavCapabilityProfile,
+    ): Promise<void> => {
+      activeCapabilityProfile = profile;
+      if (!writeCapabilityProfile) return Promise.resolve();
+      profileWriteChain = profileWriteChain
+        .then(() => {
+          if (!isCurrent()) return;
+          return writeCapabilityProfile(profile);
+        })
+        .catch(() => undefined);
+      return profileWriteChain;
+    };
+    const recordLearnedSinglePutLimit = (limitBytes: number): void => {
+      if (!isCurrent() || !activeCapabilityProfile || !writeCapabilityProfile) return;
+      const previous = activeCapabilityProfile.learnedSinglePutLimitBytes;
+      const next = previous === undefined
+        ? limitBytes
+        : Math.min(previous, limitBytes);
+      if (previous !== undefined && next >= previous) return;
+      void persistCapabilityProfile({
+        ...activeCapabilityProfile,
+        learnedSinglePutLimitBytes: next,
+      });
+    };
     try {
       // 画像读不出来不影响引导：null 就是「没有缓存」，照旧完整探测。
-      const cachedCapabilityProfile = options.readCapabilityProfile
+      cachedCapabilityProfile = options.readCapabilityProfile
         ? await options.readCapabilityProfile().catch(() => null)
         : null;
+      try {
+        const capabilityIdentity = buildWebDavCapabilityIdentity({
+          endpoint: new URL(coordinates.url).origin,
+          rootPath: resolveRootPath(coordinates),
+          username: coordinates.username,
+        });
+        if (cachedCapabilityProfile?.identity === capabilityIdentity) {
+          initialLearnedSinglePutLimitBytes =
+            cachedCapabilityProfile.learnedSinglePutLimitBytes;
+        }
+      } catch {
+        // 坐标不合法时让 bootstrap 走原本的引导失败路径；不应用别的根的上界。
+      }
       bootstrapped = await bootstrapWebDavSync({
         endpoint: coordinates.url,
         rootPath: resolveRootPath(coordinates),
@@ -194,12 +258,17 @@ export function createWebDavRuntime(options: WebDavRuntimeOptions): WebDavRuntim
         transport: options.transport,
         vaultName: options.vaultName,
         localStatePresent: options.localStatePresent(),
+        committedLocalScope: options.readCommittedScope?.() ?? null,
         // W2b-2：信任不再是一条静态开关。引导阶段按「该 scope 是否有未确认的
         // 重建」判定；有标记即 unverified（自动删除与跨设备改名保持关闭）。
         ledgerTrust: async (context) =>
           (await resolveTrust(context)) ? "trusted" : "unverified",
         ...(options.now ? { now: options.now } : {}),
         ...(cachedCapabilityProfile ? { cachedCapabilityProfile } : {}),
+        ...(initialLearnedSinglePutLimitBytes !== undefined
+          ? { learnedSinglePutLimitBytes: initialLearnedSinglePutLimitBytes }
+          : {}),
+        onSinglePutLimitLearned: recordLearnedSinglePutLimit,
         ...(options.pluginVersion ? { pluginVersion: options.pluginVersion } : {}),
       });
       ledgerTrusted = bootstrapped.identityPolicy.autoDeleteAllowed;
@@ -207,10 +276,16 @@ export function createWebDavRuntime(options: WebDavRuntimeOptions): WebDavRuntim
       throw toRuntimeError(error);
     }
     // 引导得出的新画像回写（可能来自完整探针，也可能只是安全子集复核）。
-    // 写失败无害：下一次引导或保存会重新探测。
-    if (bootstrapped.capabilityProfile && options.writeCapabilityProfile) {
-      await options.writeCapabilityProfile(bootstrapped.capabilityProfile)
-        .catch(() => undefined);
+    // 同一身份的旧画像里学到的 413 上界一并保留；写失败无害，下一次引导或
+    // 保存会重新探测。重新保存连接会写出新画像（不带该字段），从而清掉它。
+    if (bootstrapped.capabilityProfile) {
+      const profile = initialLearnedSinglePutLimitBytes !== undefined
+        ? {
+            ...bootstrapped.capabilityProfile,
+            learnedSinglePutLimitBytes: initialLearnedSinglePutLimitBytes,
+          }
+        : bootstrapped.capabilityProfile;
+      await persistCapabilityProfile(profile);
     }
     // 记账：本次引导真的重建了账本（uuid 全换）时，落一条待确认标记。这是
     // 「本机没见过一次成功同步」的唯一证据来源，必须先于任何同步轮。
@@ -250,14 +325,19 @@ export function createWebDavRuntime(options: WebDavRuntimeOptions): WebDavRuntim
   return {
     async connect() {
       if (cached) return cached;
-      pending ??= build()
-        .then((connection) => {
-          cached = connection;
-          return connection;
-        })
-        .finally(() => {
-          pending = null;
-        });
+      if (!pending) {
+        const buildGeneration = ++generation;
+        let current!: Promise<WebDavRuntimeConnection>;
+        current = build(buildGeneration)
+          .then((connection) => {
+            if (generation === buildGeneration) cached = connection;
+            return connection;
+          })
+          .finally(() => {
+            if (pending === current) pending = null;
+          });
+        pending = current;
+      }
       return pending;
     },
 
@@ -297,6 +377,7 @@ export function createWebDavRuntime(options: WebDavRuntimeOptions): WebDavRuntim
     },
 
     invalidate() {
+      generation += 1;
       cached = null;
       pending = null;
     },
@@ -327,6 +408,18 @@ function toRuntimeError(error: unknown): Error {
   ) {
     return new WebDavRuntimeError("storage-full", error.message);
   }
+  if (
+    error instanceof RemoteError
+    && error.graphCode === "capability-missing"
+  ) {
+    return new WebDavRuntimeError("capability-missing", error.message);
+  }
+  if (error instanceof WebDavRootNotWritableError) {
+    return new WebDavRuntimeError("root-unwritable", error.message);
+  }
+  if (error instanceof WebDavRootMissingError) {
+    return new WebDavRuntimeError("root-missing", error.message);
+  }
   if (error instanceof WebDavSyncBootstrapRefusedError) {
     const action = error.marker?.action ?? null;
     if (action === "takeover-required") {
@@ -339,7 +432,11 @@ function toRuntimeError(error: unknown): Error {
       );
     }
     if (action === "refuse") {
-      return new WebDavRuntimeError("root-unwritable", error.message);
+      if (error.marker?.refusal === "other-vault") {
+        return new WebDavRuntimeError("other-vault", error.message);
+      }
+      // 读取失败、标记写失败、列表异常等也走 refuse，但不是「属于别的仓库」。
+      return new WebDavRuntimeError("unknown", error.message);
     }
     // 标记之后的失败（账本不可重建、能力不足等）沿用 bootstrap 的 reason。
     if (error.reason.includes("identity ledger")) {

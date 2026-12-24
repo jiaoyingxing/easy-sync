@@ -6,6 +6,8 @@ import { describe, expect, it } from "vitest";
 interface DebtGuard {
   label: string;
   pattern: RegExp;
+  /** 已知代码形状的阳性探针；每条正则都必须在自己的探针上命中。 */
+  probes: readonly string[];
   expected: Record<string, number>;
 }
 
@@ -67,6 +69,13 @@ function countDebt(pattern: RegExp): Record<string, number> {
   );
 }
 
+function matchesPattern(pattern: RegExp, sample: string): boolean {
+  pattern.lastIndex = 0;
+  const matched = pattern.test(sample);
+  pattern.lastIndex = 0;
+  return matched;
+}
+
 function filesContaining(literal: string): string[] {
   return listTypeScriptFiles("src")
     .filter((path) => readSourceText(path).includes(literal));
@@ -76,66 +85,92 @@ const FILE_SYNC_V1_DEBT: DebtGuard[] = [
   {
     label: "V1 planner construction",
     pattern: /\bnew SyncEngine\s*\(/g,
+    probes: ["const engine = new SyncEngine(app, state);"],
     expected: {},
   },
   {
     label: "V1 planner calls",
     pattern: /\.generatePlan\s*\(/g,
+    probes: ["const plan = engine.generatePlan(scope, previous);"],
     expected: {},
   },
   {
     label: "pre-manifest file-plan adapter",
     pattern: /\bbuildPreManifestFilePlanV2\s*\(/g,
+    probes: ["const plan = buildPreManifestFilePlanV2(scope);"],
     expected: {},
   },
   {
     label: "V2 to V1 downgrade entry and callers",
     pattern: /\bdowngradeV2FileState\s*\(/g,
+    probes: ["downgradeV2FileState(state);"],
     expected: {},
   },
   {
     label: "V2 to V1 downgrade run option",
     pattern: /\bdowngradeV2State\b/g,
+    probes: ["const options = { downgradeV2State: true };"],
     expected: {},
   },
   {
     label: "legacy V2 activation from mutable V1 state",
     pattern: /\bactivateV2FileState\s*\(/g,
+    probes: ["activateV2FileState(state, manifest);"],
     expected: {},
   },
   {
     label: "production V2 activation test override",
     pattern: /\bactivateV2State\b/g,
+    probes: ["const options = { activateV2State: true };"],
     expected: {},
   },
   {
     label: "production V1/V2 plan shadow",
     pattern: /\bcompareV1WithV2Shadow\b|V2 plan shadow/g,
+    probes: ["compareV1WithV2Shadow();", "// V2 plan shadow enabled"],
     expected: {},
   },
   {
     label: "production V1/V2 receipt shadow",
     pattern: /\bcreateFileStateShadowEnvelopeV2\b|V2 (?:file projection|receipt|next-envelope) shadow/g,
+    probes: [
+      "createFileStateShadowEnvelopeV2(state);",
+      "V2 file projection shadow",
+      "V2 receipt shadow",
+      "V2 next-envelope shadow",
+    ],
     expected: {},
   },
   {
     label: "retired V2 authority writers",
     pattern: /\b(?:publishRetired|clearRetiredForReactivation)\s*\(/g,
+    probes: ["publishRetired(state);", "clearRetiredForReactivation(state);"],
     expected: {},
   },
   {
     label: "retired-generation reactivation fallback",
     pattern: /\barchiveRetiredV2GenerationForReactivation\s*\(/g,
+    probes: ["archiveRetiredV2GenerationForReactivation(state);"],
     expected: {},
   },
   {
     label: "legacy remote-state writer",
     pattern: /\bpersistRemoteState\s*\(/g,
+    probes: ["persistRemoteState(next);"],
     expected: {},
   },
   {
     label: "legacy or dual-state writer calls",
     pattern: /\bthis\.state\.(?:clearRemoteState|applyRemoteMutations|upsertBaseEntries|removeBaseEntries|setRemoteState|commitMutationCheckpoints?)\s*\(/g,
+    probes: [
+      "this.state.clearRemoteState()",
+      "this.state.applyRemoteMutations(mutations)",
+      "this.state.upsertBaseEntries(entries)",
+      "this.state.removeBaseEntries(paths)",
+      "this.state.setRemoteState(state)",
+      "this.state.commitMutationCheckpoint()",
+      "this.state.commitMutationCheckpoints()",
+    ],
     expected: {
       "src/sync/sync-executor.ts": 9,
     },
@@ -143,6 +178,13 @@ const FILE_SYNC_V1_DEBT: DebtGuard[] = [
   {
     label: "active mutation recovery ledger calls",
     pattern: /\bthis\.state\.(?:beginMutationIntent|recordMutationReceipt|abandonMutationIntent|commitMutationCheckpoints?)\s*\(/g,
+    probes: [
+      "this.state.beginMutationIntent(intent)",
+      "this.state.recordMutationReceipt(receipt)",
+      "this.state.abandonMutationIntent(id)",
+      "this.state.commitMutationCheckpoint()",
+      "this.state.commitMutationCheckpoints()",
+    ],
     expected: {
       // Two additional V2-only receipt writes rebind a completed upload to a
       // replacement folder identity. One more V2-only rebind owner added
@@ -272,9 +314,9 @@ const V2_70_BOUNDARY_OWNERS: BoundaryOwnerGuard[] = [
 ];
 
 describe("file-sync V1 runtime freeze", () => {
-  // 超时分档（2026-10-17，B12 时基健康；2026-11-12 校正）：本组守卫每次都要走一遍
-  // 全 `src` 目录并读遍每个文件，属"整仓扫描型"。vitest 全局 testTimeout 已是 60s；
-  // 这里显式 30s 比全局更紧（不是放宽），慢机器上仍可能假红 ⇒ 显式给 60s 与全局对齐。
+  // 超时分档（2026-10-17，B12 时基健康；2026-11-12 校正；2026-12-22 恢复全局默认）：
+  // 本组守卫每次都要走一遍全 `src` 目录并读遍每个文件，属"整仓扫描型"。
+  // vitest 全局保持默认 5s（不设全局抬高），这里在使用点显式给 60s 余量。
   it.each(FILE_SYNC_V1_DEBT)(
     "allows $label debt only to shrink",
     ({ pattern, expected }) => {
@@ -283,13 +325,24 @@ describe("file-sync V1 runtime freeze", () => {
     60_000,
   );
 
+  it("every debt pattern matches its documented positive probes", () => {
+    for (const guard of FILE_SYNC_V1_DEBT) {
+      expect(guard.probes.length, `${guard.label} needs a positive probe`).toBeGreaterThan(0);
+      for (const probe of guard.probes) {
+        expect(
+          matchesPattern(guard.pattern, probe),
+          `${guard.label}: probe must match: ${probe}`,
+        ).toBe(true);
+      }
+    }
+  });
+
   // 反假绿（2026-10-16 检查体检轮）：上面那组门断言的是"某个模式一处都搜不到"，
   // 也就是**零命中即通过**——目录改名、递归断掉、`readFileSync` 抛错被吞、
   // `matchAll` 拿到空串，都会让门静默变绿。这条控制项证明**探测器本身在工作**：
   // 扫描面非空，且一个必然命中的模式确实命中了一批文件。
-  // 已知边界：它证明的是"扫描机制没坏"，不能证明每条模式的**写法**没写错
-  // （模式写错仍会零命中而变绿）；逐条兜底需要给每个守卫补一个"应当命中的样本串"
-  // 字段并断言 `pattern.test(probe)`，已登记为检查体检轮的实施候选。
+  // 已知边界：它证明的是"扫描机制没坏"，不能证明每条模式的**写法**没写错；
+  // 逐条兜底由上面 "every debt pattern matches its documented positive probes" 承担。
   it("keeps the V1 debt scanner itself non-vacuous", () => {
     const scanned = listTypeScriptFiles("src");
     expect(scanned.length).toBeGreaterThan(100);

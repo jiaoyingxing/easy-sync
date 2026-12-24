@@ -26,6 +26,7 @@ import { NOTICE_PRIORITY, type EasySyncNoticeCenter } from "./notice-center";
 import {
   SYNC_PROGRESS_NOTICE_KEY,
   SYNC_RESULT_NOTICE_DURATION_MS,
+  createNativeSyncProgressNoticeMessage,
   createSyncProgressNoticeMessage,
   formatSyncProgressNoticeLabel,
   resolveSyncNoticeOutcome,
@@ -239,7 +240,9 @@ export class SyncPanelController {
     this.syncNoticeSignature = `start:${label}`;
     this.noticeCenter.show({
       key: SYNC_PROGRESS_NOTICE_KEY,
-      message: () => createSyncProgressNoticeMessage(label, 0, false, false),
+      message: (native) => native
+        ? createNativeSyncProgressNoticeMessage(label, 0, false)
+        : createSyncProgressNoticeMessage(label, 0, false, false),
       priority: NOTICE_PRIORITY.progress,
       durationMs: 0,
       className: "easy-sync-notice-progress",
@@ -285,12 +288,18 @@ export class SyncPanelController {
       this.syncNoticeSignature = signature;
       this.noticeCenter.show({
         key: SYNC_PROGRESS_NOTICE_KEY,
-        message: () => createSyncProgressNoticeMessage(
-          label,
-          presentation.percent,
-          presentation.determinate,
-          presentation.showProgressBar,
-        ),
+        message: (native) => native
+          ? createNativeSyncProgressNoticeMessage(
+              label,
+              presentation.percent,
+              presentation.showProgressBar,
+            )
+          : createSyncProgressNoticeMessage(
+              label,
+              presentation.percent,
+              presentation.determinate,
+              presentation.showProgressBar,
+            ),
         priority: NOTICE_PRIORITY.progress,
         durationMs: 0,
         className: "easy-sync-notice-progress",

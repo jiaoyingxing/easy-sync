@@ -1140,7 +1140,7 @@ describe("folder confirm-delete batch absence verification", () => {
     } as unknown as StateManager;
 
     // Per-item by-path remote check backing `inspectRemoteFolder`. Aliased as
-    // `getDriveItemMetadata` (which `inspectRemoteFolder` actually calls) and
+    // `getRemoteItemMetadata` (which `inspectRemoteFolder` actually calls) and
     // exposed as `getFileMetadata` for the batch-fallback assertions.
     const getFileMetadata = vi.fn(async (_vaultName: string, path: string) => {
       if (input.remotePresentPaths?.includes(path)) {
@@ -1156,7 +1156,7 @@ describe("folder confirm-delete batch absence verification", () => {
       }
       return null;
     });
-    const getDriveItemMetadata = getFileMetadata;
+    const getRemoteItemMetadata = getFileMetadata;
     const getDriveItemMetadataById = vi.fn(async (driveItemId: string) => {
       if (input.remotePresentByIds?.includes(driveItemId)) {
         return {
@@ -1177,7 +1177,7 @@ describe("folder confirm-delete batch absence verification", () => {
             new Map(paths.map((path) => [path, null])));
     const onedrive = makeMockOneDrive({
       getFileMetadata,
-      getDriveItemMetadata,
+      getRemoteItemMetadata,
       getFileMetadataByPaths,
       getDriveItemMetadataById,
     });
@@ -1372,7 +1372,7 @@ describe("folder confirm-delete batch absence verification", () => {
     };
     const onedrive = makeMockOneDrive({
       getFileMetadata,
-      getDriveItemMetadata: getFileMetadata,
+      getRemoteItemMetadata: getFileMetadata,
       getFileMetadataByPaths,
       getDriveItemMetadataById,
     });
@@ -2331,7 +2331,7 @@ describe("blocked folder records auto-settle from current facts (2026-09-13 æ‹æ
       settleFolderMutationRecoveryAsObserved: unknown;
     }).settleFolderMutationRecoveryAsObserved = settleAsObserved;
     const onedrive = makeMockOneDrive({
-      getDriveItemMetadata: vi.fn(async (_vault: string, candidate: string) => ({
+      getRemoteItemMetadata: vi.fn(async (_vault: string, candidate: string) => ({
         id: "folder-created",
         name: candidate.split("/").pop(),
         folder: {},

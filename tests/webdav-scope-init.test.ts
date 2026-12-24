@@ -13,6 +13,7 @@ import {
   webDavScopeFallbackMarkerPath,
   webDavScopeMarkerPath,
   webDavScopeFieldsToSyncScope,
+  webDavScopeFieldsMatchCommittedScope,
   type WebDavScopeListingEntry,
   type WebDavScopeRemoteIo,
   type WebDavScopeStatResult,
@@ -462,6 +463,93 @@ describe("WebDAV scope marker initialization", () => {
     expect(result.markerWritten).toBe(false);
     expect(fake.mkcolCalls).toHaveLength(0);
     expect(fake.putCalls).toHaveLength(0);
+  });
+
+  it("accepts a local vault rename and updates the marker name with If-Match", async () => {
+    const { fields, marker } = await localIdentity();
+    const oldName = buildWebDavScopeMarker({
+      vaultName: "OldVaultName",
+      scopeId: marker.scopeId,
+      createdAt: CREATED_AT,
+    });
+    const fake = new FakeWebDav({
+      collections: ["/Notes", "/Notes/.easy-sync"],
+      files: {
+        "/Notes/.easy-sync/scope.json": serializeWebDavScopeMarker(oldName),
+      },
+    });
+
+    const result = await ensureWebDavScopeMarker({
+      io: fake,
+      rootPath: "/Notes",
+      marker,
+      localStatePresent: true,
+      localStateMatchesScope: true,
+    });
+
+    expect(result.action).toBe("rename");
+    expect(result.mayWrite).toBe(true);
+    expect(result.markerWritten).toBe(true);
+    expect(fake.putCalls).toHaveLength(1);
+    expect(fake.putCalls[0]).toMatchObject({
+      path: "/Notes/.easy-sync/scope.json",
+      createOnly: false,
+      ifMatch: eTagOf(serializeWebDavScopeMarker(oldName)),
+    });
+    const updated = JSON.parse(fake.files.get("/Notes/.easy-sync/scope.json")!) as {
+      vaultName: string;
+      scopeId: string;
+      createdAt: string;
+    };
+    expect(updated).toMatchObject({
+      vaultName: "MyVault",
+      scopeId: marker.scopeId,
+      createdAt: oldName.createdAt,
+    });
+    expect(webDavScopeFieldsMatchCommittedScope(fields, webDavScopeFieldsToSyncScope(fields))).toBe(true);
+  });
+
+  it("accepts a local vault rename without writing when the marker has no strong ETag", async () => {
+    const { marker } = await localIdentity();
+    const oldName = buildWebDavScopeMarker({
+      vaultName: "OldVaultName",
+      scopeId: marker.scopeId,
+      createdAt: CREATED_AT,
+    });
+    const fake = new FakeWebDav({
+      collections: ["/Notes", "/Notes/.easy-sync"],
+      files: {
+        "/Notes/.easy-sync/scope.json": serializeWebDavScopeMarker(oldName),
+      },
+      omitETags: true,
+    });
+
+    const result = await ensureWebDavScopeMarker({
+      io: fake,
+      rootPath: "/Notes",
+      marker,
+      localStatePresent: true,
+      localStateMatchesScope: true,
+    });
+
+    expect(result.action).toBe("rename");
+    expect(result.mayWrite).toBe(true);
+    expect(result.markerWritten).toBe(false);
+    expect(fake.putCalls).toHaveLength(0);
+    expect(fake.files.get("/Notes/.easy-sync/scope.json")).toBe(
+      serializeWebDavScopeMarker(oldName),
+    );
+  });
+
+  it("only accepts a same-scope rename when the local committed scope matches the fields", async () => {
+    const { fields, marker } = await localIdentity();
+    const otherFields = await buildWebDavScopeFields({
+      endpoint: "https://dav.example.com/OtherNotes",
+      username: "alice",
+    });
+    expect(webDavScopeFieldsMatchCommittedScope(fields, null)).toBe(false);
+    expect(webDavScopeFieldsMatchCommittedScope(fields, webDavScopeFieldsToSyncScope(otherFields))).toBe(false);
+    expect(webDavScopeFieldsMatchCommittedScope(fields, webDavScopeFieldsToSyncScope(fields))).toBe(true);
   });
 });
 

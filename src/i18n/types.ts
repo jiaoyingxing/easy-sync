@@ -120,6 +120,8 @@ export interface LocaleStrings {
   "settings.webdav.connection.desc.connected": string;
   "settings.webdav.connection.desc.connectedInactive": string;
   "notice.webdav.needsConfirmation": string;
+  "notice.webdav.runtime.rootUnwritable": string;
+  "notice.webdav.runtime.ledgerUnrebuildable": string;
   "settings.webdav.connection.desc.failed": string;
   "settings.webdav.connection.button.login": string;
   "settings.webdav.connection.button.switch": string;
@@ -143,6 +145,8 @@ export interface LocaleStrings {
   "settings.webdav.rootPrefix.name": string;
   "settings.webdav.rootPrefix.existingContent": string;
   "settings.webdav.rootPrefix.otherVault": string;
+  "settings.webdav.rootPrefix.takeoverRequired": string;
+  "settings.webdav.rootPrefix.unverifiable": string;
   "settings.cloudConfig.save": string;
   "settings.cloudConfig.cancel": string;
   "settings.cloudConfig.saved": string;
@@ -1081,6 +1085,8 @@ export interface LocaleStrings {
   "syncView.failure.webdavListingIncomplete": string;
   "syncView.failure.webdavUploadLocked": string;
   "syncView.failure.webdavCapabilityInconclusive": string;
+  "syncView.failure.webdavCapabilityMissing": string;
+  "syncView.failure.webdavPayloadTooLarge": string;
   "syncView.failure.webdavUnsafeDelete": string;
   "syncView.failure.webdavRootMissing": string;
   "syncView.failure.remoteInvalidNameChar": string;

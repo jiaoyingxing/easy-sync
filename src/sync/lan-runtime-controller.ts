@@ -1,7 +1,10 @@
 import { describeError, type HostPlatformFacts } from "../obsidian-compat";
 import { sha256Hex } from "../crypto";
 import { lanAccelerationThresholdBytes } from "./lan-acceleration";
-import type { LanContentSource, LanSourceProvider } from "./lan-content-source";
+import type {
+  LanRuntimeCarrierPort,
+  LanSourceProvider,
+} from "./lan-content-source";
 import type { LanDiagnostics } from "./lan-diagnostics";
 import type { LanServeGateDeps } from "./lan-serve-gate";
 import type { LanSignalTransport } from "./lan-signaling";
@@ -12,36 +15,22 @@ import {
 } from "./lan-transfer-activity";
 import type { LanAutoConnectManager } from "./lan-auto-connect";
 import type { DiagnosticLogger } from "./diagnostic-logger";
-import type { DriveItem } from "./provider-types";
 import type { BaseFileEntry } from "./types";
 
 const KEY_LAN_PAIRING_SECRET = "easy-sync-lan-pairing-v1";
 
-interface LanCarrierPort {
-  setLanAcceleration?(config: { enabled: boolean; thresholdBytes: number } | null): void;
-  setLanDiagnostics(diagnostics: LanDiagnostics | null): void;
-  setLanContentSource(source: LanContentSource | null): void;
-  setLanSourceProvider(provider: LanSourceProvider | null): void;
-  prewarmLanSource(expectDownloads: boolean): void;
-  getDriveItemMetadata(
-    vaultName: string,
-    itemPath: string,
-  ): Promise<Pick<DriveItem, "eTag"> | null>;
-  whenPathUploadSettles?(filePath: string): Promise<void> | null;
-}
-
 interface LanWebDavConnection {
-  readonly provider: LanCarrierPort;
+  readonly provider: LanRuntimeCarrierPort;
   readonly client: unknown;
 }
 
 export interface LanSignalTransportFactories {
-  oneDrive: (client: LanCarrierPort, vaultName: string) => LanSignalTransport;
+  oneDrive: (client: LanRuntimeCarrierPort, vaultName: string) => LanSignalTransport;
   webDav: (client: unknown) => LanSignalTransport;
 }
 
 export interface LanRuntimeControllerPorts {
-  getOneDrive(): LanCarrierPort | null;
+  getOneDrive(): LanRuntimeCarrierPort | null;
   getWebDavConnection(): LanWebDavConnection | null;
   isWebDavActive(): boolean;
   isUnloaded(): boolean;
@@ -92,7 +81,7 @@ export class LanRuntimeController {
   }
 
   /** 当前活动云端的 WebDAV provider（未激活或未连接时 null，不触发引导）。 */
-  private activeWebDavProvider(): LanCarrierPort | null {
+  private activeWebDavProvider(): LanRuntimeCarrierPort | null {
     if (!this.ports.isWebDavActive()) return null;
     return this.ports.getWebDavConnection()?.provider ?? null;
   }
@@ -101,7 +90,7 @@ export class LanRuntimeController {
    * LAN 加速当前挂在哪朵云：按活动云端返回共享安装面；未就绪返回 null。
    * OneDriveClient 与 WebDavProvider 的 LAN 面同形（S2 接线 2026-11-29）。
    */
-  private carrier(): LanCarrierPort | null {
+  private carrier(): LanRuntimeCarrierPort | null {
     if (this.ports.isWebDavActive()) return this.activeWebDavProvider();
     return this.ports.getOneDrive();
   }
@@ -287,11 +276,11 @@ export class LanRuntimeController {
         this.ports.getScanner()?.shouldSyncPath(path) === true,
       readRemoteETag: async (path) => {
         // S2（2026-11-29）：按活动云端读。OneDrive 与 WebDAV 的合同方法同名
-        // （SyncProvider.getDriveItemMetadata），返回的都是该路径的远端 eTag；
+        // （SyncProviderV2.getRemoteItemMetadata），返回的都是该路径的远端 eTag；
         // 路径身份下 eTag 缺失／变化 → 拒绝服务，控制面路径由 shouldSyncPath 先挡。
         const carrier = this.carrier();
         if (carrier === null) return null;
-        const remote = await carrier.getDriveItemMetadata(
+        const remote = await carrier.getRemoteItemMetadata(
           this.ports.getVaultName(),
           path,
         );

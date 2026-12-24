@@ -117,14 +117,12 @@ function makeHost(input: {
   browserAttemptFailed?: boolean;
   pendingAuthUrl?: string | null;
   deviceAttempt?: Record<string, unknown> | null;
-  checkAuthStatus?: boolean;
   login?: ReturnType<typeof vi.fn>;
   beginDeviceCodeLogin?: ReturnType<typeof vi.fn>;
   cancelPendingLogin?: ReturnType<typeof vi.fn>;
 } = {}): {
   host: AuthEntryFlowHost;
   login: ReturnType<typeof vi.fn>;
-  checkAuthStatus: ReturnType<typeof vi.fn>;
   showNotice: ReturnType<typeof vi.fn>;
   pendingFlag: { value: boolean };
 } {
@@ -135,7 +133,6 @@ function makeHost(input: {
     pendingFlag.value = true;
     return Promise.resolve();
   });
-  const checkAuthStatus = vi.fn(() => input.checkAuthStatus ?? false);
   const showNotice = vi.fn();
   const auth = {
     isInitializing: input.isInitializing ?? false,
@@ -149,7 +146,6 @@ function makeHost(input: {
       isLoggedIn: input.isLoggedIn ?? false,
     },
     login,
-    checkAuthStatus,
     beginDeviceCodeLogin: input.beginDeviceCodeLogin
       ?? vi.fn().mockResolvedValue({}),
     cancelPendingLogin: input.cancelPendingLogin ?? vi.fn(),
@@ -166,7 +162,6 @@ function makeHost(input: {
       },
     },
     login,
-    checkAuthStatus,
     showNotice,
     pendingFlag,
   };
@@ -334,7 +329,6 @@ describe("handleAuthEntryAction", () => {
     const cancelPendingLogin = vi.fn();
     const { host, login } = makeHost({
       isPending: true,
-      checkAuthStatus: false,
       cancelPendingLogin,
     });
 
@@ -342,6 +336,17 @@ describe("handleAuthEntryAction", () => {
 
     expect(login).not.toHaveBeenCalled();
     expect(cancelPendingLogin).not.toHaveBeenCalled();
+  });
+
+  it("keeps a pending login waiting even if a legacy checkAuthStatus stub claims completion", async () => {
+    modalState.action = "dismiss";
+    const { host } = makeHost({ isPending: true });
+    (host.auth as unknown as { checkAuthStatus: () => boolean }).checkAuthStatus =
+      () => true;
+
+    await handleAuthEntryAction(host);
+
+    expect(modalState.opened).toBe(1);
   });
 
   it("reopens the failed waiting room after /me failed instead of treating isLoggedIn as ready", async () => {
@@ -385,7 +390,6 @@ describe("handleAuthEntryAction", () => {
     });
     const { host } = makeHost({
       isPending: true,
-      checkAuthStatus: false,
       login,
     });
 

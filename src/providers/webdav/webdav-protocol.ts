@@ -38,7 +38,7 @@ export const WEBDAV_SHARED_PROTOCOL_V2_PATH =
 export const WEBDAV_SHARED_PROTOCOL_V3_PATH =
   `${WEBDAV_CONTROL_DIRECTORY}/protocol-v3.json`;
 
-export type WebDavSharedProtocolSlot = "v2" | "v3";
+type WebDavSharedProtocolSlot = "v2" | "v3";
 
 export interface WebDavSharedSyncProtocolControlObject {
   id: string;

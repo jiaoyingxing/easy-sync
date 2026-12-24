@@ -36,7 +36,7 @@ import {
   localArchiveFilePathV1,
   writeLocalArchiveCopyV1,
 } from "./local-archive";
-import type { SyncProvider } from "./sync-provider";
+import type { SyncProviderV2 } from "./sync-provider";
 import {
   SyncActionType,
   type LocalFileEntry,
@@ -55,7 +55,7 @@ interface SelfSyncBundleOrderingHost {
 }
 
 /** 排序只需从云端读文件这一项能力。 */
-type SelfSyncBundleOrderingProvider = Pick<SyncProvider, "downloadFile">;
+type SelfSyncBundleOrderingProvider = Pick<SyncProviderV2, "downloadFile">;
 
 /**
  * 三件套冲突的证据排序器。

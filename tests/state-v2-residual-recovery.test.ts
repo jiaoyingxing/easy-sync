@@ -3319,20 +3319,22 @@ describe("V1 to V2 controlled production activation", () => {
       harness.state.activeV2RemoteScopeRecovery?.scopeBootstrap?.phase,
     ).toBe("confirmed");
 
-    let createAttempts = 0;
+    const beginFreshVaultScope = vi.fn().mockRejectedValueOnce(
+      new OneDriveError(
+        OneDriveErrorType.NetworkError,
+        "create response was lost",
+      ),
+    );
+    let createContinuationUsed = false;
     vi.mocked(harness.client.initVaultScope).mockImplementation(
       async (_vaultName, options) => {
+        // The second attempt continues the first create-only request
+        // idempotently after its answer was lost in this process.
         if (options?.createMissing === true) {
-          createAttempts++;
-          if (createAttempts === 1) {
-            throw new OneDriveError(
-              OneDriveErrorType.NetworkError,
-              "create response was lost",
-            );
-          }
+          createContinuationUsed = true;
           return createdScope;
         }
-        if (createAttempts >= 2) return createdScope;
+        if (createContinuationUsed) return createdScope;
         throw new OneDriveError(
           OneDriveErrorType.NotFound,
           "vault path missing",
@@ -3348,6 +3350,7 @@ describe("V1 to V2 controlled production activation", () => {
     harness.executor.setVaultNameFollowing({
       evaluate: vi.fn().mockResolvedValue({ kind: "proceed" }),
       transferMissingVaultRegistration,
+      beginFreshVaultScope,
     } as never);
     (harness.client as unknown as { vaultNaming?: unknown }).vaultNaming = {};
     const originalGetDriveItemMetadataById =
@@ -3410,12 +3413,12 @@ describe("V1 to V2 controlled production activation", () => {
     );
 
     expect(recovered.success).toBe(true);
+    expect(beginFreshVaultScope).toHaveBeenCalledOnce();
     expect(
       vi.mocked(harness.client.initVaultScope).mock.calls.filter(
         ([, options]) => options?.createMissing === true,
       ),
-    ).toHaveLength(2);
-    expect(createAttempts).toBe(2);
+    ).toHaveLength(1);
     expect(restoreCreated).toHaveBeenCalledWith(
       "testVault",
       createdScope,
@@ -3432,6 +3435,91 @@ describe("V1 to V2 controlled production activation", () => {
       nextVaultId: "vault-created",
       nextName: "testVault",
     });
+    expectNoFileMutations(harness.mutations);
+  });
+
+  it("keeps a definite create failure out of idempotent adoption, then stops an occupied retry without transferring", async () => {
+    const harness = makeHarness();
+    await harness.state.load();
+    expect((await harness.executor.run(
+      "manual",
+      {},
+      false,
+      undefined,
+      { activateV2State: true },
+    )).success).toBe(true);
+    harness.clearSharedProtocolForRecoveredScope();
+    (harness.client as unknown as {
+      restoreVaultScopeByIdentity: ReturnType<typeof vi.fn>;
+    }).restoreVaultScopeByIdentity = vi.fn().mockRejectedValue(
+      new OneDriveError(OneDriveErrorType.NotFound, "committed scope missing", 404),
+    );
+    vi.mocked(harness.client.initVaultScope).mockRejectedValue(
+      new OneDriveError(OneDriveErrorType.NotFound, "vault path missing", 404),
+    );
+    const awaiting = await harness.executor.run(
+      "manual",
+      { onConfirmThreshold: vi.fn(async () => false) },
+    );
+    expect(awaiting.message).toBe("result.v2RemoteRepositoryMissing");
+    await harness.state.confirmV2RemoteScopeNewRepository(80);
+    const beginFreshVaultScope = vi.fn()
+      .mockRejectedValueOnce(new OneDriveError(
+        OneDriveErrorType.ServerError,
+        "server refused create",
+        500,
+      ))
+      .mockResolvedValueOnce({
+        kind: "name-unavailable",
+        reason: "claimed",
+      });
+    const transferMissingVaultRegistration = vi.fn();
+    harness.executor.setVaultNameFollowing({
+      evaluate: vi.fn().mockResolvedValue({ kind: "proceed" }),
+      transferMissingVaultRegistration,
+      beginFreshVaultScope,
+    } as never);
+    (harness.client as unknown as { vaultNaming?: unknown }).vaultNaming = {};
+    const restrict = vi.mocked(harness.client.restoreVaultScopeByIdentity);
+    restrict.mockClear();
+    vi.mocked(harness.client.initVaultScope).mockClear();
+
+    const definiteFailure = await harness.executor.run(
+      "manual",
+      {},
+      false,
+      undefined,
+      { recoverV2RemoteScope: true },
+    );
+
+    expect(definiteFailure.success).toBe(false);
+    expect(definiteFailure.firstRemoteScopeNameUnavailable).toBeUndefined();
+    expect(beginFreshVaultScope).toHaveBeenCalledOnce();
+    expect(
+      vi.mocked(harness.client.initVaultScope).mock.calls.filter(
+        ([, options]) => options?.createMissing === true,
+      ),
+    ).toHaveLength(0);
+
+    const stopped = await harness.executor.run(
+      "manual",
+      {},
+      false,
+      undefined,
+      { recoverV2RemoteScope: true },
+    );
+
+    expect(stopped.success).toBe(false);
+    expect(stopped.firstRemoteScopeNameUnavailable).toBe(true);
+    expect(beginFreshVaultScope).toHaveBeenCalledTimes(2);
+    expect(transferMissingVaultRegistration).not.toHaveBeenCalled();
+    expect(restrict).not.toHaveBeenCalled();
+    expect(
+      vi.mocked(harness.client.initVaultScope).mock.calls.filter(
+        ([, options]) => options?.createMissing === true,
+      ),
+    ).toHaveLength(0);
+    expect(harness.state.hasV2RemoteScopeRecovery).toBe(true);
     expectNoFileMutations(harness.mutations);
   });
 

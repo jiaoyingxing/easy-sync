@@ -4,7 +4,7 @@ import { OneDriveClient } from "../src/onedrive/client";
 
 /**
  * B1 能力合同门：钉住 OneDrive 声明的 14 位能力（名字、取值、冻结）与
- * `SyncProvider.capabilities` 的 getter 形态。表里的名字与取值是本测试
+ * `SyncProviderV2.profile.capabilities` 的 getter 形态。表里的名字与取值是本测试
  * 自带的独立字面量——**不从源码常量反推**，否则源码漂移会被同源断言掩盖。
  * 三个负例复用本地 `expectCapabilities`，证明检查函数不是恒真。
  */

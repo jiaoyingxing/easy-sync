@@ -458,7 +458,7 @@ describe("blocked upload evidence wiring through the executor (C2 + C8)", () => 
   });
 });
 
-describe("OneDriveClient.listDriveItemVersionsById", () => {
+describe("OneDriveClient.listRemoteItemVersionsById", () => {
   const readBody = (value: unknown) =>
     JSON.stringify({ value });
 
@@ -476,7 +476,7 @@ describe("OneDriveClient.listDriveItemVersionsById", () => {
     } as never);
     const client = new OneDriveClient(async () => "token");
 
-    const versions = await client.listDriveItemVersionsById(
+    const versions = await client.listRemoteItemVersionsById(
       "main-js-id",
       "blockedRecoveryVersionHistory",
     );
@@ -503,7 +503,7 @@ describe("OneDriveClient.listDriveItemVersionsById", () => {
       text: "",
       arrayBuffer: new ArrayBuffer(0),
     } as never);
-    await expect(client.listDriveItemVersionsById("gone-id"))
+    await expect(client.listRemoteItemVersionsById("gone-id"))
       .resolves.toEqual([]);
 
     requestSpy.mockResolvedValue({
@@ -513,7 +513,7 @@ describe("OneDriveClient.listDriveItemVersionsById", () => {
       text: "",
       arrayBuffer: new ArrayBuffer(0),
     } as never);
-    await expect(client.listDriveItemVersionsById("odd-id"))
+    await expect(client.listRemoteItemVersionsById("odd-id"))
       .resolves.toEqual([]);
     requestSpy.mockRestore();
   });
@@ -524,7 +524,7 @@ describe("OneDriveClient.listDriveItemVersionsById", () => {
       .mockRejectedValue(new Error("network down"));
     const client = new OneDriveClient(async () => "token");
 
-    await expect(client.listDriveItemVersionsById("busy-id"))
+    await expect(client.listRemoteItemVersionsById("busy-id"))
       .rejects.toBeInstanceOf(OneDriveError);
     requestSpy.mockRestore();
   });

@@ -2,9 +2,8 @@
  * WebDAV provider（W2a 合同面）。
  *
  * 把已落地的 `WebDavClient`（PROPFIND 元数据、条件更新、安全新建、MOVE 拒绝
- * 覆盖）与安全的控制面路径判定映射到引擎的 `SyncProvider` 43 方法合同面。
- * 本切片只交 provider 与测试，不接 `src/main.ts`／`src/sync`／引擎，也不做
- * 设置 UI；身份账本与引擎接线属于 W2b。
+ * 覆盖）与安全的控制面路径判定映射到引擎的 `SyncProviderV2` 合同面；身份
+ * 账本、删除／改名／移动与快速路径都由本实现接入引擎。
  *
  * ID 映射（W2a 约定，W2b2a 修正 `getFileMetadata.driveId`）：
  * - 条目 ID＝规范化 vault 相对路径（无前导 `/`），根 ID＝`"/"`；
@@ -35,13 +34,12 @@ import type {
   ProviderProfile,
   ProviderProtocolWritesGroup,
   ProviderResumableDownloadGroup,
-  SyncProvider,
+  SyncProviderV2,
 } from "../../sync/sync-provider";
 import type {
   DeltaPageCallback,
   DeltaResponse,
   DriveItem,
-  DriveItemVersion,
   OneDriveMetadataReason,
   RemoteItem,
   RemoteItemVersion,
@@ -53,6 +51,7 @@ import type {
 import type {
   LanContentHint,
   LanContentSource,
+  LanRuntimeCarrierPort,
   LanSourceProvider,
 } from "../../sync/lan-content-source";
 import { pickLanSourceForDownload } from "../../sync/lan-content-source";
@@ -97,9 +96,12 @@ import {
   WEBDAV_CONTROL_DIRECTORY,
 } from "./webdav-scope";
 import {
+  bindIdentity,
   idForPath,
+  IdentityLedgerConflictError,
   loadIdentityLedger,
   moveIdentity,
+  removeIdentity,
   saveIdentityLedger,
 } from "./webdav-identity-ledger";
 import {
@@ -358,7 +360,7 @@ export class WebDavCapabilityMissingError extends RemoteError {
   }
 }
 
-export interface WebDavProviderOptions {
+interface WebDavProviderOptions {
   /** 已 `initialize()` 的安全客户端；capabilities 必须非 null。 */
   readonly client: WebDavClient;
   /** 条目与 scope 的 drive 身份；缺省取 `new URL(client.endpoint).origin`
@@ -366,6 +368,10 @@ export interface WebDavProviderOptions {
   readonly driveId?: string;
   /** 上传回读缺 mtime 时的合成时钟；缺省 `new Date()`。 */
   readonly now?: () => Date;
+  /** 从画像缓存恢复的 413 学习上界（最小失败大小减一）；不来自探针。 */
+  readonly learnedSinglePutLimitBytes?: number;
+  /** 本次 413 把上界压得更低时通知调用方持久化；回调失败不改变上传结果。 */
+  readonly onSinglePutLimitLearned?: (limitBytes: number) => void;
 }
 
 /** WebDAV 409 on a write means the parent collection is missing; only that
@@ -381,16 +387,22 @@ function isWebDavRangeNotSatisfiable(error: unknown): boolean {
 }
 
 /**
- * WebDAV 的 `SyncProvider` 实现（W2a）。
+ * WebDAV 的 `SyncProviderV2` 实现。
  *
- * 只做合同面映射：扫描用 Depth 1 BFS，元数据用 PROPFIND，传输走安全客户端；
- * 不接 planner／executor，不实现身份账本或删除语义。
+ * 负责合同面映射：扫描用 Depth 1 BFS，元数据用 PROPFIND，传输走安全客户端；
+ * 同步规划、执行时序与状态写入仍由引擎持有。
  */
-export class WebDavProvider implements SyncProvider {
+export class WebDavProvider
+  implements SyncProviderV2, LanRuntimeCarrierPort {
   private readonly client: WebDavClient;
   private readonly driveId: string;
   private readonly now: () => Date;
   private readonly sharedProtocol: WebDavSharedProtocolStore;
+  /** 运行期从 413 学到的最小失败文件大小减一；null＝尚未学到。 */
+  private learnedSinglePutLimitBytes: number | null;
+  private readonly onSinglePutLimitLearned:
+    | ((limitBytes: number) => void)
+    | null;
   private abortSignal: AbortSignal | null = null;
   /** 本机是否已确认当前账本内容；构造期 fail-closed 为 false（W2b-2）。 */
   private identityLedgerTrusted = false;
@@ -398,6 +410,25 @@ export class WebDavProvider implements SyncProvider {
   private fastPathIdentityObservation: CachedIdentityLedgerObservation | null = null;
   /** Last real identity observation, used by the off-path manifest publication. */
   private lastIdentityObservation: CachedIdentityLedgerObservation | null = null;
+  /**
+   * Successful local file mutations not yet written to the identity ledger.
+   *
+   * Binding every file eagerly would add a GET+PUT ledger round trip per
+   * upload, and two concurrent uploads would race each other's If-Match.
+   * These path sets are therefore flushed as one conditional update the next
+   * time the ledger is read (planning or manifest publication). Failures are
+   * best-effort and never fail the sync that produced them: the ledger is a
+   * sidecar, not data authority.
+   */
+  private pendingIdentityBinds = new Set<string>();
+  /**
+   * path → 记录移除时已观察到的 uuid。刷新时只移除仍指向该 uuid 的路径；
+   * 其他设备若已在同一路径建立新文件并写入新 uuid，不得按路径误删。
+   */
+  private pendingIdentityRemovals = new Map<string, string>();
+  private identityFlushInFlight:
+    | Promise<CachedIdentityLedgerObservation | null>
+    | null = null;
   /**
    * Collections this provider already ensured during the current run.
    *
@@ -432,6 +463,13 @@ export class WebDavProvider implements SyncProvider {
     this.driveId = options.driveId ?? new URL(options.client.endpoint).origin;
     this.now = options.now ?? (() => new Date());
     this.sharedProtocol = new WebDavSharedProtocolStore(this.client);
+    const learned = options.learnedSinglePutLimitBytes;
+    this.learnedSinglePutLimitBytes = learned !== undefined
+      && Number.isSafeInteger(learned)
+      && learned >= 0
+      ? learned
+      : null;
+    this.onSinglePutLimitLearned = options.onSinglePutLimitLearned ?? null;
     // 构造期 fail-closed：未 initialize() 的 client 不允许进入合同面。
     void this.capabilities;
   }
@@ -445,17 +483,21 @@ export class WebDavProvider implements SyncProvider {
   /**
    * 刀 7.2：静态能力面，从动态 `capabilities` getter 现算。
    *
-   * `conditionalDelete` 与 `singlePutLimitBytes` 直接读探针结果，每次访问都
-   * 重新求值；不得缓存——客户端可能在能力探针失败后重试，缓存会把一次失败
-   * 固化成整轮的错误策略。
+   * `conditionalDelete` 直接读探针结果；`singlePutLimitBytes` 取平台档位与
+   * 运行期从 413 学到的保守上界（最小失败大小减一）的较小者。两者每次访问
+   * 都重新求值，不得缓存——客户端可能在能力探针失败后重试，缓存会把一次
+   * 失败固化成整轮的错误策略。
    */
   get profile(): ProviderProfile {
     const capabilities = this.capabilities;
+    const singlePutLimitBytes = this.learnedSinglePutLimitBytes === null
+      ? capabilities.maxSinglePutBytes
+      : Math.min(capabilities.maxSinglePutBytes, this.learnedSinglePutLimitBytes);
     return {
       identity: "path",
       changeFeed: "full-scan",
       conditionalDelete: capabilities.conditionalDelete,
-      singlePutLimitBytes: capabilities.maxSinglePutBytes,
+      singlePutLimitBytes,
       fileMove: "by-path",
       byteSignal: "whole-body",
       capabilities,
@@ -487,11 +529,10 @@ export class WebDavProvider implements SyncProvider {
     };
   }
 
-  /** 刀 7.3：WebDAV 请求／列表／重试诊断与能力快照。 */
+  /** 刀 7.3：WebDAV 请求／列表／重试诊断。能力快照在 profile 上。 */
   get diagnostics(): ProviderDiagnosticsGroup {
     return {
       roundStats: () => this.webDavRoundStats(),
-      capabilities: this.capabilities,
     };
   }
 
@@ -528,6 +569,8 @@ export class WebDavProvider implements SyncProvider {
   get resumableDownload(): ProviderResumableDownloadGroup {
     return {
       downloadToPath: (...args) => this.downloadFileResumableToPath(...args),
+      cleanupResumeSidecar: (localPath, adapter) =>
+        this.cleanupResumableSidecar(localPath, adapter),
     };
   }
 
@@ -657,14 +700,6 @@ export class WebDavProvider implements SyncProvider {
     return await this.metadataAt(itemPath);
   }
 
-  /** @deprecated 使用 `getRemoteItemMetadata`；本名保留委托一个版本。 */
-  async getDriveItemMetadata(
-    vaultName: string,
-    itemPath: string,
-  ): Promise<DriveItem | null> {
-    return await this.getRemoteItemMetadata(vaultName, itemPath);
-  }
-
   async getDriveItemMetadataById(
     driveItemId: string,
     _metadataReason?: OneDriveMetadataReason,
@@ -679,24 +714,11 @@ export class WebDavProvider implements SyncProvider {
     return [];
   }
 
-  /** @deprecated 使用 `listRemoteItemVersionsById`；本名保留委托一个版本。 */
-  async listDriveItemVersionsById(
-    driveItemId: string,
-    metadataReason?: OneDriveMetadataReason,
-  ): Promise<DriveItemVersion[]> {
-    return await this.listRemoteItemVersionsById(driveItemId, metadataReason);
-  }
-
   async restoreDeletedRemoteItemById(driveItemId: string): Promise<void> {
     throw new WebDavCapabilityMissingError(
-      "restoreDeletedDriveItemById",
+      "restoreDeletedRemoteItemById",
       driveItemId,
     );
-  }
-
-  /** @deprecated 使用 `restoreDeletedRemoteItemById`；本名保留委托一个版本。 */
-  async restoreDeletedDriveItemById(driveItemId: string): Promise<void> {
-    return await this.restoreDeletedRemoteItemById(driveItemId);
   }
 
   async getFileMetadataByPaths(
@@ -903,8 +925,20 @@ export class WebDavProvider implements SyncProvider {
     driveItemId?: string,
   ): Promise<UploadResult> {
     const totalBytes = content.byteLength;
-    const singlePutLimit = this.capabilities.maxSinglePutBytes;
-    if (totalBytes > singlePutLimit) {
+    const singlePutLimit = this.profile.singlePutLimitBytes;
+    if (singlePutLimit !== undefined && totalBytes > singlePutLimit) {
+      if (this.learnedSinglePutLimitBytes !== null) {
+        // 已学到的服务器上界：同一轮里早就排上队的更大文件仍可能走到这里。
+        // 不发请求，按与真实 413 相同的中性失败交出（下一轮由 planner 跳过），
+        // 不把它误报成平台档位或内部异常。
+        throw new RemoteError(
+          RemoteErrorType.Unknown,
+          `WebDAV upload is ${totalBytes} bytes, above the learned server single-PUT limit of ${singlePutLimit} bytes`,
+          413,
+          null,
+          "webdav-payload-too-large",
+        );
+      }
       throw new WebDavUploadTooLargeError(totalBytes, singlePutLimit);
     }
     if (!this.temporaryCleanupDone) {
@@ -928,7 +962,7 @@ export class WebDavProvider implements SyncProvider {
     // OpenList returned `423 webdav: locked` for MKCOL as well as PUT.
     for (let attempt = 0; ; attempt++) {
       try {
-        return await this.uploadFileAttempt(
+        const uploaded = await this.uploadFileAttempt(
           targetId,
           parentId,
           bytes,
@@ -936,6 +970,8 @@ export class WebDavProvider implements SyncProvider {
           eTag,
           onProgress,
         );
+        this.queueIdentityBind(targetId);
+        return uploaded;
       } catch (error) {
         // OpenList's Quark driver can answer a create with 500 after the
         // object was already written. A same-size file at the target is the
@@ -950,8 +986,15 @@ export class WebDavProvider implements SyncProvider {
           const recovered = await this.recoverAmbiguousCreate(targetId, totalBytes);
           if (recovered !== null) {
             onProgress?.(totalBytes, totalBytes);
+            this.queueIdentityBind(targetId);
             return recovered;
           }
+        }
+        if (
+          error instanceof RemoteError
+          && (error.statusCode === 413 || error.graphCode === "webdav-payload-too-large")
+        ) {
+          this.learnSinglePutLimitFromServer(totalBytes);
         }
         const delayMs = webDavUploadRetryDelayMs(error, attempt);
         if (delayMs === null) throw webDavUploadExhaustedError(error);
@@ -965,6 +1008,26 @@ export class WebDavProvider implements SyncProvider {
         await new Promise<void>((resolve) =>
           compatSetTimeout(() => resolve(), delayMs));
       }
+    }
+  }
+
+  /**
+   * 服务器回了 413：它不说真实上限，只能把这次文件大小作为上界。
+   *
+   * 跳过阈值是“最小已失败大小减一”，因此只有不小于已失败文件的上传才会被
+   * 规划跳过，不会猜一个更小、可能误伤可用文件的数字；后续更小的 413 会
+   * 继续下调。只在真的压低了上界时通知持久化；无回调也会在本会话生效。
+   */
+  private learnSinglePutLimitFromServer(failedBytes: number): void {
+    if (!Number.isFinite(failedBytes) || failedBytes <= 0) return;
+    const upperBound = Math.floor(failedBytes) - 1;
+    const previous = this.learnedSinglePutLimitBytes;
+    if (previous !== null && previous <= upperBound) return;
+    this.learnedSinglePutLimitBytes = Math.max(0, upperBound);
+    try {
+      this.onSinglePutLimitLearned?.(this.learnedSinglePutLimitBytes);
+    } catch {
+      // 学习是优化；持久化回调失败不能替换或掩盖原始上传错误。
     }
   }
 
@@ -1107,8 +1170,7 @@ export class WebDavProvider implements SyncProvider {
   }
 
   /**
-   * 桌面 WebDAV 大文件的可续传下载（W6 C2；执行器接线在 C3，本方法暂不接
-   * `SyncProvider` 合同面）。
+   * 桌面 WebDAV 大文件的可续传下载（经 `resumableDownload` 能力组接入执行器）。
    *
    * `localPath` 就是 `.part` 载体：每块 Range 读取后 append，成功时整文件落
    * 在 `localPath`，调用方再走既有提交门。`<localPath>.resume.json` 记录强
@@ -1120,7 +1182,9 @@ export class WebDavProvider implements SyncProvider {
    * 「丢弃前缀从 0 重来」处理；416 在 0 起点仍出现时退回整包。
    *
    * 失败时保留已完成的 `.part` 与侧车（取消也是）；最终大小／哈希／远端
-   * eTag 复核不过时删除两者——坏前缀不能续。
+   * eTag 复核不过时删除两者——坏前缀不能续。成功返回时 `.part` 与侧车都保留，
+   * 由执行器在真正落位后调用 `cleanupResumeSidecar` 删侧车；提交失败／守卫失败
+   * 等非成功出口两者都留给下一轮续传。
    */
   async downloadFileResumableToPath(
     _vaultName: string,
@@ -1309,8 +1373,8 @@ export class WebDavProvider implements SyncProvider {
         "webdav-resumable-source-changed",
       );
     }
-    // 成功：只删侧车，`.part` 留在 localPath 交给执行器提交。
-    await this.removePathQuietly(adapter, sidecarPath);
+    // 成功：`.part` 与侧车都留给执行器；提交门消费 `.part` 后由
+    // `cleanupResumeSidecar` 删侧车，失败／取消出口则两者都保留供下一轮续传。
     onProgress?.(total, total);
     return { size: total, hash };
   }
@@ -1418,6 +1482,17 @@ export class WebDavProvider implements SyncProvider {
   ): Promise<void> {
     await this.removePathQuietly(adapter, localPath);
     await this.removePathQuietly(adapter, sidecarPath);
+  }
+
+  /**
+   * 执行器真正落位成功后清理续传侧车；`.part` 已由提交门消费，这里只删侧车。
+   * 清理失败只当已清理（陈旧侧车下次会被 provider 的 reset 路径清掉）。
+   */
+  private async cleanupResumableSidecar(
+    localPath: string,
+    adapter: DataAdapter,
+  ): Promise<void> {
+    await this.removePathQuietly(adapter, `${localPath}${WEBDAV_RESUME_SIDECAR_SUFFIX}`);
   }
 
   private async removePathQuietly(adapter: DataAdapter, path: string): Promise<void> {
@@ -1682,10 +1757,12 @@ export class WebDavProvider implements SyncProvider {
    * 删除单个文件或空集合。
    *
    * 用户数据必须带调用方复核过的 ETag：文件在支持条件删除的服务器上直接
-   * `If-Match`；不支持时退化为 PROPFIND 复核后 DELETE（check-then-delete，
-   * 设计允许的降级路径）。集合只允许删空壳；坚果云一类没有条件删除能力的
-   * 服务器拒绝删除集合并保留空壳（`webdav-collection-delete-unavailable`），
-   * 由 W3 引擎按「内容已删、空集合保留」结算，不在此处做无条件 DELETE。
+   * 按 `deleteStrategy` 走 `If-Match`／`If`／文件 LOCK。集合只允许删空壳，且
+   * 只认 ETag 类条件删除：坚果云一类没有条件删除能力的服务器，以及
+   * `conditionalDelete` 只因文件级 LOCK 为真（`deleteStrategy="lock"`）的
+   * 服务器，都拒绝删除集合并保留空壳（`webdav-collection-delete-unavailable`），
+   * 由 W3 引擎按「内容已删、空集合保留」结算，不在此处做无条件或集合 LOCK
+   * DELETE。
    */
   async deleteItem(
     _vaultName: string,
@@ -1706,10 +1783,16 @@ export class WebDavProvider implements SyncProvider {
 
     try {
       if (stat.kind === "collection") {
-        if (!this.capabilities.conditionalDelete) {
-          // No conditional collection DELETE: prove the shell is empty but do
-          // not send DELETE. The engine settles "content deleted, empty
-          // collection retained" and remembers the shell in plugin data.
+        // Collection DELETE only accepts ETag-class evidence. `conditionalDelete`
+        // can be true solely because file-level LOCK was proven (2026-12-22.02);
+        // no collection-level lock was ever probed. Treat that like "no
+        // conditional collection DELETE": prove the shell is empty but do not
+        // send DELETE. The engine settles "content deleted, empty collection
+        // retained" and remembers the shell in plugin data.
+        const deleteStrategy = this.client.protocol?.deleteStrategy;
+        const etagConditionalDelete = this.profile.conditionalDelete
+          && (deleteStrategy === "if-match" || deleteStrategy === "webdav-if");
+        if (!etagConditionalDelete) {
           const children = await this.client.list(this.clientPath(id));
           if (!children.complete || children.length > 0) {
             throw new WebDavUnsafeDeleteError(
@@ -1753,6 +1836,9 @@ export class WebDavProvider implements SyncProvider {
         "webdav-delete-readback",
       );
     }
+    // Only files participate in the uuid ledger (folders have no stable
+    // identity); queue the removal only after the absence readback above.
+    if (stat.kind === "file") this.queueIdentityRemoval(id);
   }
 
   /**
@@ -1821,6 +1907,14 @@ export class WebDavProvider implements SyncProvider {
    */
   async readVerifiedIdentityLedger(): Promise<Record<string, string> | null> {
     if (!this.identityLedgerTrusted) return null;
+    const flushed = await this.flushPendingIdentityLedger();
+    if (flushed !== null) {
+      // 本轮已把待办合并写进账本（或确认过无需写）：直接用这次读到的观察，
+      // 不再额外 load 一次，避免稳态轮多列一遍控制目录。
+      return flushed.state === "verified" && flushed.entries !== null
+        ? { ...flushed.entries }
+        : null;
+    }
     if (this.fastPathIdentityObservation !== null) {
       return this.fastPathIdentityObservation.state === "verified"
         && this.fastPathIdentityObservation.entries !== null
@@ -1864,13 +1958,6 @@ export class WebDavProvider implements SyncProvider {
   }
 
   /**
-   * This provider identifies files by their current path: a rename performed by
-   * another client is indistinguishable from delete + create. The planner uses
-   * this to keep one-way cloud deletions as confirmation rows (2026-11-28 B).
-   */
-  readonly usesPathIdentity = true;
-
-  /**
    * Ledger facts for the local trust decision (W2b-2).
    *
    * Unlike `readVerifiedIdentityLedger`, this ignores the current trust state on
@@ -1884,6 +1971,8 @@ export class WebDavProvider implements SyncProvider {
     readonly entries: Record<string, string> | null;
     readonly eTag: string | null;
   }> {
+    const flushed = await this.flushPendingIdentityLedger();
+    if (flushed !== null) return { ...flushed };
     if (this.fastPathIdentityObservation !== null) {
       return { ...this.fastPathIdentityObservation };
     }
@@ -1891,6 +1980,152 @@ export class WebDavProvider implements SyncProvider {
     const observation = identityObservationOf(loaded);
     this.lastIdentityObservation = observation;
     return observation;
+  }
+
+  /**
+   * Flush file bindings/removals recorded after successful local mutations.
+   *
+   * One conditional update covers the whole batch; a 412 (another device
+   * wrote the ledger) is retried once against the freshly read copy. A failed
+   * flush leaves the pending sets for the next read and returns without
+   * throwing: the ledger is a recovery hint, never authority over user data.
+   */
+  private async flushPendingIdentityLedger(): Promise<
+    CachedIdentityLedgerObservation | null
+  > {
+    if (
+      this.pendingIdentityBinds.size === 0
+      && this.pendingIdentityRemovals.size === 0
+    ) return null;
+    if (this.identityFlushInFlight !== null) {
+      return await this.identityFlushInFlight;
+    }
+    const run = this.runIdentityLedgerFlush().finally(() => {
+      this.identityFlushInFlight = null;
+    });
+    this.identityFlushInFlight = run;
+    return await run;
+  }
+
+  private async runIdentityLedgerFlush(): Promise<
+    CachedIdentityLedgerObservation | null
+  > {
+    const removals = [...this.pendingIdentityRemovals.entries()];
+    const binds = [...this.pendingIdentityBinds];
+    if (removals.length === 0 && binds.length === 0) return null;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      let loaded: Awaited<ReturnType<typeof loadIdentityLedger>>;
+      try {
+        loaded = await loadIdentityLedger(this.client);
+      } catch {
+        return null;
+      }
+      if (loaded.state === "unavailable") return null;
+      if (
+        loaded.state !== "verified"
+        || loaded.ledger === null
+        || loaded.eTag === null
+        || !loaded.canUpdate
+      ) {
+        // read-only / missing / corrupt cannot be updated safely here; keep
+        // the pending sets empty so a permanent condition does not retry
+        // forever. The next ledger read/rebuild settles from remote truth.
+        this.clearPendingIdentityOperations(removals, binds);
+        const observation = identityObservationOf(loaded);
+        this.lastIdentityObservation = observation;
+        return observation;
+      }
+      let next = loaded.ledger;
+      try {
+        for (const [path, expectedId] of removals) {
+          const id = idForPath(next, path);
+          if (id !== null && id === expectedId) next = removeIdentity(next, id);
+        }
+        for (const path of binds) {
+          if (idForPath(next, path) === null) next = bindIdentity(next, path);
+        }
+      } catch {
+        this.clearPendingIdentityOperations(removals, binds);
+        return identityObservationOf(loaded);
+      }
+      if (sameIdentityEntries(next.entries, loaded.ledger.entries)) {
+        this.clearPendingIdentityOperations(removals, binds);
+        const observation = identityObservationOf(loaded);
+        this.lastIdentityObservation = observation;
+        return observation;
+      }
+      try {
+        const saved = await saveIdentityLedger(this.client, next, {
+          kind: "update",
+          eTag: loaded.eTag,
+        });
+        this.clearPendingIdentityOperations(removals, binds);
+        this.fastPathIdentityObservation = null;
+        this.lastIdentityObservation = {
+          state: saved.state,
+          canUpdate: saved.canUpdate,
+          entries: saved.state === "verified"
+            ? { ...saved.ledger.entries }
+            : null,
+          eTag: saved.eTag,
+        };
+        return { ...this.lastIdentityObservation };
+      } catch (error) {
+        if (error instanceof IdentityLedgerConflictError && attempt === 0) {
+          continue;
+        }
+        return null;
+      }
+    }
+    return null;
+  }
+
+  private clearPendingIdentityOperations(
+    removals: readonly (readonly [string, string])[],
+    binds: readonly string[],
+  ): void {
+    for (const [path] of removals) this.pendingIdentityRemovals.delete(path);
+    for (const path of binds) this.pendingIdentityBinds.delete(path);
+  }
+
+  private queueIdentityBind(path: string): void {
+    if (isWebDavControlPlanePath(this.client.rootPath, this.clientPath(path))) {
+      return;
+    }
+    this.pendingIdentityBinds.add(path);
+  }
+
+  private queueIdentityRemoval(path: string): void {
+    if (isWebDavControlPlanePath(this.client.rootPath, this.clientPath(path))) {
+      return;
+    }
+    this.pendingIdentityBinds.delete(path);
+    const expectedId = this.knownIdentityIdForPath(path);
+    if (expectedId !== null) this.pendingIdentityRemovals.set(path, expectedId);
+    else this.pendingIdentityRemovals.delete(path);
+  }
+
+  private queueIdentityMove(from: string, to: string): void {
+    this.pendingIdentityBinds.delete(from);
+    this.pendingIdentityBinds.add(to);
+    const expectedId = this.knownIdentityIdForPath(from);
+    if (expectedId !== null) this.pendingIdentityRemovals.set(from, expectedId);
+    else this.pendingIdentityRemovals.delete(from);
+  }
+
+  /**
+   * The uuid this device last observed for a path. A delayed removal only
+   * applies to that exact binding; without an observation it stays hands-off.
+   */
+  private knownIdentityIdForPath(path: string): string | null {
+    const entries = this.lastIdentityObservation?.entries
+      ?? this.fastPathIdentityObservation?.entries
+      ?? null;
+    if (entries === null) return null;
+    for (const [id, boundPath] of Object.entries(entries)) {
+      if (boundPath === path) return id;
+    }
+    return null;
   }
 
   async downloadBaseline(_vaultName: string): Promise<string | null> {
@@ -2289,7 +2524,7 @@ export class WebDavProvider implements SyncProvider {
       await this.client.moveFile(
         this.clientPath(sourceId),
         this.clientPath(targetId),
-        { ifMatch: reviewedETag },
+        { ifMatch: reviewedETag, kind: source.kind },
       );
     } catch (error) {
       throw this.mutationError(targetId, error);
@@ -2333,6 +2568,7 @@ export class WebDavProvider implements SyncProvider {
       );
     }
     await this.rebindIdentityOnMove(sourceId, targetId);
+    this.queueIdentityMove(sourceId, targetId);
     return this.toDriveItem(target, targetId);
   }
 
@@ -2667,6 +2903,19 @@ function identityObservationOf(
   };
 }
 
+/** Entry-map equality for skipping a no-op ledger write after a move rebind. */
+function sameIdentityEntries(
+  left: Readonly<Record<string, string>>,
+  right: Readonly<Record<string, string>>,
+): boolean {
+  const leftKeys = Object.keys(left);
+  if (leftKeys.length !== Object.keys(right).length) return false;
+  for (const key of leftKeys) {
+    if (left[key] !== right[key]) return false;
+  }
+  return true;
+}
+
 /**
  * Run `worker` over `items` with at most `limit` calls in flight.
  *
@@ -2716,8 +2965,8 @@ async function mapWithConcurrency<T, R>(
 }
 
 // ---- 编译期合同断言 ----
-// WebDavProvider 必须持续可赋值给 SyncProvider：任一合同方法漂移时这里编译红。
-type WebDavProviderImplementsSyncProvider = WebDavProvider extends SyncProvider
+// WebDavProvider 必须持续可赋值给 SyncProviderV2：任一合同方法漂移时这里编译红。
+type WebDavProviderImplementsSyncProvider = WebDavProvider extends SyncProviderV2
   ? true
   : never;
 const webDavProviderImplementsSyncProvider: WebDavProviderImplementsSyncProvider =

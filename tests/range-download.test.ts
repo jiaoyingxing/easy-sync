@@ -862,7 +862,11 @@ describe("range stream adaptive observations (G3)", () => {
    *  request; `connectionRecovered` serves half a window then rejects with
    *  ECONNRESET on each window's first attempt, and serves the retried
    *  sub-range normally. */
-  function makeAdaptiveServer(source: Uint8Array, mode: AdaptiveServerMode) {
+  function makeAdaptiveServer(
+    source: Uint8Array,
+    mode: AdaptiveServerMode,
+    retryAfterHeader = "17",
+  ) {
     const attempts = new Map<number, number>();
     const requests: Array<{
       start: number;
@@ -894,7 +898,7 @@ describe("range stream adaptive observations (G3)", () => {
           const node = {
             statusCode: rateLimited ? 429 : 206,
             headers: rateLimited
-              ? { "content-range": null, "retry-after": "17" }
+              ? { "content-range": null, "retry-after": retryAfterHeader }
               : { "content-range": `bytes ${start}-${end}/${source.byteLength}` },
             destroy: vi.fn(),
             [Symbol.asyncIterator]: () => {
@@ -994,6 +998,24 @@ describe("range stream adaptive observations (G3)", () => {
   it("reports a 429 with its Retry-After immediately and keeps the protocol fallback", async () => {
     const source = patternedSource(WINDOW_BYTES * WINDOW_COUNT);
     const server = makeAdaptiveServer(source, "rateLimited");
+    const { observer, events } = makeObserver();
+    const downloader = createRangeStreamDownloader(server.https as never)!;
+
+    await expect(downloader.download(makeInput(source, observer))).rejects.toThrow(
+      /range request not honored \(status 429\)/,
+    );
+
+    expect(events).toEqual([{ kind: "rateLimited", retryAfterMs: 17_000 }]);
+  });
+
+  it("converts an HTTP-date Retry-After on the range path", async () => {
+    vi.setSystemTime(new Date("2026-11-19T00:00:00.000Z"));
+    const source = patternedSource(WINDOW_BYTES * WINDOW_COUNT);
+    const server = makeAdaptiveServer(
+      source,
+      "rateLimited",
+      new Date(Date.now() + 17_000).toUTCString(),
+    );
     const { observer, events } = makeObserver();
     const downloader = createRangeStreamDownloader(server.https as never)!;
 

@@ -182,7 +182,7 @@ export function makeMockOneDrive(overrides: Record<string, unknown> = {}) {
       },
     ),
     uploadFile: vi.fn().mockResolvedValue({ id: "mock-upload-id", eTag: "mock-etag" }),
-    restoreDeletedDriveItemById: vi.fn().mockResolvedValue(undefined),
+    restoreDeletedRemoteItemById: vi.fn().mockResolvedValue(undefined),
     deleteItem: vi.fn().mockResolvedValue(undefined),
     initVaultScope: vi.fn().mockResolvedValue({
       driveId: "drive-id",

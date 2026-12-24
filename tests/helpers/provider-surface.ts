@@ -147,7 +147,6 @@ function attachGroups(record: Record<string, unknown>, surface: TestProviderSurf
     if (has("webDavRoundStats")) {
       record.diagnostics = {
         roundStats: record.webDavRoundStats.bind(record),
-        capabilities: record.capabilities,
       };
     }
   }
@@ -161,28 +160,6 @@ function attachGroups(record: Record<string, unknown>, surface: TestProviderSurf
   }
 }
 
-/**
- * 7.6 中性元数据别名：mock 常只实现历史名；两边补齐为动态委托，调用时
- * 再查当前属性，后补的 spy／mock 实现也能被新名看到。
- */
-function ensureNeutralMetadataAliases(record: Record<string, unknown>): void {
-  const pairs: ReadonlyArray<readonly [string, string]> = [
-    ["getRemoteItemMetadata", "getDriveItemMetadata"],
-    ["listRemoteItemVersionsById", "listDriveItemVersionsById"],
-    ["restoreDeletedRemoteItemById", "restoreDeletedDriveItemById"],
-  ];
-  for (const [neutral, legacy] of pairs) {
-    if (typeof record[neutral] !== "function" && typeof record[legacy] === "function") {
-      record[neutral] = (...args: unknown[]) =>
-        (record[legacy] as (...args: unknown[]) => unknown).apply(record, args);
-    }
-    if (typeof record[legacy] !== "function" && typeof record[neutral] === "function") {
-      record[legacy] = (...args: unknown[]) =>
-        (record[neutral] as (...args: unknown[]) => unknown).apply(record, args);
-    }
-  }
-}
-
 /** 给既有 mock 补预设：身份/能力面、必填方法桩与按方法派生的可选组。 */
 export function applyProviderSurface<T extends object>(
   provider: T,
@@ -192,7 +169,6 @@ export function applyProviderSurface<T extends object>(
   record.capabilities ??= capabilitiesFor(surface);
   record.profile ??= profileFor(surface);
   ensureRequiredMethods(record);
-  ensureNeutralMetadataAliases(record);
   attachGroups(record, surface);
   return provider;
 }

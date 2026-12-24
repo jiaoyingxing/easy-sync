@@ -1,10 +1,69 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { App } from "obsidian";
-import type { WebDavCloudConnectionV1 } from "../src/cloud/cloud-settings";
+import {
+  withSavedWebDavConnection,
+  type WebDavCloudConnectionV1,
+} from "../src/cloud/cloud-settings";
 import {
   WebDavConnectionController,
   type WebDavConnectionControllerPorts,
 } from "../src/ui/webdav-connection-controller";
+
+const saveGate = vi.hoisted(() => ({
+  precheck: vi.fn(),
+  controllerSubmit: vi.fn(),
+  readPassword: vi.fn(async () => "saved-password"),
+  writePassword: vi.fn(async () => undefined),
+  transport: vi.fn(async () => {
+    throw new Error("network down");
+  }),
+  modalResult: { current: null as unknown },
+}));
+
+vi.mock("../src/cloud/cloud-connection-controller", () => ({
+  createCloudConnectionController: () => ({ submit: saveGate.controllerSubmit }),
+}));
+vi.mock("../src/cloud/cloud-secrets", () => ({
+  createCloudSecrets: () => ({
+    readWebDavPassword: saveGate.readPassword,
+    saveWebDavPassword: saveGate.writePassword,
+  }),
+}));
+vi.mock("../src/providers/webdav/webdav-probe", async (importOriginal) => {
+  const actual = await importOriginal<
+    typeof import("../src/providers/webdav/webdav-probe")
+  >();
+  return {
+    ...actual,
+    createRequestUrlWebDavTransport: () => saveGate.transport,
+  };
+});
+vi.mock("../src/cloud/webdav-root-precheck", () => ({
+  precheckWebDavRoot: saveGate.precheck,
+}));
+vi.mock("../src/ui/webdav-config-modal", () => ({
+  WebDavConfigModal: class {
+    private readonly options: {
+      submit: (draft: unknown, report: (update: unknown) => void) => Promise<unknown>;
+    };
+
+    constructor(options: {
+      submit: (draft: unknown, report: (update: unknown) => void) => Promise<unknown>;
+    }) {
+      this.options = options;
+    }
+
+    async openAndWait(): Promise<boolean> {
+      saveGate.modalResult.current = await this.options.submit({
+        url: "https://dav.example.com",
+        username: "alice",
+        rootPrefix: "Notes",
+        password: "",
+      }, () => undefined);
+      return false;
+    }
+  },
+}));
 
 function connection(): WebDavCloudConnectionV1 {
   return {
@@ -65,6 +124,15 @@ function makeController(overrides: Partial<WebDavConnectionControllerPorts> = {}
 }
 
 describe("WebDavConnectionController", () => {
+  beforeEach(() => {
+    saveGate.precheck.mockReset();
+    saveGate.controllerSubmit.mockReset();
+    saveGate.readPassword.mockClear();
+    saveGate.writePassword.mockClear();
+    saveGate.transport.mockClear();
+    saveGate.modalResult.current = null;
+  });
+
   it("reads the capability profile from the WebDAV-coordinate book cache", async () => {
     const { controller, read } = makeController();
     expect(await controller.readWebDavCapabilityProfile()).toBeNull();
@@ -114,6 +182,28 @@ describe("WebDavConnectionController", () => {
     }));
   });
 
+  it.each([
+    ["other-vault", "settings.webdav.rootPrefix.otherVault"],
+    ["root-unwritable", "notice.webdav.runtime.rootUnwritable"],
+    ["root-missing", "syncView.failure.webdavRootMissing"],
+    ["ledger-unrebuildable", "notice.webdav.runtime.ledgerUnrebuildable"],
+    ["capability-missing", "syncView.failure.webdavCapabilityMissing"],
+  ] as const)(
+    "keeps the runtime reason %s out of the unknown fallback",
+    (reason, expectedKey) => {
+      const { controller, show } = makeController();
+      controller.reportWebDavSyncUnavailable(Object.assign(new Error(reason), {
+        name: "WebDavRuntimeError",
+        reason,
+      }));
+
+      expect(show).toHaveBeenCalledWith(expect.objectContaining({
+        key: "webdav-sync-unavailable",
+        message: expectedKey,
+      }));
+    },
+  );
+
   it("rolls in-memory settings back and keeps the runtime when saving the connection fails (C3)", async () => {
     const original = connection();
     let settings: {
@@ -142,10 +232,7 @@ describe("WebDavConnectionController", () => {
       getHasSavedPassword: () => true,
       setHasSavedPassword: vi.fn(),
       applyWebDavConnection: (next) => {
-        settings = {
-          provider: next === null ? "onedrive" : settings.provider,
-          webdav: next,
-        };
+        settings = withSavedWebDavConnection(settings, next);
       },
       restoreCloudSettings: (previous) => {
         settings = { provider: previous.provider, webdav: previous.webdav };
@@ -188,5 +275,97 @@ describe("WebDavConnectionController", () => {
     await controller.persistWebDavConnection(next);
     expect(settings).toEqual({ provider: "webdav", webdav: next });
     expect(invalidateRuntime).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["unverifiable", "settings.webdav.rootPrefix.unverifiable"],
+    ["existing-content", "settings.webdav.rootPrefix.existingContent"],
+    ["other-vault", "settings.webdav.rootPrefix.otherVault"],
+    ["takeover-required", "settings.webdav.rootPrefix.takeoverRequired"],
+  ] as const)(
+    "blocks saving and activation when precheck returns %s",
+    async (kind, expectedMessage) => {
+      const switchActiveCloud = vi.fn(async () => true);
+      const saveSyncSettings = vi.fn(async () => undefined);
+      const { controller, show } = makeController({
+        switchActiveCloud,
+        saveSyncSettings,
+      });
+      saveGate.precheck.mockResolvedValue({
+        action: "refuse",
+        kind,
+        ...(kind === "existing-content" ? { entryCount: 1 } : {}),
+      });
+
+      await controller.openWebDavConfig();
+
+      expect(saveGate.controllerSubmit).not.toHaveBeenCalled();
+      expect(saveSyncSettings).not.toHaveBeenCalled();
+      expect(switchActiveCloud).not.toHaveBeenCalled();
+      expect(saveGate.modalResult.current).toEqual({
+        ok: false,
+        message: expectedMessage,
+        rootPrefixError: expectedMessage,
+      });
+      expect(show).toHaveBeenCalledWith(expect.objectContaining({
+        message: expectedMessage,
+      }));
+    },
+  );
+
+  it("keeps saving and activation working when precheck allows the root", async () => {
+    const switchActiveCloud = vi.fn(async () => true);
+    const { controller, show } = makeController({ switchActiveCloud });
+    saveGate.precheck.mockResolvedValue({ action: "allow", kind: "empty" });
+    saveGate.controllerSubmit.mockResolvedValue({ ok: true, connection: connection() });
+
+    await controller.openWebDavConfig();
+
+    expect(saveGate.precheck).toHaveBeenCalledOnce();
+    expect(saveGate.controllerSubmit).toHaveBeenCalledOnce();
+    expect(switchActiveCloud).toHaveBeenCalledWith("webdav");
+    expect(saveGate.modalResult.current).toEqual({ ok: true });
+    expect(show).not.toHaveBeenCalledWith(expect.objectContaining({
+      key: "webdav-root-precheck-refused",
+    }));
+  });
+
+  it("passes the committed local scope into the root precheck", async () => {
+    const localScope = { providerKind: "webdav", endpointId: "https://dav.example.com" };
+    const { controller } = makeController({
+      getLocalCommittedScope: () => localScope as never,
+    });
+    saveGate.precheck.mockResolvedValue({ action: "allow", kind: "own" });
+    saveGate.controllerSubmit.mockResolvedValue({ ok: true, connection: connection() });
+
+    await controller.openWebDavConfig();
+
+    expect(saveGate.precheck).toHaveBeenCalledWith(
+      expect.objectContaining({ localScope }),
+    );
+  });
+
+  it("blocks a real precheck failure before controller.submit or activation", async () => {
+    const actualPrecheck = await vi.importActual<
+      typeof import("../src/cloud/webdav-root-precheck")
+    >("../src/cloud/webdav-root-precheck");
+    saveGate.precheck.mockImplementation(actualPrecheck.precheckWebDavRoot);
+    saveGate.controllerSubmit.mockResolvedValue({ ok: true, connection: connection() });
+    const switchActiveCloud = vi.fn(async () => true);
+    const { controller, show } = makeController({ switchActiveCloud });
+
+    await controller.openWebDavConfig();
+
+    expect(saveGate.transport).toHaveBeenCalled();
+    expect(saveGate.controllerSubmit).not.toHaveBeenCalled();
+    expect(switchActiveCloud).not.toHaveBeenCalled();
+    expect(saveGate.modalResult.current).toEqual({
+      ok: false,
+      message: "settings.webdav.rootPrefix.unverifiable",
+      rootPrefixError: "settings.webdav.rootPrefix.unverifiable",
+    });
+    expect(show).toHaveBeenCalledWith(expect.objectContaining({
+      message: "settings.webdav.rootPrefix.unverifiable",
+    }));
   });
 });

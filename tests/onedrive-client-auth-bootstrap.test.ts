@@ -117,6 +117,8 @@ describe("OneDriveClient vault initialization", () => {
     uncertainVaultsStatus?: 0 | 409;
     driveId?: string;
     createdDriveId?: string;
+    /** Model OneDrive's create-only name conflict for the vault folder. */
+    rejectDuplicateVaultName?: boolean;
   } = {}) => {
     const vaultName = options.vaultName ?? "testVault";
     const driveId = options.driveId ?? "drive-id";
@@ -208,6 +210,19 @@ describe("OneDriveClient vault initialization", () => {
           return { status: 200, headers: {}, json: { value: children.get(parentId) ?? [] } };
         }
         const body = JSON.parse(String(request.body)) as { name: string };
+        if (
+          options.rejectDuplicateVaultName
+          && body.name.toLowerCase() === vaultName.toLowerCase()
+          && (children.get(parentId) ?? []).some(
+            (item) => item.name.toLowerCase() === body.name.toLowerCase(),
+          )
+        ) {
+          throw {
+            status: 409,
+            headers: {},
+            json: { error: { code: "nameAlreadyExists", message: "exists" } },
+          };
+        }
         const item: DriveItem = {
           id: fixedIds[body.name] ?? `folder-${createdNames.length + 1}`,
           name: body.name,
@@ -324,6 +339,62 @@ describe("OneDriveClient vault initialization", () => {
     });
     expect(getVaultsCreateAttempts()).toBe(1);
     expect(createdNames).toEqual(["vaults", "testVault", "files", ".easy-sync"]);
+  });
+
+  it("creates a fresh vault folder create-only and then builds its internal layout", async () => {
+    const { createdNames, requestSpy } = installVaultHierarchy();
+    const client = new OneDriveClient(async () => "token");
+
+    await expect(client.createFreshVaultScope("testVault")).resolves.toEqual({
+      kind: "created",
+      scope: {
+        driveId: "drive-id",
+        vaultFolderId: "vault-folder-id",
+        filesRootId: "files-root-id",
+      },
+    });
+    expect(createdNames).toEqual(["vaults", "testVault", "files", ".easy-sync"]);
+    expect(requestSpy).toHaveBeenCalledWith(expect.objectContaining({
+      method: "POST",
+      body: expect.stringContaining('"name":"testVault"'),
+    }));
+    expect(requestSpy.mock.calls.some(([request]) =>
+      request.method === "POST"
+      && String(request.body).includes('"name":"testVault"')
+      && String(request.body).includes('"@microsoft.graph.conflictBehavior":"fail"')
+    )).toBe(true);
+  });
+
+  it("returns name-taken for an existing same-name folder without adopting it or creating children", async () => {
+    const { children, createdNames } = installVaultHierarchy({
+      complete: true,
+      rejectDuplicateVaultName: true,
+    });
+    const before = structuredClone(children.get("vault-folder-id"));
+    const client = new OneDriveClient(async () => "token");
+
+    await expect(client.createFreshVaultScope("testVault"))
+      .resolves.toEqual({ kind: "name-taken" });
+    expect(createdNames).toEqual([]);
+    expect(children.get("vault-folder-id")).toEqual(before);
+    await expect(client.initVaultScope("testVault", { createMissing: false }))
+      .resolves.toEqual({
+        driveId: "drive-id",
+        vaultFolderId: "vault-folder-id",
+        filesRootId: "files-root-id",
+      });
+  });
+
+  it("does not mistake a case-variant folder for the fresh vault directory", async () => {
+    const { createdNames } = installVaultHierarchy({
+      complete: true,
+      rejectDuplicateVaultName: true,
+    });
+    const client = new OneDriveClient(async () => "token");
+
+    await expect(client.createFreshVaultScope("TESTVAULT"))
+      .resolves.toEqual({ kind: "name-taken" });
+    expect(createdNames).toEqual([]);
   });
 
   it("restores an exact persisted scope without probing established folders", async () => {
@@ -1047,7 +1118,7 @@ describe("OneDriveClient vault initialization", () => {
     const client = new OneDriveClient(async () => "token");
 
     await client.initVaultScope(vaultName);
-    await expect(client.getDriveItemMetadata(vaultName, "missing.md"))
+    await expect(client.getRemoteItemMetadata(vaultName, "missing.md"))
       .resolves.toBeNull();
     await expect(client.getRemoteItemMetadata(vaultName, "missing.md"))
       .resolves.toBeNull();

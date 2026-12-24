@@ -23,7 +23,7 @@ export const S3_CONTROL_DIRECTORY = ".easy-sync";
 const WINDOWS_RESERVED_NAMES = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$/i;
 const WINDOWS_ILLEGAL_CHARACTERS = /[:*?"<>|]/;
 
-export type VaultSegmentProblem =
+type VaultSegmentProblem =
   | "reserved-name"
   | "illegal-character"
   | "trailing-dot-or-space"
@@ -32,18 +32,18 @@ export type VaultSegmentProblem =
   | "segment-too-long"
   | "key-too-long";
 
-export interface VaultSegmentIssue {
+interface VaultSegmentIssue {
   readonly segment: string;
   readonly problem: VaultSegmentProblem;
   readonly detail: string;
 }
 
-export interface VaultPathInspection {
+interface VaultPathInspection {
   readonly ok: boolean;
   readonly issues: readonly VaultSegmentIssue[];
 }
 
-export interface S3PathCollision {
+interface S3PathCollision {
   /** 折叠后的身份（NFC + 小写）。 */
   readonly folded: string;
   /** 撞车的原始路径，按首次出现顺序。 */

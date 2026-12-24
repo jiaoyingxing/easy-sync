@@ -1338,6 +1338,134 @@ body.theme-dark.is-mobile .view-content.easy-sync-view > .easy-sync-status-panel
   width: 100%;
 }
 
+/* 原生手机顶部与宿主标题/滚动边缘之间留出呼吸位；空状态居中规则在下方
+   以更高权重覆盖这条上内衬。 */
+body.is-mobile.is-phone.has-native-chrome
+  .view-content.easy-sync-view
+  > .easy-sync-status-panel {
+  padding-top: var(--size-4-3, 12px);
+}
+
+/* 空闲居中态 ↔ 顶部状态切换时给持久视图容器一次入场；去程与回程用不同
+   动画名，方向切换必能重新触发，后续状态重建不会替换或打断动画（去程从下
+   往上浮入顶部，回程从上往下落进居中位；只动 opacity/transform，合成层完成，
+   不触发布局、不占常驻定时器）。 */
+body.is-mobile.is-phone.has-native-chrome
+  .view-content.easy-sync-view.is-idle-shift {
+  animation: easy-sync-view-shift-in 280ms cubic-bezier(.22, 1, .36, 1);
+}
+
+body.is-mobile.is-phone.has-native-chrome
+  .view-content.easy-sync-view.is-idle-return {
+  animation: easy-sync-idle-return-in 280ms cubic-bezier(.22, 1, .36, 1);
+}
+
+@keyframes easy-sync-view-shift-in {
+  from { opacity: 0; transform: translateY(12px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes easy-sync-idle-return-in {
+  from { opacity: 0; transform: translateY(-12px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  body.is-mobile.is-phone.has-native-chrome
+    .view-content.easy-sync-view.is-idle-shift,
+  body.is-mobile.is-phone.has-native-chrome
+    .view-content.easy-sync-view.is-idle-return {
+    animation-duration: 0.01ms;
+    animation-delay: 0s;
+  }
+}
+
+/* 1.16.2 原生手机空闲态（稿 4 空闲首页）：只在原生手机 + bodyMode 为 idle +
+   历史未展开 + 真正空闲（入口不在准备、没有运行中动作）时，把现有状态与主
+   按钮居中排成空状态；同步中、需要处理、关闭原生界面、旧版、平板与桌面保持
+   上面的原布局。无卡片底色、无投影。 */
+body.is-mobile.is-phone.has-native-chrome
+  .view-content.easy-sync-view.is-idle-empty {
+  display: flex;
+  flex-direction: column;
+}
+
+body.is-mobile.is-phone.has-native-chrome
+  .view-content.easy-sync-view.is-idle-empty
+  > .easy-sync-status-panel {
+  position: relative;
+  top: auto;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0;
+  padding: 0 var(--size-4-6, 24px) 20vh;
+  text-align: center;
+}
+
+body.is-mobile.is-phone.has-native-chrome
+  .view-content.easy-sync-view.is-idle-empty
+  .easy-sync-status-line {
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 0;
+  font-size: 17px;
+  font-weight: var(--font-semibold);
+  text-align: center;
+}
+
+body.is-mobile.is-phone.has-native-chrome
+  .view-content.easy-sync-view.is-idle-empty
+  .easy-sync-status-line
+  .easy-sync-status-icon {
+  width: 30px;
+  height: 30px;
+}
+
+body.is-mobile.is-phone.has-native-chrome
+  .view-content.easy-sync-view.is-idle-empty
+  .easy-sync-status-icon
+  svg {
+  width: 30px;
+  height: 30px;
+}
+
+body.is-mobile.is-phone.has-native-chrome
+  .view-content.easy-sync-view.is-idle-empty
+  .easy-sync-status-text {
+  flex: 0 0 auto;
+  max-width: 100%;
+}
+
+body.is-mobile.is-phone.has-native-chrome
+  .view-content.easy-sync-view.is-idle-empty
+  .easy-sync-status-detail {
+  justify-content: center;
+  height: auto;
+  margin: 3px 0 0;
+  font-size: var(--font-ui-smaller);
+  line-height: 1.4;
+}
+
+body.is-mobile.is-phone.has-native-chrome
+  .view-content.easy-sync-view.is-idle-empty
+  .easy-sync-primary-actions {
+  margin-top: 18px;
+}
+
+body.is-mobile.is-phone.has-native-chrome
+  .view-content.easy-sync-view.is-idle-empty
+  .easy-sync-primary-actions
+  button {
+  width: auto;
+  padding-inline: 22px;
+  border-radius: 999px;
+}
+
 .easy-sync-section,
 .easy-sync-progress-panel {
   display: flex;
@@ -2398,14 +2526,19 @@ body.easy-sync-android:not(.theme-dark) .easy-sync-settings-row {
 /* 1.15.0 宿主还没有 1.15.1 给 button.mod-destructive 补的淡红底：安卓 1.15.0 真机
    「取消同步 / 重置」只剩红字（2026-11-28 实测）。按宿主 1.15.1 的同一条公式补回
    按钮本该有的底色（仍是 --background-modifier-error 的 10%，不是写死颜色）；
-   1.15.1+ 上与原值相同。实心破坏档（mod-destructive.mod-cta）排除在外。 */
-body.easy-sync-android .easy-sync-view button.mod-destructive:not(.mod-cta),
-body.easy-sync-android .easy-sync-settings-tab button.mod-destructive:not(.mod-cta),
-body.easy-sync-android .easy-sync-settings-row button.mod-destructive:not(.mod-cta),
-/* 同一缺口的 body 级弹框面：离开同步范围的确认键是淡红档（同一底栏另有
-   恢复动作在竞争），不在上面三个容器内。只点名本插件的弹框类，不外溅。 */
-body.easy-sync-android .modal.easy-sync-prompt-modal button.mod-destructive:not(.mod-cta) {
-  background-color: color-mix(in oklch, var(--background-modifier-error) 10%, transparent);
+   1.15.1+ 上与原值相同。实心破坏档（mod-destructive.mod-cta）排除在外。
+   必须挂在 @supports 门内：旧 WebView 不认识 color-mix 时，带 var() 的声明仍会
+   被解析收录、算值时整条作废成透明，且优先级高于下方 @supports not 字面值兜底
+   （2026-12-24 安卓真机复现「取消同步」红字无底、处理中灰底正常）。 */
+@supports (background: color-mix(in oklch, red 50%, transparent)) {
+  body.easy-sync-android .easy-sync-view button.mod-destructive:not(.mod-cta),
+  body.easy-sync-android .easy-sync-settings-tab button.mod-destructive:not(.mod-cta),
+  body.easy-sync-android .easy-sync-settings-row button.mod-destructive:not(.mod-cta),
+  /* 同一缺口的 body 级弹框面：离开同步范围的确认键是淡红档（同一底栏另有
+     恢复动作在竞争），不在上面三个容器内。只点名本插件的弹框类，不外溅。 */
+  body.easy-sync-android .modal.easy-sync-prompt-modal button.mod-destructive:not(.mod-cta) {
+    background-color: color-mix(in oklch, var(--background-modifier-error) 10%, transparent);
+  }
 }
 
 /* 旧 WebView 兜底（照 Resojot callout 2026-11-23 的写法）：宿主 1.15 的手机按钮、

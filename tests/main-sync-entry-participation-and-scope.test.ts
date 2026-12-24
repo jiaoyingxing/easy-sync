@@ -450,6 +450,27 @@ describe("main sync entry guards", () => {
       .toBe("excluded");
   });
 
+  it("does not advance the inventory revision when reconciliation is busy", async () => {
+    const plugin = makePlugin();
+    attachParticipationState(plugin, participating());
+    plugin.syncExecutor = {
+      hasActivityInFlight: true,
+      setCommunityPluginSyncPolicy: vi.fn(),
+    } as never;
+    const advance = vi.spyOn(
+      plugin as never as { advanceCommunityPluginInventoryRevision: () => void },
+      "advanceCommunityPluginInventoryRevision",
+    );
+
+    await (plugin as never as {
+      scheduleCommunityPluginLocalReconciliation: (
+        trigger: string,
+      ) => Promise<void>;
+    }).scheduleCommunityPluginLocalReconciliation("settings-open");
+
+    expect(advance).not.toHaveBeenCalled();
+  });
+
   it("auto-participates complete local installs without reviving exclusions", async () => {
     const plugin = makePlugin();
     plugin.syncInterval = 0;

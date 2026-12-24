@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vitest";
-import type { SyncProviderKind } from "../src/sync/types";
 import {
   S3_CREDENTIAL_BINDING_PREFIX,
   S3_SCOPE_SCHEMA_VERSION,
@@ -10,14 +9,7 @@ import {
   readS3ScopeMarker,
   requiresExistingContentConfirmation,
   s3ScopeFieldsToSyncScope,
-  type S3LocalScopeIdentity,
-  type S3ScopeFields,
-  type S3ScopeInitAction,
-  type S3ScopeInitInput,
-  type S3ScopeInitResult,
-  type S3ScopeMarkerDecision,
   type S3ScopeMarkerIo,
-  type S3ScopeMarkerV1,
 } from "../src/providers/s3/s3-scope";
 import {
   WEBDAV_CONTROL_DIRECTORY,
@@ -43,57 +35,8 @@ import {
   webDavScopeFallbackMarkerPath,
   webDavScopeFieldsToSyncScope,
   webDavScopeMarkerPath,
-  type BuildWebDavScopeMarkerInput,
-  type ResolvedWebDavScopeEndpoint,
-  type WebDavLocalScopeIdentity,
-  type WebDavScopeFields,
-  type WebDavScopeInitAction,
-  type WebDavScopeInitInput,
-  type WebDavScopeInitResult,
-  type WebDavScopeInput,
-  type WebDavScopeListingEntry,
-  type WebDavScopeMarkerAction,
-  type WebDavScopeMarkerDecision,
-  type WebDavScopeMarkerLocation,
-  type WebDavScopeMarkerStyle,
-  type WebDavScopeMarkerV1,
   type WebDavScopeRemoteIo,
-  type WebDavScopeStatResult,
 } from "../src/providers/webdav/webdav-scope";
-
-/**
- * S0 导出面合同：把设计 §2.1／§6 新增的公共类型、常量与 helper 固定在一个
- * 可编译清单里。它只回答“这些导出在定义文件之外仍被需要”，不重复 S0 的
- * 行为用例；S0 行为断言见 `sync-scope-provider-fields`、`s3-scope-init`、
- * `webdav-scope-init`、`state-envelope-v2`。
- */
-type S0TypeSurface = {
-  BuildWebDavScopeMarkerInput: BuildWebDavScopeMarkerInput;
-  ResolvedWebDavScopeEndpoint: ResolvedWebDavScopeEndpoint;
-  S3LocalScopeIdentity: S3LocalScopeIdentity;
-  S3ScopeFields: S3ScopeFields;
-  S3ScopeInitAction: S3ScopeInitAction;
-  S3ScopeInitInput: S3ScopeInitInput;
-  S3ScopeInitResult: S3ScopeInitResult;
-  S3ScopeMarkerDecision: S3ScopeMarkerDecision;
-  S3ScopeMarkerIo: S3ScopeMarkerIo;
-  S3ScopeMarkerV1: S3ScopeMarkerV1;
-  SyncProviderKind: SyncProviderKind;
-  WebDavLocalScopeIdentity: WebDavLocalScopeIdentity;
-  WebDavScopeFields: WebDavScopeFields;
-  WebDavScopeInitAction: WebDavScopeInitAction;
-  WebDavScopeInitInput: WebDavScopeInitInput;
-  WebDavScopeInitResult: WebDavScopeInitResult;
-  WebDavScopeInput: WebDavScopeInput;
-  WebDavScopeListingEntry: WebDavScopeListingEntry;
-  WebDavScopeMarkerAction: WebDavScopeMarkerAction;
-  WebDavScopeMarkerDecision: WebDavScopeMarkerDecision;
-  WebDavScopeMarkerLocation: WebDavScopeMarkerLocation;
-  WebDavScopeMarkerStyle: WebDavScopeMarkerStyle;
-  WebDavScopeMarkerV1: WebDavScopeMarkerV1;
-  WebDavScopeRemoteIo: WebDavScopeRemoteIo;
-  WebDavScopeStatResult: WebDavScopeStatResult;
-};
 
 const CREATED_AT = new Date("2026-11-18T00:00:00.000Z");
 
@@ -209,10 +152,5 @@ describe("S0 导出面", () => {
       localStatePresent: false,
     });
     expect(result.action).toBe("initialize");
-  });
-
-  it("类型清单可编译", () => {
-    const typeSurface: S0TypeSurface | null = null;
-    expect(typeSurface).toBeNull();
   });
 });

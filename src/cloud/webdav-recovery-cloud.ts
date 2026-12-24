@@ -10,14 +10,14 @@ import type { DriveItemVersion } from "../sync/provider-types";
 import { RemoteError, RemoteErrorType } from "../remote/errors";
 
 interface WebDavRecoveryCloudV1 {
-  listDriveItemVersionsById(driveItemId: string): Promise<DriveItemVersion[]>;
+  listRemoteItemVersionsById(driveItemId: string): Promise<DriveItemVersion[]>;
   downloadDriveItemVersionContent(input: {
     driveItemId: string;
     versionId: string;
     downloadUrl?: string;
     size?: number;
   }): Promise<ArrayBuffer>;
-  restoreDeletedDriveItemById(driveItemId: string): Promise<void>;
+  restoreDeletedRemoteItemById(driveItemId: string): Promise<void>;
 }
 
 export function createWebDavRecoveryCloud(): WebDavRecoveryCloudV1 {
@@ -31,13 +31,13 @@ export function createWebDavRecoveryCloud(): WebDavRecoveryCloudV1 {
     );
   };
   return {
-    async listDriveItemVersionsById(_driveItemId: string) {
+    async listRemoteItemVersionsById(_driveItemId: string) {
       return [];
     },
     async downloadDriveItemVersionContent(_input) {
       return unavailable("version history");
     },
-    async restoreDeletedDriveItemById(_driveItemId: string) {
+    async restoreDeletedRemoteItemById(_driveItemId: string) {
       return unavailable("a recycle bin");
     },
   };

@@ -1967,7 +1967,7 @@ describe("OneDriveClient.detectRemotelySaveRepository", () => {
   });
 });
 
-describe("OneDriveClient.detectExistingEasySyncRepositories", () => {
+describe("OneDriveVaultNameRegistry.observeVaultRepositories", { timeout: 30_000 }, () => {
   afterEach(() => vi.restoreAllMocks());
 
   function httpError(status: number, label: string): Error {
@@ -2002,7 +2002,9 @@ describe("OneDriveClient.detectExistingEasySyncRepositories", () => {
         // literal percent-encoded name therefore arrives double-encoded in
         // the request path and decodes back to the literal folder name.
         const storage = decodeURIComponent(match[1]);
-        const target = vaults.find((vault) => vault.name === storage);
+        const target = vaults.find(
+          (vault) => vault.name.toLowerCase() === storage.toLowerCase(),
+        );
         // 云端缺席与非活仓目录都是 404，与同名快通道探针看到的形态一致。
         if (!target || target.slots === null) {
           if (options.sameNameProbeFailure && !target) {
@@ -2021,6 +2023,19 @@ describe("OneDriveClient.detectExistingEasySyncRepositories", () => {
           },
         };
       }
+      const metadataMatch = /\/vaults\/([^/?]+)\?\$select=id,name$/.exec(url);
+      if (metadataMatch) {
+        const storage = decodeURIComponent(metadataMatch[1]);
+        const target = vaults.find(
+          (vault) => vault.name.toLowerCase() === storage.toLowerCase(),
+        );
+        if (!target) throw httpError(404, "Not Found");
+        return {
+          status: 200,
+          headers: {},
+          json: { id: `dir-${target.name}`, name: target.name, folder: {} },
+        };
+      }
       throw new Error(`unexpected request: ${url}`);
     });
     return { requests };
@@ -2030,7 +2045,7 @@ describe("OneDriveClient.detectExistingEasySyncRepositories", () => {
     return requests.filter((url) => url.includes("/.easy-sync:/children"));
   }
 
-  it("treats a repeatedly missing vaults listing as no repositories", async () => {
+  it("reports a repeatedly missing vaults listing as listing-missing, not an empty cloud", async () => {
     // 2026-12-09 用户拍板：连接正常、路径 404 就按"还没有仓库"处理，撤掉
     // 当时的询问弹窗（新账号首次同步必然 404，弹窗反而误伤首装）。仍重试
     // 一次以排除瞬时抖动；并发的同名快通道同为 404 时返回 none。
@@ -2039,17 +2054,24 @@ describe("OneDriveClient.detectExistingEasySyncRepositories", () => {
       calls++;
       throw httpError(404, "Not Found");
     });
-    const client = new OneDriveClient(async () => "token");
-    await expect(client.detectExistingEasySyncRepositories("任意库"))
-      .resolves.toEqual({ kind: "none" });
+    const diag = { warn: vi.fn() };
+    const client = new OneDriveClient(async () => "token", diag as never);
+    await expect(client.vaultNaming.observeVaultRepositories("任意库"))
+      .resolves.toEqual({ kind: "listing-missing", exactProbe: "absent" });
     // 列举重试一次（共 2 次）；非 ASCII 同名快通道按 canonical/legacy 各探
     // 一次（共 2 次），同属 404。关键是不无限重试。
     expect(calls).toBeLessThanOrEqual(4);
+    expect(diag.warn).toHaveBeenCalledWith(
+      "onedrive",
+      "vaults listing returned 404; retrying before treating the cloud as empty",
+      { mutations: 0 },
+    );
   });
 
   it("keeps the same-name probe result when the vaults listing stays 404", async () => {
     // 404 按"无仓库"处理后，同名快通道仍是独立证据：它成功就说明仓库
     // 确实存在，不能因为列举抖动把一个活仓库判成空。
+    const encoded = encodeURIComponent("本机库");
     vi.spyOn(obsidian, "requestUrl").mockImplementation(async (options) => {
       const url = options.url;
       if (url.includes("/.easy-sync:/children")) {
@@ -2059,11 +2081,33 @@ describe("OneDriveClient.detectExistingEasySyncRepositories", () => {
           json: { value: [{ id: "slot", name: "protocol-v3.json" }] },
         };
       }
+      if (url.includes(`/vaults/${encoded}?$select=id,name`)) {
+        return {
+          status: 200,
+          headers: {},
+          json: { id: "same-name-id", name: "本机库", folder: {} },
+        };
+      }
       throw httpError(404, "Not Found");
     });
     const client = new OneDriveClient(async () => "token");
-    await expect(client.detectExistingEasySyncRepositories("本机库"))
-      .resolves.toEqual({ kind: "same-name" });
+    await expect(client.vaultNaming.observeVaultRepositories("本机库"))
+      .resolves.toEqual({ kind: "exact-live" });
+  });
+
+  it("keeps a case-only repository's actual display name in the complete observation", async () => {
+    mockVaults([{ name: "zhanggiven", slots: ["protocol-v3.json"] }]);
+    const client = new OneDriveClient(async () => "token");
+    await expect(client.vaultNaming.observeVaultRepositories("Zhanggiven"))
+      .resolves.toEqual({
+        kind: "complete",
+        exactProbe: "absent",
+        directories: [{
+          id: "dir-zhanggiven",
+          displayName: "zhanggiven",
+          live: true,
+        }],
+      });
   });
 
   it("recovers when the retried vaults listing succeeds", async () => {
@@ -2094,8 +2138,12 @@ describe("OneDriveClient.detectExistingEasySyncRepositories", () => {
       throw httpError(404, "Not Found");
     });
     const client = new OneDriveClient(async () => "token");
-    await expect(client.detectExistingEasySyncRepositories("我的库"))
-      .resolves.toEqual({ kind: "others", repositories: ["别人的库"] });
+    await expect(client.vaultNaming.observeVaultRepositories("我的库"))
+      .resolves.toEqual({
+        kind: "complete",
+        exactProbe: "absent",
+        directories: [{ id: "vault-a", displayName: "别人的库", live: true }],
+      });
   });
 
   it("keeps only directories that carry a protocol slot, across probe batches", async () => {
@@ -2107,10 +2155,17 @@ describe("OneDriveClient.detectExistingEasySyncRepositories", () => {
       { name: "第二批活跃库", slots: ["protocol-v3.json"] },
     ]);
     const client = new OneDriveClient(async () => "token");
-    await expect(client.detectExistingEasySyncRepositories("本机库"))
+    await expect(client.vaultNaming.observeVaultRepositories("本机库"))
       .resolves.toEqual({
-        kind: "others",
-        repositories: ["活跃库", "死链库", "第二批活跃库"],
+        kind: "complete",
+        exactProbe: "absent",
+        directories: [
+          { id: "dir-活跃库", displayName: "活跃库", live: true },
+          { id: "dir-死链库", displayName: "死链库", live: true },
+          { id: "dir-无控制目录", displayName: "无控制目录", live: false },
+          { id: "dir-只有普通文件", displayName: "只有普通文件", live: false },
+          { id: "dir-第二批活跃库", displayName: "第二批活跃库", live: true },
+        ],
       });
   });
 
@@ -2120,8 +2175,16 @@ describe("OneDriveClient.detectExistingEasySyncRepositories", () => {
       { name: legacyName, slots: ["protocol-v3.json"] },
     ]);
     const client = new OneDriveClient(async () => "token");
-    await expect(client.detectExistingEasySyncRepositories("别的库"))
-      .resolves.toEqual({ kind: "others", repositories: ["我的笔记"] });
+    await expect(client.vaultNaming.observeVaultRepositories("别的库"))
+      .resolves.toEqual({
+        kind: "complete",
+        exactProbe: "absent",
+        directories: [{
+          id: `dir-${legacyName}`,
+          displayName: "我的笔记",
+          live: true,
+        }],
+      });
     expect(transport.requests.some((url) => url.includes(
       `/vaults/${encodeURIComponent(legacyName)}/.easy-sync:/children`,
     ))).toBe(true);
@@ -2133,8 +2196,8 @@ describe("OneDriveClient.detectExistingEasySyncRepositories", () => {
       { name: legacyName, slots: ["protocol-v3.json"] },
     ]);
     const client = new OneDriveClient(async () => "token");
-    await expect(client.detectExistingEasySyncRepositories("我的笔记"))
-      .resolves.toEqual({ kind: "same-name" });
+    await expect(client.vaultNaming.observeVaultRepositories("我的笔记"))
+      .resolves.toEqual({ kind: "exact-live" });
     const controlPaths = controlProbes(transport.requests);
     expect(controlPaths.some((url) => url.includes(
       `/vaults/${encodeURIComponent(legacyName)}/.easy-sync:/children`,
@@ -2152,8 +2215,8 @@ describe("OneDriveClient.detectExistingEasySyncRepositories", () => {
       { name: "第五家", slots: ["protocol-v3.json"] },
     ]);
     const client = new OneDriveClient(async () => "token");
-    await expect(client.detectExistingEasySyncRepositories("活跃库"))
-      .resolves.toEqual({ kind: "same-name" });
+    await expect(client.vaultNaming.observeVaultRepositories("活跃库"))
+      .resolves.toEqual({ kind: "exact-live" });
     expect(controlProbes(transport.requests)).toHaveLength(1);
   });
 
@@ -2164,8 +2227,12 @@ describe("OneDriveClient.detectExistingEasySyncRepositories", () => {
       { sameNameProbeFailure: true },
     );
     const client = new OneDriveClient(async () => "token");
-    await expect(client.detectExistingEasySyncRepositories("本机库"))
-      .resolves.toEqual({ kind: "others", repositories: ["别家库"] });
+    await expect(client.vaultNaming.observeVaultRepositories("本机库"))
+      .resolves.toEqual({
+        kind: "complete",
+        exactProbe: "unknown",
+        directories: [{ id: "dir-别家库", displayName: "别家库", live: true }],
+      });
     expect(controlProbes(transport.requests).length).toBeGreaterThanOrEqual(2);
   });
 
@@ -2174,7 +2241,7 @@ describe("OneDriveClient.detectExistingEasySyncRepositories", () => {
       throw httpError(400, "Bad Request");
     });
     const client = new OneDriveClient(async () => "token");
-    await expect(client.detectExistingEasySyncRepositories("任意库"))
+    await expect(client.vaultNaming.observeVaultRepositories("任意库"))
       .rejects.toBeTruthy();
   });
 });

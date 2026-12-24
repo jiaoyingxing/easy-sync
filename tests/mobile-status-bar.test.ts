@@ -11,7 +11,7 @@ interface FakeStatusBar {
   setProperty: ReturnType<typeof vi.fn>;
 }
 
-function createFakeStatusBar(): FakeStatusBar {
+function createFakeStatusBar(hasNativeChrome: () => boolean = () => false): FakeStatusBar {
   const classes = new Set<string>();
   const addClass = vi.fn((...tokens: string[]) => {
     for (const token of tokens) classes.add(token);
@@ -24,6 +24,14 @@ function createFakeStatusBar(): FakeStatusBar {
   const element = {
     addClass,
     removeClass,
+    ownerDocument: {
+      body: {
+        classList: {
+          contains: (token: string) =>
+            token === "has-native-chrome" && hasNativeChrome(),
+        },
+      },
+    },
     style: { removeProperty, setProperty },
   } as unknown as HTMLElement;
   return { element, addClass, removeClass, removeProperty, setProperty };
@@ -67,6 +75,9 @@ describe("mobile status bar", () => {
   let statusBarPresent: boolean;
   let navbar: HTMLElement | null;
   let navbarDisplay: string;
+  let navbarHeight: string;
+  let nativeToolbarClearance: string;
+  let nativeChrome: boolean;
 
   beforeEach(() => {
     // 判据是 UI 形态：真机与桌面 app.emulateMobile() 同一条路径
@@ -74,10 +85,13 @@ describe("mobile status bar", () => {
     // 而宿主已用 `.is-mobile .status-bar` 隐藏桌面状态栏，右下角全空）。
     Platform.isMobile = true;
     Platform.isMobileApp = false;
-    statusBar = createFakeStatusBar();
+    nativeChrome = false;
+    statusBar = createFakeStatusBar(() => nativeChrome);
     statusBarPresent = true;
     navbar = null;
     navbarDisplay = "none";
+    navbarHeight = "52px";
+    nativeToolbarClearance = "";
     const querySelector = vi.fn((selector: string) => {
       if (selector === ".is-mobile .app-container .status-bar") {
         return statusBarPresent ? statusBar.element : null;
@@ -87,14 +101,24 @@ describe("mobile status bar", () => {
     });
     (globalThis as { document?: Document }).document = {
       querySelector,
+      body: {},
     } as unknown as Document;
     (globalThis as { window?: Window }).window = {
       addEventListener: vi.fn(),
       removeEventListener: vi.fn(),
-      getComputedStyle: () => ({
-        display: navbarDisplay,
-        getPropertyValue: () => "52px",
-      }),
+      getComputedStyle: (el: unknown) => el === navbar
+        ? {
+            display: navbarDisplay,
+            getPropertyValue: (name: string) =>
+              name === "height" ? navbarHeight : "",
+          }
+        : {
+            display: "block",
+            getPropertyValue: (name: string) =>
+              name === "--native-toolbar-clearance"
+                ? nativeToolbarClearance
+                : "",
+          },
     } as unknown as Window;
   });
 
@@ -190,6 +214,39 @@ describe("mobile status bar", () => {
 
     expect(statusBar.setProperty).toHaveBeenCalledWith("margin-bottom", "52px");
     expect(statusBar.removeProperty).not.toHaveBeenCalled();
+  });
+
+  it("lifts above the 1.16.2 native toolbar instead of trusting the hidden navbar height", () => {
+    navbar = {} as HTMLElement;
+    navbarDisplay = "flex";
+    navbarHeight = "64px";
+    nativeChrome = true;
+    nativeToolbarClearance = "84px";
+    const { plugin } = makePlugin();
+
+    (plugin as never as { refreshMobileStatusBarOffset: () => void })
+      .refreshMobileStatusBarOffset();
+
+    expect(statusBar.setProperty).toHaveBeenCalledWith(
+      "margin-bottom",
+      "calc(84px + var(--size-4-2, 8px))",
+    );
+  });
+
+  it("uses Obsidian's 76px fallback when native chrome has not written the CSS variable", () => {
+    navbar = {} as HTMLElement;
+    navbarDisplay = "flex";
+    navbarHeight = "64px";
+    nativeChrome = true;
+    const { plugin } = makePlugin();
+
+    (plugin as never as { refreshMobileStatusBarOffset: () => void })
+      .refreshMobileStatusBarOffset();
+
+    expect(statusBar.setProperty).toHaveBeenCalledWith(
+      "margin-bottom",
+      "calc(76px + var(--size-4-2, 8px))",
+    );
   });
 
   it("retries exactly once when the host status-bar element stays absent", () => {

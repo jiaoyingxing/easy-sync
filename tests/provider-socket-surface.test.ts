@@ -26,7 +26,6 @@ import type {
   ProviderVaultNamingGroup,
   RemoteNamingIssue,
   RemoteNamingPolicy,
-  SyncProvider,
   SyncProviderV2,
 } from "../src/sync/sync-provider";
 import type {
@@ -58,33 +57,11 @@ type MethodKeys<T> = {
 type RequiredMethodKeys<T> = Exclude<MethodKeys<T>, OptionalKeys<T>>;
 type PropertyKeys<T> = Exclude<keyof T, MethodKeys<T>>;
 
-type ExpectedProviderKeys =
-  | "setAbortSignal" | "beginRunMetrics" | "finishRunMetrics"
-  | "createFolderPath" | "createFolderByParentId"
-  | "getDriveItemMetadata" | "getDriveItemMetadataById"
-  | "listDriveItemVersionsById" | "restoreDeletedDriveItemById"
-  | "getFileMetadataByPaths" | "listFolderChildrenById" | "getFileMetadata"
-  | "initVaultScope" | "restoreVaultScope" | "restoreVaultScopeByIdentity"
-  | "invalidateVaultScope" | "isDeltaLinkForVault"
-  | "resetDownloadStrategy" | "hasDegradedDownloadPathThisRound"
-  | "uploadFile" | "downloadFile" | "downloadFileToPath"
-  | "deleteItem" | "renameItem" | "moveItemById"
-  | "downloadBaseline"
-  | "readCloudBootstrapV2" | "readCloudBootstrapV2ById"
-  | "createCloudBootstrapV2" | "updateCloudBootstrapV2"
-  | "readSharedSyncProtocolObjects"
-  | "getDelta" | "getDeltaByFolderId" | "fullScan"
-  | "downloadFileResumableToPath" | "shouldAttemptLan"
-  | "downloadFileWithLan" | "downloadFileToPathWithLan"
-  | "readRemoteSnapshotManifest" | "writeRemoteSnapshotManifest"
-  | "applyRemoteSnapshotFastPathIdentityObservation"
-  | "getLastIdentityLedgerObservation" | "scanWebDavFolders"
-  | "capabilities";
 type ExpectedRequiredMethods =
   | "setAbortSignal" | "beginRunMetrics" | "finishRunMetrics"
   | "createFolderPath" | "createFolderByParentId"
-  | "getDriveItemMetadata" | "getDriveItemMetadataById"
-  | "listDriveItemVersionsById" | "restoreDeletedDriveItemById"
+  | "getRemoteItemMetadata" | "getDriveItemMetadataById"
+  | "listRemoteItemVersionsById" | "restoreDeletedRemoteItemById"
   | "getFileMetadataByPaths" | "listFolderChildrenById" | "getFileMetadata"
   | "initVaultScope" | "restoreVaultScope" | "restoreVaultScopeByIdentity"
   | "invalidateVaultScope" | "isDeltaLinkForVault"
@@ -92,26 +69,25 @@ type ExpectedRequiredMethods =
   | "uploadFile" | "downloadFile" | "downloadFileToPath"
   | "deleteItem" | "renameItem" | "moveItemById"
   | "downloadBaseline"
-  | "readCloudBootstrapV2" | "readCloudBootstrapV2ById"
-  | "createCloudBootstrapV2" | "updateCloudBootstrapV2"
   | "readSharedSyncProtocolObjects"
   | "getDelta" | "getDeltaByFolderId" | "fullScan";
-type ExpectedOptionalMethods =
-  | "downloadFileResumableToPath" | "shouldAttemptLan"
-  | "downloadFileWithLan" | "downloadFileToPathWithLan"
-  | "readRemoteSnapshotManifest" | "writeRemoteSnapshotManifest"
-  | "applyRemoteSnapshotFastPathIdentityObservation"
-  | "getLastIdentityLedgerObservation" | "scanWebDavFolders";
+type ExpectedProperties =
+  | "profile" | "bootstrap" | "protocolWrites" | "fastPath" | "identityLedger"
+  | "batchMetadata" | "resumableDownload" | "lanTransfer" | "diagnostics"
+  | "vaultNaming";
 
-type _ProviderKeys = Assert<Equal<keyof SyncProvider, ExpectedProviderKeys>>;
+type _ProviderKeys = Assert<Equal<
+  keyof SyncProviderV2,
+  ExpectedRequiredMethods | ExpectedProperties
+>>;
 type _RequiredMethods = Assert<
-  Equal<RequiredMethodKeys<SyncProvider>, ExpectedRequiredMethods>
+  Equal<RequiredMethodKeys<SyncProviderV2>, ExpectedRequiredMethods>
 >;
 type _OptionalMethods = Assert<
-  Equal<OptionalKeys<SyncProvider>, ExpectedOptionalMethods>
+  Equal<OptionalKeys<SyncProviderV2>, Exclude<ExpectedProperties, "profile">>
 >;
 type _Properties = Assert<
-  Equal<PropertyKeys<SyncProvider>, "capabilities">
+  Equal<PropertyKeys<SyncProviderV2>, ExpectedProperties>
 >;
 
 type _RuntimeGroup = Assert<Equal<
@@ -125,9 +101,9 @@ type _ScopeGroup = Assert<Equal<
 >>;
 type _MetadataGroup = Assert<Equal<
   keyof ProviderMetadataGroup,
-  | "getDriveItemMetadata" | "getDriveItemMetadataById" | "getFileMetadata"
+  | "getRemoteItemMetadata" | "getDriveItemMetadataById" | "getFileMetadata"
   | "getFileMetadataByPaths" | "listFolderChildrenById"
-  | "listDriveItemVersionsById" | "restoreDeletedDriveItemById"
+  | "listRemoteItemVersionsById" | "restoreDeletedRemoteItemById"
 >>;
 type _FoldersGroup = Assert<
   Equal<keyof ProviderFoldersGroup, "createFolderPath" | "createFolderByParentId">
@@ -184,15 +160,6 @@ type _OptionalGroupShape = Assert<Equal<
     readonly diagnostics?: ProviderDiagnosticsGroup;
     readonly vaultNaming?: ProviderVaultNamingGroup;
   }
->>;
-
-type _V2Extras = Assert<Equal<
-  Exclude<keyof SyncProviderV2, keyof SyncProvider>,
-  | "profile" | "bootstrap" | "protocolWrites" | "fastPath" | "identityLedger"
-  | "batchMetadata" | "resumableDownload" | "lanTransfer" | "diagnostics"
-  | "vaultNaming"
-  | "getRemoteItemMetadata" | "listRemoteItemVersionsById"
-  | "restoreDeletedRemoteItemById"
 >>;
 
 /**
@@ -255,9 +222,10 @@ describe("provider socket surface ratchet", () => {
       0,
     );
     expect(hits).toBe(CAPABILITIES_READ_BASELINE);
-    // 反假绿：诊断已改读 diagnostics 组，不是把读取删空。
+    // 反假绿：能力快照从提供方静态 profile 取（diagnostics 组只留读数），
+    // 仍被诊断读取，不是把读取删空。
     expect(
-      sources.some((source) => source.text.includes("diagnostics.capabilities")),
+      sources.some((source) => source.text.includes("this.provider.profile.capabilities")),
     ).toBe(true);
   });
 

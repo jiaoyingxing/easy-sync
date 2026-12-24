@@ -142,10 +142,7 @@ vi.mock("../src/ui/rs-migration-failure-modal", () => ({
 import EasySyncPlugin from "../src/main";
 import { OneDriveDriveUnavailableError } from "../src/onedrive/types";
 import {
-  VaultNameFollowingController,
-  createVaultNameEntry,
-  createVaultNameRegistry,
-  serializeVaultNameRegistry,
+  type FirstSyncVaultNameDecision,
   VAULT_NAME_PENDING_ISSUE_PATH,
 } from "../src/sync/vault-name-following";
 import { NOTICE_PRIORITY } from "../src/ui/notice-center";
@@ -172,25 +169,48 @@ function makePlugin(): {
   return { plugin, t };
 }
 
-/** 检测层的注入：数组＝「有活仓但都不同名」（名单完整），`"same-name"`＝同名
- *  快通道命中（名单未列举，2026-10-10 R3），Error＝检测失败。 */
-type DetectionInput = string[] | Error | "same-name";
+/** Main-layer fixture: the unified controller returns one complete decision.
+ *  The classification mechanics themselves live in vault-name-following tests. */
+type InspectionInput =
+  | string[]
+  | Error
+  | "same-name"
+  | FirstSyncVaultNameDecision;
 
-function attachDetection(
+function attachInspection(
   plugin: EasySyncPlugin,
-  detection: DetectionInput,
-): { detect: ReturnType<typeof vi.fn> } {
-  const detect = vi.fn();
-  if (detection instanceof Error) {
-    detect.mockRejectedValue(detection);
-  } else if (detection === "same-name") {
-    detect.mockResolvedValue({ kind: "same-name" });
-  } else if (detection.length === 0) {
-    detect.mockResolvedValue({ kind: "none" });
+  input: InspectionInput,
+): { inspect: ReturnType<typeof vi.fn> } {
+  const inspect = vi.fn();
+  if (input instanceof Error) {
+    inspect.mockResolvedValue({ kind: "create-fresh", observationDegraded: true });
+  } else if (input === "same-name") {
+    inspect.mockResolvedValue({ kind: "join-existing" });
+  } else if (Array.isArray(input)) {
+    const localName = plugin.app.vault.getName();
+    const localKey = localName.toLocaleLowerCase();
+    if (input.includes(localName)) {
+      inspect.mockResolvedValue({ kind: "join-existing" });
+    } else if (input.some((name) => name.toLocaleLowerCase() === localKey)) {
+      inspect.mockResolvedValue({
+        kind: "offer",
+        repositories: input,
+        canCreateFresh: false,
+      });
+    } else if (input.length === 0) {
+      inspect.mockResolvedValue({ kind: "create-fresh" });
+    } else {
+      inspect.mockResolvedValue({
+        kind: "offer",
+        repositories: input,
+        canCreateFresh: true,
+      });
+    }
   } else {
-    detect.mockResolvedValue({ kind: "others", repositories: detection });
+    inspect.mockResolvedValue(input);
   }
-  plugin.onedrive = { detectExistingEasySyncRepositories: detect } as never;
+  plugin.vaultNameFollowing = { inspectFirstSyncVaultName: inspect } as never;
+  plugin.onedrive = { setAbortSignal: vi.fn() } as never;
   plugin.syncExecutor = { isRunning: false } as never;
   plugin.state = {
     lastSyncTime: 0,
@@ -200,66 +220,23 @@ function attachDetection(
   plugin.auth = {
     authState: { isLoggedIn: true, accountId: "account" },
   } as never;
-  return { detect };
+  return { inspect };
 }
 
-function attachNamingController(
+function attachDetection(
   plugin: EasySyncPlugin,
-  probeStatus: "live" | "absent" | "unknown",
-  options: {
-    liveDirectory?: boolean;
-    reserved?: boolean;
-    registered?: boolean;
-    children?: Record<string, Array<{ name: string; folder?: boolean }>>;
-  } = {},
-) {
-  const registry = createVaultNameRegistry();
-  if (options.reserved) {
-    registry.vaults["other-vault"] = createVaultNameEntry("奇奇怪怪");
-  }
-  if (options.registered) {
-    registry.vaults["vault-a"] = createVaultNameEntry("奇奇怪怪");
-  }
-  const naming = {
-    probeLiveRepositoryForVaultName: vi.fn().mockResolvedValue(probeStatus),
-    listVaultDirectories: vi.fn().mockResolvedValue(
-      options.liveDirectory === false
-        ? []
-        : [{ id: "vault-a", name: "奇奇怪怪", folder: {} }],
-    ),
-    readVaultNameRegistry: vi.fn().mockResolvedValue(
-      options.reserved || options.registered
-        ? {
-            id: "registry",
-            eTag: "registry-e",
-            content: serializeVaultNameRegistry(registry),
-          }
-        : null,
-    ),
-    createVaultNameRegistry: vi.fn(),
-    updateVaultNameRegistry: vi.fn(),
-  };
-  const listFolderChildrenById = vi.fn(async (id: string) =>
-    (options.children?.[id] ?? []).map((child) => ({
-      id: `${id}/${child.name}`,
-      name: child.name,
-      ...(child.folder ? { folder: {} } : { file: {} }),
-    })));
-  const controller = new VaultNameFollowingController(
-    { vaultNaming: naming, listFolderChildrenById } as never,
-    () => "奇奇怪怪",
-    { read: async () => null, write: async () => {} },
-  );
-  plugin.vaultNameFollowing = controller;
-  return {
-    classify: vi.spyOn(controller, "classifyFirstSyncVaultName"),
-  };
+  detection: InspectionInput,
+): { detect: ReturnType<typeof vi.fn> } {
+  return { detect: attachInspection(plugin, detection).inspect };
 }
 
-function callOffer(plugin: EasySyncPlugin): Promise<string> {
-  return (plugin as never as {
-    maybeOfferExistingVaultJoin(): Promise<string>;
+async function callOffer(plugin: EasySyncPlugin): Promise<"continue" | "abort"> {
+  const result = await (plugin as never as {
+    maybeOfferExistingVaultJoin(): Promise<{
+      kind: "continue" | "abort";
+    }>;
   }).maybeOfferExistingVaultJoin();
+  return result.kind === "continue" ? "continue" : "abort";
 }
 
 function callNotice(plugin: EasySyncPlugin): Promise<void> {
@@ -297,14 +274,24 @@ describe("maybeOfferExistingVaultJoin", () => {
     expect(vaultJoinArgs).toHaveLength(0);
   });
 
-  it("continues join when the only live repository differs by letter case", async () => {
+  it("shows the rename-to-join offer when the only live repository differs by letter case", async () => {
     const { plugin } = makePlugin();
     vi.spyOn(plugin.app.vault, "getName").mockReturnValue("Notes");
     attachDetection(plugin, ["notes"]);
-    attachNamingController(plugin, "live");
+    vaultJoinAwaitAction
+      .mockResolvedValueOnce({ action: "join" })
+      .mockResolvedValueOnce({ action: "dismiss" });
+    vaultJoinListAwaitAction.mockResolvedValue(undefined);
 
-    await expect(callOffer(plugin)).resolves.toBe("continue");
-    expect(vaultJoinArgs).toHaveLength(0);
+    await expect(callOffer(plugin)).resolves.toBe("abort");
+    expect(vaultJoinArgs).toHaveLength(2);
+    expect(vaultJoinListAwaitAction).toHaveBeenCalledOnce();
+    const listViews = vaultJoinListArgs[0]?.[1] as Record<string, unknown>;
+    expect(listViews.rows).toEqual(["notes"]);
+    expect(listViews.guideSteps).toEqual([
+      "vaultJoin.listGuideStepRename",
+      "vaultJoin.listGuideStepSync",
+    ]);
   });
 
   it("names this vault in the title and asks for the typed gate before a fresh sync", async () => {
@@ -370,17 +357,13 @@ describe("maybeOfferExistingVaultJoin", () => {
     expect(vaultJoinListAwaitAction).not.toHaveBeenCalled();
   });
 
-  it("blocks first sync when exact-name classification is unavailable", async () => {
+  it("blocks first sync and names the vault when the decision is unavailable", async () => {
     const { plugin, t } = makePlugin();
-    attachDetection(plugin, []);
-    const classifyFirstSyncVaultName = vi.fn().mockResolvedValue("unavailable");
-    (plugin as never as { vaultNameFollowing: unknown }).vaultNameFollowing = {
-      classifyFirstSyncVaultName,
-    };
+    const { inspect } = attachInspection(plugin, { kind: "unavailable" });
 
     await expect(callOffer(plugin)).resolves.toBe("abort");
 
-    expect(classifyFirstSyncVaultName).toHaveBeenCalledWith("奇奇怪怪");
+    expect(inspect).toHaveBeenCalledWith("奇奇怪怪");
     expect(vaultJoinArgs).toHaveLength(0);
     expect(syncPlanAlertOpen).toHaveBeenCalledOnce();
     expect(t).toHaveBeenCalledWith("vaultJoin.nameUnavailableTitle");
@@ -394,16 +377,14 @@ describe("maybeOfferExistingVaultJoin", () => {
     expect(args[3]).toBe("syncView.vaultRename.goRename");
   });
 
-  it("does not enter the typed fresh-creation gate for an unavailable name", async () => {
+  it("does not enter the typed fresh-creation gate when the same observation says fresh is unavailable", async () => {
     const { plugin } = makePlugin();
-    attachDetection(plugin, ["工作库"]);
+    attachInspection(plugin, {
+      kind: "offer",
+      repositories: ["工作库"],
+      canCreateFresh: false,
+    });
     vaultJoinAwaitAction.mockResolvedValueOnce({ action: "fresh-sync" });
-    const classifyFirstSyncVaultName = vi.fn().mockResolvedValue("create-fresh");
-    const isNewVaultNameAvailable = vi.fn().mockResolvedValue(false);
-    (plugin as never as { vaultNameFollowing: unknown }).vaultNameFollowing = {
-      classifyFirstSyncVaultName,
-      isNewVaultNameAvailable,
-    };
 
     await expect(callOffer(plugin)).resolves.toBe("abort");
 
@@ -412,108 +393,41 @@ describe("maybeOfferExistingVaultJoin", () => {
     expect(vaultJoinArgs).toHaveLength(1);
   });
 
-  it("blocks creation after a detection failure when the name is confirmed unavailable", async () => {
+  it("continues join after a degraded observation when the decision is join-existing", async () => {
     const { plugin } = makePlugin();
-    attachDetection(plugin, new Error("listing unavailable"));
-    const classifyFirstSyncVaultName = vi.fn().mockResolvedValue("unavailable");
-    (plugin as never as { vaultNameFollowing: unknown }).vaultNameFollowing = {
-      classifyFirstSyncVaultName,
-    };
-
-    await expect(callOffer(plugin)).resolves.toBe("abort");
-    expect(syncPlanAlertOpen).toHaveBeenCalledOnce();
-  });
-
-  it("keeps the same-name fast path out of fresh-creation admission", async () => {
-    const { plugin } = makePlugin();
-    attachDetection(plugin, "same-name");
-    const isNewVaultNameAvailable = vi.fn().mockResolvedValue(false);
-    (plugin as never as { vaultNameFollowing: unknown }).vaultNameFollowing = {
-      isNewVaultNameAvailable,
-    };
-
-    await expect(callOffer(plugin)).resolves.toBe("continue");
-    expect(isNewVaultNameAvailable).not.toHaveBeenCalled();
-  });
-
-  it("stays silent when the same-name fast path answered without listing", async () => {
-    // 快通道命中（名单未列举）：这条路上既不弹框也不能弹登录提示（零打扰不变）。
-    const { plugin } = makePlugin();
-    attachDetection(plugin, "same-name");
-
-    await expect(callOffer(plugin)).resolves.toBe("continue");
-    expect(vaultJoinArgs).toHaveLength(0);
-  });
-
-  it("continues join after a detection error when a live same-name repo is found", async () => {
-    const { plugin } = makePlugin();
-    attachDetection(plugin, new Error("listing unavailable"));
-    const { classify } = attachNamingController(plugin, "live");
-
-    await expect(callOffer(plugin)).resolves.toBe("continue");
-
-    expect(classify).toHaveBeenCalledWith("奇奇怪怪");
-    expect(syncPlanAlertOpen).not.toHaveBeenCalled();
-    expect(vaultJoinArgs).toHaveLength(0);
-  });
-
-  it("continues join when detection reports none despite a live same-name repo", async () => {
-    const { plugin } = makePlugin();
-    attachDetection(plugin, []);
-    attachNamingController(plugin, "live");
-
-    await expect(callOffer(plugin)).resolves.toBe("continue");
-
-    expect(syncPlanAlertOpen).not.toHaveBeenCalled();
-    expect(vaultJoinArgs).toHaveLength(0);
-  });
-
-  it("checks for a missed exact-name repo before offering fresh creation", async () => {
-    const { plugin } = makePlugin();
-    attachDetection(plugin, ["工作库"]);
-    attachNamingController(plugin, "live");
-    vaultJoinAwaitAction.mockResolvedValue({ action: "dismiss" });
-
-    await expect(callOffer(plugin)).resolves.toBe("continue");
-
-    expect(vaultJoinArgs).toHaveLength(0);
-    expect(syncPlanAlertOpen).not.toHaveBeenCalled();
-  });
-
-  it("does not offer fresh creation before resolving a same-name non-live occupation", async () => {
-    const { plugin } = makePlugin();
-    attachDetection(plugin, ["工作库"]);
-    attachNamingController(plugin, "absent", {
-      liveDirectory: true,
-      children: {
-        "vault-a": [{ name: "files", folder: true }],
-        "vault-a/files": [{ name: "note.md" }],
-      },
+    const { inspect } = attachInspection(plugin, {
+      kind: "join-existing",
+      observationDegraded: true,
     });
-    vaultJoinAwaitAction.mockResolvedValue({ action: "dismiss" });
+
+    await expect(callOffer(plugin)).resolves.toBe("continue");
+
+    expect(inspect).toHaveBeenCalledOnce();
+    expect(syncPlanAlertOpen).not.toHaveBeenCalled();
+    expect(vaultJoinArgs).toHaveLength(0);
+  });
+
+  it("keeps a same-name fast join out of fresh creation and out of the offer", async () => {
+    const { plugin } = makePlugin();
+    const { inspect } = attachInspection(plugin, { kind: "join-existing" });
+
+    await expect(callOffer(plugin)).resolves.toBe("continue");
+    expect(inspect).toHaveBeenCalledOnce();
+    expect(vaultJoinArgs).toHaveLength(0);
+  });
+
+  it("never offers fresh creation when the same-name directory is unavailable", async () => {
+    const { plugin } = makePlugin();
+    attachInspection(plugin, { kind: "unavailable" });
 
     await expect(callOffer(plugin)).resolves.toBe("abort");
-
     expect(vaultJoinArgs).toHaveLength(0);
     expect(syncPlanAlertOpen).toHaveBeenCalledOnce();
   });
 
-  it("blocks a reserved-only name before offering fresh creation", async () => {
+  it("stops without the occupied-name dialog when the decision is unverified", async () => {
     const { plugin } = makePlugin();
-    attachDetection(plugin, ["工作库"]);
-    attachNamingController(plugin, "absent", { liveDirectory: false, reserved: true });
-    vaultJoinAwaitAction.mockResolvedValue({ action: "dismiss" });
-
-    await expect(callOffer(plugin)).resolves.toBe("abort");
-
-    expect(vaultJoinArgs).toHaveLength(0);
-    expect(syncPlanAlertOpen).toHaveBeenCalledOnce();
-  });
-
-  it("stops without the occupied-name dialog when exact-name liveness is unknown", async () => {
-    const { plugin } = makePlugin();
-    attachDetection(plugin, new Error("listing unavailable"));
-    attachNamingController(plugin, "unknown", { liveDirectory: true });
+    attachInspection(plugin, { kind: "unverified" });
     const noticeShow = (plugin.noticeCenter as never as {
       show: ReturnType<typeof vi.fn>;
     }).show;
@@ -527,90 +441,43 @@ describe("maybeOfferExistingVaultJoin", () => {
     }));
   });
 
-  it("keeps the normal fresh/join offer when the exact name is free", async () => {
+  it("offers fresh/join from the same observation and only asks for the typed gate after fresh", async () => {
     const { plugin } = makePlugin();
-    attachDetection(plugin, ["工作库"]);
-    attachNamingController(plugin, "absent", { liveDirectory: false });
+    attachInspection(plugin, {
+      kind: "offer",
+      repositories: ["工作库"],
+      canCreateFresh: true,
+    });
     vaultJoinAwaitAction.mockResolvedValue({ action: "dismiss" });
 
     await expect(callOffer(plugin)).resolves.toBe("abort");
-
     expect(vaultJoinArgs).toHaveLength(1);
+    expect(vaultJoinListArgs).toHaveLength(0);
     expect(syncPlanAlertOpen).not.toHaveBeenCalled();
   });
 
-  it("resumes a registered unfinished repository when detection reports none", async () => {
+  it("resumes an unfinished repository without an offer or dialog", async () => {
     const { plugin } = makePlugin();
-    attachDetection(plugin, []);
-    attachNamingController(plugin, "absent", {
-      registered: true,
-      children: {
-        "vault-a": [
-          { name: "files", folder: true },
-          { name: ".easy-sync", folder: true },
-        ],
-        "vault-a/files": [{ name: "note.md" }],
-      },
-    });
+    attachInspection(plugin, { kind: "resume-incomplete" });
 
     await expect(callOffer(plugin)).resolves.toBe("continue");
-
-    expect(syncPlanAlertOpen).not.toHaveBeenCalled();
     expect(vaultJoinArgs).toHaveLength(0);
+    expect(syncPlanAlertOpen).not.toHaveBeenCalled();
     expect(createGateAwaitDecision).not.toHaveBeenCalled();
   });
 
-  it("resumes a registered unfinished repository without the join offer when other repositories exist", async () => {
+  it("continues the plain first sync from a degraded decision with a diagnostic note", async () => {
     const { plugin } = makePlugin();
-    attachDetection(plugin, ["工作库"]);
-    attachNamingController(plugin, "absent", {
-      registered: true,
-      children: {
-        "vault-a": [
-          { name: "files", folder: true },
-          { name: ".easy-sync", folder: true },
-        ],
-        "vault-a/files": [{ name: "note.md" }],
-      },
+    attachInspection(plugin, {
+      kind: "create-fresh",
+      observationDegraded: true,
     });
-
-    await expect(callOffer(plugin)).resolves.toBe("continue");
-
-    expect(syncPlanAlertOpen).not.toHaveBeenCalled();
-    expect(vaultJoinArgs).toHaveLength(0);
-  });
-
-  it("resumes a registered unfinished repository after a detection error", async () => {
-    const { plugin } = makePlugin();
-    attachDetection(plugin, new Error("listing unavailable"));
-    attachNamingController(plugin, "absent", {
-      registered: true,
-      children: {
-        "vault-a": [
-          { name: "files", folder: true },
-          { name: ".easy-sync", folder: true },
-        ],
-        "vault-a/files": [{ name: "note.md" }],
-      },
-    });
-
-    await expect(callOffer(plugin)).resolves.toBe("continue");
-
-    expect(syncPlanAlertOpen).not.toHaveBeenCalled();
-    expect(vaultJoinArgs).toHaveLength(0);
-  });
-
-  it("continues the plain first sync when detection fails, with a diagnostic note", async () => {
-    const { plugin } = makePlugin();
-    attachDetection(plugin, new Error("network down"));
-    attachNamingController(plugin, "absent", { liveDirectory: false });
 
     await expect(callOffer(plugin)).resolves.toBe("continue");
     expect(vaultJoinArgs).toHaveLength(0);
     expect((plugin.diag as never as { warn: ReturnType<typeof vi.fn> }).warn)
       .toHaveBeenCalled();
   });
-
   it("never runs for vaults that already completed a sync", async () => {
     const { plugin } = makePlugin();
     const { detect } = attachDetection(plugin, ["工作库"]);
@@ -688,6 +555,61 @@ describe("offerVaultJoinNoticeAfterFreshLogin", () => {
   });
 });
 
+describe("first-scope name-unavailable result presentation", () => {
+  afterEach(() => {
+    syncPlanAlertArgs.length = 0;
+    syncPlanAlertOpen.mockReset();
+    vi.restoreAllMocks();
+  });
+
+  it("clears an answered entry and opens the existing rename prompt for the run-result flag", () => {
+    const { plugin, t } = makePlugin();
+    (plugin as unknown as { firstSyncEntryAnswered: unknown }).firstSyncEntryAnswered = {
+      vaultName: "奇奇怪怪",
+      accountId: "account",
+      firstScope: "fresh",
+    };
+
+    (plugin as unknown as {
+      reflectFirstRemoteScopeNameUnavailable(
+        result: { firstRemoteScopeNameUnavailable?: boolean },
+      ): void;
+    }).reflectFirstRemoteScopeNameUnavailable({
+      firstRemoteScopeNameUnavailable: true,
+    });
+
+    expect((plugin as unknown as { firstSyncEntryAnswered: unknown })
+      .firstSyncEntryAnswered).toBeNull();
+    expect(syncPlanAlertOpen).toHaveBeenCalledOnce();
+    expect(t).toHaveBeenCalledWith("vaultJoin.nameUnavailableTitle");
+    expect(t).toHaveBeenCalledWith(
+      "vaultJoin.nameUnavailable",
+      { name: "奇奇怪怪" },
+    );
+  });
+
+  it("does not clear or prompt when the run-result flag is absent", () => {
+    const { plugin } = makePlugin();
+    const answered = {
+      vaultName: "奇奇怪怪",
+      accountId: "account",
+      firstScope: "fresh",
+    };
+    (plugin as unknown as { firstSyncEntryAnswered: unknown })
+      .firstSyncEntryAnswered = answered;
+
+    (plugin as unknown as {
+      reflectFirstRemoteScopeNameUnavailable(
+        result: { firstRemoteScopeNameUnavailable?: boolean },
+      ): void;
+    }).reflectFirstRemoteScopeNameUnavailable({});
+
+    expect((plugin as unknown as { firstSyncEntryAnswered: unknown })
+      .firstSyncEntryAnswered).toBe(answered);
+    expect(syncPlanAlertOpen).not.toHaveBeenCalled();
+  });
+});
+
 function attachFirstSyncHarness(plugin: EasySyncPlugin) {
   plugin.state = {
     planReviewActive: false,
@@ -715,7 +637,7 @@ describe("startFirstSync join-offer wiring", () => {
     const { plugin } = makePlugin();
     const harness = attachFirstSyncHarness(plugin);
     harness.migrate.mockResolvedValue("migrated");
-    harness.join.mockResolvedValue("continue");
+    harness.join.mockResolvedValue({ kind: "continue", firstScope: "fresh" });
 
     await plugin.startFirstSync();
 
@@ -727,7 +649,7 @@ describe("startFirstSync join-offer wiring", () => {
     const { plugin } = makePlugin();
     const harness = attachFirstSyncHarness(plugin);
     harness.migrate.mockResolvedValue("fresh");
-    harness.join.mockResolvedValue("continue");
+    harness.join.mockResolvedValue({ kind: "continue", firstScope: "fresh" });
 
     await plugin.startFirstSync();
 
@@ -739,15 +661,36 @@ describe("startFirstSync join-offer wiring", () => {
     const { plugin } = makePlugin();
     const harness = attachFirstSyncHarness(plugin);
     harness.migrate.mockResolvedValue("fresh");
-    harness.join.mockResolvedValue("abort");
+    harness.join.mockResolvedValue({ kind: "abort" });
 
     await plugin.startFirstSync();
 
     expect(harness.dispatch).not.toHaveBeenCalled();
   });
 
-  it("joins through the real fallback after detection fails while a live same-name repo is found", async () => {
+  it("passes the fresh first-scope route to the executor and remembers it for later entries", async () => {
     const { plugin } = makePlugin();
+    const harness = attachFirstSyncHarness(plugin);
+    harness.migrate.mockResolvedValue("fresh");
+    harness.join.mockResolvedValue({
+      kind: "continue",
+      firstScope: "fresh",
+    });
+
+    await plugin.startFirstSync();
+
+    expect(harness.dispatch.mock.calls[0]?.[0]).toMatchObject({
+      mode: "first",
+      options: { firstRemoteScopeIntent: "fresh" },
+    });
+  });
+
+  it("joins from a degraded same-name decision through the real first-sync wiring", async () => {
+    const { plugin } = makePlugin();
+    attachInspection(plugin, {
+      kind: "join-existing",
+      observationDegraded: true,
+    });
     plugin.state = {
       planReviewActive: false,
       hasV2RemoteScopeRecovery: false,
@@ -755,10 +698,6 @@ describe("startFirstSync join-offer wiring", () => {
       baseSnapshot: [],
     } as never;
     plugin.syncExecutor = { isRunning: false } as never;
-    attachDetection(plugin, new Error("listing unavailable"));
-    (plugin.onedrive as never as { setAbortSignal: ReturnType<typeof vi.fn> })
-      .setAbortSignal = vi.fn();
-    attachNamingController(plugin, "live");
     vi.spyOn(plugin as never, "ensureStateLoaded").mockResolvedValue(undefined);
     vi.spyOn(plugin as never, "dispatchV2StateLoadBlockIfPresent").mockResolvedValue(false);
     vi.spyOn(plugin as never, "checkAccountBindingForSync").mockResolvedValue(true);
@@ -841,7 +780,7 @@ describe("startFirstSync join-offer wiring", () => {
     (plugin.state as unknown as { boundAccountId: string }).boundAccountId =
       "account";
     harness.migrate.mockResolvedValue("fresh");
-    harness.join.mockResolvedValue("continue");
+    harness.join.mockResolvedValue({ kind: "continue", firstScope: "fresh" });
 
     await plugin.startFirstSync();
     await plugin.startFirstSync();
@@ -862,7 +801,7 @@ describe("startFirstSync join-offer wiring", () => {
       "account";
     vi.spyOn(plugin as never, "checkAccountBinding").mockResolvedValue(true);
     harness.migrate.mockResolvedValue("fresh");
-    harness.join.mockResolvedValue("continue");
+    harness.join.mockResolvedValue({ kind: "continue", firstScope: "fresh" });
 
     const run = () =>
       (plugin as unknown as {
@@ -890,7 +829,7 @@ describe("startFirstSync join-offer wiring", () => {
     });
     harness.join.mockImplementation(async () => {
       order.push("join");
-      return "continue";
+      return { kind: "continue", firstScope: "fresh" };
     });
 
     await plugin.startFirstSync();
@@ -906,22 +845,24 @@ describe("sync entry preparation (2026-10-10: R4 并发预取 / R1 只读准备�
 
   function attachInquiryDeps(
     plugin: EasySyncPlugin,
-  ): { detect: ReturnType<typeof vi.fn>; setAbortSignal: ReturnType<typeof vi.fn> } {
-    const detect = vi.fn().mockResolvedValue({ kind: "none" });
+  ): { inspect: ReturnType<typeof vi.fn>; setAbortSignal: ReturnType<typeof vi.fn> } {
+    const inspect = vi.fn().mockResolvedValue({ kind: "create-fresh" });
     const setAbortSignal = vi.fn();
     plugin.onedrive = {
-      detectExistingEasySyncRepositories: detect,
       setAbortSignal,
     } as never;
+    plugin.vaultNameFollowing = {
+      inspectFirstSyncVaultName: inspect,
+    } as never;
     plugin.auth = { authState: { isLoggedIn: true } } as never;
-    return { detect, setAbortSignal };
+    return { inspect, setAbortSignal };
   }
 
   it("prefetches the join detection while the Remotely Save inquiry is still running", async () => {
     // R4：两个只读检测互不依赖，加入检测必须在 RS 询问还没回来时就已经发出。
     const { plugin } = makePlugin();
     const harness = attachFirstSyncHarness(plugin);
-    const { detect } = attachInquiryDeps(plugin);
+    const { inspect } = attachInquiryDeps(plugin);
     let releaseRs = (): void => {};
     const rsGate = new Promise<void>((resolve) => {
       releaseRs = resolve;
@@ -930,13 +871,13 @@ describe("sync entry preparation (2026-10-10: R4 并发预取 / R1 只读准备�
       await rsGate;
       return "fresh";
     });
-    harness.join.mockResolvedValue("continue");
+    harness.join.mockResolvedValue({ kind: "continue", firstScope: "fresh" });
 
     const pending = plugin.startFirstSync();
     await new Promise((resolve) => setTimeout(resolve, 0));
 
     expect(harness.migrate).toHaveBeenCalledOnce();
-    expect(detect).toHaveBeenCalled(); // RS 尚未返回，加入检测已发出＝并发
+    expect(inspect).toHaveBeenCalled(); // RS 尚未返回，名字观察已发出＝并发
 
     releaseRs();
     await pending;
@@ -957,7 +898,7 @@ describe("sync entry preparation (2026-10-10: R4 并发预取 / R1 只读准备�
       await rsGate;
       return "fresh";
     });
-    harness.join.mockResolvedValue("continue");
+    harness.join.mockResolvedValue({ kind: "continue", firstScope: "fresh" });
 
     const pending = plugin.startFirstSync();
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -984,7 +925,7 @@ describe("sync entry preparation (2026-10-10: R4 并发预取 / R1 只读准备�
       await rsGate;
       return "fresh";
     });
-    harness.join.mockResolvedValue("continue");
+    harness.join.mockResolvedValue({ kind: "continue", firstScope: "fresh" });
     const noticeShow = (plugin.noticeCenter as never as {
       show: ReturnType<typeof vi.fn>;
     }).show;

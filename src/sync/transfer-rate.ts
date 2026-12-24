@@ -330,7 +330,7 @@ export class TransferRateSampler {
   }
 
   /**
-   * 整包传输（`SyncProvider.profile.byteSignal = "whole-body"`，如 WebDAV）
+   * 整包传输（`SyncProviderV2.profile.byteSignal = "whole-body"`，如 WebDAV）
    * 的活体样本：累计字节只在新包落地时增加，忙碌时长由
    * {@link WholeBodyRateWindow} 给成「达到样本门槛的传输在飞墙钟并集」。
    * 读数直接取 累计字节/累计忙碌 —— 它本身就是本轮 payload 传输至今的
@@ -714,6 +714,11 @@ export class TransferMetricsTracker {
     let wholeBodySegmentOpen = false;
     let wholeBodySucceeded = false;
     let declaredTotal = 0;
+    // A resumed download can report a pre-existing `.part` prefix as its very
+    // first progress value. Those bytes were moved in an earlier call and must
+    // not be credited again to this call's whole-body speed sample.
+    let initialReportedBytes = 0;
+    let sawProgress = false;
     let payloadActive = false;
     let busyOpened = false;
     let explicitActivity = false;
@@ -738,6 +743,10 @@ export class TransferMetricsTracker {
       // this provisional span right after their pre-dispatch progress and
       // reopen it only around the request itself.
       declaredTotal = total;
+      if (!sawProgress) {
+        sawProgress = true;
+        initialReportedBytes = downloaded;
+      }
       if (!explicitActivity && handle.startedAt === 0) {
         handle.startedAt = Date.now();
         payloadActive = true;
@@ -820,18 +829,19 @@ export class TransferMetricsTracker {
         busyOpened = false;
       }
       // 整包窗口必须收口（在飞快照不能永久挂着），但只有成功包把字节
-      // 计入样本：失败包记 0 字节，免得把半包算成吞吐。
+      // 计入样本：失败包记 0 字节，免得把半包算成吞吐。首个进度值若是
+      // 上一轮已落盘的续传前缀，要从本次入账里扣掉。
       if (
         wholeBodyWindow !== null
         && wholeBodyCounted
         && wholeBodySucceeded
-        && handle.bytesSoFar > 0
+        && handle.bytesSoFar > initialReportedBytes
       ) {
         wholeBodyWindow.beginTransfer(direction, declaredTotal, settledAt);
         wholeBodyWindow.endTransfer(
           direction,
           true,
-          handle.bytesSoFar,
+          handle.bytesSoFar - initialReportedBytes,
           settledAt,
         );
       }

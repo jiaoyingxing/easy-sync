@@ -52,6 +52,10 @@ import {
   syncViewProgressPercent,
   trimFilePathPrefix,
 } from "../src/ui/sync-view";
+import {
+  updateNativeHistoryButtonPresentation,
+  usesHostNativeViewActions,
+} from "../src/ui/sync-view-toolbar";
 import { I18n } from "../src/i18n";
 import { cloudDeleteDestinationLine } from "../src/ui/delete-destination";
 import en from "../src/i18n/en";
@@ -900,7 +904,7 @@ describe("shared sidebar detail controls", () => {
 
   it("lets the toolbar bulk action clear row-level expansion memory", () => {
     const source = readSourceFile("src/ui/sync-view.ts");
-    const start = source.indexOf("private renderCollapseToggle(");
+    const start = source.indexOf("private toggleAllDetailsFromToolbar(");
     const end = source.indexOf("private isSessionCollapsed(");
     const body = source.slice(start, end);
     // 工具栏是全局手势：行级／组级记忆都清空，否则换窗后行级选择会压过
@@ -1596,6 +1600,117 @@ describe("sync view status copy and scrolling layout", () => {
     );
     expect(styles).not.toMatch(
       /body\.is-mobile \.easy-sync-view-content\s*\{[^}]*overflow(?:-y)?:/s,
+    );
+  });
+
+  it("centers the idle status only on native-interface phones and keeps other states unchanged", () => {
+    const styles = readSourceFile("styles.css");
+    const source = readSourceFile("src/ui/sync-view.ts");
+    expect(source).toContain(
+      'const idleEmpty = bodyMode === "idle" && !this.historyExpanded && !isRunning && !statusState.syncEntryInProgress;',
+    );
+    expect(source).toContain(
+      'const idleEmptyChanged = hadView && wasIdleEmpty !== idleEmpty;',
+    );
+    expect(source).toContain("if (idleEmptyChanged) {");
+    expect(source).toContain('container.removeClass("is-idle-shift");');
+    expect(source).toContain('container.removeClass("is-idle-return");');
+    expect(source).toContain(
+      'container.addClass(idleEmpty ? "is-idle-return" : "is-idle-shift");',
+    );
+    expect(source).not.toContain('container.toggleClass("is-idle-shift"');
+    expect(source).not.toContain("handleIdleShiftAnimationEnd");
+    const scope = "body.is-mobile.is-phone.has-native-chrome";
+    expect(styles).toMatch(
+      new RegExp(
+        scope.replace(/\./g, "\\.") +
+          "\\s+\\.view-content\\.easy-sync-view\\.is-idle-shift\\s*\\{[^}]*animation:\\s*easy-sync-view-shift-in 280ms cubic-bezier\\(\\.22, 1, \\.36, 1\\)",
+      ),
+    );
+    expect(styles).toMatch(
+      new RegExp(
+        scope.replace(/\./g, "\\.") +
+          "\\s+\\.view-content\\.easy-sync-view\\.is-idle-return\\s*\\{[^}]*animation:\\s*easy-sync-idle-return-in 280ms cubic-bezier\\(\\.22, 1, \\.36, 1\\)",
+      ),
+    );
+    expect(styles).toMatch(
+      /@keyframes easy-sync-view-shift-in\s*\{[\s\S]*?opacity:\s*0;[\s\S]*?transform:\s*translateY\(12px\);[\s\S]*?opacity:\s*1;[\s\S]*?transform:\s*translateY\(0\);/s,
+    );
+    expect(styles).toMatch(
+      /@keyframes easy-sync-idle-return-in\s*\{[\s\S]*?opacity:\s*0;[\s\S]*?transform:\s*translateY\(-12px\);[\s\S]*?opacity:\s*1;[\s\S]*?transform:\s*translateY\(0\);/s,
+    );
+    expect(styles).not.toMatch(
+      /\.view-content\.easy-sync-view\.is-idle-shift\s*>\s*\.easy-sync-status-panel/,
+    );
+    expect(styles).toMatch(
+      /@media \(prefers-reduced-motion: reduce\)\s*\{[\s\S]*?\.is-idle-shift,[\s\S]*?\.is-idle-return\s*\{[\s\S]*?animation-duration:\s*0\.01ms;/s,
+    );
+    const start = styles.indexOf("/* 1.16.2 原生手机空闲态");
+    const end = styles.indexOf(".easy-sync-section,", start);
+    const idleBlock = styles.slice(start, end);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    // Every rule in the idle block is scoped to native-interface phones AND
+    // the idle-only class, so other states / legacy mobile / desktop never match.
+    for (const rule of idleBlock.split("}").map((part) => part.trim()).filter(Boolean)) {
+      const selector = rule.split("{")[0];
+      expect(selector).toContain(scope);
+      expect(selector).toContain("is-idle-empty");
+    }
+    expect(idleBlock).toContain("justify-content: center");
+    expect(idleBlock).toContain("font-size: 17px");
+    const idleButton = idleBlock.match(
+      /\.easy-sync-primary-actions\s+button\s*\{([^}]*)\}/s,
+    )?.[1] ?? "";
+    expect(idleButton).toContain("width: auto");
+    expect(idleButton).toContain("padding-inline: 22px");
+    expect(idleButton).toContain("border-radius: 999px");
+    // 只压宽度：不能覆盖宿主按钮的高度/字号。
+    expect(idleButton).not.toMatch(/\bheight\s*:/);
+    expect(idleButton).not.toMatch(/\bfont-size\s*:/);
+    expect(idleBlock).not.toMatch(/background(?:-color)?\s*:/);
+    expect(idleBlock).not.toMatch(/box-shadow\s*:/);
+    expect(styles).toMatch(
+      /body\.is-mobile\.is-phone\.has-native-chrome\s+\.view-content\.easy-sync-view\s+> \.easy-sync-status-panel\s*\{[^}]*padding-top:\s*var\(--size-4-3, 12px\);/s,
+    );
+    for (const cls of [
+      ".easy-sync-status-panel",
+      ".easy-sync-status-line",
+      ".easy-sync-status-icon",
+      ".easy-sync-status-detail",
+      ".easy-sync-primary-actions",
+    ]) {
+      expect(idleBlock).toContain(cls);
+    }
+  });
+
+  it("gates the Android destructive tinted fill behind @supports so the old-WebView fallback can win", () => {
+    const styles = readSourceFile("styles.css");
+    const modernGate = styles.match(
+      /@supports \(background: color-mix\(in oklch, red 50%, transparent\)\) \{([\s\S]*?)\n\}/,
+    );
+    expect(modernGate).not.toBeNull();
+    const gatedBlock = modernGate?.[1] ?? "";
+    const destructiveSelectors = [
+      "body.easy-sync-android .easy-sync-view button.mod-destructive:not(.mod-cta)",
+      "body.easy-sync-android .easy-sync-settings-tab button.mod-destructive:not(.mod-cta)",
+      "body.easy-sync-android .easy-sync-settings-row button.mod-destructive:not(.mod-cta)",
+      "body.easy-sync-android .modal.easy-sync-prompt-modal button.mod-destructive:not(.mod-cta)",
+    ];
+    for (const selector of destructiveSelectors) {
+      expect(gatedBlock).toContain(selector);
+    }
+    expect(gatedBlock).toContain(
+      "background-color: color-mix(in oklch, var(--background-modifier-error) 10%, transparent);",
+    );
+    // 裸写 color-mix 的安卓破坏档规则在旧 WebView 上会以更高优先级算成透明，
+    // 盖掉下方 @supports not 的字面值兜底；这些选择器只能留在正门内。
+    const outsideGate = styles.replace(modernGate?.[0] ?? "", "");
+    for (const selector of destructiveSelectors) {
+      expect(outsideGate).not.toContain(selector);
+    }
+    expect(styles).toMatch(
+      /@supports not \(background: color-mix\(in oklch, red 50%, transparent\)\) \{[\s\S]*?body\.is-mobile button\.mod-destructive:not\(\.mod-cta\) \{\s*background-color: rgba\(var\(--background-modifier-error-rgb, 233, 49, 71\), 0\.1\);/s,
     );
   });
 
@@ -3801,7 +3916,7 @@ describe("buildSyncViewContentKey", () => {
     // to end with the same invalidation the rebuild path applies.
     const toggleAll = source.slice(
       source.indexOf("private toggleAllDetails(): void"),
-      source.indexOf("private createIconButton("),
+      source.indexOf("private renderStatusPanel("),
     );
     expect(toggleAll).toContain("this.planRowHeights.clear()");
     expect(toggleAll).toContain("this.planRowLayoutRevision += 1");
@@ -7456,10 +7571,145 @@ describe("history reveal on failed retry (2026-11-19)", () => {
     expect(revealIndex).toBeGreaterThan(toggleIndex);
     expect(presentationIndex).toBeGreaterThan(revealIndex);
 
-    const toolbar = functionBody(source, "private renderToolbar(");
-    expect(toolbar).toContain("this.historyRevealEntryId = null;");
-    const bulk = functionBody(source, "private renderCollapseToggle(");
+    const historyToggle = functionBody(
+      source,
+      "private toggleHistoryExpandedFromToolbar(",
+    );
+    expect(historyToggle).toContain("this.historyRevealEntryId = null;");
+    const bulk = functionBody(source, "private toggleAllDetailsFromToolbar(");
     expect(bulk).toContain("this.historyRevealEntryId = null;");
+  });
+});
+
+describe("native mobile sidebar view actions (Obsidian 1.16.2)", () => {
+  it("uses host actions only when mobile native chrome is shown", () => {
+    expect(usesHostNativeViewActions(
+      { nativeChrome: { isShown: () => true } },
+      true,
+    )).toBe(true);
+    expect(usesHostNativeViewActions(
+      { nativeChrome: { isShown: () => false } },
+      true,
+    )).toBe(false);
+    expect(usesHostNativeViewActions(
+      { nativeChrome: { isShown: () => true } },
+      false,
+    )).toBe(false);
+    expect(usesHostNativeViewActions({}, true)).toBe(false);
+    expect(usesHostNativeViewActions(undefined, true)).toBe(false);
+  });
+
+  it("registers the four actions through ItemView.addAction once, in visible order", () => {
+    const actions: Array<{
+      icon: string;
+      title: string;
+      button: { setAttr: ReturnType<typeof vi.fn>; toggleClass: ReturnType<typeof vi.fn> };
+    }> = [];
+    const view = Object.create(EasySyncSyncView.prototype) as never as {
+      plugin: { i18n: I18n; openPluginSettings: ReturnType<typeof vi.fn> };
+      platformFacts: { isMobile: boolean };
+      app: unknown;
+      historyExpanded: boolean;
+      nativeHistoryButtonEl: unknown;
+      nativeCollapseButtonEl: unknown;
+      collapseToggleButtonEl: unknown;
+      shouldExpandAllDetails: () => boolean;
+      updateCollapseTogglePresentation: () => void;
+      ensureNativeToolbarActions: () => void;
+    };
+    Object.assign(view as object, {
+      plugin: { i18n: new I18n("zh-cn"), openPluginSettings: vi.fn() },
+      platformFacts: { isMobile: true },
+      app: { nativeChrome: { isShown: () => true } },
+      historyExpanded: false,
+      shouldExpandAllDetails: () => true,
+      updateCollapseTogglePresentation: vi.fn(),
+      addAction: (icon: string, title: string) => {
+        const button = {
+          setAttr: vi.fn(),
+          toggleClass: vi.fn(),
+        };
+        actions.push({ icon, title, button });
+        return button;
+      },
+    });
+
+    view.ensureNativeToolbarActions();
+
+    // addAction prepends; the registered order must yield the visible
+    // history → settings → manage scope → expand/collapse order in the menu.
+    expect(actions.map(({ icon }) => icon)).toEqual([
+      "chevrons-up-down",
+      "sliders-horizontal",
+      "settings",
+      "history",
+    ]);
+    expect(actions[3].button.setAttr).toHaveBeenCalledWith(
+      "aria-pressed",
+      "false",
+    );
+    expect(actions[3].button.toggleClass).toHaveBeenCalledWith(
+      "is-active",
+      false,
+    );
+    expect(view.nativeCollapseButtonEl).toBe(actions[0].button);
+    expect(view.nativeHistoryButtonEl).toBe(actions[3].button);
+    expect(view.collapseToggleButtonEl).toBe(actions[0].button);
+
+    view.historyExpanded = true;
+    updateNativeHistoryButtonPresentation(
+      actions[3].button as unknown as HTMLButtonElement,
+      true,
+    );
+    expect(actions[3].button.setAttr).toHaveBeenCalledWith(
+      "aria-pressed",
+      "true",
+    );
+    expect(actions[3].button.toggleClass).toHaveBeenCalledWith(
+      "is-active",
+      true,
+    );
+
+    // A full rebuild may run repeatedly; it must not register a second copy.
+    view.ensureNativeToolbarActions();
+    expect(actions).toHaveLength(4);
+  });
+
+  it("routes the native full rebuild through host actions and skips the hand-built toolbar", () => {
+    const source = readSourceFile("src/ui/sync-view.ts");
+    const rebuild = functionBody(source, "private renderSyncViewFullRebuild(");
+    expect(rebuild).toContain(
+      "const useNativeViewActions = this.usesNativeViewActionMenu();",
+    );
+    expect(rebuild).toContain(
+      "if (useNativeViewActions) this.ensureNativeToolbarActions();",
+    );
+    expect(rebuild).toContain(
+      "if (!useNativeViewActions) this.renderToolbar(container);",
+    );
+    expect(rebuild).toContain("updateNativeHistoryButtonPresentation(");
+  });
+
+  it("anchors the mobile speed chip above the native bottom strip when no custom toolbar remains", () => {
+    const strip = {} as HTMLElement;
+    const view = Object.create(EasySyncSyncView.prototype) as never as {
+      contentEl: HTMLElement;
+      usesNativeViewActionMenu: () => boolean;
+      findTransferRateAnchor: () => HTMLElement | null;
+    };
+    view.contentEl = {
+      querySelector: () => null,
+      closest: (selector: string) => selector === ".workspace-drawer"
+        ? {
+            querySelector: (inner: string) =>
+              inner === ".workspace-drawer-bottom-strip" ? strip : null,
+          }
+        : null,
+    } as unknown as HTMLElement;
+    view.usesNativeViewActionMenu = () => true;
+    expect(view.findTransferRateAnchor()).toBe(strip);
+    view.usesNativeViewActionMenu = () => false;
+    expect(view.findTransferRateAnchor()).toBeNull();
   });
 });
 
@@ -7946,7 +8196,8 @@ describe("one-way local-only rows (片④)", () => {
     expect(section).not.toContain("easy-sync-plan-counts");
     expect(section).not.toContain("syncAction.summary.fileMoves");
     // 计数与明细的唯一展示面是分组行尾（历史与分组共用同一份标签表）。
-    expect(source).toContain('"syncAction.summary.fileMoves"');
+    expect(readSourceFile("src/ui/sync-view-history.ts"))
+      .toContain('"syncAction.summary.fileMoves"');
   });
 });
 

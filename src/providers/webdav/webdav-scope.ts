@@ -16,6 +16,7 @@
  */
 import { sha256Hex } from "../../crypto";
 import type { SyncScope } from "../../sync/types";
+import { normalizeWebDavPathSyntax } from "./webdav-path-normalize";
 
 export const WEBDAV_SCOPE_SCHEMA_VERSION = 1;
 export const WEBDAV_CREDENTIAL_BINDING_PREFIX = "easysync/scope/v1|webdav|";
@@ -48,14 +49,14 @@ export interface WebDavScopeFields {
   readonly credentialBindingId: string;
 }
 
-export interface WebDavScopeInput {
+interface WebDavScopeInput {
   readonly endpoint: string;
   /** 远端根集合路径；缺省取 endpoint 的 pathname。 */
   readonly rootPath?: string;
   readonly username: string;
 }
 
-export interface ResolvedWebDavScopeEndpoint {
+interface ResolvedWebDavScopeEndpoint {
   readonly origin: string;
   readonly rootPath: string;
 }
@@ -78,16 +79,11 @@ export function normalizeWebDavRootPath(rootPath: string): string {
 
 /** 任意远端路径的规范化；用于控制面判断，不限制根集合本身。 */
 function normalizeWebDavPathForComparison(path: string): string {
-  const segments = path.replace(/\\/g, "/").split("/");
-  const normalized: string[] = [];
-  for (const segment of segments) {
-    if (segment.length === 0) continue;
-    if (segment === "." || segment === "..") {
-      throw new WebDavScopeConfigError(`WebDAV path "${path}" contains a dot segment`);
-    }
-    normalized.push(segment);
+  const normalized = normalizeWebDavPathSyntax(path);
+  if (normalized === null) {
+    throw new WebDavScopeConfigError(`WebDAV path "${path}" contains a dot segment`);
   }
-  return normalized.length === 0 ? "/" : `/${normalized.join("/")}`;
+  return normalized;
 }
 
 /**
@@ -218,6 +214,26 @@ export function webDavScopeFieldsToSyncScope(fields: WebDavScopeFields): SyncSco
   };
 }
 
+/**
+ * 本地已提交的 scope 是否正好属于这次算出的 WebDAV 远端根。
+ *
+ * 本机仓库改名时 scopeId 完全相同、只有 vaultName 变了；只有本地确有这份
+ * 远端根的同步状态（字段逐项相等）才允许按改名接纳。仅“本机同步过任何
+ * 云端”不够：那会把一个从 OneDrive 切过来、同名但从未同步过这份根的新
+ * 库误认成旧库改名。旧状态缺少这些字段时一律不匹配。
+ */
+export function webDavScopeFieldsMatchCommittedScope(
+  fields: WebDavScopeFields,
+  committed: SyncScope | null | undefined,
+): boolean {
+  if (!committed || committed.providerKind !== "webdav") return false;
+  return committed.endpointId === fields.endpointId
+    && committed.rootPath === fields.rootPath
+    && committed.credentialBindingId === fields.credentialBindingId
+    && committed.accountId === fields.credentialBindingId
+    && committed.driveId === fields.endpointId;
+}
+
 async function hashPrefix(value: string, length: number): Promise<string> {
   const digest = await sha256Hex(new TextEncoder().encode(value).buffer);
   return digest.slice(0, length);
@@ -310,7 +326,7 @@ export interface WebDavScopeMarkerV1 {
   readonly createdAt: string;
 }
 
-export interface BuildWebDavScopeMarkerInput {
+interface BuildWebDavScopeMarkerInput {
   readonly vaultName: string;
   readonly scopeId: string;
   readonly createdAt?: Date;
@@ -390,9 +406,9 @@ export function parseWebDavScopeMarker(text: string): WebDavScopeMarkerV1 {
   };
 }
 
-export type WebDavScopeMarkerStyle = "directory" | "fallback";
+type WebDavScopeMarkerStyle = "directory" | "fallback";
 
-export interface WebDavScopeMarkerLocation {
+interface WebDavScopeMarkerLocation {
   readonly path: string;
   readonly style: WebDavScopeMarkerStyle;
   readonly marker: WebDavScopeMarkerV1;
@@ -403,22 +419,29 @@ export interface WebDavScopeMarkerLocation {
   readonly eTag: string | null;
 }
 
-export type WebDavScopeMarkerAction =
+type WebDavScopeMarkerAction =
   | "initialize"
   | "accept"
+  | "rename"
   | "takeover-required"
   | "refuse";
 
-export interface WebDavScopeMarkerDecision {
+interface WebDavScopeMarkerDecision {
   readonly action: WebDavScopeMarkerAction;
   readonly reason: string;
 }
 
-export interface WebDavLocalScopeIdentity {
+interface WebDavLocalScopeIdentity {
   readonly scopeId: string;
   readonly vaultName: string;
   /** 本地是否已有同步状态（baseline／ledger 等）。 */
   readonly localStatePresent: boolean;
+  /**
+   * 本地已提交的 scope 是否就是这份远端根（`webDavScopeFieldsMatchCommittedScope`）。
+   * 只有它为真时，同 scopeId、不同 vaultName 才按「本机仓库改名」接纳。
+   * 旧调用方不传时保持原拒绝行为。
+   */
+  readonly localStateMatchesScope?: boolean;
 }
 
 /**
@@ -426,7 +449,8 @@ export interface WebDavLocalScopeIdentity {
  *
  * - 没有标记 ⇒ 允许初始化；
  * - scopeId 与 vaultName 都相同 ⇒ 接受；
- * - scopeId 相同但 vaultName 不同 ⇒ 拒绝（另一个库占用同一远端根）；
+ * - scopeId 相同但 vaultName 不同 ⇒ 只有本地已提交 scope 正是这份根时按
+ *   「本机仓库改名」接纳；否则拒绝（另一个库占用同一远端根）；
  * - vaultName 相同但 scopeId 不同 ⇒ 需要显式「接管」确认（换账号／端点）；
  * - 两者都不同 ⇒ 拒绝。
  */
@@ -440,6 +464,12 @@ export function decideWebDavScopeMarker(
   if (existing.scopeId === local.scopeId) {
     if (existing.vaultName === local.vaultName) {
       return { action: "accept", reason: "Remote marker matches the local scope" };
+    }
+    if (local.localStateMatchesScope === true) {
+      return {
+        action: "rename",
+        reason: "Remote marker belongs to the same scope and local state confirms this vault was renamed",
+      };
     }
     return {
       action: "refuse",
@@ -544,21 +574,24 @@ export async function readWebDavScopeMarker(
   return null;
 }
 
-export type WebDavScopeInitAction =
+type WebDavScopeInitAction =
   | "initialize"
   | "accept"
+  | "rename"
   | "takeover-required"
   | "takeover"
   | "existing-content-confirm"
   | "refuse";
 
-export interface WebDavScopeInitInput {
+interface WebDavScopeInitInput {
   readonly io: WebDavScopeRemoteIo;
   readonly rootPath: string;
   /** 本地准备写入的标记（已含 scopeId 与 vaultName）。 */
   readonly marker: WebDavScopeMarkerV1;
   /** 本地是否已有同步状态（baseline／ledger 等）。 */
   readonly localStatePresent: boolean;
+  /** 本地已提交 scope 是否正属于这份远端根；同 scope 改名才据此接纳。 */
+  readonly localStateMatchesScope?: boolean;
   /** 用户已显式确认「接管同名的另一个 scope」。 */
   readonly confirmTakeover?: boolean;
   /** 用户已显式确认「把根集合里已有内容纳入对账」。 */
@@ -577,6 +610,8 @@ export interface WebDavScopeInitResult {
   /** 根列表是否完整；false 表示条目数只是下界，不能据此推断没有更多内容。 */
   readonly existingEntriesComplete: boolean;
   readonly reason: string;
+  /** 仅当结构化判定确认该根属于另一份 scope 时标记；其他拒绝原因不冒用。 */
+  readonly refusal?: "other-vault";
 }
 
 /**
@@ -590,6 +625,7 @@ export async function ensureWebDavScopeMarker(
     scopeId: input.marker.scopeId,
     vaultName: input.marker.vaultName,
     localStatePresent: input.localStatePresent,
+    localStateMatchesScope: input.localStateMatchesScope === true,
   };
   let existing: WebDavScopeMarkerLocation | null;
   try {
@@ -611,6 +647,37 @@ export async function ensureWebDavScopeMarker(
         decision.reason,
       );
     }
+    if (decision.action === "rename") {
+      // 本机仓库改名：沿用原 scope/绑定。只有拿到当前强 ETag 并条件写成功
+      // 才把远端标记里的 vaultName 改成新名；没有 ETag、弱 ETag 或条件写
+      // 失败都仍然接纳（旧名继续留在远端），不阻断同步、不猜其他字段。
+      let markerWritten = false;
+      if (existing.eTag !== null) {
+        const renamed = {
+          ...existing.marker,
+          vaultName: input.marker.vaultName,
+        };
+        const status = await writeScopeMarker(
+          input.io,
+          existing.path,
+          serializeWebDavScopeMarker(renamed),
+          false,
+          existing.eTag,
+        );
+        markerWritten = status !== null && isSuccess(status);
+      }
+      return initResult(
+        "rename",
+        true,
+        markerWritten,
+        existing.path,
+        existing.style,
+        0,
+        markerWritten
+          ? "Remote scope marker vault name updated after local rename"
+          : "Accepted local vault rename; remote marker name was not changed",
+      );
+    }
     if (decision.action !== "takeover-required") {
       return initResult(
         "refuse",
@@ -620,6 +687,8 @@ export async function ensureWebDavScopeMarker(
         existing.style,
         0,
         decision.reason,
+        true,
+        "other-vault",
       );
     }
     if (input.confirmTakeover !== true) {
@@ -875,6 +944,7 @@ export async function ensureWebDavScopeMarker(
       listingComplete,
     );
   }
+  const otherVaultRefusal = decision.action === "refuse";
   return initResult(
     decision.action === "takeover-required" ? "takeover-required" : "refuse",
     false,
@@ -884,6 +954,7 @@ export async function ensureWebDavScopeMarker(
     existingEntryCount,
     decision.reason,
     listingComplete,
+    otherVaultRefusal ? "other-vault" : undefined,
   );
 }
 
@@ -948,6 +1019,7 @@ function initResult(
   existingEntryCount: number,
   reason: string,
   existingEntriesComplete = true,
+  refusal?: "other-vault",
 ): WebDavScopeInitResult {
   return {
     action,
@@ -958,6 +1030,7 @@ function initResult(
     existingEntryCount,
     existingEntriesComplete,
     reason,
+    ...(refusal !== undefined ? { refusal } : {}),
   };
 }
 

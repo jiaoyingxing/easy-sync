@@ -1057,7 +1057,7 @@ export async function addShapeDevice(
       }
       return result;
     }),
-    getDriveItemMetadata: vi.fn(async (
+    getRemoteItemMetadata: vi.fn(async (
       _vaultName: string,
       path: string,
     ): Promise<DriveItem | null> => {

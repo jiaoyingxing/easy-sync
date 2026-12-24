@@ -38,6 +38,7 @@
  *  size + sha256 check still decides whether the bytes are accepted. */
 
 import type { DiagnosticLogger } from "../sync/diagnostic-logger";
+import { parseRetryAfterValue } from "../retry-after";
 import {
   hostPlatformFacts,
   isAbortError,
@@ -851,16 +852,19 @@ function findRangeRateLimitEvidence(error: unknown): RangeRateLimitEvidence | nu
   return evidence;
 }
 
-/** `Retry-After` is delta-seconds or an HTTP-date. The controller clamps the
- *  resulting duration; this helper only converts the header. */
+/** `Retry-After` is delta-seconds or an HTTP-date. The shared parser keeps the
+ *  `parseInt` grammar this path has always used; the controller clamps the
+ *  resulting duration and this helper only converts the header. */
 function parseRetryAfterMs(
   headers: Record<string, string | string[] | undefined>,
 ): number | null {
   const raw = headers["retry-after"];
   const value = Array.isArray(raw) ? raw[0] : raw;
-  if (typeof value !== "string" || value.trim() === "") return null;
-  const seconds = Number.parseInt(value, 10);
-  if (!Number.isNaN(seconds)) return Math.max(0, seconds * 1000);
-  const dateMs = Date.parse(value);
-  return Number.isNaN(dateMs) ? null : Math.max(0, dateMs - Date.now());
+  const parsed = parseRetryAfterValue(value, {
+    seconds: "parse-int",
+    httpDate: true,
+  });
+  if (parsed === null) return null;
+  if (parsed.kind === "seconds") return Math.max(0, parsed.seconds * 1000);
+  return Math.max(0, parsed.atMs - Date.now());
 }

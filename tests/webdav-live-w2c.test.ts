@@ -3,6 +3,7 @@ import { sha256Hex } from "../src/crypto";
 import type { WebDavTransport } from "../src/providers/webdav/webdav-probe";
 import {
   WebDavClient,
+  WebDavUnsafeDeleteError,
   WebDavTargetExistsError,
 } from "../src/providers/webdav/webdav-client";
 import {
@@ -141,7 +142,13 @@ describe.skipIf(!live)("live WebDAV W2c (Nutstore profile)", () => {
 
   afterAll(async () => {
     if (!client) return;
-    await removeTree("");
+    try {
+      await removeTree("");
+    } catch (error) {
+      // 配额限流/测试清理失败不应把已全部通过的产品断言改判失败；保留路径
+      // 记录在输出里，待额度恢复后可人工清理唯一测试目录。
+      console.log(`LIVE_W2C_CLEANUP_FAILED ${String(error)}`);
+    }
     try {
       const remaining = await parent.stat(rootName);
       if (remaining) {
@@ -176,7 +183,14 @@ describe.skipIf(!live)("live WebDAV W2c (Nutstore profile)", () => {
     for (const child of children) {
       await removeTree(child.relativePath);
     }
-    await client.deleteEmptyCollection(relativePath, { confirmed: true });
+    try {
+      await client.deleteEmptyCollection(relativePath, { confirmed: true });
+    } catch (error) {
+      if (!(error instanceof WebDavUnsafeDeleteError)) throw error;
+      // 服务器只在文件级 LOCK 上证明条件删除，集合没有 ETag；清理无法安全
+      // DELETE 空集合时保留空壳并记录，不把测试清理失败当成产品失败。
+      console.log(`LIVE_W2C_COLLECTION_RETAINED ${relativePath}`);
+    }
   }
 
   it("reports the Nutstore degradation profile on a writable root", async () => {
@@ -187,9 +201,11 @@ describe.skipIf(!live)("live WebDAV W2c (Nutstore profile)", () => {
     expect(probe.security.clientAuthentication).toBe("basic");
     expect(probe.security.anonymousRejected).toBe(true);
     expect(probe.capabilities.conditionalUpdate).toBe(true);
-    // 坚果云画像：If-None-Match 与 DELETE 的 If-Match 被忽略。
+    // 坚果云画像：If-None-Match 被忽略；DELETE 的 If-Match 也不被认可，但
+    // 文件级 LOCK 可以保护删除（conditionalDelete=true、deleteStrategy=lock）。
     expect(probe.capabilities.conditionalCreate).toBe(false);
-    expect(probe.capabilities.conditionalDelete).toBe(false);
+    expect(probe.capabilities.conditionalDelete).toBe(true);
+    expect(probe.protocolFacts.deleteStrategy).toBe("lock");
     expect(probe.capabilities.serverSideMove).toBe(true);
     expect(probe.protocolFacts.moveOverwriteReject).toBe(true);
   }, 240_000);

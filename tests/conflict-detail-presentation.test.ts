@@ -52,70 +52,88 @@ function displayResult(
 
 describe("conflict detail presentation", () => {
   it("offers keep-both only for two-sided, two-way ordinary files", () => {
+    // OneDrive keeps its existing offer; WebDAV now joins it for the ordinary
+    // two-sided conflict (the copy chain is provider-neutral).
     expect(canOfferConflictKeepBoth({
       hasLocal: true,
       hasRemote: true,
       twoWay: true,
       excludedPath: false,
-      oneDrive: true,
+      provider: "onedrive",
+    })).toBe(true);
+    expect(canOfferConflictKeepBoth({
+      hasLocal: true,
+      hasRemote: true,
+      twoWay: true,
+      excludedPath: false,
+      provider: "webdav",
     })).toBe(true);
     expect(canOfferConflictKeepBoth({
       hasLocal: false,
       hasRemote: true,
       twoWay: true,
       excludedPath: false,
-      oneDrive: true,
+      provider: "webdav",
     })).toBe(false);
     expect(canOfferConflictKeepBoth({
       hasLocal: true,
       hasRemote: false,
       twoWay: true,
       excludedPath: false,
-      oneDrive: true,
+      provider: "webdav",
     })).toBe(false);
     expect(canOfferConflictKeepBoth({
       hasLocal: true,
       hasRemote: true,
       twoWay: false,
       excludedPath: false,
-      oneDrive: true,
+      provider: "webdav",
     })).toBe(false);
     expect(canOfferConflictKeepBoth({
       hasLocal: true,
       hasRemote: true,
       twoWay: true,
       excludedPath: true,
-      oneDrive: true,
+      provider: "webdav",
     })).toBe(false);
+    // A provider without the verified copy chain keeps the defer action.
     expect(canOfferConflictKeepBoth({
       hasLocal: true,
       hasRemote: true,
       twoWay: true,
       excludedPath: false,
-      oneDrive: false,
+      provider: "unverified-provider",
     })).toBe(false);
   });
 
   it("offers cross-path keep-both on every provider because it writes no copy", () => {
     // A cross-path identity conflict's keep-both only retires the tracking
-    // identity (`settleCrossPathKeepBoth`), so the OneDrive copy path is not
+    // identity (`settleCrossPathKeepBoth`), so the ordinary copy path is not
     // part of it: the row must keep a working exit on WebDAV/S3 too.
     expect(canOfferConflictKeepBoth({
       hasLocal: true,
       hasRemote: true,
       twoWay: true,
       excludedPath: false,
-      oneDrive: false,
+      provider: "webdav",
       identityMovedTo: true,
     })).toBe(true);
-    // The provider exception is scoped to the cross-path shape: an ordinary
-    // same-path conflict still needs the OneDrive-only copy chain.
     expect(canOfferConflictKeepBoth({
       hasLocal: true,
       hasRemote: true,
       twoWay: true,
       excludedPath: false,
-      oneDrive: false,
+      provider: "unverified-provider",
+      identityMovedTo: true,
+    })).toBe(true);
+    // The provider exception is scoped to the cross-path shape: an ordinary
+    // same-path conflict still needs a provider with the verified copy chain.
+    expect(canOfferConflictKeepBoth({
+      hasLocal: true,
+      hasRemote: true,
+      twoWay: true,
+      excludedPath: false,
+      provider: "unverified-provider",
       identityMovedTo: false,
     })).toBe(false);
     // Existing gates still apply to the cross-path shape.
@@ -124,7 +142,7 @@ describe("conflict detail presentation", () => {
       hasRemote: true,
       twoWay: false,
       excludedPath: false,
-      oneDrive: false,
+      provider: "webdav",
       identityMovedTo: true,
     })).toBe(false);
     expect(canOfferConflictKeepBoth({
@@ -132,7 +150,7 @@ describe("conflict detail presentation", () => {
       hasRemote: true,
       twoWay: true,
       excludedPath: true,
-      oneDrive: false,
+      provider: "webdav",
       identityMovedTo: true,
     })).toBe(false);
   });
@@ -214,6 +232,13 @@ describe("conflict detail presentation", () => {
 
     expect(source).toContain(
       "identityMovedTo: Boolean(this.item.identityMovedTo),",
+    );
+    // The offer must follow the active cloud, not a OneDrive-only boolean.
+    expect(source).toContain(
+      "provider: this.plugin.activeCloudReadiness().provider,",
+    );
+    expect(source).not.toContain(
+      'oneDrive: this.plugin.activeCloudReadiness().provider === "onedrive",',
     );
   });
 

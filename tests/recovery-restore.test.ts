@@ -121,10 +121,10 @@ function makeVault(
 
 /** 云端回收站替身：按入口的接口契约形状（`RecoveryRestoreCloudV1`），并留调用痕迹。 */
 function makeCloudRestore(): RecoveryRestoreCloudV1 & {
-  restoreDeletedDriveItemById: Mock<(driveItemId: string) => Promise<void>>;
+  restoreDeletedRemoteItemById: Mock<(driveItemId: string) => Promise<void>>;
 } {
   return {
-    restoreDeletedDriveItemById: vi.fn(async () => undefined),
+    restoreDeletedRemoteItemById: vi.fn(async () => undefined),
   };
 }
 
@@ -150,7 +150,7 @@ function makeRecoveryIndex(input: {
     baselineFactsForPath: vi.fn(() => undefined),
   };
   const cloud = {
-    listDriveItemVersionsById: vi.fn(async () => []),
+    listRemoteItemVersionsById: vi.fn(async () => []),
     downloadDriveItemVersionContent: vi.fn(
       input.download ?? (async () => CLOUD_BYTES),
     ),
@@ -504,7 +504,7 @@ describe("restoreRecoveryEntryV1", () => {
       .toBe("archived local version\n");
     expect(decode(await vault.adapter.readBinary(ARCHIVE_PATH)))
       .toBe("archived local version\n");
-    expect(restoreCloud.restoreDeletedDriveItemById).not.toHaveBeenCalled();
+    expect(restoreCloud.restoreDeletedRemoteItemById).not.toHaveBeenCalled();
   });
 
   it("copies a retained cloud version back as a local file", async () => {
@@ -640,7 +640,7 @@ describe("restoreRecoveryEntryV1", () => {
       kind: "cloud-restored",
       remoteId: "note-item-id",
     });
-    expect(restoreCloud.restoreDeletedDriveItemById)
+    expect(restoreCloud.restoreDeletedRemoteItemById)
       .toHaveBeenCalledWith("note-item-id");
     // 删除记录的内容不在本机：本机一个字节都不写、一个字节都不读。
     expect(vault.adapter.writeBinary).not.toHaveBeenCalled();
@@ -650,7 +650,7 @@ describe("restoreRecoveryEntryV1", () => {
   it("turns a recycle-bin refusal into an unavailable answer", async () => {
     const { vault, index } = makeRecoveryIndex({});
     const restoreCloud = makeCloudRestore();
-    restoreCloud.restoreDeletedDriveItemById.mockRejectedValueOnce(
+    restoreCloud.restoreDeletedRemoteItemById.mockRejectedValueOnce(
       new OneDriveError(OneDriveErrorType.NotFound, "already gone"),
     );
 
@@ -686,7 +686,7 @@ describe("restoreRecoveryEntryV1", () => {
     });
 
     expect(result).toEqual({ kind: "unavailable", reason: "expired" });
-    expect(restoreCloud.restoreDeletedDriveItemById).not.toHaveBeenCalled();
+    expect(restoreCloud.restoreDeletedRemoteItemById).not.toHaveBeenCalled();
     expect(vault.adapter.writeBinary).not.toHaveBeenCalled();
   });
 

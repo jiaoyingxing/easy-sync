@@ -406,3 +406,56 @@ describe("阶段回调", () => {
     expect(seen).toContain("cleanup");
   });
 });
+
+describe("最新写入原语与画像冲突", () => {
+  it("画像里的更新原语与本次复核不一致时退回完整探针", async () => {
+    const full = await probe({});
+    const lying: WebDavCapabilityProfile = {
+      ...full.profile,
+      protocolFacts: { ...full.protocolFacts, updateStrategy: "lock" },
+    };
+    const result = await probe({ cachedProfile: lying });
+    expect(result.profileMode).toBe("full");
+    expect(result.protocolFacts.updateStrategy).toBe("if-match");
+  });
+});
+
+describe("LOCK 画像的安全子集复核", () => {
+  it("lockMove 在复用复核后仍来自本次实测", async () => {
+    fixture.fake.setProfiles(["no-if-match", "lock-enforced"]);
+    try {
+      const full = await probe({});
+      expect(full.protocolFacts.lockMove).toBe(true);
+      const reused = await probe({ cachedProfile: full.profile });
+      expect(reused.profileMode).toBe("cached");
+      expect(reused.protocolFacts.updateStrategy).toBe("lock");
+      expect(reused.protocolFacts.deleteStrategy).toBe("lock");
+      expect(reused.protocolFacts.lockMove).toBe(true);
+      expect(reused.capabilities.conditionalDelete).toBe(true);
+    } finally {
+      fixture.fake.setProfiles(["strict"]);
+    }
+  }, 30_000);
+});
+
+describe("学到的单次上传上界", () => {
+  it("只接受非负整数；缺失照常兼容", async () => {
+    const full = await probe({});
+    const base = JSON.parse(JSON.stringify(full.profile)) as Record<string, unknown>;
+    expect(parseWebDavCapabilityProfile(base)?.learnedSinglePutLimitBytes).toBeUndefined();
+    expect(parseWebDavCapabilityProfile({
+      ...base,
+      learnedSinglePutLimitBytes: 0,
+    })?.learnedSinglePutLimitBytes).toBe(0);
+    expect(parseWebDavCapabilityProfile({
+      ...base,
+      learnedSinglePutLimitBytes: 1024,
+    })?.learnedSinglePutLimitBytes).toBe(1024);
+    for (const invalid of [-1, 1.5, Number.NaN, "1024", null]) {
+      expect(parseWebDavCapabilityProfile({
+        ...base,
+        learnedSinglePutLimitBytes: invalid,
+      })).toBeNull();
+    }
+  });
+});

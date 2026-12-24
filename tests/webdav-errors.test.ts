@@ -20,6 +20,7 @@ describe("WebDAV status classification (design §13.2)", () => {
     [405, RemoteErrorType.Unknown, "method-not-allowed"],
     [409, RemoteErrorType.Conflict, "http-409"],
     [412, RemoteErrorType.PreconditionFailed, "http-412"],
+    [413, RemoteErrorType.Unknown, "webdav-payload-too-large"],
     [416, RemoteErrorType.RangeNotSatisfiable, "http-416"],
     [423, RemoteErrorType.Conflict, "locked"],
     [429, RemoteErrorType.RateLimited, "http-429"],
@@ -93,6 +94,7 @@ describe("WebDAV status classification (design §13.2)", () => {
     expect(schedule(404)).toBeNull();
     expect(schedule(409)).toBeNull();
     expect(schedule(412)).toBeNull();
+    expect(schedule(413)).toBeNull();
     expect(schedule(501)).toBeNull();
     expect(schedule(507)).toBeNull();
     // Rate limits belong to the engine's upload pool, not to one file's slot.

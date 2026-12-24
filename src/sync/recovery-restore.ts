@@ -4,7 +4,7 @@
  *
  * 约束：
  * - 只有两个动作：本机写一份副本（`writeRecoveryCopyV1`）与云端回收站恢复
- *   （`OneDriveClient.restoreDeletedDriveItemById`）。不建索引、不写同步状态、
+ *   （`OneDriveClient.restoreDeletedRemoteItemById`）。不建索引、不写同步状态、
  *   不动锚点／账本／信封——找回出来的副本就是一个普通新文件，之后走常规扫描。
  * - 命名「原名优先」：原路径空着就落回原名（找回的文件名不变最不意外）；被占就
  *   换 `{原名}（找回 {yyyy-MM-dd HHmm}）{扩展名}`，再撞再换，绝不覆盖任何既有
@@ -41,9 +41,9 @@ export interface RecoveryCopyAdapterV1 {
   remove(path: string): Promise<void>;
 }
 
-/** 云端回收站恢复（删除记录专用；实现在 `OneDriveClient.restoreDeletedDriveItemById`）。 */
+/** 云端回收站恢复（删除记录专用；实现在 `OneDriveClient.restoreDeletedRemoteItemById`）。 */
 export interface RecoveryRestoreCloudV1 {
-  restoreDeletedDriveItemById(driveItemId: string): Promise<void>;
+  restoreDeletedRemoteItemById(driveItemId: string): Promise<void>;
 }
 
 /**
@@ -185,7 +185,7 @@ export async function restoreRecoveryEntryV1(input: {
   }
   if (entry.handle.kind === "deleted-record") {
     try {
-      await input.cloud.restoreDeletedDriveItemById(entry.handle.remoteId);
+      await input.cloud.restoreDeletedRemoteItemById(entry.handle.remoteId);
       return { kind: "cloud-restored", remoteId: entry.handle.remoteId };
     } catch {
       // 云端拒绝／回收站里也没有了：如实说此刻取不回，不重试。

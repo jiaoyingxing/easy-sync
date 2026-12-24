@@ -94,26 +94,29 @@ interface FirstSyncVaultNameEntryDeps {
     warn(category: string, message: string, detail: unknown): void;
   };
   isCancelled?: () => boolean;
+  /** Optional prefetched observation from the shared first-sync entry read. */
+  inspection?: Promise<FirstSyncVaultNameDecision>;
 }
 
-/** First-sync fallback/offer decision: a live same-name repository means
- *  join, while `unverified` stops this round without the occupied-name modal. */
+/** Presentation adapter for the unified first-sync name observation: it only
+ *  shows the existing modal/notice for an unavailable or unknown result. */
 export async function resolveFirstSyncVaultNameForEntry(
   deps: FirstSyncVaultNameEntryDeps,
 ): Promise<FirstSyncVaultNameDecision> {
-  if (!deps.controller) return "create-fresh";
-  if (deps.isCancelled?.()) return "unverified";
-  let decision: FirstSyncVaultNameDecision = "unverified";
+  if (!deps.controller) return { kind: "create-fresh" };
+  if (deps.isCancelled?.()) return { kind: "unverified" };
+  let decision: FirstSyncVaultNameDecision = { kind: "unverified" };
   let failure: unknown;
   try {
-    decision = await deps.controller.classifyFirstSyncVaultName(deps.name);
+    decision = await (deps.inspection
+      ?? deps.controller.inspectFirstSyncVaultName(deps.name));
   } catch (error) {
     failure = error;
   }
-  if (deps.isCancelled?.()) return "unverified";
-  if (decision === "unavailable") {
+  if (deps.isCancelled?.()) return { kind: "unverified" };
+  if (decision.kind === "unavailable") {
     presentVaultNameUnavailableModal(deps.app, deps.t, deps.name);
-  } else if (decision === "unverified") {
+  } else if (decision.kind === "unverified") {
     deps.diag.warn(
       "state",
       "EasySync repository name could not be verified; first sync deferred",

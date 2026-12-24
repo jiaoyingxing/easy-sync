@@ -53,24 +53,33 @@ export function conflictHasMissingLocalSide(
  * its own local-change copy path, and plugin/config surfaces must never gain a
  * copy inside their controlled directories.
  *
- * The OneDrive requirement belongs to the copy-creating keep-both. A cross-path
- * identity conflict carries `identityMovedTo`: its keep-both only retires the
- * tracking identity (zero content writes, `settleCrossPathKeepBoth`), so it is
- * provider-agnostic and must stay offered on every provider.
+ * The copy-creating keep-both uses the provider-neutral download → same-folder
+ * copy → upload chain, currently verified for OneDrive and WebDAV. The active
+ * cloud's provider gates that ordinary path, so an unverified provider keeps
+ * the defer action instead of failing after the click. A cross-path identity
+ * conflict carries `identityMovedTo`: its keep-both only retires the tracking
+ * identity (zero content writes, `settleCrossPathKeepBoth`), so it stays
+ * provider-agnostic and offered everywhere.
  */
+const CONFLICT_KEEP_BOTH_COPY_PROVIDERS: ReadonlySet<string> = new Set([
+  "onedrive",
+  "webdav",
+]);
+
 export function canOfferConflictKeepBoth(input: {
   hasLocal: boolean;
   hasRemote: boolean;
   twoWay: boolean;
   excludedPath: boolean;
-  oneDrive: boolean;
+  provider: string;
   identityMovedTo?: boolean;
 }): boolean {
   return input.hasLocal
     && input.hasRemote
     && input.twoWay
     && !input.excludedPath
-    && (input.oneDrive || input.identityMovedTo === true);
+    && (CONFLICT_KEEP_BOTH_COPY_PROVIDERS.has(input.provider)
+      || input.identityMovedTo === true);
 }
 
 export type ConflictDetailSummaryEvidence =

@@ -53,6 +53,7 @@ async function localEntry(
 async function remoteEntry(
   path: string,
   content: ArrayBuffer,
+  includeSha256 = true,
 ): Promise<RemoteFileEntry> {
   return {
     path,
@@ -62,20 +63,26 @@ async function remoteEntry(
     mtime: CLOUD_MTIME,
     eTag: `etag:${path}`,
     cTag: `ctag:${path}`,
-    sha256Hash: await sha256Hex(content),
+    ...(includeSha256 ? { sha256Hash: await sha256Hex(content) } : {}),
   };
 }
 
 async function makeFixture(options: {
   cloudBytes?: ArrayBuffer;
+  downloadedBytes?: ArrayBuffer;
   localBytes?: ArrayBuffer;
   initialCopy?: ArrayBuffer;
   localConflict?: boolean;
+  publishHash?: boolean;
 } = {}) {
   const localBytes = options.localBytes ?? bytes(LOCAL_TEXT);
   const cloudBytes = options.cloudBytes ?? bytes(CLOUD_TEXT);
   const local = await localEntry(PATH, localBytes);
-  const remote = await remoteEntry(PATH, cloudBytes);
+  const remote = await remoteEntry(
+    PATH,
+    cloudBytes,
+    options.publishHash !== false,
+  );
   const localStore = makeDownloadLocalStore();
   localStore.files.set(PATH, localBytes);
   if (options.initialCopy) localStore.files.set(COPY, options.initialCopy);
@@ -91,25 +98,27 @@ async function makeFixture(options: {
   state.pendingConflicts.push(conflict);
 
   const notice = makeNoticeRecorder();
-  const downloadFile = vi.fn(async () => cloudBytes.slice(0));
+  const downloadFile = vi.fn(async () =>
+    (options.downloadedBytes ?? cloudBytes).slice(0));
   const uploadFile = vi.fn(async () => ({
     id: "uploaded-id",
     eTag: "uploaded-etag",
     size: localBytes.byteLength,
   }));
+  const getFileMetadata = vi.fn(async () => ({
+    eTag: remote.eTag,
+    cTag: remote.cTag,
+    size: remote.size,
+    ...(remote.sha256Hash ? { sha256Hash: remote.sha256Hash } : {}),
+    downloadUrl: "https://download.example/report.pdf",
+    driveId: remote.driveId,
+    parentId: remote.parentId,
+    mtime: remote.mtime,
+  }));
   const oneDrive = makeMockOneDrive({
     downloadFile,
     uploadFile,
-    getFileMetadata: vi.fn(async () => ({
-      eTag: remote.eTag,
-      cTag: remote.cTag,
-      size: remote.size,
-      sha256Hash: remote.sha256Hash,
-      downloadUrl: "https://download.example/report.pdf",
-      driveId: remote.driveId,
-      parentId: remote.parentId,
-      mtime: remote.mtime,
-    })),
+    getFileMetadata,
   });
   const scanner = {
     vault: {
@@ -148,6 +157,7 @@ async function makeFixture(options: {
     executor,
     downloadFile,
     uploadFile,
+    getFileMetadata,
     localStore,
     notice,
     localBytes,
@@ -200,5 +210,33 @@ describe("conflict keep both", () => {
     expect(fixture.downloadFile).not.toHaveBeenCalled();
     expect(fixture.uploadFile).not.toHaveBeenCalled();
     expect(fixture.localStore.files.has(COPY)).toBe(false);
+  });
+
+  it("downloads and verifies a provider with no content hash by version token and size", async () => {
+    const fixture = await makeFixture({ publishHash: false });
+    await fixture.executor.resolveConflictKeepBoth(PATH);
+
+    expect(text(fixture.localStore.files.get(PATH))).toBe(LOCAL_TEXT);
+    expect(text(fixture.localStore.files.get(COPY))).toBe(CLOUD_TEXT);
+    expect(fixture.downloadFile).toHaveBeenCalledTimes(1);
+    expect(fixture.uploadFile).toHaveBeenCalledTimes(1);
+    // One metadata read for the reviewed-version guard, one for download
+    // verification (provider has no published hash to compare).
+    expect(fixture.getFileMetadata.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(fixture.notice.messages.join("\n")).toContain("已同时保留两份");
+  });
+
+  it("still rejects a no-hash download whose size does not match the reviewed version", async () => {
+    const fixture = await makeFixture({
+      publishHash: false,
+      downloadedBytes: bytes("short"),
+    });
+    await fixture.executor.resolveConflictKeepBoth(PATH);
+
+    expect(text(fixture.localStore.files.get(PATH))).toBe(LOCAL_TEXT);
+    expect(fixture.localStore.files.has(COPY)).toBe(false);
+    expect(fixture.downloadFile).toHaveBeenCalledTimes(1);
+    expect(fixture.uploadFile).not.toHaveBeenCalled();
+    expect(fixture.notice.messages.join("\n")).toContain("未能同时保留两份");
   });
 });

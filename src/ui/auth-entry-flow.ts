@@ -170,9 +170,6 @@ export async function handleAuthEntryAction(
     openDeviceCodeModal(host, auth);
     return Promise.resolve();
   }
-  if (!browserAttemptFailed && auth.checkAuthStatus()) {
-    return Promise.resolve();
-  }
   return handlePendingAuth(host, auth);
 }
 

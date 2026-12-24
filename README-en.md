@@ -11,7 +11,7 @@
 
 EasySync keeps your Obsidian vault in sync across your computer, phone, and tablet.
 
-No server, no complex setup — sign in to OneDrive and sync.
+No server, no complex setup — sign in to OneDrive and sync. OneDrive is the officially supported cloud today; an **experimental WebDAV** entry is also available, still in testing and not recommended as your everyday option.
 
 Two-way and one-way sync modes are both supported.
 
@@ -275,9 +275,9 @@ If you need end-to-end encryption where even the cloud provider cannot read the 
 
 ### 7.3 Why no S3, Google Drive, or other backends?
 
-EasySync is built primarily around OneDrive: incremental checking, chunked uploads, and change detection rely on mechanisms that OneDrive's official API provides — they cannot be added by swapping in a different server address.
+OneDrive is the officially supported cloud today: incremental checking, chunked uploads, and change detection rely on mechanisms that OneDrive's official API provides — they cannot be added by swapping in a different server address.
 
-WebDAV has experimental support only and is still in testing; it is less stable and less capable than OneDrive (for example, deletions do not go to a recycle bin and there is no version history), so it is not recommended as your everyday option.
+WebDAV is available only as an **experimental** entry and is still in testing; it is less stable and less capable than OneDrive (for example, deletions do not go to a recycle bin and there is no version history), so it is not recommended as your everyday option. Back up first and take the usage boundaries and later release notes into account.
 
 If you are coming from another sync setup, [section 5](#5-migrating-from-other-sync-methods) covers migration paths from a OneDrive folder, Remotely Save, and iCloud.
 

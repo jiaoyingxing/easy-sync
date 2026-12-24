@@ -12,10 +12,11 @@
  *   操作锁（OpenList 在 0s 内返回 `webdav: locked`），不是内容分歧。
  */
 import { RemoteError, RemoteErrorType } from "../../remote/errors";
+import { parseRetryAfterValue } from "../../retry-after";
 
-export type WebDavRetryDirective = "none" | "backoff" | "respect-retry-after";
+type WebDavRetryDirective = "none" | "backoff" | "respect-retry-after";
 
-export interface WebDavErrorClassification {
+interface WebDavErrorClassification {
   readonly type: RemoteErrorType;
   /** 稳定错误码；不把响应体 HTML 当错误码。 */
   readonly code: string;
@@ -26,7 +27,7 @@ export interface WebDavErrorClassification {
   readonly message: string;
 }
 
-export interface WebDavErrorResponseInput {
+interface WebDavErrorResponseInput {
   readonly status: number;
   readonly headers?: Readonly<Record<string, string>>;
   readonly bodyText?: string;
@@ -113,16 +114,15 @@ export function webDavRemoteError(input: WebDavErrorResponseInput): RemoteError 
 
 /** `Retry-After` 支持秒数与 HTTP 日期两种形态；无效值返回 null。 */
 export function parseWebDavRetryAfter(value: string | null | undefined, now: Date): number | null {
-  if (value === null || value === undefined) return null;
-  const trimmed = value.trim();
-  if (trimmed.length === 0) return null;
-  if (/^\d+$/.test(trimmed)) {
-    const seconds = Number.parseInt(trimmed, 10);
-    return Number.isFinite(seconds) ? seconds : null;
+  const parsed = parseRetryAfterValue(value, {
+    seconds: "digits",
+    httpDate: true,
+  });
+  if (parsed === null) return null;
+  if (parsed.kind === "seconds") {
+    return Number.isFinite(parsed.seconds) ? parsed.seconds : null;
   }
-  const date = Date.parse(trimmed);
-  if (!Number.isFinite(date)) return null;
-  const seconds = Math.ceil((date - now.getTime()) / 1000);
+  const seconds = Math.ceil((parsed.atMs - now.getTime()) / 1000);
   return seconds > 0 ? seconds : 0;
 }
 
@@ -323,6 +323,10 @@ function webDavErrorCode(status: number): string {
       return "authentication-required";
     case 405:
       return "method-not-allowed";
+    case 413:
+      // The server refused this body size (RFC 9110). It is a permanent
+      // answer for this file; a smaller file or a different server may work.
+      return "webdav-payload-too-large";
     case 423:
       return "locked";
     case 509:

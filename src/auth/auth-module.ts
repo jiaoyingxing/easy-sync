@@ -27,6 +27,7 @@ import {
   requestUrl,
   type RequestUrlResponse,
 } from "obsidian";
+import { parseRetryAfterValue } from "../retry-after";
 import {
   type AccountCredentialBindingV1,
   type AuthState,
@@ -499,12 +500,6 @@ export class AuthModule {
   /** How the current account id was established (diagnostics/tests only). */
   get accountVerificationSource(): string {
     return this.accountIdSource;
-  }
-
-  /** Manual one-shot check: has the OAuth callback completed?
-   *  Returns true if the user is now logged in. */
-  checkAuthStatus(): boolean {
-    return this.state.isLoggedIn;
   }
 
   /** Start auto-polling for OAuth callback completion (every 3 seconds) */
@@ -2420,19 +2415,18 @@ function parseRetryAfterMs(
   headers: Record<string, string> | undefined,
 ): number | undefined {
   const raw = headers?.["retry-after"];
-  if (!raw) return undefined;
-  const seconds = Number(raw);
-  if (Number.isFinite(seconds) && seconds >= 0) {
-    return Math.min(seconds * 1000, ACCOUNT_VERIFY_RETRY_MAX_DELAY_MS);
+  const parsed = parseRetryAfterValue(raw, {
+    seconds: "number",
+    httpDate: true,
+  });
+  if (parsed === null) return undefined;
+  if (parsed.kind === "seconds") {
+    return Math.min(parsed.seconds * 1000, ACCOUNT_VERIFY_RETRY_MAX_DELAY_MS);
   }
-  const at = Date.parse(raw);
-  if (Number.isFinite(at)) {
-    return Math.min(
-      Math.max(0, at - Date.now()),
-      ACCOUNT_VERIFY_RETRY_MAX_DELAY_MS,
-    );
-  }
-  return undefined;
+  return Math.min(
+    Math.max(0, parsed.atMs - Date.now()),
+    ACCOUNT_VERIFY_RETRY_MAX_DELAY_MS,
+  );
 }
 
 /** Provider `expires_in` → absolute access-token expiry instant. A missing or

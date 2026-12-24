@@ -1,14 +1,14 @@
 import { describe, expect, it } from "vitest";
 import type { RemoteIndexV2 } from "../src/sync/remote-index-v2";
 import type { SyncScope } from "../src/sync/types";
+import { MAX_WEBDAV_REMOTE_MANIFEST_BYTES } from "../src/providers/webdav/webdav-remote-manifest";
 import {
-  MAX_WEBDAV_REMOTE_MANIFEST_BYTES,
   buildWebDavRemoteManifest,
   parseWebDavRemoteManifest,
   serializeWebDavRemoteManifest,
   webDavRemoteIndexDigest,
   webDavRemoteManifestScopeFingerprint,
-} from "../src/providers/webdav/webdav-remote-manifest";
+} from "../src/sync/webdav-remote-manifest";
 
 const scope: SyncScope = {
   accountId: "account",
@@ -70,6 +70,7 @@ describe("WebDAV remote manifest", () => {
 
     const parsed = parseWebDavRemoteManifest(
       serializeWebDavRemoteManifest(first),
+      MAX_WEBDAV_REMOTE_MANIFEST_BYTES,
     );
     expect(parsed).toEqual(first);
 
@@ -180,10 +181,12 @@ describe("WebDAV remote manifest", () => {
   });
 
   it("rejects malformed, invalid-digest and oversized manifests", async () => {
-    expect(parseWebDavRemoteManifest("{}")).toBeNull();
-    expect(parseWebDavRemoteManifest("not json")).toBeNull();
-    expect(parseWebDavRemoteManifest("x".repeat(MAX_WEBDAV_REMOTE_MANIFEST_BYTES + 1)))
-      .toBeNull();
+    expect(parseWebDavRemoteManifest("{}", MAX_WEBDAV_REMOTE_MANIFEST_BYTES)).toBeNull();
+    expect(parseWebDavRemoteManifest("not json", MAX_WEBDAV_REMOTE_MANIFEST_BYTES)).toBeNull();
+    expect(parseWebDavRemoteManifest(
+      "x".repeat(MAX_WEBDAV_REMOTE_MANIFEST_BYTES + 1),
+      MAX_WEBDAV_REMOTE_MANIFEST_BYTES,
+    )).toBeNull();
 
     const valid = await buildWebDavRemoteManifest({
       previous: null,
@@ -199,14 +202,23 @@ describe("WebDAV remote manifest", () => {
     });
     const broken = JSON.parse(serializeWebDavRemoteManifest(valid));
     broken.snapshotDigest = "not-a-digest";
-    expect(parseWebDavRemoteManifest(JSON.stringify(broken))).toBeNull();
+    expect(parseWebDavRemoteManifest(
+      JSON.stringify(broken),
+      MAX_WEBDAV_REMOTE_MANIFEST_BYTES,
+    )).toBeNull();
 
     const withoutFolders = JSON.parse(serializeWebDavRemoteManifest(valid));
     delete withoutFolders.folders;
-    expect(parseWebDavRemoteManifest(JSON.stringify(withoutFolders))?.folders)
+    expect(parseWebDavRemoteManifest(
+      JSON.stringify(withoutFolders),
+      MAX_WEBDAV_REMOTE_MANIFEST_BYTES,
+    )?.folders)
       .toBeNull();
     const malformedFolders = JSON.parse(serializeWebDavRemoteManifest(valid));
     malformedFolders.folders = { "": "not-a-hash" };
-    expect(parseWebDavRemoteManifest(JSON.stringify(malformedFolders))).toBeNull();
+    expect(parseWebDavRemoteManifest(
+      JSON.stringify(malformedFolders),
+      MAX_WEBDAV_REMOTE_MANIFEST_BYTES,
+    )).toBeNull();
   });
 });

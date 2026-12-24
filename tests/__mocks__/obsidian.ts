@@ -75,10 +75,12 @@ export class Notice {
   static created: Array<{
     message: string | DocumentFragment;
     duration?: number;
+    messageClasses: string[];
   }> = [];
+  readonly messageClasses: string[] = [];
   noticeEl = {
     classList: {
-      add: (..._tokens: string[]) => undefined,
+      add: (...tokens: string[]) => { this.messageClasses.push(...tokens); },
       remove: (..._tokens: string[]) => undefined,
     },
   } as unknown as HTMLElement;
@@ -86,7 +88,7 @@ export class Notice {
   hidden = false;
 
   constructor(message: string | DocumentFragment, duration?: number) {
-    Notice.created.push({ message, duration });
+    Notice.created.push({ message, duration, messageClasses: this.messageClasses });
   }
   setMessage(_message: string | DocumentFragment): this { return this; }
   hide(): void { this.hidden = true; }

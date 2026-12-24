@@ -749,6 +749,7 @@ describe("main sync entry guards", () => {
         plugin: "calendar",
       }),
     ]);
+    expect(Notice.created[0]?.messageClasses).toEqual([]);
     // 逐插件独立 Notice；不占单槽，避免与后续插件互相替换。
     expect(show).not.toHaveBeenCalled();
     expect(saveLocalStorage).toHaveBeenCalledWith(

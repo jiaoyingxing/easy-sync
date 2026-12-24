@@ -6,10 +6,10 @@ export default defineConfig({
     include: ["tests/**/*.test.ts"],
     // Node 环境没有 DOM 全局；补桩见该文件注释（本仓无 jsdom）。
     setupFiles: ["tests/setup/environment-stubs.ts"],
-    // 源码形状测试要读大文件并做括号配对，机器负载高时默认 5s 容易假红；
-    // 单条用例仍可在 it 上单独覆盖更长的上限。
-    testTimeout: 60_000,
-    hookTimeout: 30_000,
+    // 不设全局 testTimeout / hookTimeout，保留 vitest 默认（test 5s / hook 10s），
+    // 让真死循环与挂起尽快转红。重型扫描、子进程与大计算用例在使用点
+    // （describe / it 的 timeout 选项）显式给 30s / 60s；口径见
+    // docs/topics/测试与检查规范.md §8.6。
   },
   resolve: {
     alias: {

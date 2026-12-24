@@ -15,7 +15,6 @@
 import {
   bumpCredentialRevision,
   markWebDavTested,
-  resolveWebDavConnectionStatus,
   validateWebDavCoordinates,
   type WebDavCloudConnectionV1,
 } from "./cloud-settings";
@@ -26,9 +25,6 @@ import type {
   WebDavProbeStage,
   WebDavTransport,
 } from "../providers/webdav/webdav-probe";
-
-/** 状态词的对外别名（界面层按此选行说明与角标）。 */
-export type CloudConnectionStatus = ReturnType<typeof resolveWebDavConnectionStatus>;
 
 /** 提交入参：界面传进来的原始值。 */
 export interface CloudDraft {
@@ -81,10 +77,6 @@ interface CloudConnectionPorts {
 }
 
 interface CloudConnectionController {
-  /** 当前连接记录（原始形状，可能为 null）。 */
-  getConnection(): WebDavCloudConnectionV1 | null;
-  /** 当前状态；密码是否在位由调用方传入（`hasPassword`）。 */
-  getStatus(hasPassword: boolean): CloudConnectionStatus;
   /** 保存 + 测试。成功后返回新记录；失败返回原因，不写半状态。 */
   submit(draft: CloudDraft): Promise<CloudSubmitResult>;
 }
@@ -93,11 +85,6 @@ export function createCloudConnectionController(
   ports: CloudConnectionPorts,
 ): CloudConnectionController {
   return {
-    getConnection: () => ports.readConnection(),
-
-    getStatus: (hasPassword) =>
-      resolveWebDavConnectionStatus(ports.readConnection(), hasPassword),
-
     async submit(draft) {
       const validated = validateWebDavCoordinates({
         url: draft.url,
@@ -168,7 +155,9 @@ export function createCloudConnectionController(
       });
       // 画像落盘失败不能把已成功的连接测试变成失败：最坏是下次重探。
       if (result.ok && result.profile) {
-        await writeProfileQuietly(ports, result.profile);
+        // 用户显式重新测试/保存连接：清掉运行期从 413 学到的上界，下一次同步
+        // 重新尝试被跳过的文件（服务器上限可能已经变化）。
+        await writeProfileQuietly(ports, withoutLearnedUploadLimit(result.profile));
       }
       const tested = markWebDavTested(next, {
         ok: result.ok,
@@ -209,4 +198,24 @@ async function writeProfileQuietly(
   } catch {
     // 丢弃即可：下一次保存会重新完整探测。
   }
+}
+
+/** 重新测试/保存连接时去掉运行期学到的 413 上界；只保留探针与画像事实。 */
+function withoutLearnedUploadLimit(
+  profile: WebDavCapabilityProfile,
+): WebDavCapabilityProfile {
+  if (profile.learnedSinglePutLimitBytes === undefined) return profile;
+  return {
+    version: profile.version,
+    identity: profile.identity,
+    pluginVersion: profile.pluginVersion,
+    platform: profile.platform,
+    probedAt: profile.probedAt,
+    verifiedAt: profile.verifiedAt,
+    stale: profile.stale,
+    staleReason: profile.staleReason,
+    capabilities: profile.capabilities,
+    protocolFacts: profile.protocolFacts,
+    security: profile.security,
+  };
 }

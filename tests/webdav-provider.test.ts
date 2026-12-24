@@ -446,14 +446,14 @@ describe("WebDAV provider 元数据", () => {
     const { provider } = await createProvider();
     seedUserTree();
 
-    const file = await provider.getDriveItemMetadata("vault", "a/b.md");
+    const file = await provider.getRemoteItemMetadata("vault", "a/b.md");
     expect(file).toMatchObject({
       id: "a/b.md",
       name: "b.md",
       size: 5,
       parentReference: { driveId: DRIVE_ID, id: "a" },
     });
-    expect(await provider.getDriveItemMetadata("vault", "missing.md")).toBeNull();
+    expect(await provider.getRemoteItemMetadata("vault", "missing.md")).toBeNull();
 
     const folder = await provider.getDriveItemMetadataById("a");
     expect(folder?.folder).toEqual({});
@@ -465,26 +465,19 @@ describe("WebDAV provider 元数据", () => {
     expect(await provider.getDriveItemMetadataById("missing")).toBeNull();
   });
 
-  it("中性别名与历史名指向同一实现，历史名委托", async () => {
+  it("旧元数据别名已退场，合同只保留中性入口", async () => {
     const { provider } = await createProvider();
     seedUserTree();
 
-    const getNeutral = vi.spyOn(provider, "getRemoteItemMetadata");
-    expect(await provider.getDriveItemMetadata("vault", "a/b.md"))
-      .toMatchObject({ id: "a/b.md" });
-    expect(getNeutral).toHaveBeenCalledWith("vault", "a/b.md");
-
-    const listNeutral = vi.spyOn(provider, "listRemoteItemVersionsById");
-    expect(await provider.listDriveItemVersionsById("a/b.md")).toEqual([]);
-    expect(listNeutral).toHaveBeenCalledWith("a/b.md", undefined);
-
-    const restoreNeutral = vi.spyOn(provider, "restoreDeletedRemoteItemById");
-    await expect(provider.restoreDeletedDriveItemById("a/b.md"))
-      .rejects.toMatchObject({ graphCode: "capability-missing" });
-    expect(restoreNeutral).toHaveBeenCalledWith("a/b.md");
+    expect("getDriveItemMetadata" in provider).toBe(false);
+    expect("listDriveItemVersionsById" in provider).toBe(false);
+    expect("restoreDeletedDriveItemById" in provider).toBe(false);
 
     expect(await provider.getRemoteItemMetadata("vault", "a/b.md"))
       .toMatchObject({ id: "a/b.md" });
+    expect(await provider.listRemoteItemVersionsById("a/b.md")).toEqual([]);
+    await expect(provider.restoreDeletedRemoteItemById("a/b.md"))
+      .rejects.toMatchObject({ graphCode: "capability-missing" });
   });
 
   it("getFileMetadata 暴露 eTag／cTag／size／mtime，不伪造强内容指纹", async () => {
@@ -836,6 +829,67 @@ describe("WebDAV provider 上传", () => {
     expect(fixture.fake.requests.length).toBe(before);
   });
 
+  it("画像里学到的服务器上界会压过平台档位，并在发请求前按 413 语义拒绝过大的文件", async () => {
+    const client = new WebDavClient({
+      endpoint,
+      credentials,
+      transport: fixture.transport,
+    });
+    await client.initialize();
+    const provider = new WebDavProvider({
+      client,
+      learnedSinglePutLimitBytes: 4,
+    });
+    expect(provider.profile.singlePutLimitBytes).toBe(4);
+    const before = fixture.fake.requests.length;
+
+    await expect(
+      provider.uploadFile("vault", "learned-big.bin", new ArrayBuffer(5)),
+    ).rejects.toMatchObject({
+      name: "RemoteError",
+      statusCode: 413,
+      graphCode: "webdav-payload-too-large",
+    });
+    expect(fixture.fake.requests.length).toBe(before);
+  });
+
+  it("真实 413 把最小失败大小减一记为服务器上界，并通知持久化", async () => {
+    const learned: number[] = [];
+    const transport: WebDavTransport = async (request) => {
+      if (
+        request.method === "PUT"
+        && new URL(request.url).pathname === "/vault/too-big.bin"
+      ) {
+        return { status: 413, headers: {}, body: new ArrayBuffer(0) };
+      }
+      return await fixture.transport(request);
+    };
+    const client = new WebDavClient({ endpoint, credentials, transport });
+    await client.initialize();
+    const provider = new WebDavProvider({
+      client,
+      onSinglePutLimitLearned: (limit) => learned.push(limit),
+    });
+
+    await expect(
+      provider.uploadFile("vault", "too-big.bin", new ArrayBuffer(5)),
+    ).rejects.toMatchObject({
+      statusCode: 413,
+      graphCode: "webdav-payload-too-large",
+    });
+    expect(learned).toEqual([4]);
+    expect(provider.profile.singlePutLimitBytes).toBe(4);
+
+    const before = fixture.fake.requests.length;
+    await expect(
+      provider.uploadFile("vault", "too-big.bin", new ArrayBuffer(5)),
+    ).rejects.toMatchObject({
+      statusCode: 413,
+      graphCode: "webdav-payload-too-large",
+    });
+    expect(fixture.fake.requests.length).toBe(before);
+  });
+
   it("瞬时 500 重试不清父级链缓存：父目录只 MKCOL 一次", async () => {
     // 2026-11-29 现场（OpenList + 夸克）：上传重试每次失败都清空父级链缓存，
     // 重试重新 MKCOL `.obsidian`/`.obsidian/plugins`，43 个目录打出 325 次
@@ -1112,7 +1166,7 @@ describe("WebDAV provider 能力缺失与只读降级", () => {
     const before = fixture.fake.requests.length;
 
     const error = (await provider
-      .restoreDeletedDriveItemById("a/b.md")
+      .restoreDeletedRemoteItemById("a/b.md")
       .then(
         () => null,
         (cause: unknown) => cause,
@@ -1128,7 +1182,7 @@ describe("WebDAV provider 能力缺失与只读降级", () => {
     const { provider } = await createProvider();
     const before = fixture.fake.requests.length;
 
-    expect(await provider.listDriveItemVersionsById("a/b.md")).toEqual([]);
+    expect(await provider.listRemoteItemVersionsById("a/b.md")).toEqual([]);
     expect(await provider.downloadBaseline("vault")).toBeNull();
 
     expect(fixture.fake.requests.length).toBe(before);

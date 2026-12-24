@@ -37,7 +37,7 @@ export interface S3EnumCheckpointStore {
   clear(): Promise<void>;
 }
 
-export interface S3EnumCheckpointV1 {
+interface S3EnumCheckpointV1 {
   readonly schemaVersion: 1;
   readonly providerKind: "s3";
   readonly scopeId: string;
@@ -49,9 +49,9 @@ export interface S3EnumCheckpointV1 {
   readonly seenKeys: readonly string[];
 }
 
-export type S3EnumRestartReason = "none" | "corrupt" | "token-rejected";
+type S3EnumRestartReason = "none" | "corrupt" | "token-rejected";
 
-export interface S3EnumerationOptions {
+interface S3EnumerationOptions {
   readonly scopeId: string;
   readonly prefix: string;
   readonly pageBudget: number;
@@ -60,7 +60,7 @@ export interface S3EnumerationOptions {
   readonly now?: () => Date;
 }
 
-export interface S3EnumerationResult {
+interface S3EnumerationResult {
   readonly objects: readonly S3ListedObject[];
   /** 只有完整走到 `IsTruncated=false` 才为 true。 */
   readonly complete: boolean;

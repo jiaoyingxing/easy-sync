@@ -74,6 +74,18 @@ describe("条件写降级", () => {
       result.observations.find((o) => o.step === "conditionalDelete:current")?.passed,
     ).toBe(true);
   });
+
+  it("只按日比较 If-Unmodified-Since 的服务器：写入后旧日期再写仍被接受，不授予日期条件", async () => {
+    const result = await fixture.runProbe([
+      "if-unmodified-since-only",
+      "if-unmodified-since-day-granularity",
+    ]);
+    expect(result.capabilities.conditionalUpdate).toBe(false);
+    expect(result.protocolFacts.updateStrategy).toBe("none");
+    const date = result.observations.find((o) => o.step === "conditionalUpdate:date");
+    expect(date?.passed).toBe(false);
+    expect(date?.observed).toMatch(/post-write stale date HTTP 204/);
+  }, 30_000);
 });
 
 describe("fake 自身真实判定（防空转假绿）", () => {

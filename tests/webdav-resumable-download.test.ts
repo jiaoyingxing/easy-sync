@@ -50,7 +50,7 @@ function seedResume(
 }
 
 describe("WebDAV 可续传下载（W6 C2）", () => {
-  it("完整下载：单块 206 写 writeBinary，成功后删侧车留 .part", async () => {
+  it("完整下载：单块 206 写 writeBinary，成功后保留 .part 与侧车（待执行器落位后清理）", async () => {
     const server = new FakeRangeWebDavServer();
     const remote = bytesOf("0123456789");
     server.setFile(REMOTE_PATH, remote, '"v1"');
@@ -72,7 +72,7 @@ describe("WebDAV 可续传下载（W6 C2）", () => {
 
     expect(result).toEqual({ size: 10, hash: sha256(remote) });
     expect(fileText(files, LOCAL_PATH)).toBe("0123456789");
-    expect(files.has(SIDECAR_PATH)).toBe(false);
+    expect(files.has(SIDECAR_PATH)).toBe(true);
     expect(operations.filter((entry) => entry.op === "writeBinary")).toHaveLength(1);
     expect(operations.filter((entry) => entry.op === "appendBinary")).toHaveLength(0);
     const requests = server.getRequests();
@@ -144,7 +144,7 @@ describe("WebDAV 可续传下载（W6 C2）", () => {
 
     expect(result).toEqual({ size: 20, hash: sha256(remote) });
     expect(fileText(files, LOCAL_PATH)).toBe("0123456789abcdefghij");
-    expect(files.has(SIDECAR_PATH)).toBe(false);
+    expect(files.has(SIDECAR_PATH)).toBe(true);
     expect(operations.filter((entry) => entry.op === "appendBinary")).toHaveLength(1);
     expect(operations.filter((entry) => entry.op === "writeBinary")).toHaveLength(0);
     expect(server.getRequests().map((request) => request.range)).toEqual(["bytes=10-19"]);
@@ -204,7 +204,7 @@ describe("WebDAV 可续传下载（W6 C2）", () => {
 
     expect(result).toEqual({ size: 20, hash: sha256(remote) });
     expect(fileText(files, LOCAL_PATH)).toBe("0123456789abcdefghij");
-    expect(files.has(SIDECAR_PATH)).toBe(false);
+    expect(files.has(SIDECAR_PATH)).toBe(true);
     expect(operations.filter((entry) => entry.op === "appendBinary")).toHaveLength(0);
     expect(operations.filter((entry) => entry.op === "writeBinary")).toHaveLength(1);
     const requests = server.getRequests();
@@ -239,7 +239,7 @@ describe("WebDAV 可续传下载（W6 C2）", () => {
 
     expect(result).toEqual({ size: 20, hash: sha256(remote) });
     expect(fileText(files, LOCAL_PATH)).toBe("0123456789abcdefghij");
-    expect(files.has(SIDECAR_PATH)).toBe(false);
+    expect(files.has(SIDECAR_PATH)).toBe(true);
     expect(server.getRequests().map((request) => [request.range, request.status])).toEqual([
       ["bytes=10-19", 416],
       ["bytes=0-19", 206],
@@ -477,6 +477,52 @@ describe("WebDAV 可续传下载（W6 C2）", () => {
     expect(result).toEqual({ size: 10, hash: sha256(remote) });
     expect(server.getRequests()).toHaveLength(0);
     expect(fileText(files, LOCAL_PATH)).toBe("0123456789");
+    expect(files.has(SIDECAR_PATH)).toBe(true);
+  });
+
+  it("成功返回保留 .part 与侧车：下一次调用在相同 eTag+size 下直接完成、不发 GET", async () => {
+    const server = new FakeRangeWebDavServer();
+    const remote = bytesOf("0123456789abcdefghij");
+    server.setFile(REMOTE_PATH, remote, '"v2"');
+    const provider = makeProvider(server);
+    const { adapter, files } = createMemoryAdapter();
+    seedResume(files, "0123456789", {
+      eTag: '"v2"',
+      remoteSize: 20,
+      received: 10,
+    });
+
+    const first = await provider.downloadFileResumableToPath(
+      "vault",
+      "big.bin",
+      LOCAL_PATH,
+      adapter,
+      undefined,
+      undefined,
+      20,
+    );
+    expect(first).toEqual({ size: 20, hash: sha256(remote) });
+    expect(files.has(LOCAL_PATH)).toBe(true);
+    expect(files.has(SIDECAR_PATH)).toBe(true);
+    expect(server.getRequests().map((request) => request.range)).toEqual(["bytes=10-19"]);
+
+    // 首轮 provider 已完整成功、但执行器未成功落位（未 cleanup）：下一轮不得
+    // 从 0 重下，完整前缀 + 同 eTag/size 侧车足以直接完成。
+    const second = await provider.downloadFileResumableToPath(
+      "vault",
+      "big.bin",
+      LOCAL_PATH,
+      adapter,
+      undefined,
+      undefined,
+      20,
+    );
+    expect(second).toEqual({ size: 20, hash: sha256(remote) });
+    expect(server.getRequests().map((request) => request.range)).toEqual(["bytes=10-19"]);
+
+    // 真正成功落位后执行器调用 cleanup：只删侧车，.part 已由提交门消费。
+    expect(typeof provider.resumableDownload.cleanupResumeSidecar).toBe("function");
+    await provider.resumableDownload.cleanupResumeSidecar!(LOCAL_PATH, adapter);
     expect(files.has(SIDECAR_PATH)).toBe(false);
   });
 });

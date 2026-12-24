@@ -502,7 +502,7 @@ describe("实测：轮级失败分类与暂停门", () => {
         mutationLedger: [entry],
         hasMutationLedgerCorruption: false,
       },
-      activeRound: { flags: {} as { unexpectedFailure?: boolean } },
+      round: { flags: {} as { unexpectedFailure?: boolean } },
       diag: { warn: vi.fn(), error: vi.fn(), log: vi.fn() },
       t: (key: string) => key,
       failureReason: (error: Error) => error.message,
@@ -551,7 +551,7 @@ describe("实测：轮级失败分类与暂停门", () => {
       settled: 0,
       remaining: 1,
     });
-    expect(gateHost.activeRound.flags.unexpectedFailure).toBe(true);
+    expect(gateHost.round.flags.unexpectedFailure).toBe(true);
 
     const networkHost = makeHost();
     const networkResult = makeResult();

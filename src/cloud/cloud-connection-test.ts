@@ -119,6 +119,34 @@ export function resolveRootPath(
 }
 
 /**
+ * 诊断报告头的 WebDAV 身份行。endpoint 取 `URL.origin`，rootPath 复用这里的
+ * 同步根解析，保证与报告外的连接/引导同源；异常只给可读占位，不泄漏输入。
+ * 只在生成报告时按需加载，不进入启动静态执行路径。
+ */
+export function formatWebDavReportIdentity(
+  coordinates: WebDavCloudCoordinatesV1 | null,
+): string[] {
+  let endpoint = coordinates === null ? "未配置" : "不可用";
+  let rootPath = endpoint;
+  if (coordinates !== null) {
+    try {
+      const o = new URL(coordinates.url).origin;
+      if (o !== "null") {
+        endpoint = o;
+        rootPath = resolveRootPath(coordinates);
+      }
+    } catch {
+      // 保留占位：报告不能因一条坏坐标而生成失败。
+    }
+  }
+  return [
+    "**云端**: WebDAV",
+    `**服务地址（endpoint）**: ${endpoint}`,
+    `**根路径（rootPath）**: ${rootPath}`,
+  ];
+}
+
+/**
  * 失败分类：把传输层、探针与中性 `RemoteError` 都折成少数几类。
  *
  * 分类只用于选一句用户可见的话；`service` 保留 HTTP 状态语义但不带原文。

@@ -1,4 +1,5 @@
 import type { WebDavTransport } from "../../src/providers/webdav/webdav-probe";
+import { parseRetryAfterValue } from "../../src/retry-after";
 
 /**
  * 真实 WebDAV 探针的共享入口（仅测试使用）。
@@ -116,12 +117,13 @@ export function retryAfterMs(
   fallbackMs = 30 * 60 * 1000,
 ): number {
   const raw = headers["retry-after"];
-  if (!raw) return fallbackMs;
-  const seconds = Number(raw);
-  if (Number.isFinite(seconds) && seconds >= 0) return Math.max(0, seconds * 1000);
-  const date = Date.parse(raw);
-  if (Number.isFinite(date)) return Math.max(0, date - Date.now());
-  return fallbackMs;
+  const parsed = parseRetryAfterValue(raw, {
+    seconds: "number",
+    httpDate: true,
+  });
+  if (parsed === null) return fallbackMs;
+  if (parsed.kind === "seconds") return Math.max(0, parsed.seconds * 1000);
+  return Math.max(0, parsed.atMs - Date.now());
 }
 
 /**

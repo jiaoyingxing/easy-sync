@@ -2,8 +2,8 @@
  * 诊断报告校准（2026-12-11 专轮）。
  *
  * 三条被钉住的口径：
- *  - 顶部身份事实自足：生成时间带年份、云端 provider 单独成行（WebDAV 下
- *    「登录账号／账号类型」是 OneDrive 遗留事实，混读会把网盘读成断连）；
+ *  - 顶部身份事实自足：生成时间带年份、云端 provider 单独成行；OneDrive 保留
+ *    登录三行，WebDAV 改为自己的 endpoint／rootPath，不混读成「未登录」；
  *  - 空态不伪造证据：诊断日志关闭时「账本完整性／文件锁」降级为「无法判定」，
  *    空账本／空待处理／无日志轮次各压成一行，不打印零值 JSON 与「暂无」流水；
  *  - 节序＝排查顺序：问题 → 身份 → 环境与恢复 → 记录 → 性能 → 日志。
@@ -56,16 +56,57 @@ describe("diagnostic report header facts", () => {
     expect(text.indexOf("**云端**:")).toBeLessThan(
       text.indexOf("**登录账号**:"),
     );
+    expect(text).toContain("**登录账号**: 未登录");
+    expect(text).toContain("**账号类型**: 未登录");
+    expect(text).toContain("**登录授权范围**: 未登录");
   });
 
-  it("says WebDAV when the WebDAV engine is active", async () => {
+  it("shows WebDAV endpoint/rootPath and omits OneDrive login rows", async () => {
     const { plugin, written } = makeReportPlugin();
     (plugin as unknown as { cloudSettings: unknown }).cloudSettings = {
       provider: "webdav",
-      webdav: { endpoint: "https://dav.example.com", rootPath: "notes" },
+      webdav: {
+        coordinates: {
+          url: "https://dav.example.com/dav",
+          username: "report-secret-user",
+          rootPrefix: "notes",
+        },
+        credentialRevision: 0,
+        lastTest: null,
+      },
     };
     await plugin.generateDiagnosticReport();
-    expect(written()).toContain("**云端**: WebDAV");
+    const text = written();
+    expect(text).toContain("**云端**: WebDAV");
+    expect(text).toContain("**服务地址（endpoint）**: https://dav.example.com");
+    expect(text).toContain("**根路径（rootPath）**: /dav/notes");
+    expect(text).not.toContain("**登录账号**:");
+    expect(text).not.toContain("**账号类型**:");
+    expect(text).not.toContain("**登录授权范围**:");
+    expect(text).not.toContain("report-secret-user");
+  });
+
+  it("keeps invalid WebDAV coordinates as a readable placeholder without leaking input", async () => {
+    const { plugin, written } = makeReportPlugin();
+    (plugin as unknown as { cloudSettings: unknown }).cloudSettings = {
+      provider: "webdav",
+      webdav: {
+        coordinates: {
+          url: "https://SecretUser:SuperSecretPass@invalid host",
+          username: "SecretUser",
+          rootPrefix: "notes",
+        },
+        credentialRevision: 0,
+        lastTest: null,
+      },
+    };
+    await plugin.generateDiagnosticReport();
+    const text = written();
+    expect(text).toContain("**云端**: WebDAV");
+    expect(text).toContain("**服务地址（endpoint）**: 不可用");
+    expect(text).toContain("**根路径（rootPath）**: 不可用");
+    expect(text).not.toContain("SecretUser");
+    expect(text).not.toContain("SuperSecretPass");
   });
 });
 

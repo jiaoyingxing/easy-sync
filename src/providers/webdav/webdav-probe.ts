@@ -43,6 +43,16 @@ import {
   XmlParseError,
   type XmlElement,
 } from "../xml";
+import { normalizeWebDavPathSyntax } from "./webdav-path-normalize";
+import {
+  tryWebDavConditionalDelete,
+  tryWebDavConditionalUpdate,
+  tryWebDavLockDelete,
+  tryWebDavLockMove,
+  tryWebDavLockUpdate,
+  type WebDavLockMoveProbeIo,
+  type WebDavLockProbeIo,
+} from "./webdav-lock";
 
 /** 探针配置／安全边界不满足；发出任何请求之前抛出。 */
 export class WebDavProbeConfigError extends Error {
@@ -60,7 +70,7 @@ export class WebDavProtocolError extends Error {
   }
 }
 
-export interface WebDavCredentials {
+interface WebDavCredentials {
   readonly username: string;
   /** 密码或应用密码（App Password）；不允许为空。 */
   readonly password: string;
@@ -118,16 +128,11 @@ export function buildWebDavBasicAuthorization(username: string, password: string
 
 /** 规范化 WebDAV 路径：`\`→`/`、去空段与前导／尾随 `/`，拒绝 `.`／`..`。 */
 export function normalizeWebDavPath(path: string): string {
-  const segments = path.replace(/\\/g, "/").split("/");
-  const normalized: string[] = [];
-  for (const segment of segments) {
-    if (segment.length === 0) continue;
-    if (segment === "." || segment === "..") {
-      throw new WebDavProbeConfigError(`WebDAV path "${path}" contains a dot segment`);
-    }
-    normalized.push(segment);
+  const normalized = normalizeWebDavPathSyntax(path);
+  if (normalized === null) {
+    throw new WebDavProbeConfigError(`WebDAV path "${path}" contains a dot segment`);
   }
-  return normalized.length === 0 ? "/" : `/${normalized.join("/")}`;
+  return normalized;
 }
 
 /**
@@ -420,6 +425,24 @@ export function webdavCapabilities(
   });
 }
 
+/**
+ * 更新已有文件时实际被探针证明可用的条件原语。
+ *
+ * `if-match`：HTTP ETag 强比较；`webdav-if`：RFC 4918 的 `If` 状态列表；
+ * `lock`：先用独占写锁串行化再复核 ETag；`if-unmodified-since`：按
+ * Last-Modified 的时间条件（秒级，仅在锁、ETag 条件都不可用时才尝试）。
+ * 该值来自本次安全子集实测，不取自画像缓存。
+ */
+type WebDavUpdateStrategy =
+  | "if-match"
+  | "webdav-if"
+  | "lock"
+  | "if-unmodified-since"
+  | "none";
+
+/** 删除已有文件时实际被探针证明可用的条件原语。 */
+type WebDavDeleteStrategy = "if-match" | "webdav-if" | "lock" | "none";
+
 /** 协议事实：不是 14 位能力，但同样决定这轮能不能安全地做。 */
 export interface WebDavProtocolFacts {
   readonly rootReadable: boolean;
@@ -440,9 +463,15 @@ export interface WebDavProtocolFacts {
   readonly mkcolSingleLevel: boolean;
   /** PUT／PROPFIND href 对六类字符的往返一致（不含 MOVE）。 */
   readonly pathEncodingRoundTrip: boolean;
+  /** 本次探针选定的更新原语；客户端据此发送对应的条件头。 */
+  readonly updateStrategy: WebDavUpdateStrategy;
+  /** 本次探针选定的删除原语；客户端据此发送对应的条件头。 */
+  readonly deleteStrategy: WebDavDeleteStrategy;
+  /** 仅在 `updateStrategy="lock"` 时另行实测：带锁令牌的 MOVE 与解锁成立。 */
+  readonly lockMove: boolean;
 }
 
-export interface WebDavProbeObservation {
+interface WebDavProbeObservation {
   readonly step: string;
   readonly expected: string;
   readonly observed: string;
@@ -467,7 +496,7 @@ const WEBDAV_PROBED_CAPABILITIES: readonly WebDavProbedCapability[] = [
   "serverSideMove",
 ];
 
-export interface WebDavProbeSecurityFacts {
+interface WebDavProbeSecurityFacts {
   /** 客户端强制使用的协议；不是对服务端证书的观测。 */
   readonly clientScheme: "https";
   /** 客户端强制使用的认证方式；不是对服务端认证配置的观测。 */
@@ -505,7 +534,7 @@ export interface WebDavProbeResult {
 /**
  * 画像 schema 版本；结构变化时递增。旧版本文件一律按「没有缓存」处理。
  */
-export const WEBDAV_CAPABILITY_PROFILE_VERSION = 1;
+export const WEBDAV_CAPABILITY_PROFILE_VERSION = 3;
 
 /**
  * 一台服务器（身份＝origin＋根路径＋用户名）的能力画像。
@@ -546,6 +575,8 @@ export interface WebDavCapabilityProfile {
   readonly capabilities: Readonly<ProviderCapabilities>;
   readonly protocolFacts: Readonly<WebDavProtocolFacts>;
   readonly security: Readonly<WebDavProbeSecurityFacts>;
+  /** 本机从真实 413 学到的最小失败大小减一（保守上界）；只在本机画像，不跨设备。 */
+  readonly learnedSinglePutLimitBytes?: number;
 }
 
 /**
@@ -636,6 +667,10 @@ export function parseWebDavCapabilityProfile(
   const protocolFacts = parseProfileProtocolFacts(record.protocolFacts);
   const security = parseProfileSecurity(record.security);
   if (!capabilities || !protocolFacts || !security) return null;
+  const learnedRaw = record.learnedSinglePutLimitBytes;
+  if (learnedRaw !== undefined && (
+    typeof learnedRaw !== "number" || !Number.isSafeInteger(learnedRaw) || learnedRaw < 0
+  )) return null;
   return {
     version: WEBDAV_CAPABILITY_PROFILE_VERSION,
     identity,
@@ -648,6 +683,7 @@ export function parseWebDavCapabilityProfile(
     capabilities,
     protocolFacts,
     security,
+    ...(learnedRaw !== undefined ? { learnedSinglePutLimitBytes: learnedRaw } : {}),
   };
 }
 
@@ -714,6 +750,7 @@ function parseProfileProtocolFacts(
     "moveDestinationEncoding",
     "mkcolSingleLevel",
     "pathEncodingRoundTrip",
+    "lockMove",
   ] as const;
   const parsed: Record<string, boolean> = {};
   for (const key of keys) {
@@ -721,7 +758,42 @@ function parseProfileProtocolFacts(
     if (value === null) return null;
     parsed[key] = value;
   }
-  return Object.freeze(parsed as unknown as WebDavProtocolFacts);
+  const updateStrategy = updateStrategyField(record.updateStrategy);
+  const deleteStrategy = deleteStrategyField(record.deleteStrategy);
+  if (updateStrategy === null || deleteStrategy === null) return null;
+  return Object.freeze({
+    ...(parsed as unknown as Omit<
+      WebDavProtocolFacts,
+      "updateStrategy" | "deleteStrategy"
+    >),
+    updateStrategy,
+    deleteStrategy,
+  });
+}
+
+function updateStrategyField(value: unknown): WebDavUpdateStrategy | null {
+  switch (value) {
+    case "if-match":
+    case "webdav-if":
+    case "lock":
+    case "if-unmodified-since":
+    case "none":
+      return value;
+    default:
+      return null;
+  }
+}
+
+function deleteStrategyField(value: unknown): WebDavDeleteStrategy | null {
+  switch (value) {
+    case "if-match":
+    case "webdav-if":
+    case "lock":
+    case "none":
+      return value;
+    default:
+      return null;
+  }
 }
 
 function parseProfileSecurity(
@@ -833,7 +905,7 @@ export type WebDavProbeStage =
   | "reuse:verify"
   | "reuse:done";
 
-export interface WebDavProbeConfig {
+interface WebDavProbeConfig {
   /** 服务器 origin；若 URL 自带路径且未给 `rootPath`，该路径作为集合根。 */
   readonly endpoint: string;
   /** 远端根集合路径；缺省取 endpoint 的 pathname。 */
@@ -869,6 +941,9 @@ interface ProbeState {
   conditionalCreate: boolean;
   conditionalUpdate: boolean;
   conditionalDelete: boolean;
+  updateStrategy: WebDavUpdateStrategy;
+  deleteStrategy: WebDavDeleteStrategy;
+  lockMove: boolean;
   etagPresent: boolean;
   weakETag: boolean;
   serverSideMove: boolean;
@@ -912,15 +987,23 @@ interface SendOptions {
   readonly body?: ArrayBuffer;
   /** 仅用于「服务端是否拒绝匿名」观测；正常探针请求一律带 Basic。 */
   readonly includeAuthorization?: boolean;
+  /** 预期会出现的瞬态状态（如锁拒绝 423）：不重试，也不记 ctx.transientFailure。 */
+  readonly expectedFailureStatuses?: readonly number[];
 }
 
 const FIRST_BODY = "easysync-webdav-probe-v1";
-const UPDATED_BODY = "easysync-webdav-probe-v2";
 const COLLISION_BODY = "easysync-webdav-probe-collision";
-const STALE_ETAG = '"easysync-stale-probe"';
 const MOVE_SOURCE_BODY = "easysync-webdav-probe-move-source";
 const MOVE_TARGET_BODY = "easysync-webdav-probe-move-target";
+const DATE_STALE_BODY = "easysync-webdav-probe-date-stale";
+const DATE_FRESH_BODY = "easysync-webdav-probe-date-fresh";
 const PROBE_REQUEST_DEADLINE_MS = 30_000;
+/**
+ * If-Unmodified-Since 只有 HTTP-date 的秒级精度。使用旧 Last-Modified 当条件
+ * 之前先等过它所在的那一秒，重新读到的 ETag/Last-Modified 仍与期望一致，之后
+ * 任何新写入的时间戳才会严格晚于条件值。客户端写入与探针共用同一常数。
+ */
+export const WEBDAV_DATE_PRECONDITION_SETTLE_MS = 1_100;
 
 /**
  * 逐会话探针。任何一步失败都只降级对应能力并留下 observation，不中断整组；
@@ -1040,6 +1123,9 @@ async function probeFullCapabilities(
     conditionalCreate: false,
     conditionalUpdate: false,
     conditionalDelete: false,
+    updateStrategy: "none",
+    deleteStrategy: "none",
+    lockMove: false,
     etagPresent: false,
     weakETag: false,
     serverSideMove: false,
@@ -1058,6 +1144,11 @@ async function probeFullCapabilities(
       await runEtagChecks(ctx, state);
       notifyStage(config, "move");
       await runMoveChecks(ctx, state);
+      if (state.updateStrategy === "lock") {
+        const lockMove = await tryLockMoveProbe(ctx);
+        state.lockMove = lockMove.applied;
+        record(ctx, "move:lock", "exclusive write lock refuses MOVE without its token, accepts the token MOVE, and releases", lockMove.observed, lockMove.applied);
+      }
       notifyStage(config, "mkcol");
       await runMkcolChecks(ctx, state);
       notifyStage(config, "encoding");
@@ -1094,6 +1185,9 @@ async function probeFullCapabilities(
     moveDestinationEncoding: state.moveDestinationEncoding,
     mkcolSingleLevel: state.mkcolSingleLevel,
     pathEncodingRoundTrip: state.pathEncodingRoundTrip,
+    updateStrategy: state.updateStrategy,
+    deleteStrategy: state.deleteStrategy,
+    lockMove: state.lockMove,
   });
   const security = Object.freeze({
     clientScheme: "https",
@@ -1138,6 +1232,9 @@ interface SafetyProbeState {
   ran: boolean;
   conditionalCreate: boolean;
   conditionalUpdate: boolean;
+  updateStrategy: WebDavUpdateStrategy;
+  deleteStrategy: WebDavDeleteStrategy;
+  lockMove: boolean;
   etagPresent: boolean;
   weakETag: boolean;
   /** null＝没有强 ETag，无法观测内容变化是否换 ETag。 */
@@ -1186,6 +1283,9 @@ async function probeSafetySubset(
     ran: false,
     conditionalCreate: false,
     conditionalUpdate: false,
+    updateStrategy: "none",
+    deleteStrategy: "none",
+    lockMove: false,
     etagPresent: false,
     weakETag: false,
     etagChangesWithContent: null,
@@ -1273,6 +1373,9 @@ async function probeSafetySubset(
     weakETag: state.weakETag,
     // 移动拒绝覆盖本次也实测了（与 serverSideMove 同一次 MOVE）。
     moveOverwriteReject: state.movedOverwriteRejected,
+    updateStrategy: state.updateStrategy,
+    deleteStrategy: state.deleteStrategy,
+    lockMove: state.lockMove,
   });
   const verifiedAt = now().toISOString();
   const profile = Object.freeze({
@@ -1320,6 +1423,9 @@ function safetySubsetMismatch(
   if (capabilities.conditionalUpdate !== state.conditionalUpdate) {
     return `conditionalUpdate ${capabilities.conditionalUpdate} -> ${state.conditionalUpdate}`;
   }
+  if (facts.updateStrategy !== state.updateStrategy) {
+    return `updateStrategy ${facts.updateStrategy} -> ${state.updateStrategy}`;
+  }
   // 2026-11-29 修正：这两项是安全位（决定新建与移动能否发生），
   // 与画像不一致说明服务器行为变了、整份画像不可信。
   if (state.moveChecked && capabilities.serverSideMove !== state.moveSupported) {
@@ -1330,6 +1436,12 @@ function safetySubsetMismatch(
     && capabilities.conditionalDelete !== state.conditionalDelete
   ) {
     return `conditionalDelete ${capabilities.conditionalDelete} -> ${state.conditionalDelete}`;
+  }
+  if (facts.deleteStrategy !== state.deleteStrategy) {
+    return `deleteStrategy ${facts.deleteStrategy} -> ${state.deleteStrategy}`;
+  }
+  if (facts.lockMove !== state.lockMove) {
+    return `lockMove ${facts.lockMove} -> ${state.lockMove}`;
   }
   if (state.etagChangesWithContent === false) {
     return "ETag did not change with the content";
@@ -1422,6 +1534,7 @@ async function runSafetyChecks(
     record(ctx, "safety:update-current", "2xx and updated bytes read back", ifMatchUpdate.observed, true);
   }
   state.conditionalUpdate = ifMatchUpdate.applied;
+  state.updateStrategy = ifMatchUpdate.applied ? "if-match" : "none";
 
   // 只认 RFC 4918 If 头的服务器：与完整探针走同一条回退路径。
   if (!state.conditionalUpdate) {
@@ -1431,6 +1544,7 @@ async function runSafetyChecks(
     } else {
       const ifUpdate = await tryConditionalUpdate(ctx, basePath, "If", fallbackETag);
       state.conditionalUpdate = ifUpdate.applied;
+      if (ifUpdate.applied) state.updateStrategy = "webdav-if";
       record(
         ctx,
         "safety:update-rfc4918-if",
@@ -1441,13 +1555,42 @@ async function runSafetyChecks(
     }
   }
 
+  if (!state.conditionalUpdate && !ctx.transientFailure) {
+    const lockUpdate = await tryLockConditionalUpdate(ctx, basePath);
+    state.conditionalUpdate = lockUpdate.applied;
+    if (lockUpdate.applied) state.updateStrategy = "lock";
+    record(
+      ctx,
+      "safety:update-lock",
+      "exclusive write lock refuses writes without its token, accepts the token write, and unlocks",
+      lockUpdate.observed,
+      lockUpdate.applied,
+    );
+  }
+
+  if (!state.conditionalUpdate && !ctx.transientFailure) {
+    const dateUpdate = await tryDateConditionalUpdate(ctx, basePath);
+    state.conditionalUpdate = dateUpdate.applied;
+    if (dateUpdate.applied) state.updateStrategy = "if-unmodified-since";
+    record(
+      ctx,
+      "safety:update-date",
+      "stale If-Unmodified-Since rejected; settled current date applies with changed Last-Modified and ETag; post-write stale date rejected",
+      dateUpdate.observed,
+      dateUpdate.applied,
+    );
+  }
+
   if (state.conditionalUpdate) {
     const updatedETag = await readETag(ctx, basePath);
     const changed = updatedETag !== null
       && updatedETag !== baseETag
       && !isWeakETag(updatedETag);
     state.etagChangesWithContent = changed;
-    if (!changed) state.conditionalUpdate = false;
+    if (!changed) {
+      state.conditionalUpdate = false;
+      state.updateStrategy = "none";
+    }
     record(
       ctx,
       "safety:etag-change",
@@ -1467,7 +1610,11 @@ async function runSafetyChecks(
   // `moveFile` 无条件依赖它。它曾被归为「观测事实」，配合过期降级会把坚果云
   // 画像的服务器变成「新文件传不上去」。现在每次连接实测。
   await runSafetyMoveCheck(ctx, state);
-
+  if (state.updateStrategy === "lock") {
+    const lockMove = await tryLockMoveProbe(ctx);
+    state.lockMove = lockMove.applied;
+    record(ctx, "safety:move-lock", "exclusive write lock refuses MOVE without its token, accepts the token MOVE, and releases", lockMove.observed, lockMove.applied);
+  }
   // ── 5. 条件删除（安全位）────────────────────────────────────────
   //
   // 删除的 `If-Match` 是否被尊重，决定「先复核版本再删」还是「原子条件删」。
@@ -1637,17 +1784,92 @@ async function runSafetyDeleteCheck(
     return;
   }
   const result = await tryConditionalDelete(ctx, path, "If-Match", eTag);
-  state.conditionalDelete = result.staleRejected && result.deleted;
-  state.deleteChecked = true;
+  if (result.staleRejected && result.deleted) {
+    state.conditionalDelete = true;
+    state.deleteStrategy = "if-match";
+    state.deleteChecked = true;
+    record(
+      ctx,
+      "safety:delete",
+      "HTTP 412 for stale If-Match, then deleted with the current one",
+      result.observed,
+      true,
+    );
+    removeCreated(ctx, path);
+    return;
+  }
   record(
     ctx,
     "safety:delete",
     "HTTP 412 for stale If-Match, then deleted with the current one",
     result.observed,
-    state.conditionalDelete,
+    false,
   );
   if (result.deleted || await isResourceAbsent(ctx, path)) {
     removeCreated(ctx, path);
+  }
+
+  // 只认 RFC 4918 If 头的服务器：换一个独立对象重测，不能用已删掉的那个。
+  const ifPath = joinWebDavPath(ctx.rootPath, `${ctx.prefix}-s-if-del.md`);
+  const ifPut = await send(ctx, "PUT", ifPath, {
+    headers: { "If-None-Match": "*", "Content-Type": "text/plain; charset=utf-8" },
+    body: toArrayBuffer("easysync-safety-delete"),
+  });
+  if (!isSuccess(ifPut.status)) {
+    state.conditionalDelete = false;
+    state.deleteChecked = true;
+    record(ctx, "safety:delete-rfc4918-if", "2xx for the DELETE probe PUT", `HTTP ${ifPut.status}`, false);
+    return;
+  }
+  ctx.created.push(ifPath);
+  const ifETag = await readETag(ctx, ifPath);
+  if (ifETag === null) {
+    state.conditionalDelete = false;
+    state.deleteChecked = true;
+    record(ctx, "safety:delete-rfc4918-if", "ETag from PROPFIND", "no ETag", false);
+    return;
+  }
+  const ifResult = await tryConditionalDelete(ctx, ifPath, "If", ifETag);
+  state.conditionalDelete = ifResult.deleted;
+  state.deleteStrategy = ifResult.deleted ? "webdav-if" : "none";
+  state.deleteChecked = true;
+  record(
+    ctx,
+    "safety:delete-rfc4918-if",
+    "stale If rejected and current If deletes; PROPFIND confirms absence",
+    ifResult.observed,
+    ifResult.deleted,
+  );
+  if (ifResult.deleted || await isResourceAbsent(ctx, ifPath)) {
+    removeCreated(ctx, ifPath);
+  }
+  if (!state.conditionalDelete && !ctx.transientFailure) {
+    const lockDeletePath = joinWebDavPath(ctx.rootPath, `${ctx.prefix}-s-lock-del.md`);
+    const createLockDelete = await send(ctx, "PUT", lockDeletePath, {
+      headers: { "If-None-Match": "*", "Content-Type": "text/plain; charset=utf-8" },
+      body: toArrayBuffer("easysync-webdav-probe-lock-delete"),
+    });
+    if (!isSuccess(createLockDelete.status)) {
+      state.conditionalDelete = false;
+      state.deleteChecked = true;
+      record(ctx, "safety:delete-lock", "2xx for the LOCK delete probe PUT", `HTTP ${createLockDelete.status}`, false);
+      return;
+    }
+    ctx.created.push(lockDeletePath);
+    const lockDelete = await tryLockConditionalDelete(ctx, lockDeletePath);
+    state.conditionalDelete = lockDelete.applied;
+    state.deleteStrategy = lockDelete.applied ? "lock" : "none";
+    state.deleteChecked = true;
+    record(
+      ctx,
+      "safety:delete-lock",
+      "LOCK, DELETE without token refused 423, token DELETE removes the resource",
+      lockDelete.observed,
+      lockDelete.applied,
+    );
+    if (lockDelete.applied || await isResourceAbsent(ctx, lockDeletePath)) {
+      removeCreated(ctx, lockDeletePath);
+    }
   }
 }
 
@@ -1928,6 +2150,7 @@ async function runEtagChecks(ctx: ProbeContext, state: ProbeState): Promise<void
     );
   }
   state.conditionalUpdate = ifMatchUpdate.applied;
+  state.updateStrategy = ifMatchUpdate.applied ? "if-match" : "none";
 
   // 只认 RFC 4918 If 头的服务器（设计 §13.2、§15.1 的 Nextcloud 场景）：
   // If-Match 没证明成功时，再按 `If: (["etag"])` 构造一次。
@@ -1938,6 +2161,7 @@ async function runEtagChecks(ctx: ProbeContext, state: ProbeState): Promise<void
     } else {
       const ifUpdate = await tryConditionalUpdate(ctx, basePath, "If", fallbackETag);
       state.conditionalUpdate = ifUpdate.applied;
+      if (ifUpdate.applied) state.updateStrategy = "webdav-if";
       record(
         ctx,
         "conditionalUpdate:rfc4918-if",
@@ -1946,6 +2170,32 @@ async function runEtagChecks(ctx: ProbeContext, state: ProbeState): Promise<void
         ifUpdate.applied,
       );
     }
+  }
+
+  if (!state.conditionalUpdate && !ctx.transientFailure) {
+    const lockUpdate = await tryLockConditionalUpdate(ctx, basePath);
+    state.conditionalUpdate = lockUpdate.applied;
+    if (lockUpdate.applied) state.updateStrategy = "lock";
+    record(
+      ctx,
+      "conditionalUpdate:lock",
+      "exclusive write lock refuses writes without its token, accepts the token write, and unlocks",
+      lockUpdate.observed,
+      lockUpdate.applied,
+    );
+  }
+
+  if (!state.conditionalUpdate && !ctx.transientFailure) {
+    const dateUpdate = await tryDateConditionalUpdate(ctx, basePath);
+    state.conditionalUpdate = dateUpdate.applied;
+    if (dateUpdate.applied) state.updateStrategy = "if-unmodified-since";
+    record(
+      ctx,
+      "conditionalUpdate:date",
+      "stale If-Unmodified-Since rejected; settled current date applies with changed Last-Modified and ETag; post-write stale date rejected",
+      dateUpdate.observed,
+      dateUpdate.applied,
+    );
   }
 
   // A strong ETag is only a content version token if it actually changes when
@@ -1974,6 +2224,7 @@ async function runEtagChecks(ctx: ProbeContext, state: ProbeState): Promise<void
     );
     if (!changed) {
       state.conditionalUpdate = false;
+      state.updateStrategy = "none";
       constantStrongETag = updatedETag ?? baseETag;
     }
   }
@@ -2010,6 +2261,7 @@ async function runEtagChecks(ctx: ProbeContext, state: ProbeState): Promise<void
       );
     }
     state.conditionalDelete = ifMatchDelete.deleted;
+    state.deleteStrategy = ifMatchDelete.deleted ? "if-match" : "none";
     if (ifMatchDelete.deleted || await isResourceAbsent(ctx, basePath)) {
       removeCreated(ctx, basePath);
     }
@@ -2041,6 +2293,7 @@ async function runEtagChecks(ctx: ProbeContext, state: ProbeState): Promise<void
     }
     const ifDelete = await tryConditionalDelete(ctx, ifDeletePath, "If", ifDeleteETag);
     state.conditionalDelete = ifDelete.deleted;
+    if (ifDelete.deleted) state.deleteStrategy = "webdav-if";
     record(
       ctx,
       "conditionalDelete:rfc4918-if",
@@ -2052,6 +2305,31 @@ async function runEtagChecks(ctx: ProbeContext, state: ProbeState): Promise<void
       removeCreated(ctx, ifDeletePath);
     }
   }
+  if (!state.conditionalDelete && !ctx.transientFailure) {
+    const lockDeletePath = joinWebDavPath(ctx.rootPath, `${ctx.prefix}-lock-delete.md`);
+    const createLockDelete = await send(ctx, "PUT", lockDeletePath, {
+      headers: { "If-None-Match": "*", "Content-Type": "text/plain; charset=utf-8" },
+      body: toArrayBuffer("easysync-webdav-probe-lock-delete"),
+    });
+    if (!isSuccess(createLockDelete.status)) {
+      record(ctx, "conditionalDelete:lock", "2xx for the LOCK delete probe PUT", `HTTP ${createLockDelete.status}`, false);
+      return;
+    }
+    ctx.created.push(lockDeletePath);
+    const lockDelete = await tryLockConditionalDelete(ctx, lockDeletePath);
+    state.conditionalDelete = lockDelete.applied;
+    if (lockDelete.applied) state.deleteStrategy = "lock";
+    record(
+      ctx,
+      "conditionalDelete:lock",
+      "LOCK, DELETE without token refused 423, token DELETE removes the resource",
+      lockDelete.observed,
+      lockDelete.applied,
+    );
+    if (lockDelete.applied || await isResourceAbsent(ctx, lockDeletePath)) {
+      removeCreated(ctx, lockDeletePath);
+    }
+  }
 }
 
 async function tryConditionalUpdate(
@@ -2060,29 +2338,104 @@ async function tryConditionalUpdate(
   headerName: "If-Match" | "If",
   currentETag: string,
 ): Promise<{ staleRejected: boolean; applied: boolean; observed: string }> {
-  const staleValue = headerName === "If" ? buildWebDavIfHeader(STALE_ETAG) : STALE_ETAG;
-  const stale = await send(ctx, "PUT", path, {
-    headers: { [headerName]: staleValue, "Content-Type": "text/plain; charset=utf-8" },
-    body: toArrayBuffer(UPDATED_BODY),
-  });
-  if (stale.status !== 412) {
-    return {
-      staleRejected: false,
-      applied: false,
-      observed: `HTTP ${stale.status}; stale ${headerName} was accepted`,
-    };
+  return await tryWebDavConditionalUpdate(
+    webDavLockProbeIo(ctx, path),
+    headerName,
+    currentETag,
+  );
+}
+
+/**
+ * If-Unmodified-Since 实测。只有强 ETag 与可解析的 Last-Modified 才试：过期
+ * 日期须 412；等该 Last-Modified 所在秒过去、复读同一版本后用旧日期写入新
+ * 正文，要求 Last-Modified 与 ETag 随内容变化；写入成功后再用写入前的旧日期
+ * 写一次并须 412。只按同一天内比较的服务器会接受这次旧日期写入，不能被授予
+ * 按秒的日期条件。
+ */
+async function tryDateConditionalUpdate(
+  ctx: ProbeContext,
+  path: string,
+): Promise<{ staleRejected: boolean; applied: boolean; observed: string }> {
+  const before = await readPathValidationState(ctx, path);
+  const beforeETag = before.eTag;
+  const lastModified = before.lastModified;
+  if (beforeETag === null || isWeakETag(beforeETag) || lastModified === null) {
+    return { staleRejected: false, applied: false, observed: `${beforeETag === null ? "no ETag" : isWeakETag(beforeETag) ? "weak ETag" : "no Last-Modified"}` };
   }
-  const currentValue = headerName === "If" ? buildWebDavIfHeader(currentETag) : currentETag;
-  const fresh = await send(ctx, "PUT", path, {
-    headers: { [headerName]: currentValue, "Content-Type": "text/plain; charset=utf-8" },
-    body: toArrayBuffer(UPDATED_BODY),
+  const modifiedAt = Date.parse(lastModified);
+  if (!Number.isFinite(modifiedAt)) return { staleRejected: false, applied: false, observed: `invalid Last-Modified ${lastModified}` };
+  const staleDate = new Date(modifiedAt - 86_400_000).toUTCString();
+  const stale = await send(ctx, "PUT", path, {
+    headers: { "If-Unmodified-Since": staleDate, "Content-Type": "text/plain; charset=utf-8" },
+    body: toArrayBuffer(DATE_STALE_BODY),
   });
-  const applied = isSuccess(fresh.status) && await readBodyEquals(ctx, path, UPDATED_BODY);
+  if (stale.status !== 412) return { staleRejected: false, applied: false, observed: `HTTP ${stale.status}; stale If-Unmodified-Since was accepted` };
+  await new Promise<void>((resolve) => compatSetTimeout(() => resolve(), WEBDAV_DATE_PRECONDITION_SETTLE_MS));
+  const recheck = await readPathValidationState(ctx, path);
+  if (recheck.eTag !== beforeETag || recheck.lastModified !== lastModified) {
+    return { staleRejected: true, applied: false, observed: "resource changed while settling the Last-Modified second" };
+  }
+  const fresh = await send(ctx, "PUT", path, {
+    headers: { "If-Unmodified-Since": lastModified, "Content-Type": "text/plain; charset=utf-8" },
+    body: toArrayBuffer(DATE_FRESH_BODY),
+  });
+  const applied = isSuccess(fresh.status) && await readBodyEquals(ctx, path, DATE_FRESH_BODY);
+  const after = await readPathValidationState(ctx, path);
+  const lastModifiedChanged = after.lastModified !== null && after.lastModified !== lastModified;
+  const etagChanged = after.eTag !== null && after.eTag !== beforeETag && !isWeakETag(after.eTag);
+  let postWriteRejected = false;
+  let postWrite = "not attempted";
+  if (applied && lastModifiedChanged && etagChanged) {
+    // 写入后资源已有更新的 Last-Modified；用写入前的旧日期再写必须 412。只按
+    // 日粒度比较的服务器会接受同日旧日期，这种结论不能当作秒级版本锁。
+    const lateStale = await send(ctx, "PUT", path, {
+      headers: { "If-Unmodified-Since": lastModified, "Content-Type": "text/plain; charset=utf-8" },
+      body: toArrayBuffer(DATE_STALE_BODY),
+    });
+    postWriteRejected = lateStale.status === 412;
+    postWrite = `HTTP ${lateStale.status}`;
+  }
   return {
     staleRejected: true,
-    applied,
-    observed: `HTTP 412/${fresh.status}; bytes ${applied ? "updated" : "not updated"}`,
+    applied: applied && lastModifiedChanged && etagChanged && postWriteRejected,
+    observed: `HTTP 412/${fresh.status}; bytes ${applied ? "updated" : "not updated"}; Last-Modified ${lastModifiedChanged ? "changed" : "unchanged"}; ETag ${etagChanged ? "changed" : "unchanged"}; post-write stale date ${postWrite}`,
   };
+}
+
+function webDavLockProbeIo(ctx: ProbeContext, path: string): WebDavLockProbeIo {
+  return {
+    send: (method, options) => send(ctx, method, path, options),
+    readETag: async () => (await readPathValidationState(ctx, path)).eTag,
+    readBodyEquals: (expected) => readBodyEquals(ctx, path, expected),
+    isAbsent: () => isResourceAbsent(ctx, path),
+    isSuccess,
+    isWeakETag,
+    encodeText: toArrayBuffer,
+  };
+}
+
+async function tryLockConditionalUpdate(ctx: ProbeContext, path: string) {
+  return await tryWebDavLockUpdate(webDavLockProbeIo(ctx, path));
+}
+
+async function tryLockConditionalDelete(ctx: ProbeContext, path: string) {
+  return await tryWebDavLockDelete(webDavLockProbeIo(ctx, path));
+}
+
+function webDavLockMoveProbeIo(ctx: ProbeContext, from: string, to: string): WebDavLockMoveProbeIo {
+  return {
+    source: webDavLockProbeIo(ctx, from),
+    destinationUrl: buildWebDavUrl(ctx.baseUrl, to),
+    sendTarget: (method, options) => send(ctx, method, to, options),
+    readTargetETag: async () => (await readPathValidationState(ctx, to)).eTag,
+  };
+}
+
+async function tryLockMoveProbe(ctx: ProbeContext) {
+  const from = joinWebDavPath(ctx.rootPath, `${ctx.prefix}-lock-move-src.md`);
+  const to = joinWebDavPath(ctx.rootPath, `${ctx.prefix}-lock-move-dst.md`);
+  ctx.created.push(from, to);
+  return await tryWebDavLockMove(webDavLockMoveProbeIo(ctx, from, to));
 }
 
 async function tryConditionalDelete(
@@ -2091,35 +2444,11 @@ async function tryConditionalDelete(
   headerName: "If-Match" | "If",
   currentETag: string,
 ): Promise<{ staleRejected: boolean; deleted: boolean; observed: string }> {
-  const staleValue = headerName === "If" ? buildWebDavIfHeader(STALE_ETAG) : STALE_ETAG;
-  const stale = await send(ctx, "DELETE", path, {
-    headers: { [headerName]: staleValue },
-  });
-  if (stale.status !== 412) {
-    return {
-      staleRejected: false,
-      deleted: false,
-      observed: `HTTP ${stale.status}; stale ${headerName} was accepted`,
-    };
-  }
-  const currentValue = headerName === "If" ? buildWebDavIfHeader(currentETag) : currentETag;
-  const current = await send(ctx, "DELETE", path, {
-    headers: { [headerName]: currentValue },
-  });
-  const deleted = current.status === 204 || current.status === 200;
-  if (!deleted) {
-    return {
-      staleRejected: true,
-      deleted: false,
-      observed: `HTTP 412/${current.status}; still present`,
-    };
-  }
-  const absent = await isResourceAbsent(ctx, path);
-  return {
-    staleRejected: true,
-    deleted: absent,
-    observed: `HTTP 412/${current.status}; ${absent ? "absent" : "still present"}`,
-  };
+  return await tryWebDavConditionalDelete(
+    webDavLockProbeIo(ctx, path),
+    headerName,
+    currentETag,
+  );
 }
 
 /**
@@ -2150,12 +2479,29 @@ function isAbsentFromPropfind(result: PropfindResult, path: string): boolean {
   return result.entries.some((entry) => entry.path === path && entryIsAbsent(entry));
 }
 
-async function readETag(ctx: ProbeContext, path: string): Promise<string | null> {
+interface WebDavPathValidationState {
+  readonly eTag: string | null;
+  readonly lastModified: string | null;
+}
+
+async function readPathValidationState(
+  ctx: ProbeContext,
+  path: string,
+): Promise<WebDavPathValidationState> {
   const read = await propfind(ctx, path, "0");
-  if (read.response.status !== 207 || read.error !== null) return null;
+  if (read.response.status !== 207 || read.error !== null) {
+    return { eTag: null, lastModified: null };
+  }
   const entry = findPresentEntry(read, path)
     ?? (read.entries.length === 1 && entryIsPresent(read.entries[0]) ? read.entries[0] : undefined);
-  return entry?.eTag ?? null;
+  return {
+    eTag: entry?.eTag ?? null,
+    lastModified: entry?.lastModified ?? null,
+  };
+}
+
+async function readETag(ctx: ProbeContext, path: string): Promise<string | null> {
+  return (await readPathValidationState(ctx, path)).eTag;
 }
 
 async function readBodyEquals(ctx: ProbeContext, path: string, expected: string): Promise<boolean> {
@@ -2488,11 +2834,12 @@ async function send(
   const attempts = probeRequestAttempts(method);
   for (let attempt = 0; ; attempt++) {
     const response = await sendOnce(ctx, method, path, options);
-    const delayMs = attempt + 1 < attempts
+    const expected = options.expectedFailureStatuses?.includes(response.status) ?? false;
+    const delayMs = !expected && attempt + 1 < attempts
       ? probeRetryDelayMs(ctx, method, response, attempt)
       : null;
     if (delayMs === null) {
-      if (ctx.trackTransientFailures && isWebDavTransientStatus(response.status)) {
+      if (!expected && ctx.trackTransientFailures && isWebDavTransientStatus(response.status)) {
         ctx.transientFailure = true;
       }
       return response;

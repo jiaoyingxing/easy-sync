@@ -85,7 +85,6 @@ function makeHost(
         isPending: auth.isPending ?? false,
         authState: { isLoggedIn: auth.isLoggedIn ?? false },
         deviceAttempt: auth.deviceAttempt ?? null,
-        checkAuthStatus: () => false,
         cancelPendingLogin: () => undefined,
       } as never,
     i18n: {

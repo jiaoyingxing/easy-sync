@@ -11,7 +11,7 @@
 
 import { requestUrl, requireApiVersion, type DataAdapter, type RequestUrlResponse } from "obsidian";
 import { sha256Hex, StreamingSha256 } from "../crypto";
-import type { LanContentHint, LanContentSource, LanSourceProvider } from "../sync/lan-content-source";
+import type { LanContentHint, LanContentSource, LanRuntimeCarrierPort, LanSourceProvider } from "../sync/lan-content-source";
 import { pickLanSourceForDownload, waitLanSourceForRetry } from "../sync/lan-content-source";
 import {
   normalizeLanRouteType,
@@ -65,7 +65,6 @@ import {
   type ResponseByteBudgetKind,
   GRAPH_BASE_URL,
   APP_FOLDER_PATHS,
-  type DriveItemVersion,
   type DriveQuotaInfo,
 } from "./types";
 import {
@@ -77,13 +76,14 @@ import {
   type UploadMissingRange,
 } from "./upload-session-policy";
 import { ONEDRIVE_CAPABILITIES, ONEDRIVE_PROVIDER_PROFILE } from "./capabilities";
+import { parseRetryAfterValue } from "../retry-after";
 import {
-  hasEasySyncControlSlot,
   OneDriveVaultNameRegistry,
   resolveVaultDirectoryNaming,
 } from "./vault-name-registry";
 import type { ProviderCapabilities } from "../sync/provider-capabilities";
 import type {
+  FreshVaultScopeResult,
   ProviderBatchMetadataGroup,
   ProviderBootstrapGroup,
   ProviderLanTransferGroup,
@@ -474,12 +474,13 @@ interface DriveItemMetadataChunkOptions {
   onChunkResolved?: (resolved: ReadonlyMap<string, DriveItem | null>) => void;
 }
 
-export class OneDriveClient {
+export class OneDriveClient implements LanRuntimeCarrierPort {
   private initializedVaults = new Set<string>();
   private storageVaultNames = new Map<string, string>();
   private vaultScopes = new Map<string, RemoteVaultScope>();
   /**
-   * 已确认的「本机库名 → 云端目录名」绑定，按 vaultFolderId 存。
+   * 已确认的「本机库名 → 云端目录名」绑定，按本机 vaultName 存；scope 的
+   * vaultFolderId 由每轮按 ID 回读校验，不充当这份表的主键。
    *
    * 与上面三个缓存字段的关键区别：**它不在 `invalidateVaultScope` 的清理
    * 范围内**。同步每轮 Step 1.5 都会先 invalidate 再按 ID 回读，而回读的
@@ -624,12 +625,25 @@ export class OneDriveClient {
 
   /** Stable-identity providers also expose the shared vault-name registry. */
   get vaultNaming(): ProviderVaultNamingGroup {
-    return new OneDriveVaultNameRegistry({
-      request: (method, apiPath, body, contentType, options, ifMatch) =>
-        this.request(method, apiPath, body, contentType, options, ifMatch),
-      createFolder: (path, suppressMetrics) =>
-        this.createFolder(path, suppressMetrics),
+    const registry = new OneDriveVaultNameRegistry({
+      request: (method, apiPath, body, contentType, options, ifMatch) => this.request(method, apiPath, body, contentType, options, ifMatch),
+      createFolder: (path, suppressMetrics) => this.createFolder(path, suppressMetrics),
+      warn: (category, message, detail) => this.diag?.warn(category, message, detail),
     });
+    return {
+      readVaultNameRegistry: () => registry.readVaultNameRegistry(),
+      createVaultNameRegistry: (content) =>
+        registry.createVaultNameRegistry(content),
+      updateVaultNameRegistry: (id, eTag, content) =>
+        registry.updateVaultNameRegistry(id, eTag, content),
+      listVaultDirectories: () => registry.listVaultDirectories(),
+      probeLiveRepositoryForVaultName: (name) =>
+        registry.probeLiveRepositoryForVaultName(name),
+      observeVaultRepositories: (vaultName) =>
+        registry.observeVaultRepositories(vaultName),
+      createFreshVaultScope: (vaultName) =>
+        this.createFreshVaultScope(vaultName),
+    };
   }
 
   /** 刀 7.4a：LAN 优先传输可选组。 */
@@ -1401,14 +1415,6 @@ export class OneDriveClient {
     }
   }
 
-  /** @deprecated 使用 `getRemoteItemMetadata`；本名保留委托一个版本。 */
-  async getDriveItemMetadata(
-    vaultName: string,
-    itemPath: string,
-  ): Promise<DriveItem | null> {
-    return await this.getRemoteItemMetadata(vaultName, itemPath);
-  }
-
   /** Read a committed parent identity immediately before a create-only write. */
   async getDriveItemMetadataById(
     driveItemId: string,
@@ -1512,14 +1518,6 @@ export class OneDriveClient {
       }
       throw error;
     }
-  }
-
-  /** @deprecated 使用 `listRemoteItemVersionsById`；本名保留委托一个版本。 */
-  async listDriveItemVersionsById(
-    driveItemId: string,
-    metadataReason: OneDriveMetadataReason = "other",
-  ): Promise<DriveItemVersion[]> {
-    return await this.listRemoteItemVersionsById(driveItemId, metadataReason);
   }
 
   /**
@@ -1675,11 +1673,6 @@ export class OneDriveClient {
     );
     if (response.status >= 200 && response.status < 300) return;
     throw this.classifyError(response);
-  }
-
-  /** @deprecated 使用 `restoreDeletedRemoteItemById`；本名保留委托一个版本。 */
-  async restoreDeletedDriveItemById(driveItemId: string): Promise<void> {
-    return await this.restoreDeletedRemoteItemById(driveItemId);
   }
 
   /** Read up to 20 independent driveItem identities per Graph JSON batch.
@@ -1999,7 +1992,7 @@ export class OneDriveClient {
    *  uses GET only and never sends an idempotent create request. */
   async initVaultScope(
     vaultName: string,
-    options: { createMissing?: boolean } = {},
+    options: { createMissing?: boolean; requireFresh?: boolean } = {},
   ): Promise<RemoteVaultScope> {
     if (this.initializedVaults.has(vaultName)) {
       const scope = this.vaultScopes.get(vaultName);
@@ -2008,12 +2001,15 @@ export class OneDriveClient {
     }
 
     const createMissing = options.createMissing ?? true;
+    const requireFresh = options.requireFresh === true;
     // Graph creates the dedicated App Folder when the special folder itself
     // is requested. Do this before probing named descendants on a fresh drive.
     // Read-only callers deliberately skip it because that GET can create the
     // app root as an observable remote side effect.
     const appRoot = createMissing ? await this.getAppFolder() : null;
-    const storageVaultName = await this.resolveStorageVaultName(vaultName);
+    const storageVaultName = requireFresh
+      ? resolveVaultDirectoryNaming(vaultName).display
+      : await this.resolveStorageVaultName(vaultName);
     this.storageVaultNames.set(vaultName, storageVaultName);
 
     const vaultPath = APP_FOLDER_PATHS.vaultDir(storageVaultName);
@@ -2042,11 +2038,13 @@ export class OneDriveClient {
         driveId,
       );
       driveId ??= vaultsFolder.parentReference?.driveId;
-      vaultFolder = await this.ensureFolderByParentId(
-        vaultsFolder.id,
-        storageVaultName,
-        driveId,
-      );
+      vaultFolder = requireFresh
+        ? await this.createFolderByParentId(vaultsFolder.id, storageVaultName)
+        : await this.ensureFolderByParentId(
+            vaultsFolder.id,
+            storageVaultName,
+            driveId,
+          );
       driveId ??= vaultFolder.parentReference?.driveId;
       filesFolder = await this.ensureFolderByParentId(
         vaultFolder.id,
@@ -2100,6 +2098,28 @@ export class OneDriveClient {
     return scope;
   }
 
+  /** Create a fresh repository folder create-only, then finish its internal
+   *  layout with the ordinary idempotent helpers. A same-name winner is never
+   *  adopted as this caller's repository. */
+  async createFreshVaultScope(
+    vaultName: string,
+  ): Promise<FreshVaultScopeResult> {
+    this.invalidateVaultScope(vaultName);
+    try {
+      const scope = await this.initVaultScope(vaultName, {
+        createMissing: true,
+        requireFresh: true,
+      });
+      return { kind: "created", scope };
+    } catch (error) {
+      this.invalidateVaultScope(vaultName);
+      if (error instanceof OneDriveError && error.type === OneDriveErrorType.Conflict) {
+        return { kind: "name-taken" };
+      }
+      throw error;
+    }
+  }
+
   /** Restore a previously committed Graph-owned scope without probing folders.
    *  The delta link must still prove which canonical/legacy storage path owns
    *  the cursor; callers fall back to live initialization when it cannot. */
@@ -2151,7 +2171,7 @@ export class OneDriveClient {
     const vaultFolder = vaultResponse.json as DriveItem;
     const filesFolder = filesResponse.json as DriveItem;
     // 名字门接受三种"本机名"：当前库名、它的编码形式，以及**用户改名前
-    // 已确认过的绑定**（`renameBindings`，按 vaultFolderId 记）。第三种是
+    // 已确认过的绑定**（`renameBindings`，按本机 vaultName 记）。第三种是
     // 「改名后继续用原目录」的唯一通路：那一轮的名字回读必然对不上本机当前
     // 名，若不放行，已确认的跟随结论每轮都会被这里推翻（2026-12-01 review）。
     const allowedVaultNames = new Set([vaultName, encodeURIComponent(vaultName)]);
@@ -4205,125 +4225,6 @@ export class OneDriveClient {
     };
   }
 
-  /** 加入询问用的仓库检测结果。`same-name` 来自同名快通道：命中时不再列举其余仓
-   *  ——调用方在该分支本来就不弹框、不提示（同名防打扰门），不需要数量或名单，
-   *  所以用显式形态说明「名单未列举」，而不是返回一份不完整的列表。 */
-  async detectExistingEasySyncRepositories(
-    vaultName: string,
-  ): Promise<EasySyncRepositoryDetection> {
-    // 同名快通道与列举并发发出：命中时省掉全部探测批次（慢在串行来回次数），
-    // 未命中时这次并发不增加墙钟（它的往返被列举覆盖）。任何探测失败都算未命中
-    // ——这条路径只做加速，不新增失败面（失败仍由下方现役路径如实抛出）。
-    const sameNameProbe = this.probeLiveRepositoryForVaultName(vaultName);
-    const candidates: DriveItem[] = [];
-    let url: string | null =
-      "/me/drive/special/approot:/vaults:/children?$top=200&$select=id,name,folder";
-    let pages = 0;
-    /** 404 只重试一次：多试无益，但一次足以排除瞬时抖动。 */
-    let attempts = 0;
-    while (url) {
-      if (pages >= EASYSYNC_VAULTS_MAX_PAGES) {
-        throw new Error("EasySync repository detection exceeded its page budget");
-      }
-      let response;
-      try {
-        response = await this.request("GET", url, undefined, undefined, {
-          expectedNotFound: true,
-        });
-      } catch (error) {
-        if (
-          error instanceof OneDriveError
-          && error.type === OneDriveErrorType.NotFound
-        ) {
-          // 本函数不先确保 App Folder 存在，所以 404 同时覆盖"真的还没有
-          // vaults/（新账号）"与"这次没读到"（2026-12-01 现场见过 423 与
-          // 404 同秒）。2026-12-09 用户拍板撤掉当时的询问弹窗：连接正常、
-          // 路径 404 按"还没有仓库"处理，不再向用户发问。仍重试一次以尽量
-          // 排除瞬时抖动；并发的同名快通道若已证明仓库存在，以它为准。
-          // 已知 404 也可能是瞬时读失败；这次拍板接受该风险，优先消除新
-          // 账号首装的误伤弹窗。
-          if (attempts++ === 0) {
-            this.diag?.warn(
-              "onedrive",
-              "vaults listing returned 404; retrying before treating the cloud as empty",
-              { mutations: 0 },
-            );
-            continue;
-          }
-          if (await sameNameProbe) return { kind: "same-name" };
-          return { kind: "none" };
-        }
-        throw error;
-      }
-      const data = response.json as {
-        value?: DriveItem[];
-        "@odata.nextLink"?: unknown;
-      };
-      for (const item of data.value ?? []) {
-        if (item.folder && item.name) candidates.push(item);
-      }
-      const nextLink = data["@odata.nextLink"];
-      if (nextLink === undefined) {
-        url = null;
-      } else if (typeof nextLink === "string" && nextLink.length > 0) {
-        url = nextLink;
-      } else {
-        throw new Error("EasySync repository listing continuation is invalid");
-      }
-      pages++;
-    }
-    if (await sameNameProbe) return { kind: "same-name" };
-
-    const repositories: string[] = [];
-    for (
-      let index = 0;
-      index < candidates.length;
-      index += EASYSYNC_VAULTS_PROBE_CONCURRENCY
-    ) {
-      const batch = candidates.slice(
-        index,
-        index + EASYSYNC_VAULTS_PROBE_CONCURRENCY,
-      );
-      const probed = await Promise.all(
-        batch.map(async (candidate): Promise<string | null> => {
-          const naming = resolveVaultDirectoryNaming(candidate.name);
-          let children: DriveItem[];
-          try {
-            const response = await this.request(
-              "GET",
-              `/me/drive/special/approot:/vaults/${naming.storage}/.easy-sync:/children?$select=id,name`,
-              undefined,
-              undefined,
-              { expectedNotFound: true },
-            );
-            children = (response.json as { value?: DriveItem[] }).value ?? [];
-          } catch (error) {
-            if (
-              error instanceof OneDriveError
-              && error.type === OneDriveErrorType.NotFound
-            ) {
-              // No control directory — not a repository.
-              return null;
-            }
-            throw error;
-          }
-          return hasEasySyncControlSlot(children) ? naming.display : null;
-        }),
-      );
-      for (const name of probed) {
-        if (name !== null) repositories.push(name);
-      }
-    }
-    if (repositories.length === 0) return { kind: "none" };
-    return { kind: "others", repositories };
-  }
-
-  /** 同名快通道探针（只读）：只有活协议槽才算命中；缺目录、无槽与未知失败
-   *  都回落全量枚举，主入口另行按三态区分未知与占用。 */
-  private async probeLiveRepositoryForVaultName(vaultName: string): Promise<boolean> {
-    return (await this.vaultNaming.probeLiveRepositoryForVaultName(vaultName)) === "live";
-  }
-
   /** Copy one driveItem subtree into a same-drive destination folder.
    *  Graph copy is asynchronous and its monitor URL lives on a SharePoint
    *  host that must not receive the Graph token, so completion is observed by
@@ -6334,13 +6235,9 @@ function requestTimeoutWithCap(deadlineMs: number | undefined, cap: number): num
 
 // ---- Error Parsing Helpers ----
 
-function parseRetryAfter(
-  headers: Record<string, string>,
-): number | null {
-  const value = headers["retry-after"];
-  if (!value) return null;
-  const seconds = parseInt(value, 10);
-  return isNaN(seconds) ? null : seconds;
+function parseRetryAfter(headers: Record<string, string>): number | null {
+  const parsed = parseRetryAfterValue(headers["retry-after"], { seconds: "parse-int", httpDate: false });
+  return parsed?.kind === "seconds" ? parsed.seconds : null;
 }
 
 function parseGraphErrorBody(body: unknown): OneDriveGraphErrorDetail | null {
@@ -6402,19 +6299,6 @@ const REMOTELY_SAVE_APPS_CONTAINER_NAMES = new Set(["apps", "应用", "applicati
 const REMOTELY_SAVE_DIR_NAME = "remotely-save";
 const REMOTELY_SAVE_METADATA_BASE_NAME = "_remotely-save-metadata-on-remote";
 const REMOTELY_SAVE_MAX_ROOT_PAGES = 25;
-/** Page budget for listing vaults/ during EasySync repository join detection.
- *  Real clouds hold a handful of repositories; an over-budget listing is a
- *  detection failure, never absence. */
-const EASYSYNC_VAULTS_MAX_PAGES = 5;
-/** Path probes in flight at a time during EasySync repository detection. */
-const EASYSYNC_VAULTS_PROBE_CONCURRENCY = 4;
-/** 加入仓库检测的结果。`none` 包括"vaults 列举重试一次仍 404"（2026-12-09
- *  拍板按无仓库处理）；`same-name` 由同名快通道给出（名单未列举，调用方在该
- *  分支不弹框、不提示，不需要数量）；`others` 的名单完整，用于弹框与计数。 */
-export type EasySyncRepositoryDetection =
-  | { kind: "none" }
-  | { kind: "same-name" }
-  | { kind: "others"; repositories: string[] };
 /** Filename shapes produced by rclone-crypt-style name encryption (research
  *  doc §124): a long unrecognisable token with no extension. */
 const REMOTELY_SAVE_CIPHER_NAME_PATTERN = /^[A-Za-z0-9_-]{16,}$/;

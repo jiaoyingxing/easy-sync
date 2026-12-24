@@ -146,7 +146,7 @@ function makeCloud(input: {
   download?: RecoveryIndexDepsV1["cloud"]["downloadDriveItemVersionContent"];
 }) {
   return {
-    listDriveItemVersionsById: vi.fn(
+    listRemoteItemVersionsById: vi.fn(
       input.listVersions
       ?? (async (driveItemId: string) => input.versions?.[driveItemId] ?? []),
     ),
@@ -255,7 +255,7 @@ describe("RecoveryIndexV1.listRecoveryEntries (global)", () => {
       },
     });
     // 总列表不扫云端。
-    expect(cloud.listDriveItemVersionsById).not.toHaveBeenCalled();
+    expect(cloud.listRemoteItemVersionsById).not.toHaveBeenCalled();
   });
 });
 
@@ -357,7 +357,7 @@ describe("RecoveryIndexV1.listRecoveryEntries (path)", () => {
         handle: { kind: "sync-baseline", hash: NOTE_HASH, baselinePath: NOTE_PATH },
       },
     ]);
-    expect(cloud.listDriveItemVersionsById).toHaveBeenCalledWith("note-item-id");
+    expect(cloud.listRemoteItemVersionsById).toHaveBeenCalledWith("note-item-id");
   });
 
   it("lists older confirmed baselines as additional sync snapshots", async () => {
@@ -471,7 +471,7 @@ describe("RecoveryIndexV1.listRecoveryEntries (path)", () => {
       availability: "unavailable",
       reason: "no-remote-identity",
     }]);
-    expect(cloud.listDriveItemVersionsById).not.toHaveBeenCalled();
+    expect(cloud.listRemoteItemVersionsById).not.toHaveBeenCalled();
     expect(state.baselineFactsForPath).toHaveBeenCalledWith("never-synced.md");
   });
 
@@ -655,7 +655,7 @@ describe("RecoveryIndexV1 改名未同步时的历史身份", () => {
       ["cloud-version", newPath, VERSION_1_AT],
       ["sync-baseline", newPath, BASELINE_AT],
     ]);
-    expect(cloud.listDriveItemVersionsById).toHaveBeenCalledWith("item-id");
+    expect(cloud.listRemoteItemVersionsById).toHaveBeenCalledWith("item-id");
     // 基线事实与内容都从原锚点路径取，展示与恢复落点仍用新路径。
     expect(state.baselineFactsForPath).toHaveBeenCalledWith(oldPath);
     expect(state.getBaseContent).toHaveBeenCalledWith(oldPath);
@@ -685,7 +685,7 @@ describe("RecoveryIndexV1 改名未同步时的历史身份", () => {
       availability: "unavailable",
       reason: "rename-pending",
     }]);
-    expect(cloud.listDriveItemVersionsById).not.toHaveBeenCalled();
+    expect(cloud.listRemoteItemVersionsById).not.toHaveBeenCalled();
   });
 
   it("reads the version content through the resolved object id", async () => {

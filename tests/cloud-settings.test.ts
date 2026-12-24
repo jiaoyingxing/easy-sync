@@ -14,6 +14,7 @@ import {
   readCloudSettings,
   resolveWebDavConnectionStatus,
   validateWebDavCoordinates,
+  withSavedWebDavConnection,
   writeCloudSettings,
   type WebDavCloudConnectionV1,
 } from "../src/cloud/cloud-settings";
@@ -30,6 +31,7 @@ import {
 import { RemoteError, RemoteErrorType } from "../src/remote/errors";
 import {
   encodeWebDavPath,
+  WEBDAV_CAPABILITY_PROFILE_VERSION,
   WebDavProbeConfigError,
 } from "../src/providers/webdav/webdav-probe";
 import { FakeWebDavServer, createLoopbackWebDavTransport } from "./helpers/fake-webdav";
@@ -168,6 +170,22 @@ describe("C1 持久化", () => {
     expect(data.untouched).toBe(1);
   });
 
+  it("保存连接不切换活动云端；清空连接才退回 OneDrive", () => {
+    const previous = {
+      provider: "webdav" as const,
+      webdav: connection(),
+    };
+    const nextConnection = { ...connection(), credentialRevision: 2 };
+    expect(withSavedWebDavConnection(previous, nextConnection)).toEqual({
+      provider: "webdav",
+      webdav: nextConnection,
+    });
+    expect(withSavedWebDavConnection(previous, null)).toEqual({
+      provider: "onedrive",
+      webdav: null,
+    });
+  });
+
   it("异常形状退回安全默认（不抛错、不半状态）", () => {
     expect(readCloudSettings(null, KEYS)).toEqual(EMPTY_CLOUD_SETTINGS);
     expect(readCloudSettings({ [KEY_PROVIDER]: "webdav" }, KEYS)).toEqual(EMPTY_CLOUD_SETTINGS);
@@ -280,7 +298,7 @@ describe("C1 连接测试（loopback fake WebDAV）", () => {
     // 而不是整对象相等；画像的命中与回落另有专门用例覆盖。
     expect(result.ok).toBe(true);
     expect(result.profileMode).toBe("full");
-    expect(result.profile?.version).toBe(1);
+    expect(result.profile?.version).toBe(WEBDAV_CAPABILITY_PROFILE_VERSION);
     expect(fake.readText("/dav/note.md")).toBe("hello");
   });
 

@@ -24,6 +24,7 @@ import {
 } from "../../obsidian-compat";
 import {
   buildWebDavBasicAuthorization,
+  buildWebDavIfHeader,
   buildWebDavUrl,
   decodeWebDavPathname,
   isWeakETag,
@@ -32,6 +33,7 @@ import {
   parseWebDavMultiStatus,
   probeWebDavCapabilities,
   assertWebDavProbeSecurity,
+  WEBDAV_DATE_PRECONDITION_SETTLE_MS,
   WEBDAV_MIN_TRANSFER_BYTES_PER_SECOND,
   WEBDAV_PROPFIND_BODY,
   WebDavProtocolError,
@@ -45,6 +47,11 @@ import {
   type WebDavProtocolFacts,
   type WebDavTransport,
 } from "./webdav-probe";
+import {
+  WEBDAV_LOCK_INFO_BODY,
+  WEBDAV_LOCK_TIMEOUT_SECONDS,
+  webDavLockTokenFromResponse,
+} from "./webdav-lock";
 import {
   classifyWebDavResponse,
   isWebDavCollectionExistsStatus,
@@ -153,7 +160,7 @@ export interface WebDavClientCredentials {
   readonly password: string;
 }
 
-export interface WebDavClientOptions {
+interface WebDavClientOptions {
   /** 服务器 URL（必须 HTTPS）；可带集合路径，缺省作为根集合。 */
   readonly endpoint: string;
   /** 同步根集合的绝对路径；缺省取 endpoint 的 pathname。 */
@@ -283,14 +290,14 @@ export class WebDavPaginationError extends Error {
   }
 }
 
-export interface WebDavTemporaryCleanupFailure {
+interface WebDavTemporaryCleanupFailure {
   readonly path: string;
   /** 0 表示传输失败或本地安全前置失败。 */
   readonly status: number;
 }
 
 /** `.easy-sync/tmp` 的过期临时文件清理结果；只包含控制面条目。 */
-export interface WebDavTemporaryCleanupResult {
+interface WebDavTemporaryCleanupResult {
   readonly directory: string;
   readonly directoryPresent: boolean;
   /** 本次列表是否完整；截断只缩小清理范围，不影响用户路径。 */
@@ -369,9 +376,9 @@ export class WebDavListingStaleError extends Error {
 }
 
 /**
- * Range 响应自相矛盾：206 的 `Content-Range` 与请求区间不符、或 206 body
- * 长度不等于期望长度。分块下载遇到它必须丢弃已写前缀，不能把混版本字节
- * 继续拼下去。
+ * Range 响应自相矛盾：206 未带／无法解析 `Content-Range`，或 `Content-Range`
+ * 与请求区间不符、或 206 body 长度不等于期望长度。分块下载遇到它必须丢弃
+ * 已写前缀，不能把混版本或无区间证据的字节继续拼下去。
  */
 export class WebDavRangeMismatchError extends Error {
   constructor(
@@ -561,6 +568,10 @@ export class WebDavClient {
       server: number;
       locked: number;
     };
+    writeStrategies: {
+      update: string | null;
+      delete: string | null;
+    };
   } {
     const byMethod: Record<string, number> = {};
     for (const [method, count] of this.requestByMethod) {
@@ -578,6 +589,10 @@ export class WebDavClient {
       },
       retries: this.roundRetries,
       status: { ...this.roundStatus },
+      writeStrategies: {
+        update: this.protocolFacts?.updateStrategy ?? null,
+        delete: this.protocolFacts?.deleteStrategy ?? null,
+      },
     };
   }
 
@@ -1053,8 +1068,9 @@ export class WebDavClient {
    *
    * - 请求发 `Range: bytes=<start>-<end>`（省略 end 即 `bytes=<start>-`）；
    *   `ifRangeETag` 非空时逐字发出 `If-Range`，强弱由调用方负责。
-   * - 206：body 长度必须等于期望长度；`Content-Range` 存在时起点、覆盖长度
-   *   （以及已知的总长）都必须与请求一致，否则抛 `WebDavRangeMismatchError`。
+ * - 206：必须带可解析的 `Content-Range`（RFC 7233：缺失／空值／非法同样拒绝），
+ *   其起点、覆盖长度（以及已知的总长）与 body 长度都必须与请求一致，否则抛
+ *   `WebDavRangeMismatchError`；没有覆盖证据的 body 不能拼进续传前缀。
    * - 200：服务器忽略 Range 或 If-Range 不匹配，body 是整包；长度与已知
    *   stat.size 不符时抛 `WebDavReadbackMismatchError`。
    * - 416：按 `webDavRemoteError` 的 RangeNotSatisfiable 抛出，由调用方决定
@@ -1130,38 +1146,44 @@ export class WebDavClient {
     }
 
     const rawContentRange = webDavHeaderValue(response.headers, "content-range");
-    let contentRange: WebDavContentRange | null = null;
-    if (rawContentRange !== undefined && rawContentRange.trim().length > 0) {
-      contentRange = parseWebDavContentRange(rawContentRange);
-      if (contentRange === null) {
-        throw new WebDavRangeMismatchError(
-          absolute,
-          "a valid bytes Content-Range",
-          rawContentRange,
-        );
-      }
-      if (contentRange.start !== start) {
-        throw new WebDavRangeMismatchError(
-          absolute,
-          `Content-Range start ${start}`,
-          `start ${contentRange.start}`,
-        );
-      }
-      const covered = contentRange.end - contentRange.start + 1;
-      if (expectedLength !== null && covered !== expectedLength) {
-        throw new WebDavRangeMismatchError(
-          absolute,
-          `${expectedLength} bytes`,
-          `${covered} bytes in Content-Range`,
-        );
-      }
-      if (stat.size !== null && contentRange.total !== null && contentRange.total !== stat.size) {
-        throw new WebDavRangeMismatchError(
-          absolute,
-          `total ${stat.size} bytes`,
-          `total ${contentRange.total} bytes in Content-Range`,
-        );
-      }
+    if (rawContentRange === undefined || rawContentRange.trim().length === 0) {
+      // RFC 7233：206 必须带可解析的 Content-Range。缺少它就不知道这段 body
+      // 对应哪个区间，不能当成前缀拼进续传 `.part`。
+      throw new WebDavRangeMismatchError(
+        absolute,
+        "a valid bytes Content-Range",
+        rawContentRange === undefined ? "missing Content-Range" : "empty Content-Range",
+      );
+    }
+    const contentRange = parseWebDavContentRange(rawContentRange);
+    if (contentRange === null) {
+      throw new WebDavRangeMismatchError(
+        absolute,
+        "a valid bytes Content-Range",
+        rawContentRange,
+      );
+    }
+    if (contentRange.start !== start) {
+      throw new WebDavRangeMismatchError(
+        absolute,
+        `Content-Range start ${start}`,
+        `start ${contentRange.start}`,
+      );
+    }
+    const covered = contentRange.end - contentRange.start + 1;
+    if (expectedLength !== null && covered !== expectedLength) {
+      throw new WebDavRangeMismatchError(
+        absolute,
+        `${expectedLength} bytes`,
+        `${covered} bytes in Content-Range`,
+      );
+    }
+    if (stat.size !== null && contentRange.total !== null && contentRange.total !== stat.size) {
+      throw new WebDavRangeMismatchError(
+        absolute,
+        `total ${stat.size} bytes`,
+        `total ${contentRange.total} bytes in Content-Range`,
+      );
     }
     if (expectedLength !== null && bytes.byteLength !== expectedLength) {
       throw new WebDavRangeMismatchError(
@@ -1278,11 +1300,192 @@ export class WebDavClient {
       throw new WebDavUnsafeUpdateError("WebDAV update requires a non-empty If-Match ETag");
     }
     const absolute = this.resolve(relativePath);
+    if (this.protocolFacts?.updateStrategy === "lock") {
+      return await this.updateFileWithLock(
+        absolute,
+        relativePath,
+        bytes,
+        ifMatch,
+        options,
+      );
+    }
+    if (this.protocolFacts?.updateStrategy === "if-unmodified-since") {
+      return await this.updateFileByLastModified(
+        absolute,
+        relativePath,
+        bytes,
+        ifMatch,
+        options,
+      );
+    }
+    const slot = this.beginWrite();
+    try {
+      const preconditionHeader: Record<string, string> =
+        this.protocolFacts?.updateStrategy === "webdav-if"
+          ? { "If": buildWebDavIfHeader(ifMatch) }
+          : { "If-Match": ifMatch };
+      const response = await this.send("PUT", absolute, {
+        headers: {
+          ...preconditionHeader,
+          "Content-Type": options.contentType ?? "application/octet-stream",
+        },
+        body: toBuffer(bytes),
+        deadlineMs: this.transferDeadlineMs(bytes.byteLength),
+        payloadActivity: options.payloadActivity,
+      });
+      if (response.status === 412 || response.status === 409) {
+        throw new WebDavPreconditionFailedError(absolute);
+      }
+      if (!isWebDavSuccessStatus(response.status)) {
+        this.throwFor(response);
+      }
+      return {
+        stat: await this.readback(relativePath, bytes, slot),
+        strategy: "conditional-update",
+      };
+    } finally {
+      slot.finish();
+    }
+  }
+
+  /**
+   * WebDAV 独占写锁内的更新：LOCK → 复读确认仍是期望 ETag → 带锁令牌 PUT →
+   * 回读 → UNLOCK。锁本身阻止别的写者进同一文件；ETag 复读保证取锁前没有
+   * 新版本插入。UNLOCK 失败不能静默：没有主错误时把它抛给调用方，主错误
+   * 存在时保留原错误并尽力释放锁。
+   */
+  private async updateFileWithLock(
+    absolute: string,
+    relativePath: string,
+    bytes: Uint8Array,
+    expectedETag: string,
+    options: {
+      readonly contentType?: string;
+      readonly payloadActivity?: (active: boolean) => void;
+    },
+  ): Promise<WebDavWriteResult> {
+    const lock = await this.send("LOCK", absolute, {
+      headers: {
+        "Content-Type": "application/xml; charset=utf-8",
+        Depth: "0",
+        Timeout: `Second-${WEBDAV_LOCK_TIMEOUT_SECONDS}`,
+      },
+      body: toArrayBuffer(WEBDAV_LOCK_INFO_BODY),
+      deadlineMs: this.deadlineMs,
+    });
+    if (lock.status === 423) {
+      throw new WebDavPreconditionFailedError(absolute, "WebDAV resource is locked");
+    }
+    if (!isWebDavSuccessStatus(lock.status)) {
+      this.throwFor(lock);
+    }
+    const token = webDavLockTokenFromResponse(lock);
+    if (token === null) {
+      throw new WebDavPreconditionFailedError(
+        absolute,
+        "WebDAV LOCK did not return a Lock-Token",
+      );
+    }
+    const releaseLock = async (): Promise<void> => {
+      const unlock = await this.send("UNLOCK", absolute, {
+        headers: { "Lock-Token": `<${token}>` },
+        deadlineMs: this.deadlineMs,
+      });
+      if (!isWebDavSuccessStatus(unlock.status)) {
+        this.throwFor(unlock);
+      }
+    };
+    let result: WebDavWriteResult;
+    try {
+      const current = await this.stat(relativePath);
+      if (
+        !current
+        || current.kind !== "file"
+        || current.weakETag
+        || current.eTag !== expectedETag
+      ) {
+        throw new WebDavPreconditionFailedError(absolute);
+      }
+      const slot = this.beginWrite();
+      let readback: WebDavResourceStat;
+      try {
+        const response = await this.send("PUT", absolute, {
+          headers: {
+            "If": `(<${token}>)`,
+            "Content-Type": options.contentType ?? "application/octet-stream",
+          },
+          body: toBuffer(bytes),
+          deadlineMs: this.transferDeadlineMs(bytes.byteLength),
+          payloadActivity: options.payloadActivity,
+        });
+        if (response.status === 412 || response.status === 409) {
+          throw new WebDavPreconditionFailedError(absolute);
+        }
+        if (!isWebDavSuccessStatus(response.status)) {
+          this.throwFor(response);
+        }
+        readback = await this.readback(relativePath, bytes, slot);
+      } finally {
+        slot.finish();
+      }
+      result = { stat: readback, strategy: "conditional-update" };
+    } catch (error) {
+      try {
+        await releaseLock();
+      } catch {
+        // Keep the primary write error; the lock still expires server-side.
+      }
+      throw error;
+    }
+    await releaseLock();
+    return result;
+  }
+
+  /**
+   * `If-Unmodified-Since` 更新：HTTP-date 只有秒级精度，所以先把该版本所在的
+   * 那一秒等过去并复读同一 ETag/Last-Modified，再用旧日期作服务端条件。
+   * 之后的任何写入时间戳都严格晚于该日期，服务端应返回 412；复读期间版本
+   * 已经变了则直接按条件失败处理，不发写请求。
+   */
+  private async updateFileByLastModified(
+    absolute: string,
+    relativePath: string,
+    bytes: Uint8Array,
+    expectedETag: string,
+    options: {
+      readonly contentType?: string;
+      readonly payloadActivity?: (active: boolean) => void;
+    },
+  ): Promise<WebDavWriteResult> {
+    const first = await this.stat(relativePath);
+    if (!first || first.kind !== "file" || first.weakETag || first.eTag !== expectedETag) {
+      throw new WebDavPreconditionFailedError(absolute);
+    }
+    const lastModified = first.lastModified;
+    if (lastModified === null || lastModified.length === 0) {
+      throw new WebDavUnsafeUpdateError(
+        "WebDAV server did not provide Last-Modified for the date precondition",
+      );
+    }
+    await new Promise<void>((resolve) =>
+      compatSetTimeout(() => resolve(), WEBDAV_DATE_PRECONDITION_SETTLE_MS));
+    const recheck = await this.stat(relativePath);
+    if (
+      !recheck
+      || recheck.kind !== "file"
+      || recheck.eTag !== expectedETag
+      || recheck.lastModified !== lastModified
+    ) {
+      throw new WebDavPreconditionFailedError(
+        absolute,
+        "WebDAV last-modified precondition evidence changed before write",
+      );
+    }
     const slot = this.beginWrite();
     try {
       const response = await this.send("PUT", absolute, {
         headers: {
-          "If-Match": ifMatch,
+          "If-Unmodified-Since": lastModified,
           "Content-Type": options.contentType ?? "application/octet-stream",
         },
         body: toBuffer(bytes),
@@ -1329,6 +1532,14 @@ export class WebDavClient {
     }
     const capabilities = await this.requireCapabilities();
     const absolute = this.resolve(relativePath);
+    if (capabilities.conditionalDelete && this.protocolFacts?.deleteStrategy === "lock") {
+      if (!options.ifMatch) {
+        throw new WebDavUnsafeDeleteError(
+          "WebDAV server supports conditional delete; a reviewed If-Match ETag is required",
+        );
+      }
+      return await this.deleteFileWithLock(absolute, relativePath, options.ifMatch);
+    }
     const headers: Record<string, string> = {};
     if (capabilities.conditionalDelete) {
       if (!options.ifMatch) {
@@ -1336,7 +1547,11 @@ export class WebDavClient {
           "WebDAV server supports conditional delete; a reviewed If-Match ETag is required",
         );
       }
-      headers["If-Match"] = options.ifMatch;
+      if (this.protocolFacts?.deleteStrategy === "webdav-if") {
+        headers["If"] = buildWebDavIfHeader(options.ifMatch);
+      } else {
+        headers["If-Match"] = options.ifMatch;
+      }
     } else if (options.ifMatch) {
       const current = await this.stat(relativePath);
       if (!current) return;
@@ -1354,17 +1569,94 @@ export class WebDavClient {
     }
   }
 
+  /** LOCK → 复读期望 ETag → 带锁令牌 DELETE；删除成功后锁随资源消失。 */
+  private async deleteFileWithLock(
+    absolute: string,
+    relativePath: string,
+    expectedETag: string,
+  ): Promise<void> {
+    const lock = await this.send("LOCK", absolute, {
+      headers: {
+        "Content-Type": "application/xml; charset=utf-8",
+        Depth: "0",
+        Timeout: `Second-${WEBDAV_LOCK_TIMEOUT_SECONDS}`,
+      },
+      body: toArrayBuffer(WEBDAV_LOCK_INFO_BODY),
+      deadlineMs: this.deadlineMs,
+    });
+    if (lock.status === 423) {
+      throw new WebDavPreconditionFailedError(absolute, "WebDAV resource is locked");
+    }
+    if (!isWebDavSuccessStatus(lock.status)) this.throwFor(lock);
+    const token = webDavLockTokenFromResponse(lock);
+    if (token === null) {
+      throw new WebDavPreconditionFailedError(absolute, "WebDAV LOCK did not return a Lock-Token");
+    }
+    let failure: Error | null = null;
+    try {
+      const current = await this.stat(relativePath);
+      if (
+        !current
+        || current.kind !== "file"
+        || current.weakETag
+        || current.eTag !== expectedETag
+      ) {
+        throw new WebDavPreconditionFailedError(absolute);
+      }
+      const response = await this.send("DELETE", absolute, {
+        headers: { "If": `(<${token}>)` },
+      });
+      if (response.status === 412 || response.status === 409) {
+        throw new WebDavPreconditionFailedError(absolute);
+      }
+      if (response.status !== 404 && !isWebDavSuccessStatus(response.status)) {
+        this.throwFor(response);
+      }
+    } catch (error) {
+      failure = error instanceof Error ? error : new Error(String(error));
+    }
+    try {
+      const unlock = await this.send("UNLOCK", absolute, {
+        headers: { "Lock-Token": `<${token}>` },
+        deadlineMs: this.deadlineMs,
+      });
+      if (
+        !isWebDavSuccessStatus(unlock.status)
+        && unlock.status !== 404
+        && unlock.status !== 409
+      ) {
+        this.throwFor(unlock);
+      }
+    } catch (unlockError) {
+      if (failure === null) {
+        throw unlockError instanceof Error ? unlockError : new Error(String(unlockError));
+      }
+    }
+    if (failure !== null) throw failure;
+  }
+
   /**
    * 服务端改名／移动；目标已存在时 412 或 409 均不覆盖。
    *
-   * `ifMatch` 是调用方已复核的源 ETag：作为 `If-Match` 发出（服务器若忽略，
-   * 调用方仍须自己做移动前复核与移动后回读）。412／409 先回查目标：目标存在
-   * 按「拒绝覆盖」分类，目标不存在则按源条件失败分类——两者都是 fail-closed。
+   * `ifMatch` 是调用方已复核的源 ETag，按本次探针证明的源条件原语发送：
+   * `If-Match` 或 RFC 4918 `If`。`updateStrategy="lock"` 时只有 `lockMove=true`
+   * 才能走 LOCK → 复读 ETag → 带令牌 MOVE → 解锁；`If-Unmodified-Since` 不授予
+   * MOVE 源条件，遇到时在发请求前拒绝，不发未证明的 `If-Match`。412／409 先
+   * 回查目标：目标存在按「拒绝覆盖」分类，目标不存在则按源条件失败分类——两者
+   * 都是 fail-closed。
+   *
+   * `kind` 从源 `stat` 取（provider 的 `moveAt` 已传）；`lock` 策略下缺省时先做
+   * 一次只读 `stat`。LOCK 移动只实测过文件级锁，集合没有源条件证据：集合在发
+   * 任何 LOCK／MOVE 前 fail-closed，不能先发文件 LOCK 再因 `kind !== "file"`
+   * 失败。现役路径身份文件夹移动由更高层 defer，本检查只守住 client 边界。
    */
   async moveFile(
     fromRelativePath: string,
     toRelativePath: string,
-    options: { readonly ifMatch?: string | null } = {},
+    options: {
+      readonly ifMatch?: string | null;
+      readonly kind?: WebDavResourceStat["kind"];
+    } = {},
   ): Promise<WebDavResourceStat> {
     let capabilities = await this.requireCapabilities();
     if (!capabilities.serverSideMove && this.capabilityIsUncertain("serverSideMove")) {
@@ -1384,14 +1676,67 @@ export class WebDavClient {
       Overwrite: "F",
     };
     const ifMatch = options.ifMatch?.trim() ?? "";
-    if (ifMatch.length > 0) headers["If-Match"] = ifMatch;
+    if (ifMatch.length > 0 && this.protocolFacts?.updateStrategy === "lock") {
+      if (this.protocolFacts.lockMove !== true) {
+        throw new Error("WebDAV server has no proven source precondition for MOVE");
+      }
+      const kind = options.kind ?? (await this.stat(fromRelativePath))?.kind;
+      if (kind !== "file") {
+        throw new Error(
+          "WebDAV LOCK move covers files only; refusing a collection or unknown-kind MOVE without a proven collection-level source precondition",
+        );
+      }
+      return await this.moveFileWithLock(
+        from,
+        to,
+        fromRelativePath,
+        toRelativePath,
+        ifMatch,
+      );
+    } else if (
+      ifMatch.length > 0
+      && this.protocolFacts?.updateStrategy === "if-unmodified-since"
+    ) {
+      // 2026-12-22.03：日期条件只证明 PUT 的版本检查，不证明 MOVE 的源条件；
+      // 此时 `If-Match` 也没被证明（probe 之所以走到 IUS 就是因为 ETag 类失败）。
+      throw new Error(
+        "WebDAV If-Unmodified-Since does not prove a MOVE source precondition; refusing an unproven MOVE",
+      );
+    } else if (
+      ifMatch.length > 0
+      && this.protocolFacts?.updateStrategy === "none"
+    ) {
+      // 探针没有证明任何 PUT／MOVE 源条件：不能把未验证的 If-Match 当成
+      // 保护。与 IUS／lockMove=false 一样在发 MOVE 前 fail-closed。
+      throw new Error(
+        "WebDAV server has no proven source precondition for MOVE",
+      );
+    } else if (ifMatch.length > 0) {
+      if (this.protocolFacts?.updateStrategy === "webdav-if") {
+        headers["If"] = buildWebDavIfHeader(ifMatch);
+      } else {
+        headers["If-Match"] = ifMatch;
+      }
+    }
     const response = await this.send("MOVE", from, { headers });
+    await this.throwOnMoveFailure(response, from, to, toRelativePath);
+    const stat = await this.stat(toRelativePath);
+    if (!stat) {
+      throw new WebDavReadbackMismatchError(to, 1, null);
+    }
+    return stat;
+  }
+
+  private async throwOnMoveFailure(
+    response: WebDavHttpResponse,
+    from: string,
+    to: string,
+    toRelativePath: string,
+  ): Promise<void> {
     if (response.status === 412 || response.status === 409) {
       const currentTarget = await this.stat(toRelativePath);
       if (currentTarget) throw new WebDavTargetExistsError(to);
       if (response.status === 409) {
-        // 目标不存在而 MOVE 返回 409：常见于目标父集合缺失或服务器拒绝该
-        // 移动；不是源条件失败，按中性冲突交给调用方复核。
         throw new RemoteError(
           RemoteErrorType.Conflict,
           `WebDAV move conflict (destination parent missing or server rejected): ${to}`,
@@ -1400,19 +1745,107 @@ export class WebDavClient {
           "webdav-move-conflict",
         );
       }
-      throw new WebDavPreconditionFailedError(
-        from,
-        "WebDAV move source precondition failed",
-      );
+      throw new WebDavPreconditionFailedError(from, "WebDAV move source precondition failed");
     }
-    if (!isWebDavMoveSuccessStatus(response.status)) {
-      this.throwFor(response);
+    if (!isWebDavMoveSuccessStatus(response.status)) this.throwFor(response);
+  }
+
+  /** LOCK → 复读期望 ETag → 带锁令牌 MOVE；移动后优先在目标路径解锁。 */
+  private async moveFileWithLock(
+    from: string,
+    to: string,
+    fromRelativePath: string,
+    toRelativePath: string,
+    expectedETag: string,
+  ): Promise<WebDavResourceStat> {
+    const lock = await this.send("LOCK", from, {
+      headers: {
+        "Content-Type": "application/xml; charset=utf-8",
+        Depth: "0",
+        Timeout: `Second-${WEBDAV_LOCK_TIMEOUT_SECONDS}`,
+      },
+      body: toArrayBuffer(WEBDAV_LOCK_INFO_BODY),
+      deadlineMs: this.deadlineMs,
+    });
+    if (lock.status === 423) {
+      throw new WebDavPreconditionFailedError(from, "WebDAV resource is locked");
     }
-    const stat = await this.stat(toRelativePath);
-    if (!stat) {
-      throw new WebDavReadbackMismatchError(to, 1, null);
+    if (!isWebDavSuccessStatus(lock.status)) this.throwFor(lock);
+    const token = webDavLockTokenFromResponse(lock);
+    if (token === null) {
+      throw new WebDavPreconditionFailedError(from, "WebDAV LOCK did not return a Lock-Token");
     }
-    return stat;
+    let failure: Error | null = null;
+    let result: WebDavResourceStat | null = null;
+    let moved = false;
+    try {
+      const current = await this.stat(fromRelativePath);
+      if (
+        !current
+        || current.kind !== "file"
+        || current.weakETag
+        || current.eTag !== expectedETag
+      ) {
+        throw new WebDavPreconditionFailedError(from);
+      }
+      const response = await this.send("MOVE", from, {
+        headers: {
+          Destination: buildWebDavUrl(this.baseUrl, to),
+          Overwrite: "F",
+          "If": `(<${token}>)`,
+        },
+      });
+      await this.throwOnMoveFailure(response, from, to, toRelativePath);
+      // MOVE 已成功：源锁随资源移到目标。之后任何回读失败都必须优先解目标
+      // 锁，否则目标会带着 600 秒锁阻断下一次写入；`moved` 必须在目标 stat
+      // 之前置位。
+      moved = true;
+      result = await this.stat(toRelativePath);
+      if (!result) throw new WebDavReadbackMismatchError(to, 1, null);
+    } catch (error) {
+      failure = error instanceof Error ? error : new Error(String(error));
+    }
+    let unlockFailure: Error | null = null;
+    const lockTokenHeader = { "Lock-Token": `<${token}>` };
+    try {
+      if (moved) {
+        const targetUnlock = await this.send("UNLOCK", to, {
+          headers: lockTokenHeader,
+          deadlineMs: this.deadlineMs,
+        });
+        if (!isWebDavSuccessStatus(targetUnlock.status)) {
+          const sourceUnlock = await this.send("UNLOCK", from, {
+            headers: lockTokenHeader,
+            deadlineMs: this.deadlineMs,
+          });
+          if (!isWebDavSuccessStatus(sourceUnlock.status)) {
+            if (sourceUnlock.status !== 404 && sourceUnlock.status !== 409) {
+              this.throwFor(sourceUnlock);
+            }
+            throw new Error(
+              `WebDAV UNLOCK after MOVE failed: ${targetUnlock.status}/${sourceUnlock.status}`,
+            );
+          }
+        }
+      } else {
+        const sourceUnlock = await this.send("UNLOCK", from, {
+          headers: lockTokenHeader,
+          deadlineMs: this.deadlineMs,
+        });
+        if (!isWebDavSuccessStatus(sourceUnlock.status)) {
+          if (sourceUnlock.status !== 404 && sourceUnlock.status !== 409) {
+            this.throwFor(sourceUnlock);
+          }
+          throw new Error(`WebDAV UNLOCK after MOVE failed: ${sourceUnlock.status}`);
+        }
+      }
+    } catch (unlockError) {
+      unlockFailure = unlockError instanceof Error ? unlockError : new Error(String(unlockError));
+    }
+    if (failure !== null) throw failure;
+    if (unlockFailure !== null) throw unlockFailure;
+    if (result === null) throw new WebDavReadbackMismatchError(to, 1, null);
+    return result;
   }
 
   /** 创建集合；已存在（405 或 201）按成功处理，父级缺失按 Conflict 失败。 */
@@ -1461,9 +1894,13 @@ export class WebDavClient {
   /**
    * 删除空集合；任何子项都会拒绝（不递归删除）。
    *
-   * 用户数据删除应带 `ifMatch`：服务器支持条件删除时以 `If-Match` 发出；
-   * 不支持时先复核集合 ETag 再 DELETE（check-then-delete，设计允许的降级）。
-   * 省略 `ifMatch` 只用于控制面／测试清理；调用方必须已明确确认。
+   * 用户数据删除必须带 `ifMatch`，并按本次证明的删除原语发条件头：
+   * `If-Match`（`deleteStrategy="if-match"`）或 RFC 4918 `If`
+   * （`deleteStrategy="webdav-if"`）。`conditionalDelete=true` 但没给可用 ETag
+   * 时拒绝，绝不发无条件 DELETE。`deleteStrategy="lock"` 只证明过文件级 LOCK，
+   * 没有集合级锁证据：集合删除 fail-closed，不发 LOCK／DELETE。
+   * 没有 ETag 类条件删除能力且调用方省略 `ifMatch` 时，只用于控制面／测试
+   * 清理：先确认集合为空再 DELETE（check-then-delete，设计允许的降级）。
    * 顶层集合可能被服务器禁止删除（坚果云的「sandbox」），此时如实抛错。
    */
   async deleteEmptyCollection(
@@ -1493,7 +1930,21 @@ export class WebDavClient {
     const headers: Record<string, string> = {};
     const ifMatch = options.ifMatch?.trim() ?? "";
     if (capabilities.conditionalDelete) {
-      if (ifMatch.length > 0) headers["If-Match"] = ifMatch;
+      if (ifMatch.length === 0) {
+        throw new WebDavUnsafeDeleteError(
+          "WebDAV server supports conditional delete; a reviewed collection ETag is required",
+        );
+      }
+      if (this.protocolFacts?.deleteStrategy === "lock") {
+        throw new WebDavUnsafeDeleteError(
+          "WebDAV conditional delete is proven through file-level LOCK only; no collection-level lock evidence exists, refusing an unprotected collection DELETE",
+        );
+      }
+      if (this.protocolFacts?.deleteStrategy === "webdav-if") {
+        headers["If"] = buildWebDavIfHeader(ifMatch);
+      } else {
+        headers["If-Match"] = ifMatch;
+      }
     } else if (ifMatch.length > 0) {
       const current = await this.stat(relativePath);
       if (!current) return;

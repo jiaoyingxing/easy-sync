@@ -169,6 +169,45 @@ describe("WebDAV provider 集合删除", () => {
   });
 });
 
+describe("WebDAV provider LOCK 策略的集合边界", () => {
+  it("LOCK 只证明文件级删除：空集合保留空壳，不发集合 LOCK/DELETE", async () => {
+    fixture.fake.seedCollection("/vault/empty");
+    const { provider, client } = await createProvider(["no-if-match", "lock-enforced"]);
+    expect(client.protocol?.deleteStrategy).toBe("lock");
+    const { eTag } = await statOf(client, "empty");
+    const before = fixture.fake.requests.length;
+
+    await expect(provider.deleteItem("vault", "empty", eTag)).resolves.toBeUndefined();
+
+    const requests = fixture.fake.requests.slice(before);
+    expect(requests.some((request) =>
+      request.method === "LOCK" || request.method === "DELETE",
+    )).toBe(false);
+    expect(await client.stat("empty")).not.toBeNull();
+    expect(fixture.fake.mutationCounts("/vault/empty").delete).toBe(0);
+  }, 30_000);
+
+  it("LOCK 策略下文件夹移动：在发文件 LOCK 前显式失败，源与目标不变", async () => {
+    fixture.fake.seedFile("/vault/folder/x.md", "x");
+    fixture.fake.seedCollection("/vault/target");
+    const { provider, client } = await createProvider(["no-if-match", "lock-enforced"]);
+    expect(client.protocol?.lockMove).toBe(true);
+    const { eTag } = await statOf(client, "folder");
+    const before = fixture.fake.requests.length;
+
+    await expect(
+      provider.moveItemById("folder", eTag, "moved", "target"),
+    ).rejects.toThrow(/LOCK move covers files only/);
+
+    const requests = fixture.fake.requests.slice(before);
+    expect(requests.some((request) =>
+      request.method === "LOCK" || request.method === "MOVE",
+    )).toBe(false);
+    expect(await client.stat("folder")).not.toBeNull();
+    expect(await client.stat("target/moved")).toBeNull();
+  }, 30_000);
+});
+
 describe("WebDAV provider 改名与移动", () => {
   it("同目录改名：目标出现、源消失、字节不变、返回新身份", async () => {
     fixture.fake.seedFile("/vault/a.md", "alpha");
@@ -333,16 +372,21 @@ describe("WebDAV provider 身份账本重绑", () => {
     expect(await client.stat("b.md")).not.toBeNull();
   });
 
-  it("只读账本（无 If-Match）：改名成功但账本保持旧路径", async () => {
+  it("只读账本（无 If-Match）：服务器未证明 MOVE 源条件，改名被拒绝且账本保持旧路径", async () => {
     fixture.fake.seedFile("/vault/a.md", "alpha");
     seedLedger({ [LEDGER_UUID]: "a.md" });
     const { provider, client } = await createProvider(["no-if-match"]);
     const { eTag } = await statOf(client, "a.md");
 
-    await provider.renameItem("vault", "a.md", "b.md", "a.md", eTag);
+    await expect(
+      provider.renameItem("vault", "a.md", "b.md", "a.md", eTag),
+    ).rejects.toThrow("no proven source precondition for MOVE");
 
+    expect(await client.stat("b.md")).toBeNull();
+    expect(textOf((await client.readFile("a.md")).bytes)).toBe("alpha");
     const loaded = await loadIdentityLedger(client);
     expect(loaded.state).toBe("read-only");
+    expect(loaded.policy.autoDeleteAllowed).toBe(false);
     expect(idForPath(loaded.ledger!, "a.md")).toBe(LEDGER_UUID);
     expect(idForPath(loaded.ledger!, "b.md")).toBeNull();
   });

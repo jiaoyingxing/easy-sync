@@ -18,6 +18,13 @@ import {
   createLoopbackWebDavTransport,
   type FakeWebDavProfile,
 } from "./helpers/fake-webdav";
+import {
+  buildWebDavScopeFields,
+  buildWebDavScopeId,
+  buildWebDavScopeMarker,
+  serializeWebDavScopeMarker,
+} from "../src/providers/webdav/webdav-scope";
+import type { WebDavCapabilityProfile } from "../src/providers/webdav/webdav-probe";
 
 const COORDINATES = {
   url: "https://webdav.test/dav",
@@ -48,6 +55,22 @@ async function withFake(
   } finally {
     await fake.stop();
   }
+}
+
+async function markerForVault(vaultName: string): Promise<string> {
+  const fields = await buildWebDavScopeFields({
+    endpoint: "https://webdav.test",
+    rootPath: "/dav",
+    username: "probe",
+  });
+  const scopeId = await buildWebDavScopeId(fields);
+  return serializeWebDavScopeMarker(
+    buildWebDavScopeMarker({
+      vaultName,
+      scopeId,
+      createdAt: new Date("2026-11-19T12:00:00.000Z"),
+    }),
+  );
 }
 
 describe("WebDavRuntime", () => {
@@ -329,5 +352,205 @@ describe("WebDavRuntime", () => {
         WebDavRuntimeNeedsConfirmationError,
       );
     }, { seed: (fake) => { fake.seedFile("/dav/existing.md", "hello"); } });
+  });
+
+  it("classifies a marker belonging to another vault as other-vault, not root-unwritable", async () => {
+    const marker = await markerForVault("OtherVault");
+    await withFake(async ({ transport }) => {
+      const runtime = createWebDavRuntime({
+        coordinates: { ...COORDINATES },
+        readPassword: async () => "app-password",
+        transport,
+        vaultName: "TestVault",
+        localStatePresent: () => false,
+      });
+      await expect(runtime.connect()).rejects.toMatchObject({
+        name: "WebDavRuntimeError",
+        reason: "other-vault",
+      });
+    }, { seed: (fake) => { fake.seedFile("/dav/.easy-sync/scope.json", marker); } });
+  });
+
+  it("does not label an unreadable or corrupt scope marker as another vault", async () => {
+    await withFake(async ({ transport }) => {
+      const runtime = createWebDavRuntime({
+        coordinates: { ...COORDINATES },
+        readPassword: async () => "app-password",
+        transport,
+        vaultName: "TestVault",
+        localStatePresent: () => false,
+      });
+      await expect(runtime.connect()).rejects.toMatchObject({
+        name: "WebDavRuntimeError",
+        reason: "unknown",
+      });
+    }, {
+      seed: (fake) => {
+        fake.seedFile("/dav/.easy-sync/scope.json", "{broken");
+      },
+    });
+  });
+
+  it("classifies a root that rejects writes as root-unwritable", async () => {
+    await withFake(async ({ transport }) => {
+      const runtime = createWebDavRuntime({
+        coordinates: { ...COORDINATES },
+        readPassword: async () => "app-password",
+        transport,
+        vaultName: "TestVault",
+        localStatePresent: () => false,
+      });
+      await expect(runtime.connect()).rejects.toMatchObject({
+        name: "WebDavRuntimeError",
+        reason: "root-unwritable",
+      });
+    }, { profiles: ["root-files-forbidden"] });
+  });
+
+  it("classifies a corrupt ledger that cannot be rebuilt as ledger-unrebuildable", async () => {
+    const marker = await markerForVault("TestVault");
+    await withFake(async ({ transport }) => {
+      const runtime = createWebDavRuntime({
+        coordinates: { ...COORDINATES },
+        readPassword: async () => "app-password",
+        transport,
+        vaultName: "TestVault",
+        localStatePresent: () => false,
+      });
+      await expect(runtime.connect()).rejects.toMatchObject({
+        name: "WebDavRuntimeError",
+        reason: "ledger-unrebuildable",
+      });
+    }, {
+      profiles: ["weak-etag"],
+      seed: (fake) => {
+        fake.seedFile("/dav/.easy-sync/scope.json", marker);
+        fake.seedFile("/dav/.easy-sync/identity.json", "{broken");
+      },
+    });
+  });
+
+  it("classifies a sync root that disappeared or is not a folder as root-missing", async () => {
+    await withFake(async ({ transport }) => {
+      const runtime = createWebDavRuntime({
+        coordinates: { ...COORDINATES, rootPrefix: "not-a-folder" },
+        readPassword: async () => "app-password",
+        transport,
+        vaultName: "TestVault",
+        localStatePresent: () => false,
+      });
+      await expect(runtime.connect()).rejects.toMatchObject({
+        name: "WebDavRuntimeError",
+        reason: "root-missing",
+      });
+    }, { seed: (fake) => { fake.seedFile("/dav/not-a-folder", "this is a file"); } });
+  });
+
+  it("413 学到的上界写入画像，下次连接后仍跳过已超限的大文件", async () => {
+    await withFake(async ({ transport, fake }) => {
+      let profile: WebDavCapabilityProfile | null = null;
+      const tooBigPath = "/dav/too-big.bin";
+      const wrappedTransport: typeof transport = async (request) => {
+        if (
+          request.method === "PUT"
+          && new URL(request.url).pathname === tooBigPath
+        ) {
+          return { status: 413, headers: {}, body: new ArrayBuffer(0) };
+        }
+        return await transport(request);
+      };
+      const runtime = createWebDavRuntime({
+        coordinates: { ...COORDINATES },
+        readPassword: async () => "app-password",
+        transport: wrappedTransport,
+        vaultName: "TestVault",
+        localStatePresent: () => false,
+        readCapabilityProfile: async () => profile,
+        writeCapabilityProfile: async (next) => { profile = next; },
+        pluginVersion: "test-version",
+      });
+      const first = await runtime.connect();
+      expect(profile?.learnedSinglePutLimitBytes).toBeUndefined();
+      const bytes = new TextEncoder().encode("12345").buffer as ArrayBuffer;
+
+      await expect(
+        first.provider.uploadFile("TestVault", "too-big.bin", bytes),
+      ).rejects.toMatchObject({
+        statusCode: 413,
+        graphCode: "webdav-payload-too-large",
+      });
+      await vi.waitFor(() => {
+        expect(profile?.learnedSinglePutLimitBytes).toBe(4);
+      });
+
+      runtime.invalidate();
+      const second = await runtime.connect();
+      expect(second.provider.profile.singlePutLimitBytes).toBe(4);
+      const before = fake.requests.length;
+      await expect(
+        second.provider.uploadFile("TestVault", "too-big.bin", bytes),
+      ).rejects.toMatchObject({
+        statusCode: 413,
+        graphCode: "webdav-payload-too-large",
+      });
+      expect(fake.requests.length).toBe(before);
+    });
+  });
+
+  it("invalidate 之后旧运行时迟到的 413 不会覆盖重新保存的干净画像", async () => {
+    await withFake(async ({ transport }) => {
+      let profile: WebDavCapabilityProfile | null = null;
+      let releaseUpload!: () => void;
+      const uploadGate = new Promise<void>((resolve) => {
+        releaseUpload = resolve;
+      });
+      let markUploadStarted!: () => void;
+      const uploadStarted = new Promise<void>((resolve) => {
+        markUploadStarted = resolve;
+      });
+      const tooBigPath = "/dav/too-big.bin";
+      const wrappedTransport: typeof transport = async (request) => {
+        if (
+          request.method === "PUT"
+          && new URL(request.url).pathname === tooBigPath
+        ) {
+          markUploadStarted();
+          await uploadGate;
+          return { status: 413, headers: {}, body: new ArrayBuffer(0) };
+        }
+        return await transport(request);
+      };
+      const runtime = createWebDavRuntime({
+        coordinates: { ...COORDINATES },
+        readPassword: async () => "app-password",
+        transport: wrappedTransport,
+        vaultName: "TestVault",
+        localStatePresent: () => false,
+        readCapabilityProfile: async () => profile,
+        writeCapabilityProfile: async (next) => { profile = next; },
+        pluginVersion: "test-version",
+      });
+      const first = await runtime.connect();
+      expect(profile?.learnedSinglePutLimitBytes).toBeUndefined();
+      const bytes = new TextEncoder().encode("12345").buffer as ArrayBuffer;
+      const pendingUpload = first.provider.uploadFile(
+        "TestVault",
+        "too-big.bin",
+        bytes,
+      ).catch((error: unknown) => error);
+      await uploadStarted;
+
+      // 用户重新保存连接：新画像不带学到的上界；旧运行时此后才收到 413。
+      const { learnedSinglePutLimitBytes: _dropped, ...cleanProfile } = profile!;
+      profile = cleanProfile;
+      runtime.invalidate();
+      const second = await runtime.connect();
+      releaseUpload();
+      await pendingUpload;
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+      expect(profile?.learnedSinglePutLimitBytes).toBeUndefined();
+      expect(second.provider.profile.singlePutLimitBytes).toBeGreaterThan(4);
+    });
   });
 });

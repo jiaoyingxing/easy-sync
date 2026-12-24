@@ -1,12 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { RemoteIndexV2 } from "../src/sync/remote-index-v2";
+import { WEBDAV_REMOTE_MANIFEST_PATH } from "../src/providers/webdav/webdav-remote-manifest";
 import {
-  WEBDAV_REMOTE_MANIFEST_PATH,
   buildWebDavRemoteManifest,
   parseWebDavRemoteManifest,
   serializeWebDavRemoteManifest,
-} from "../src/providers/webdav/webdav-remote-manifest";
-import type { SyncProvider } from "../src/sync/sync-provider";
+  webDavRemoteIndexDigest,
+} from "../src/sync/webdav-remote-manifest";
+import type { SyncProviderV2 } from "../src/sync/sync-provider";
 import { createWebDavColdStartHarness } from "./helpers/webdav-cold-start-harness";
 
 type Harness = Awaited<ReturnType<typeof createWebDavColdStartHarness>>;
@@ -52,8 +53,9 @@ function committedIndex(harness: Harness): RemoteIndexV2 {
  *   remote snapshot and the cached control observation, and does not perform
  *   a full user-tree BFS;
  * - an expired token forces the real full scan.
+ * - folder-only mutations (create/delete) also republish the manifest.
  */
-describe("WebDAV remote snapshot fast path", () => {
+describe("WebDAV remote snapshot fast path", { timeout: 30_000 }, () => {
   it("reuses the committed snapshot after a healthy first round", async () => {
     const harness = await createWebDavColdStartHarness({ profiles: ["strict"] });
     try {
@@ -641,6 +643,107 @@ describe("WebDAV remote snapshot fast path", () => {
       await harness.dispose();
     }
   });
+
+  it("republishes the manifest after a local-only empty folder is created on the fast path", async () => {
+    const harness = await createWebDavColdStartHarness({
+      profiles: ["ignore-if-none-match", "move-conflict-on-overwrite"],
+    });
+    try {
+      await harness.runRound("manual");
+      await harness.confirmRound();
+      await harness.executor.settleBackgroundTasks();
+      const manifestPath = `${harness.fake.rootPath}/${WEBDAV_REMOTE_MANIFEST_PATH}`;
+      const beforeText = harness.remoteText(manifestPath);
+      const beforeRevision = parseWebDavRemoteManifest(beforeText!)!.revision;
+
+      harness.localFolderPaths.add("fresh-folder");
+      let result = await harness.runRound("manual");
+      if (result.message === "result.pausedForReview") {
+        result = await harness.confirmRound();
+      }
+      await harness.executor.settleBackgroundTasks();
+
+      expect(result).toMatchObject({
+        success: true,
+        foldersCreated: 1,
+        uploaded: 0,
+        downloaded: 0,
+        deleted: 0,
+        filesMoved: 0,
+      });
+      const afterText = harness.remoteText(manifestPath);
+      expect(afterText).not.toBe(beforeText);
+      const manifest = parseWebDavRemoteManifest(afterText!);
+      expect(manifest?.revision).toBe(beforeRevision + 1);
+      expect(manifest?.folders?.["fresh-folder"]).toBeDefined();
+      const cache = await harness.state.getWebDavRemoteSnapshotCache();
+      const index = committedIndex(harness);
+      expect(cache?.snapshotDigest).toBe(manifest?.snapshotDigest);
+      expect(cache?.snapshotDigest).toBe(await webDavRemoteIndexDigest(index));
+      expect(index.itemsById["fresh-folder"]).toMatchObject({
+        kind: "folder",
+        name: "fresh-folder",
+      });
+
+      // 下一轮复用新 manifest：单次条件读取命中快速路径，不重复建夹。
+      const start = harness.fake.requests.length;
+      const next = await harness.runRound("manual");
+      await harness.executor.settleBackgroundTasks();
+      expect(next).toMatchObject({ success: true, foldersCreated: 0 });
+      const requests = harness.fake.requests.slice(start);
+      expect(requests).toHaveLength(1);
+      expect(requests[0]).toMatchObject({ method: "GET", decodedPath: manifestPath });
+      expect(harness.remoteText(manifestPath)).toBe(afterText);
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  it("republishes the manifest after an empty local folder is deleted on the fast path", async () => {
+    const harness = await createWebDavColdStartHarness({
+      profiles: ["ignore-if-none-match", "move-conflict-on-overwrite"],
+      localFolders: ["empty"],
+    });
+    try {
+      await harness.runRound("manual");
+      await harness.confirmRound();
+      await harness.executor.settleBackgroundTasks();
+      const root = harness.fake.rootPath;
+      const manifestPath = `${root}/${WEBDAV_REMOTE_MANIFEST_PATH}`;
+      const beforeRevision = parseWebDavRemoteManifest(harness.remoteText(manifestPath)!)!.revision;
+      expect(parseWebDavRemoteManifest(harness.remoteText(manifestPath)!)?.folders?.empty)
+        .toBeDefined();
+
+      harness.localFolderPaths.delete("empty");
+      const start = harness.fake.requests.length;
+      let result = await harness.runRound("manual");
+      if (result.message === "result.pausedForReview") {
+        result = await harness.confirmRound();
+      }
+      await harness.executor.settleBackgroundTasks();
+
+      expect(result).toMatchObject({
+        success: true,
+        foldersDeleted: 1,
+        uploaded: 0,
+        downloaded: 0,
+        deleted: 0,
+        filesMoved: 0,
+      });
+      expect(harness.fake.requests.slice(start).some((request) =>
+        request.method === "DELETE" && request.decodedPath === `${root}/empty`)).toBe(true);
+      const manifest = parseWebDavRemoteManifest(harness.remoteText(manifestPath)!);
+      expect(manifest?.revision).toBe(beforeRevision + 1);
+      expect(manifest?.folders?.empty).toBeUndefined();
+      const cache = await harness.state.getWebDavRemoteSnapshotCache();
+      const index = committedIndex(harness);
+      expect(cache?.snapshotDigest).toBe(manifest?.snapshotDigest);
+      expect(cache?.snapshotDigest).toBe(await webDavRemoteIndexDigest(index));
+      expect(index.itemsById.empty).toBeUndefined();
+    } finally {
+      await harness.dispose();
+    }
+  });
 });
 
 /** Wrap the real provider with test-only method overrides; every other call
@@ -648,7 +751,7 @@ describe("WebDAV remote snapshot fast path", () => {
 function wrapProvider(
   harness: Harness,
   overrides: Readonly<Record<string, unknown>>,
-): SyncProvider {
+): SyncProviderV2 {
   const fastPathOverrides: Readonly<Record<string, string>> = {
     readRemoteSnapshotManifest: "readRemoteSnapshotManifest",
     writeRemoteSnapshotManifest: "writeRemoteSnapshotManifest",
@@ -678,5 +781,5 @@ function wrapProvider(
       }
       return typeof value === "function" ? value.bind(target) : value;
     },
-  }) as unknown as SyncProvider;
+  }) as unknown as SyncProviderV2;
 }

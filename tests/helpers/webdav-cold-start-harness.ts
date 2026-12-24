@@ -67,7 +67,7 @@ const INSTRUMENTED_PROVIDER_METHODS = [
   "getDelta",
   "fullScan",
   "getFileMetadata",
-  "getDriveItemMetadata",
+  "getRemoteItemMetadata",
   "getDriveItemMetadataById",
   "uploadFile",
   "downloadFile",

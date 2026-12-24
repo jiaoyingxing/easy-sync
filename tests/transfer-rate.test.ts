@@ -762,4 +762,29 @@ describe("载荷请求窗口（重试/建目录等待不进忙碌分母）", () 
       vi.useRealTimers();
     }
   });
+
+  it("续传下载的整包测速只计本轮新增字节，不把已落盘前缀再算一遍", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(4_000_000);
+      const { tracker } = makeTracker("whole-body");
+      const total = 20 * MIB;
+      const prefix = 8 * MIB;
+      const pending = tracker.trackTransfer("download", undefined, async (report) => {
+        report(prefix, total);
+        report.setPayloadActive?.(true);
+        await sleep(1_200);
+        report(total, total);
+        return "resumed";
+      });
+      await vi.advanceTimersByTimeAsync(1_200);
+      await expect(pending).resolves.toBe("resumed");
+
+      const whole = tracker.getWholeBodyTransferFacts().download;
+      expect(whole.bytes).toBe(total - prefix);
+      expect(whole.ms).toBe(1_200);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

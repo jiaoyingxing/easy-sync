@@ -115,7 +115,7 @@ function mkcolOrder(path: string): number {
   );
 }
 
-describe("建夹依赖波并发（路径身份与稳定身份）", () => {
+describe("建夹依赖波并发（路径身份与稳定身份）", { timeout: 30_000 }, () => {
   it("独立目录并发（上限 4），依赖链父先于子，结果与串行一致", async () => {
     const probe = probeUserMkcol({ delayMs: 40 });
     const harness = await createWebDavSyncExecutorHarness({

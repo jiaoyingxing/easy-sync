@@ -33,7 +33,7 @@ import {
 /** 本地安全前置失败（缺 ETag／缺安全原语）使用的合成状态：428 Precondition Required。 */
 export const WEBDAV_SCOPE_UNSAFE_WRITE_STATUS = 428;
 
-export interface WebDavClientScopeIoOptions {
+interface WebDavClientScopeIoOptions {
   /** 标记文件的内容类型；默认 JSON。 */
   readonly contentType?: string;
 }

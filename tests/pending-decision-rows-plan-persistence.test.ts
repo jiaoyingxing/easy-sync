@@ -259,7 +259,7 @@ async function makeRound(options: { refuseInRoundCommits?: boolean } = {}) {
   const executor = installTestRound(new SyncExecutor(
     makeMockOneDrive({
       uploadFile,
-      getDriveItemMetadata: vi.fn().mockResolvedValue(null),
+      getRemoteItemMetadata: vi.fn().mockResolvedValue(null),
       getDelta: vi.fn().mockResolvedValue({
         value: [],
         "@odata.deltaLink": "https://graph.example/delta-visible-rows",

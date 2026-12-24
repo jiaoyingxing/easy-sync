@@ -713,7 +713,7 @@ async function makeStuckFolderRecordFixture() {
       uploadFile,
       beginRunMetrics: vi.fn(),
       finishRunMetrics: vi.fn().mockReturnValue(null),
-      getDriveItemMetadata: vi.fn().mockResolvedValue(null),
+      getRemoteItemMetadata: vi.fn().mockResolvedValue(null),
       getDelta: vi.fn().mockResolvedValue({
         value: [],
         "@odata.deltaLink": "https://graph.example/delta-s4",

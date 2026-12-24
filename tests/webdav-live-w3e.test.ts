@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { WebDavTransport } from "../src/providers/webdav/webdav-probe";
 import {
   WebDavClient,
+  WebDavUnsafeDeleteError,
 } from "../src/providers/webdav/webdav-client";
 import { WebDavProvider } from "../src/providers/webdav/webdav-provider";
 import {
@@ -98,7 +99,11 @@ describe.skipIf(!live)("live WebDAV W3e (Nutstore profile)", () => {
 
   afterAll(async () => {
     if (!client) return;
-    await removeTree("");
+    try {
+      await removeTree("");
+    } catch (error) {
+      console.log(`LIVE_W3E_CLEANUP_FAILED ${String(error)}`);
+    }
     try {
       if (await parent.stat(rootName)) {
         await parent.deleteEmptyCollection(rootName, { confirmed: true });
@@ -132,7 +137,14 @@ describe.skipIf(!live)("live WebDAV W3e (Nutstore profile)", () => {
     for (const child of children) {
       await removeTree(child.relativePath);
     }
-    await client.deleteEmptyCollection(relativePath, { confirmed: true });
+    try {
+      await client.deleteEmptyCollection(relativePath, { confirmed: true });
+    } catch (error) {
+      if (!(error instanceof WebDavUnsafeDeleteError)) throw error;
+      // 坚果云的 conditionalDelete 只由文件级 LOCK 证明，集合无 ETag；空壳
+      // 保留是预期结果（w3e 本身也验证 provider 走空壳证明而不 DELETE）。
+      console.log(`LIVE_W3E_COLLECTION_RETAINED ${relativePath}`);
+    }
   }
 
   it("identity ledger reaches verified and rebinds after a real MOVE", async () => {

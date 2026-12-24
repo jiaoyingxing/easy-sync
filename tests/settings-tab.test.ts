@@ -2036,6 +2036,18 @@ describe("settings tab", () => {
     expect(zhCN["settings.webdav.rootPrefix.otherVault"]).toBe(
       "这个文件夹已被另一个仓库使用。请换一个文件夹。",
     );
+    expect(zhCN["settings.webdav.rootPrefix.takeoverRequired"]).toContain(
+      "不会接管",
+    );
+    expect(zhCN["settings.webdav.rootPrefix.unverifiable"]).toContain(
+      "配置尚未保存",
+    );
+    expect(en["settings.webdav.rootPrefix.takeoverRequired"]).toContain(
+      "will not take it over",
+    );
+    expect(en["settings.webdav.rootPrefix.unverifiable"]).toContain(
+      "was not saved",
+    );
     expect(zhCN["settings.lanAcceleration.desc"]).toContain(
       "达到触发大小的文件通过局域网传输",
     );

@@ -25,7 +25,6 @@ import {
   type HostPlatformFacts,
 } from "./obsidian-compat";
 import { OneDriveClient } from "./onedrive/client";
-import type { EasySyncRepositoryDetection } from "./onedrive/client";
 import { DriveQuotaCache, type DriveQuotaSnapshot } from "./onedrive/drive-quota";
 import { OneDriveDriveUnavailableError } from "./onedrive/types";
 import {
@@ -66,7 +65,12 @@ import {
   type SyncRunOptions,
   type ReviewedContentEqualityProof,
 } from "./sync/sync-executor";
-import { VaultNameFollowingController } from "./sync/vault-name-following";
+import { legacyRunArgsToRoundSpec, ordinaryContinuationRunOptions, roundKindIsRecoveryOnly } from "./sync/sync-round-spec";
+import * as mutationRecoveryGates from "./sync/mutation-recovery-gates";
+import {
+  VaultNameFollowingController,
+  type FirstSyncVaultNameDecision,
+} from "./sync/vault-name-following";
 import { createVaultNameLocalStateStore } from "./sync/vault-name-local-store";
 import {
   presentVaultNameUnavailableModal,
@@ -118,6 +122,7 @@ import { ConfirmModal, SyncPlanAlertModal } from "./ui/confirm-modal";
 import { CloudOnlyController } from "./ui/cloud-only-controller";
 import { WebDavConnectionController } from "./ui/webdav-connection-controller";
 import { StatusRibbonController } from "./ui/status-ribbon-controller";
+import { resolveMobileStatusBarBottomOffset } from "./ui/mobile-status-bar-offset";
 import type { UpdateNotesDisplayState } from "./update-notes";
 import { UpdateReminderController } from "./ui/update-reminder-controller";
 import { SideActionController } from "./ui/side-action-controller";
@@ -127,12 +132,7 @@ import { RsMigrationFailureModal } from "./ui/rs-migration-failure-modal";
 import { VaultJoinOfferModal } from "./ui/vault-join-offer-modal";
 import { VaultJoinRepositoryListModal } from "./ui/vault-join-repository-list-modal";
 import { VaultCloudClientWarningModal } from "./ui/vault-cloud-client-warning-modal";
-import {
-  EMPTY_CLOUD_SETTINGS,
-  readCloudSettings,
-  writeCloudSettings,
-  type CloudSettingsV1,
-} from "./cloud/cloud-settings";
+import { EMPTY_CLOUD_SETTINGS, readCloudSettings, withSavedWebDavConnection, writeCloudSettings, type CloudSettingsV1 } from "./cloud/cloud-settings";
 import {
   cloudBookDirectory,
   liftCloudBookView,
@@ -785,6 +785,8 @@ interface MenuWithSectionList extends Menu {
   addSections?: (sectionNames: string[]) => Menu;
 }
 
+type FirstSyncEntryDecision = { kind: "continue"; firstScope: "existing" | "fresh" } | { kind: "abort" };
+
 export default class EasySyncPlugin extends Plugin {
   auth: AuthModule | null = null;
   onedrive: OneDriveClient | null = null;
@@ -829,9 +831,6 @@ export default class EasySyncPlugin extends Plugin {
     readonly view: Readonly<Record<string, unknown>>;
   } | null = null;
   private pluginDataLoadPromise: Promise<Record<string, unknown> | null> | null = null;
-  /** Downloads completed by the last finished round; gates LAN prewarming on
-   *  desktop so an upload-only machine never writes presence requests. */
-  private lastRoundDownloaded = 0;
   /** Background settings read started by `onload`. The host's plugin-load
    *  phase must stay registration-only (official load-time guide), so the
    *  data-file read/parse is awaited by state/sync consumers instead of by
@@ -1041,22 +1040,19 @@ export default class EasySyncPlugin extends Plugin {
     getI18n: () => this.i18n,
     getDiag: () => this.diag,
     getNoticeCenter: () => this.noticeCenter,
-    getWebDavConnection: () => this.cloudSettings.webdav,
+    getWebDavConnection: () => this.cloudSettings.webdav, getLocalCommittedScope: () => this.state?.remoteScope ?? null,
     isWebDavProviderActive: () => this.cloudSettings.provider === "webdav",
     getHasSavedPassword: () => this.hasSavedWebDavPassword,
     setHasSavedPassword: (value) => {
       this.hasSavedWebDavPassword = value;
     },
     applyWebDavConnection: (connection) => {
-      this.cloudSettings = {
-        // 激活由保存并测试成功后的 `switchActiveCloud` 完成（F3-c/A8）：
-        // 写连接本身不改「当前活动云端」。否则一次失败的连接测试也会把
-        // 活动云端偷走——用户还没看到测试结果，账本已经换了。
-        provider: connection === null
-          ? "onedrive"
-          : this.cloudSettings.provider,
-        webdav: connection,
-      };
+      // 激活由保存并测试成功后的 `switchActiveCloud` 完成（F3-c/A8）：
+      // 写连接本身不改「当前活动云端」，规则在 cloud-settings 的单一纯函数里。
+      this.cloudSettings = withSavedWebDavConnection(
+        this.cloudSettings,
+        connection,
+      );
     },
     restoreCloudSettings: (previous) => {
       this.cloudSettings = {
@@ -1158,10 +1154,7 @@ export default class EasySyncPlugin extends Plugin {
   private entryCancelController: AbortController | null = null;
   /** 本会话已答过首同步入口询问（RS 迁移、新建/加入）：按库名＋账号记，
    *  计划生成时置位；换库名、重置或退出登录即失效。纯内存，不落盘。 */
-  private firstSyncEntryAnswered: {
-    vaultName: string;
-    accountId: string;
-  } | null = null;
+  private firstSyncEntryAnswered: { vaultName: string; accountId: string; firstScope?: "existing" | "fresh" } | null = null;
   /** 本会话已经提示过（模态或 Notice）；检测失败不置位，下一轮可重试。 */
   private vaultCloudClientWarningShown = false;
   /** 本设备「今日不再提醒」的本地日期；空串＝未设置。 */
@@ -2887,20 +2880,22 @@ export default class EasySyncPlugin extends Plugin {
     resultOwner?: "sync" | "reset";
   }): Promise<SyncResult | null> {
     if (!this.syncExecutor) return null;
+    const requestedSpec = legacyRunArgsToRoundSpec(
+      request.mode, request.skipConfirmation ?? false,
+      request.reviewedAuthorization, request.options);
+    const requestedRecoveryOnly = roundKindIsRecoveryOnly(requestedSpec.kind);
     // LAN acceleration starts its handshake here, before the scan and plan, so
     // a same-network peer is usually connected by the time the first download
-    // needs bytes. Only a device that plausibly downloads prewarms: mobile
-    // always (it is receive-only in this feature), desktop only after a round
-    // that actually downloaded something, so an upload-only machine never
-    // writes dead requests to the cloud.
-    if (request.options?.recoveryOnly !== true) {
+    // needs bytes. Only the receive-only mobile platform prewarms: desktop
+    // competes with its own sender role and must stay free to answer.
+    if (!requestedRecoveryOnly) {
       // S2（2026-11-29）：按活动云端预热——WebDAV 激活时预热 WebDAV provider，
       // 不再向未使用的 OneDrive 发信令获取。
       this.lanController.prewarmForRun();
     }
     await this.showVaultCloudClientWarningOnce(request.mode);
     await this.preparePublic113MigrationSettings(request.options);
-    if (request.options?.recoveryOnly !== true) {
+    if (!requestedRecoveryOnly) {
       await this.reconcileCommunityPluginParticipationFromLocalBundles({
         trigger: "sync",
         allowedLockHolder: "sync",
@@ -2912,12 +2907,12 @@ export default class EasySyncPlugin extends Plugin {
     // must not surface as silent auto updates.
     const autoUpdateBaselinePluginIds =
       this.collectAutoUpdateBaselinePluginIds();
-    const preparedCommunityPluginJoins = request.options?.recoveryOnly === true
+    const preparedCommunityPluginJoins = requestedRecoveryOnly
       ? { authorizations: [] }
       : await this.prepareCommunityPluginJoinsForSync(
           request.reviewedAuthorization,
         );
-    const runOptions: SyncRunOptions = {
+    let runOptions: SyncRunOptions = {
       ...(request.options ?? {}),
       // The durable adoption marker (not just the offer-round option) drives
       // seeding on EVERY round until authority commits — review confirm and
@@ -2949,12 +2944,12 @@ export default class EasySyncPlugin extends Plugin {
     if (executorBusy) {
       this.diag.log("execute", "sync dispatch skipped progress mark — executor busy", {
         mode: request.mode,
-        recoveryOnly: request.options?.recoveryOnly === true,
+        recoveryOnly: requestedRecoveryOnly,
         mutations: 0,
       });
     } else {
       this.progressStore.markStarted(
-        request.options?.recoveryOnly === true
+        requestedRecoveryOnly
           ? "mutationRecovery"
           : "fullSync",
       );
@@ -3013,18 +3008,19 @@ export default class EasySyncPlugin extends Plugin {
         );
         continuedAfterStateOnlyRecovery = true;
         retainReviewedAuthorization = true;
+        runOptions = ordinaryContinuationRunOptions(runOptions);
         continue;
       }
       break;
     } while (true as boolean);
+    const recoveryOnly = roundKindIsRecoveryOnly(result.roundKind
+      ?? legacyRunArgsToRoundSpec(request.mode, false, undefined, runOptions).kind);
     if (this.unloaded) { // A round can outlive the plugin: stop its tail.
       this.diag.log("lifecycle", "sync round finished into an unloaded plugin; post-run bookkeeping and auto-sync arming skipped", { mode: request.mode, mutations: 0 });
       return result;
     }
     // The round just ended, which is exactly when a peer's request is most
     // likely to be waiting: look once now instead of waiting out the timer.
-    // The download count also feeds the next round's prewarm decision.
-    this.lastRoundDownloaded = Math.max(0, result.downloaded ?? 0);
     this.lanController.pokeWatcher();
     if (this.rsAdoptionMarker && this.state?.isV2StateActive === true) {
       await this.clearRsAdoptionMarkerAfterAuthorityCommit();
@@ -3073,7 +3069,7 @@ export default class EasySyncPlugin extends Plugin {
     }
     if (
       request.resultOwner !== "reset"
-      && request.options?.recoveryOnly !== true
+      && !recoveryOnly
       && (completedRestores?.files.length ?? 0) > 0
     ) {
       // Slice 3: no-restart enablement for the explicit downloads of this
@@ -3169,7 +3165,7 @@ export default class EasySyncPlugin extends Plugin {
         await this.recordSyncHistory(
           result,
           request.mode,
-          true,
+          recoveryOnly,
           recoveryContext,
         );
       }
@@ -3181,7 +3177,7 @@ export default class EasySyncPlugin extends Plugin {
       await this.handleSyncResult(
         result,
         request.mode,
-        request.options?.recoveryOnly === true,
+        recoveryOnly,
         recoveryContext,
       );
     }
@@ -3192,7 +3188,7 @@ export default class EasySyncPlugin extends Plugin {
     // 清除失败只影响下一轮的身份推断，不改这一轮的结论。
     if (
       request.resultOwner !== "reset"
-      && request.options?.recoveryOnly !== true
+      && !recoveryOnly
       && result.success
       && result.runFacts?.planReviewPaused !== true
       && this.isWebDavSyncActive()
@@ -3201,7 +3197,7 @@ export default class EasySyncPlugin extends Plugin {
     }
     if (
       request.resultOwner !== "reset"
-      && request.options?.recoveryOnly !== true
+      && !recoveryOnly
     ) {
       await this.syncRoundCommunityPluginCatalogUpdate();
     }
@@ -3215,7 +3211,7 @@ export default class EasySyncPlugin extends Plugin {
     }
     if (
       request.resultOwner !== "reset"
-      && request.options?.recoveryOnly !== true
+      && !recoveryOnly
     ) {
       this.maybeNoticeCommunityPluginAutoUpdates(
         result,
@@ -3232,8 +3228,19 @@ export default class EasySyncPlugin extends Plugin {
         reconstructionContinuationDelay,
       );
     }
+    this.reflectFirstRemoteScopeNameUnavailable(result);
     if (request.renderAfter) this.syncView?.render();
     return result;
+  }
+
+  /** Every sync entry (first, manual recovery, automatic) reaches the same
+   *  name-unavailable exit after a run-level first-scope refusal. */
+  private reflectFirstRemoteScopeNameUnavailable(
+    result: Pick<SyncResult, "firstRemoteScopeNameUnavailable"> | null,
+  ): void {
+    if (!result?.firstRemoteScopeNameUnavailable) return;
+    this.firstSyncEntryAnswered = null;
+    presentVaultNameUnavailableModal(this.app, this.t, this.app.vault.getName());
   }
 
   /**
@@ -3844,6 +3851,11 @@ export default class EasySyncPlugin extends Plugin {
     return this.cloudActivationController.activeCloudReadiness();
   }
 
+  /** 冲突详情比较的只读下载口：仅当前 WebDAV 运行时已引导时才有 provider。 */
+  activeWebDavConflictReadProvider(): Pick<SyncProviderV2, "downloadFile"> | null {
+    return this.webdavRuntime?.peek()?.provider ?? null;
+  }
+
   private async ensureWebDavSyncReady(): Promise<boolean> {
     return await this.cloudActivationController.ensureWebDavSyncReady();
   }
@@ -4078,21 +4090,20 @@ export default class EasySyncPlugin extends Plugin {
    *  itself is a gain, not a safety gate). */
   private async offerVaultJoinNoticeAfterFreshLogin(): Promise<void> {
     try {
-      if (!this.onedrive || !this.state) return;
+      if (!this.onedrive || !this.state || !this.vaultNameFollowing) return;
       if (
         this.rsAdoptionMarker
         || this.hasCompletedSyncState()
         || this.state.planReviewActive
       ) return;
       const vaultName = this.app.vault.getName();
-      const detection = await this.onedrive
-        .detectExistingEasySyncRepositories(vaultName);
-      if (detection.kind !== "others") return;
-      if (detection.repositories.some((name) => name === vaultName)) return;
+      const decision = await this.vaultNameFollowing
+        .inspectFirstSyncVaultName(vaultName);
+      if (decision.kind !== "offer") return;
       this.noticeCenter?.show({
         key: "vault-join-detect",
         message: this.i18n.t("vaultJoin.detectNotice", {
-          count: detection.repositories.length,
+          count: decision.repositories.length,
         }),
         priority: NOTICE_PRIORITY.info,
       });
@@ -4119,20 +4130,13 @@ export default class EasySyncPlugin extends Plugin {
     return { onedrive: this.onedrive };
   }
 
-  /** 加入询问检测的只读预取：与 RS 旧仓检测并发发出（两者互不依赖，各走自己的
-   *  云端路径），消费点仍是 `maybeOfferExistingVaultJoin`——同一个 catch、同一姿态。
-   *  资格门在这里多判一次只影响「是否预取」，不会改变行为（未预取时消费者自己发起）。
-   *  放弃消费（迁移/中止）时不留未处理拒绝。 */
-  private prefetchVaultJoinDetection():
-    Promise<EasySyncRepositoryDetection> | null {
-    const deps = this.firstSyncCloudInquiryDeps();
-    if (!deps) return null;
-    if (this.rsAdoptionMarker) return null;
-    const detection = deps.onedrive.detectExistingEasySyncRepositories(
-      this.app.vault.getName(),
-    );
-    detection.catch(() => {});
-    return detection;
+  /** 名称观察与 RS 旧仓检测并发预取；放弃消费时不留未处理拒绝。 */
+  private prefetchFirstSyncNameInspection(): Promise<FirstSyncVaultNameDecision> | null {
+    if (!this.firstSyncCloudInquiryDeps() || this.rsAdoptionMarker) return null;
+    if (!this.vaultNameFollowing) return null;
+    const inspection = this.vaultNameFollowing.inspectFirstSyncVaultName(this.app.vault.getName());
+    inspection.catch(() => {});
+    return inspection;
   }
 
   /** 入口只读准备期的取消范围（2026-10-10 R1）：armed 期间两个云端仓库检测可被
@@ -4156,50 +4160,26 @@ export default class EasySyncPlugin extends Plugin {
     this.syncView?.render();
   }
 
-  /** First-sync join offer (carrier 20261003-2128 §五.3, R1). Before an offer
-   *  or detection fallback, resolve the exact live-name state: a joinable
-   *  repository continues, only a confirmed free name is offered for fresh
-   *  creation, and an unknown state aborts without claiming occupancy. Out-of-
-   *  band detection errors still log; `prefetched` overlaps this read-only scan
-   *  with Remotely Save detection (2026-10-10 R4). */
+  /** First-sync join offer (carrier 20261003-2128 §五.3, R1). One observation
+   *  decides the route; this method only presents the existing choices. */
   private async maybeOfferExistingVaultJoin(
-    prefetched?: Promise<EasySyncRepositoryDetection> | null,
-  ): Promise<"continue" | "abort"> {
+    prefetched?: Promise<FirstSyncVaultNameDecision> | null,
+  ): Promise<FirstSyncEntryDecision> {
     const deps = this.firstSyncCloudInquiryDeps();
-    if (!deps) return "continue";
+    if (!deps || !this.vaultNameFollowing) return { kind: "continue", firstScope: "existing" };
     const vaultName = this.app.vault.getName();
-    let detection: EasySyncRepositoryDetection;
-    try {
-      detection = await (prefetched
-        ?? deps.onedrive.detectExistingEasySyncRepositories(vaultName));
-    } catch (error) {
-      if (this.entryCancelController?.signal.aborted) {
-        // 入口取消：中止是自己发起的，别按检测失败归因（本轮由调用方收尾）。
-        this.diag.log(
-          "state",
-          "EasySync repository detection aborted by the sync-entry cancel",
-          { mutations: 0 },
-        );
-        return "continue";
-      }
+    const decision = await this.firstSyncVaultNameDecision(vaultName, prefetched);
+    if (decision.observationDegraded) {
       this.diag.warn(
         "state",
-        "EasySync repository detection failed; checking the exact vault name before continuing",
-        describeError(error),
+        "EasySync repository name observation was degraded; using the exact-name fallback",
+        { mutations: 0 },
       );
-      const decision = await this.firstSyncVaultNameDecision(vaultName);
-      return decision === "join-existing" || decision === "create-fresh" || decision === "resume-incomplete" ? "continue" : "abort";
     }
-    if (detection.kind === "same-name") return "continue";
-    if (detection.kind === "none") {
-      const decision = await this.firstSyncVaultNameDecision(vaultName);
-      return decision === "join-existing" || decision === "create-fresh" || decision === "resume-incomplete" ? "continue" : "abort";
-    }
-    const repositories = detection.repositories;
-    if (repositories.some((name) => name === vaultName)) return "continue";
-    const decision = await this.firstSyncVaultNameDecision(vaultName);
-    if (decision === "join-existing" || decision === "resume-incomplete") return "continue";
-    if (decision !== "create-fresh") return "abort";
+    if (decision.kind === "join-existing" || decision.kind === "resume-incomplete") return { kind: "continue", firstScope: "existing" };
+    if (decision.kind === "create-fresh") return { kind: "continue", firstScope: "fresh" };
+    if (decision.kind !== "offer") return { kind: "abort" };
+    const repositories = decision.repositories;
     this.diag.log(
       "state",
       "EasySync join offer shown for a never-synced vault",
@@ -4220,15 +4200,18 @@ export default class EasySyncPlugin extends Plugin {
         },
       }).awaitAction();
       if (offer.action === "fresh-sync") {
-        if (!await this.vaultNameAvailableForFreshCreation(vaultName)) return "abort";
+        if (!decision.canCreateFresh) {
+          presentVaultNameUnavailableModal(this.app, this.t, vaultName);
+          return { kind: "abort" };
+        }
         // 新建仓库会把用户带到一条与云端既有仓库互不相通的新线上，且这个
         // 选择后面很难纠正（改名不清同步状态，首同步询问不会再出现），所以
         // 要一次逐字手输确认（2026-12-01 拍板）。取消＝回到本选择页。
         const created = await this.confirmNewRepositoryCreation();
         if (!created) continue;
-        return "continue";
+        return { kind: "continue", firstScope: "fresh" };
       }
-      if (offer.action === "dismiss") return "abort";
+      if (offer.action === "dismiss") return { kind: "abort" };
       await new VaultJoinRepositoryListModal(this.app, {
         title: this.i18n.t("vaultJoin.listTitle"),
         guideSteps: [
@@ -4243,18 +4226,14 @@ export default class EasySyncPlugin extends Plugin {
     }
   }
 
-  private async vaultNameAvailableForFreshCreation(name: string): Promise<boolean> {
-    if (!this.vaultNameFollowing || await this.vaultNameFollowing.isNewVaultNameAvailable(name)) {
-      return true;
-    }
-    presentVaultNameUnavailableModal(this.app, this.t, name);
-    return false;
-  }
-
-  private firstSyncVaultNameDecision(name: string) {
+  private firstSyncVaultNameDecision(
+    name: string,
+    prefetched?: Promise<FirstSyncVaultNameDecision> | null,
+  ) {
     return resolveFirstSyncVaultNameForEntry({
       controller: this.vaultNameFollowing, app: this.app, name, t: this.t,
       noticeCenter: this.noticeCenter, diag: this.diag, isCancelled: () => this.entryCancelController?.signal.aborted === true,
+      inspection: prefetched ?? undefined,
     });
   }
   /** User chose restore/adopt for a cloud folder renamed outside EasySync. */
@@ -4336,6 +4315,7 @@ export default class EasySyncPlugin extends Plugin {
     // 仓库检测（实测 6.5 秒以上）跑完才把面板弹出来（2026-10-10 拍板）。
     await this.activateSyncView();
     let rsMigration: "migrated" | "fresh" | "abort" = "fresh";
+    let firstScopeIntent: "existing" | "fresh" | undefined;
     if (
       entryOptions.skipInquiry !== true
       && !this.firstSyncEntryInquiryAnswered()
@@ -4344,30 +4324,37 @@ export default class EasySyncPlugin extends Plugin {
       // 期间侧栏主动作显示现役「取消同步」；进入弹框/写事务前由各自负责点收回。
       const entryCancel = this.beginEntryCancellation();
       try {
-        const joinDetection = this.prefetchVaultJoinDetection();
+        const nameInspection = this.prefetchFirstSyncNameInspection();
         rsMigration = await this.rsMigrationController.maybeRunOffer();
         if (rsMigration === "abort") return;
         if (rsMigration !== "migrated") {
-          const vaultJoin = await this.maybeOfferExistingVaultJoin(joinDetection);
-          if (vaultJoin === "abort") return;
+          const vaultJoin = await this.maybeOfferExistingVaultJoin(nameInspection);
+          if (vaultJoin.kind === "abort") return;
+          firstScopeIntent = vaultJoin.firstScope;
         }
         // 取消落在最后一段（检测已结束、还没派发）：本轮作废，不进入同步。
         if (entryCancel.signal.aborted) return;
       } finally {
         this.endEntryCancellation();
       }
+    } else {
+      firstScopeIntent = this.firstSyncEntryAnswered?.firstScope;
     }
     // 入口问题（或计划重算的续做）已经通过：本会话后续手动/自动入口
     // 不再重问；重置、退出登录、换库名或换账号会让它失效。
     this.firstSyncEntryAnswered = {
       vaultName: this.app.vault.getName(),
       accountId: this.state?.boundAccountId ?? "",
+      ...(firstScopeIntent ? { firstScope: firstScopeIntent } : {}),
     };
     await this.dispatchSyncRun({
       mode: "first",
       options: {
         ...options,
         ...(rsMigration === "migrated" ? { rsAdoptionPending: true } : {}),
+        ...(firstScopeIntent && options?.readOnlyPreview !== true
+          ? { firstRemoteScopeIntent: firstScopeIntent }
+          : {}),
         ...(recoverV2RemoteScope
           ? { recoverV2RemoteScope: true }
           : {}),
@@ -5313,22 +5300,13 @@ export default class EasySyncPlugin extends Plugin {
   }
 
   private hasResetBlockingRecovery(): boolean {
-    const state = this.state;
-    if (!state) return false;
-    return (state.mutationLedger?.length ?? 0) > 0
-      || (state.mutationRecoveryQuarantine?.length ?? 0) > 0
-      || state.hasMutationLedgerCorruption
-      || state.hasMutationRecoveryQuarantineCorruption;
+    return this.state !== null
+      && mutationRecoveryGates.hasResetBlockingMutationRecovery(this.state);
   }
 
   private hasUnresolvedMutationRecovery(): boolean {
-    const state = this.state;
-    if (!state) return false;
-    return state.hasV2StateLoadRecoveryBlock
-      || (state.mutationLedger?.length ?? 0) > 0
-      || (state.mutationRecoveryQuarantine?.length ?? 0) > 0
-      || state.hasMutationLedgerCorruption
-      || state.hasMutationRecoveryQuarantineCorruption;
+    return this.state !== null
+      && mutationRecoveryGates.hasUnresolvedMutationRecovery(this.state);
   }
 
   private showMutationRecoveryResetBlockedNotice(): void {
@@ -7029,7 +7007,7 @@ export default class EasySyncPlugin extends Plugin {
       ) {
         this.communityPluginReconciliationRetryOnLockRelease = true;
       }
-      this.advanceCommunityPluginInventoryRevision();
+      // Durable partial changes are signalled by commitCommunityPluginParticipationCommands; advancing on a pure refusal re-renders the open tab and loops.
       this.retryCommunityPluginLocalReconciliationIfIdle();
     });
     return this.communityPluginLocalReconciliationQueue;
@@ -7502,32 +7480,42 @@ export default class EasySyncPlugin extends Plugin {
         // 与手动首同步同一套只读准备期（R4 并发 + R1 可取消）：自动触发同样让
         // 用户可以从侧栏取消这段等待。本会话已经生成过首同步计划时不再重问。
         let rsMigration: "migrated" | "fresh" | "abort" = "fresh";
+        let firstScopeIntent: "existing" | "fresh" | undefined;
         if (!this.firstSyncEntryInquiryAnswered()) {
           const entryCancel = this.beginEntryCancellation();
           try {
-            const joinDetection = this.prefetchVaultJoinDetection();
+            const nameInspection = this.prefetchFirstSyncNameInspection();
             rsMigration = await this.rsMigrationController.maybeRunOffer();
             if (rsMigration === "abort") return true;
             if (rsMigration !== "migrated") {
-              const vaultJoin = await this.maybeOfferExistingVaultJoin(joinDetection);
-              if (vaultJoin === "abort") return true;
+              const vaultJoin = await this.maybeOfferExistingVaultJoin(nameInspection);
+              if (vaultJoin.kind === "abort") return true;
+              firstScopeIntent = vaultJoin.firstScope;
             }
             if (entryCancel.signal.aborted) return true;
           } finally {
             this.endEntryCancellation();
           }
+        } else {
+          firstScopeIntent = this.firstSyncEntryAnswered?.firstScope;
         }
         // 自动入口同样登记：后续手动/自动入口不再重放这些询问。
         this.firstSyncEntryAnswered = {
           vaultName: this.app.vault.getName(),
           accountId: this.state?.boundAccountId ?? "",
+          ...(firstScopeIntent ? { firstScope: firstScopeIntent } : {}),
         };
         this.diag.log("execute", `auto sync started — trigger=${trigger}`);
         dispatched = true;
         await this.dispatchSyncRun({
           mode: "auto",
-          ...(rsMigration === "migrated"
-            ? { options: { rsAdoptionPending: true } }
+          ...(rsMigration === "migrated" || firstScopeIntent
+            ? {
+                options: {
+                  ...(rsMigration === "migrated" ? { rsAdoptionPending: true } : {}),
+                  ...(firstScopeIntent ? { firstRemoteScopeIntent: firstScopeIntent } : {}),
+                },
+              }
             : {}),
         });
         return true;
@@ -9141,13 +9129,12 @@ export default class EasySyncPlugin extends Plugin {
     for (const pluginId of active) {
       if (noticed.has(pluginId)) continue;
       next.push({ pluginId, noticedAt: Date.now() });
-      const notice = new Notice(
+      new Notice(
         this.i18n.t(
           "notice.communityPlugins.uploadDowngradeDeferred",
           { plugin: pluginId },
         ),
       );
-      notice.messageEl.classList.add("easy-sync-notice-action");
     }
     const changed = next.length !== markers.length
       || next.some((marker, index) =>
@@ -11306,6 +11293,9 @@ export default class EasySyncPlugin extends Plugin {
     };
   }
 
+  /** 社区插件库存 revision；只读，供范围行缓存按既有递增失效。 */
+  getCommunityPluginInventoryRevision(): number { return this.communityPluginInventoryRevision; }
+
   private advanceCommunityPluginInventoryRevision(): void {
     this.communityPluginInventoryRevision += 1;
     for (const listener of this.communityPluginInventoryRevisionListeners) {
@@ -11797,17 +11787,14 @@ export default class EasySyncPlugin extends Plugin {
   }
 
   /**
-   * 未结算 mutation 的第二道门（同口径见 `hasUnsettledMutationRecovery`）：
+   * 未结算 mutation 的第二道门（规则见 `mutation-recovery-gates`）：
    * 台账非空，或账本／隔离区损坏、V2 载入阻塞——都属"恢复未完成"，此时切换
-   * 方向会让下一轮的恢复结算在单向模式下补完一笔云端写入。
+   * 方向会让下一轮的恢复结算在单向模式下补完一笔云端写入。健康的隔离记录
+   * 已从 active ledger 退休，不阻断方向设置。
    */
   private hasUnsettledMutationRecovery(): boolean {
-    const state = this.state;
-    if (!state) return false;
-    return state.mutationLedger.length > 0
-      || state.hasMutationLedgerCorruption
-      || state.hasMutationRecoveryQuarantineCorruption
-      || state.hasV2StateLoadRecoveryBlock;
+    return this.state !== null
+      && mutationRecoveryGates.hasUnsettledMutationRecovery(this.state);
   }
 
   /** 未结算恢复的现役呈现形状（复用 `notice.sideActionPendingWork`，不新增键）。 */
@@ -11990,22 +11977,18 @@ export default class EasySyncPlugin extends Plugin {
     lines.push(`**插件版本**: ${this.manifest.version}`);
     lines.push(`**Obsidian 版本**: ${apiVersion}`);
     lines.push(`**仓库名**: ${this.app.vault.getName()}`);
-    // 云端类型先于账号事实：WebDAV 下账号三行是 OneDrive 遗留事实，不点名会读成断连。
-    lines.push(`**云端**: ${this.isWebDavSyncActive() ? "WebDAV" : "OneDrive"}`);
-    // 昵称为空白／不可见时回退账号名（邮箱/UPN），两者都没有才按「已登录」兜底。
-    lines.push(`**登录账号**: ${auth?.isLoggedIn ? resolveAccountDisplayName(auth.displayName, auth.accountName, "已登录") : "未登录"}`);
-    const accountTypeLabel = !auth?.isLoggedIn
-      ? "未登录"
-      : auth.userType === "Guest"
-        ? "访客"
-        : auth.userType === "Member"
-          ? "成员"
-          : "未知";
-    const grantedScopesLabel = !auth?.isLoggedIn
-      ? "未登录"
-      : (auth.grantedScopes?.trim() || "未知");
-    lines.push(`**账号类型**: ${accountTypeLabel}`);
-    lines.push(`**登录授权范围**: ${grantedScopesLabel}`);
+    // 云端类型先于身份事实：OneDrive 保留登录三行；WebDAV 只写自己的连接坐标。
+    if (this.isWebDavSyncActive()) {
+      lines.push(...(await import("./cloud/cloud-connection-test")).formatWebDavReportIdentity(this.cloudSettings.webdav?.coordinates ?? null));
+    } else {
+      lines.push("**云端**: OneDrive");
+      // 昵称为空白／不可见时回退账号名（邮箱/UPN），两者都没有才按「已登录」兜底。
+      lines.push(`**登录账号**: ${auth?.isLoggedIn ? resolveAccountDisplayName(auth.displayName, auth.accountName, "已登录") : "未登录"}`);
+      const accountTypeLabel = !auth?.isLoggedIn ? "未登录" : auth.userType === "Guest" ? "访客" : auth.userType === "Member" ? "成员" : "未知";
+      const grantedScopesLabel = !auth?.isLoggedIn ? "未登录" : (auth.grantedScopes?.trim() || "未知");
+      lines.push(`**账号类型**: ${accountTypeLabel}`);
+      lines.push(`**登录授权范围**: ${grantedScopesLabel}`);
+    }
     lines.push(`**平台**: ${platformLabel}`);
     lines.push(`**同步模式**: ${this.syncDirection === "one-way" ? "单向同步（本机不上传笔记与附件）" : "双向同步"}`);
     lines.push("");
@@ -12781,9 +12764,7 @@ export default class EasySyncPlugin extends Plugin {
    * 由 Observer 重算承接（真机待验）。
    */
   private enableMobileStatusBar(): void {
-    const statusBar = document.querySelector<HTMLElement>(
-      ".is-mobile .app-container .status-bar",
-    );
+    const statusBar = document.querySelector<HTMLElement>(".is-mobile .app-container .status-bar");
     if (!statusBar) {
       // 宿主元素未就绪（罕见）：布局就绪后重试一次，仍失败则放弃，不死循环。
       if (this.mobileStatusBarLayoutRetryArmed) return;
@@ -12820,6 +12801,11 @@ export default class EasySyncPlugin extends Plugin {
           childList: true,
           characterData: false,
           subtree: false,
+        });
+        // 1.16.2 原生底栏的尺寸写在 body 上；它变化时也要重算。
+        this.mobileStatusBarObserver.observe(statusBar.ownerDocument.body, {
+          attributes: true,
+          attributeFilter: ["style", "class"],
         });
       }
     }
@@ -12885,23 +12871,18 @@ export default class EasySyncPlugin extends Plugin {
     );
     if (!statusBar) return;
     const navbar = document.querySelector<HTMLElement>(".mobile-navbar");
-    // 平板形态的宿主仍保留 `.mobile-navbar` 元素，只用 `body.is-tablet
-    // .mobile-navbar { display: none }` 藏起来；按存在性判断会让图标悬空
-    // 52px（2026-11-27 实测：DOM 在、computed height 仍报 52px）。按计算
-    // 样式判可见，平板与无导航栏形态同一条路径。
-    const navbarHidden = !navbar
-      || window.getComputedStyle(navbar).display === "none";
-    if (navbarHidden) {
-      // 平板等无导航栏形态：不预留底部占位（导航栏出现时由 Observer 重算）。
+    const navbarStyle = navbar ? window.getComputedStyle(navbar) : null;
+    const offset = resolveMobileStatusBarBottomOffset(
+      window.getComputedStyle(statusBar.ownerDocument.body).getPropertyValue("--native-toolbar-clearance"),
+      statusBar.ownerDocument.body.classList.contains("has-native-chrome"),
+      navbarStyle?.display ?? "none",
+      navbarStyle?.getPropertyValue("height") ?? "",
+    );
+    if (offset === null) {
       statusBar.style.removeProperty("margin-bottom");
       return;
     }
-    // 多词属性名不能走 setCssProps（带引号的键会被官方 lint 规则拦下），改用
-    // style.setProperty 写行内值：写出的声明与原实现逐字相同。
-    statusBar.style.setProperty(
-      "margin-bottom",
-      window.getComputedStyle(navbar).getPropertyValue("height"),
-    );
+    statusBar.style.setProperty("margin-bottom", offset);
   }
 
   /** Public entry point — 转发到状态栏/Ribbon 控制器（rAF 合并由控制器负责）。 */

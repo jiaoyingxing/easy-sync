@@ -273,3 +273,25 @@ export function createSyncProgressNoticeMessage(
   fragment.appendChild(content);
   return fragment;
 }
+
+/**
+ * Native mobile notices accept only text, official buttons and one bare
+ * `<progress>` element. Keep this shape free of wrappers, classes and styles.
+ */
+export function createNativeSyncProgressNoticeMessage(
+  label: string,
+  percent: number,
+  showProgressBar: boolean,
+): EasySyncNoticeMessage {
+  if (!showProgressBar || typeof activeDocument === "undefined") return label;
+  const fragment = createFragment();
+  fragment.appendChild(activeDocument.createTextNode(label));
+  const progress = activeDocument.createElement("progress");
+  progress.setAttribute("max", "100");
+  progress.setAttribute(
+    "value",
+    String(Math.min(100, Math.max(0, percent))),
+  );
+  fragment.appendChild(progress);
+  return fragment;
+}

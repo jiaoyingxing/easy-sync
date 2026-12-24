@@ -11,6 +11,7 @@ import {
   buildWebDavScopeId,
   buildWebDavScopeMarker,
   serializeWebDavScopeMarker,
+  webDavScopeFieldsToSyncScope,
   type WebDavScopeFields,
 } from "../src/providers/webdav/webdav-scope";
 import {
@@ -472,5 +473,50 @@ describe("WebDAV W2b1 启动引导", () => {
     expect(fixture.fake.readText(LEDGER_PATH)).toBe("{broken");
     expect(writesTo(LEDGER_PATH)).toHaveLength(0);
     expect(writesTo(MARKER_PATH)).toHaveLength(0);
+  });
+
+  it("same-scope local vault rename with a matching committed scope is accepted", async () => {
+    const { fields, scopeId } = await currentScope();
+    fixture.fake.seedFile(
+      MARKER_PATH,
+      serializeWebDavScopeMarker(
+        buildWebDavScopeMarker({
+          vaultName: "OldVaultName",
+          scopeId,
+          createdAt: FIXED_NOW,
+        }),
+      ),
+    );
+    seedLedger({});
+    const result = await bootstrapWebDavSync(bootstrapOptions({
+      localStatePresent: true,
+      committedLocalScope: webDavScopeFieldsToSyncScope(fields),
+      ledgerTrust: "trusted",
+    }));
+    expect(result.scopeMarker.action).toBe("rename");
+    expect(result.scopeMarker.mayWrite).toBe(true);
+    const marker = JSON.parse(fixture.fake.readText(MARKER_PATH) ?? "{}") as {
+      vaultName?: string;
+    };
+    expect(marker.vaultName).toBe(VAULT_NAME);
+  });
+
+  it("refuses the same scope rename when no matching committed local scope is provided", async () => {
+    const { scopeId } = await currentScope();
+    fixture.fake.seedFile(
+      MARKER_PATH,
+      serializeWebDavScopeMarker(
+        buildWebDavScopeMarker({
+          vaultName: "OldVaultName",
+          scopeId,
+          createdAt: FIXED_NOW,
+        }),
+      ),
+    );
+    seedLedger({});
+    await expect(bootstrapWebDavSync(bootstrapOptions({
+      localStatePresent: true,
+      ledgerTrust: "trusted",
+    }))).rejects.toBeInstanceOf(WebDavSyncBootstrapRefusedError);
   });
 });

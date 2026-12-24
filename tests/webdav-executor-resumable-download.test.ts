@@ -31,6 +31,19 @@ const SMALL_BYTES = 1 * MIB;
 const REMOTE_PATH = "big.bin";
 const PATHS = getEasySyncPaths({ configDir: ".obsidian" });
 const EXPECTED_TEMP_PATH = `${PATHS.tmpDir}/downloads/${REMOTE_PATH}.part`;
+const SIDECAR_PATH = `${EXPECTED_TEMP_PATH}.resume.json`;
+
+function resumeSidecarBytes(): ArrayBuffer {
+  const encoded = new TextEncoder().encode(JSON.stringify({
+    eTag: "big-etag",
+    remoteSize: BIG_BYTES,
+    received: BIG_BYTES,
+  }));
+  return encoded.buffer.slice(
+    encoded.byteOffset,
+    encoded.byteOffset + encoded.byteLength,
+  ) as ArrayBuffer;
+}
 
 const DESKTOP_FACTS: HostPlatformFacts = {
   isDesktopApp: true,
@@ -60,7 +73,7 @@ type ResumableImpl = (
   fileSize: number,
   expectedSha256: string | undefined,
   onProgress: ((downloaded: number, total: number) => void) | undefined,
-  shouldContinue: (() => boolean) | undefined,
+  shouldContinue?: (() => boolean) | undefined,
 ) => Promise<{ size: number; hash: string }>;
 
 interface RouteHarness {
@@ -68,6 +81,7 @@ interface RouteHarness {
   readonly resumable: ReturnType<typeof vi.fn<ResumableImpl>>;
   readonly downloadFile: ReturnType<typeof vi.fn>;
   readonly downloadFileToPath: ReturnType<typeof vi.fn>;
+  readonly cleanupResumeSidecar: ReturnType<typeof vi.fn>;
   readonly files: Map<string, ArrayBuffer>;
   readonly sha: string;
   run(): ReturnType<SyncExecutor["run"]>;
@@ -78,6 +92,16 @@ async function createRouteHarness(options: {
   platform: HostPlatformFacts;
   /** 续传方法实现；缺省＝一次写满成功（模拟 provider 内部块循环已完成）。 */
   resumableImpl?: ResumableImpl;
+  /** 移动端单流实现；缺省＝一次写满成功并返回正确哈希。 */
+  downloadToPathImpl?: ResumableImpl;
+  /** 续传方法正常返回后、执行器后验校验/二次守卫前调用。 */
+  onResumableReturned?: () => Promise<void> | void;
+  /** 第二次本地守卫读完后、提交门之前调用（模拟守卫与提交之间的竞态）。 */
+  afterSecondLocalGuard?: () => Promise<void> | void;
+  /** 续传方法返回后立即取消本轮（模拟下载完整成功后的取消）。 */
+  cancelAfterResumable?: boolean;
+  /** 成功落位后的侧车清理抛错（验证不把已成功落位改判失败）。 */
+  cleanupFails?: boolean;
 }): Promise<RouteHarness> {
   const content = new Uint8Array(options.size).fill(0x61).buffer as ArrayBuffer;
   const sha = await sha256Hex(content);
@@ -114,16 +138,32 @@ async function createRouteHarness(options: {
     _downloadUrl?: string,
     _driveItemId?: string,
     size = 0,
-    _expectedSha256?: string,
+    expectedSha256?: string,
     onProgress?: (downloaded: number, total: number) => void,
   ) => {
+    if (options.downloadToPathImpl) {
+      return await options.downloadToPathImpl(
+        _vaultName,
+        _filePath,
+        localPath,
+        adapter,
+        _downloadUrl,
+        _driveItemId,
+        size,
+        expectedSha256,
+        onProgress,
+      );
+    }
     onProgress?.(0, size);
     await adapter.writeBinary(localPath, content.slice(0));
     onProgress?.(size, size);
     return { size, hash: sha };
   });
-  const resumable = vi.fn<ResumableImpl>(
-    options.resumableImpl ?? (async (
+  let executor!: SyncExecutor;
+  let resumableSucceeded = false;
+  let secondGuardRead = false;
+  const resumable = vi.fn<ResumableImpl>(async (...args) => {
+    const result = await (options.resumableImpl ?? (async (
       _vaultName,
       _filePath,
       localPath,
@@ -136,18 +176,33 @@ async function createRouteHarness(options: {
     ) => {
       onProgress?.(0, size);
       await adapter.writeBinary(localPath, content.slice(0));
+      await adapter.writeBinary(`${localPath}.resume.json`, resumeSidecarBytes());
       onProgress?.(size, size);
       return { size, hash: sha };
-    }),
-  );
+    }))(...args);
+    resumableSucceeded = true;
+    await options.onResumableReturned?.();
+    if (options.cancelAfterResumable) executor.cancel();
+    return result;
+  });
 
   const provider = makeMockOneDrive({
     downloadFile,
     downloadFileToPath,
     downloadFileResumableToPath: resumable,
   });
+  const cleanupResumeSidecar = vi.fn(
+    async (localPath: string, adapter: DataAdapter) => {
+      if (options.cleanupFails) throw new Error("resume sidecar cleanup failed");
+      await adapter.remove(`${localPath}.resume.json`);
+    },
+  );
+  const resumableSurface = (provider as unknown as {
+    resumableDownload?: { cleanupResumeSidecar?: typeof cleanupResumeSidecar };
+  }).resumableDownload;
+  if (resumableSurface) resumableSurface.cleanupResumeSidecar = cleanupResumeSidecar;
 
-  const executor = new SyncExecutor(
+  executor = new SyncExecutor(
     provider,
     {
       vault: {
@@ -167,7 +222,15 @@ async function createRouteHarness(options: {
         complete: true,
       }),
       scanFile: vi.fn().mockResolvedValue(null),
-      inspectFile: localStore.inspectFile,
+      inspectFile: async (path: string) => {
+        const inspected = await localStore.inspectFile(path);
+        // 后验校验不读本机；下载完成后第一次 inspect 就是第二次本地守卫。
+        if (resumableSucceeded && !secondGuardRead && path === REMOTE_PATH) {
+          secondGuardRead = true;
+          await options.afterSecondLocalGuard?.();
+        }
+        return inspected;
+      },
       shouldSyncFolderPath: vi.fn().mockReturnValue(true),
       getMaxFileSize: vi.fn().mockReturnValue(500 * MIB),
     } as unknown as LocalScanner,
@@ -188,6 +251,7 @@ async function createRouteHarness(options: {
     resumable,
     downloadFile,
     downloadFileToPath,
+    cleanupResumeSidecar,
     files: localStore.files,
     sha,
     run: () => executor.run("manual", {}),
@@ -216,6 +280,9 @@ describe("桌面 WebDAV 续传下载的执行器路由（W6 C3）", () => {
     // 桌面整包方法不再被调用；续传完成后临时文件由提交门消费掉。
     expect(harness.downloadFile).not.toHaveBeenCalled();
     expect(harness.files.has(EXPECTED_TEMP_PATH)).toBe(false);
+    expect(harness.files.has(SIDECAR_PATH)).toBe(false);
+    expect(harness.cleanupResumeSidecar).toHaveBeenCalledTimes(1);
+    expect(harness.cleanupResumeSidecar).toHaveBeenCalledWith(EXPECTED_TEMP_PATH, harness.adapter);
 
     expect(result.downloaded).toBe(1);
     expect(result.errors).toBe(0);
@@ -242,6 +309,7 @@ describe("桌面 WebDAV 续传下载的执行器路由（W6 C3）", () => {
           localPath,
           new Uint8Array(Math.floor(size / 2)).buffer,
         );
+        await adapter.writeBinary(`${localPath}.resume.json`, resumeSidecarBytes());
         throw new Error("network down");
       },
     });
@@ -254,6 +322,8 @@ describe("桌面 WebDAV 续传下载的执行器路由（W6 C3）", () => {
     expect(harness.files.has(REMOTE_PATH)).toBe(false);
     const part = harness.files.get(EXPECTED_TEMP_PATH);
     expect(part?.byteLength).toBe(Math.floor(BIG_BYTES / 2));
+    expect(harness.files.has(SIDECAR_PATH)).toBe(true);
+    expect(harness.cleanupResumeSidecar).not.toHaveBeenCalled();
   });
 
   it("已有 .part 不被删除，原样交给续传方法（下一轮从已完成块继续）", async () => {
@@ -306,6 +376,7 @@ describe("桌面 WebDAV 续传下载的执行器路由（W6 C3）", () => {
 
     expect(harness.resumable).not.toHaveBeenCalled();
     expect(harness.downloadFile).toHaveBeenCalled();
+    expect(harness.cleanupResumeSidecar).not.toHaveBeenCalled();
     expect(result.downloaded).toBe(1);
     expect(result.errors).toBe(0);
     const landed = harness.files.get(REMOTE_PATH);
@@ -323,10 +394,186 @@ describe("桌面 WebDAV 续传下载的执行器路由（W6 C3）", () => {
 
     expect(harness.resumable).not.toHaveBeenCalled();
     expect(harness.downloadFileToPath).toHaveBeenCalled();
+    expect(harness.cleanupResumeSidecar).not.toHaveBeenCalled();
     expect(result.downloaded).toBe(1);
     expect(result.errors).toBe(0);
     const landed = harness.files.get(REMOTE_PATH);
     expect(landed?.byteLength).toBe(BIG_BYTES);
     expect(await sha256Hex(landed as ArrayBuffer)).toBe(harness.sha);
+  });
+
+  it("续传 provider 已完整返回、后验哈希校验失败：完整 .part 保留，不落目标", async () => {
+    const harness = await createRouteHarness({
+      size: BIG_BYTES,
+      platform: DESKTOP_FACTS,
+      resumableImpl: async (
+        _vaultName,
+        _filePath,
+        localPath,
+        adapter,
+        _downloadUrl,
+        _driveItemId,
+        size = 0,
+      ) => {
+        const whole = new Uint8Array(size).fill(0x61).buffer as ArrayBuffer;
+        await adapter.writeBinary(localPath, whole);
+        await adapter.writeBinary(`${localPath}.resume.json`, resumeSidecarBytes());
+        // provider 已把整份字节写进 .part，但自报哈希与远端元数据不符。
+        return { size, hash: "0".repeat(64) };
+      },
+    });
+
+    const result = await harness.run();
+
+    expect(result.downloaded).toBe(0);
+    expect(result.errors).toBeGreaterThanOrEqual(1);
+    expect(harness.files.has(REMOTE_PATH)).toBe(false);
+    const part = harness.files.get(EXPECTED_TEMP_PATH);
+    expect(part?.byteLength).toBe(BIG_BYTES);
+    expect(await sha256Hex(part as ArrayBuffer)).toBe(harness.sha);
+    expect(harness.files.has(SIDECAR_PATH)).toBe(true);
+    expect(harness.cleanupResumeSidecar).not.toHaveBeenCalled();
+  });
+
+  it("续传完整成功后二次本地守卫发现本机改动：转冲突并保留完整 .part", async () => {
+    let harness!: RouteHarness;
+    harness = await createRouteHarness({
+      size: BIG_BYTES,
+      platform: DESKTOP_FACTS,
+      onResumableReturned: async () => {
+        await harness.adapter.writeBinary(
+          REMOTE_PATH,
+          new Uint8Array(1024).fill(0x62).buffer as ArrayBuffer,
+        );
+      },
+    });
+
+    const result = await harness.run();
+
+    expect(result.downloaded).toBe(0);
+    expect(result.conflicts).toBeGreaterThanOrEqual(1);
+    expect(harness.files.get(REMOTE_PATH)?.byteLength).toBe(1024);
+    const part = harness.files.get(EXPECTED_TEMP_PATH);
+    expect(part?.byteLength).toBe(BIG_BYTES);
+    expect(await sha256Hex(part as ArrayBuffer)).toBe(harness.sha);
+    expect(harness.files.has(SIDECAR_PATH)).toBe(true);
+    expect(harness.cleanupResumeSidecar).not.toHaveBeenCalled();
+  });
+
+  it("续传完整成功、二次守卫通过后在提交门前本机变化：保留 .part 并转冲突", async () => {
+    let harness!: RouteHarness;
+    harness = await createRouteHarness({
+      size: BIG_BYTES,
+      platform: DESKTOP_FACTS,
+      afterSecondLocalGuard: async () => {
+        await harness.adapter.writeBinary(
+          REMOTE_PATH,
+          new Uint8Array(1024).fill(0x62).buffer as ArrayBuffer,
+        );
+      },
+    });
+
+    const result = await harness.run();
+
+    // 第二次守卫读到 missing 之后本机文件才出现：提交门前提校验失败，
+    // 不能因此删掉已完整下载的 `.part`。
+    expect(result.downloaded).toBe(0);
+    expect(result.conflicts).toBeGreaterThanOrEqual(1);
+    expect(harness.files.get(REMOTE_PATH)?.byteLength).toBe(1024);
+    const part = harness.files.get(EXPECTED_TEMP_PATH);
+    expect(part?.byteLength).toBe(BIG_BYTES);
+    expect(await sha256Hex(part as ArrayBuffer)).toBe(harness.sha);
+    expect(harness.files.has(SIDECAR_PATH)).toBe(true);
+    expect(harness.cleanupResumeSidecar).not.toHaveBeenCalled();
+  });
+
+  it("续传完整成功后被取消：保留完整 .part 供下一轮使用", async () => {
+    const harness = await createRouteHarness({
+      size: BIG_BYTES,
+      platform: DESKTOP_FACTS,
+      cancelAfterResumable: true,
+    });
+
+    const result = await harness.run();
+
+    expect(result.downloaded).toBe(0);
+    expect(harness.files.has(REMOTE_PATH)).toBe(false);
+    const part = harness.files.get(EXPECTED_TEMP_PATH);
+    expect(part?.byteLength).toBe(BIG_BYTES);
+    expect(await sha256Hex(part as ArrayBuffer)).toBe(harness.sha);
+    expect(harness.files.has(SIDECAR_PATH)).toBe(true);
+    expect(harness.cleanupResumeSidecar).not.toHaveBeenCalled();
+  });
+
+  it("续传完整成功后本机已等于远端内容：二次守卫成功收口，不留下无主 .part", async () => {
+    let harness!: RouteHarness;
+    harness = await createRouteHarness({
+      size: BIG_BYTES,
+      platform: DESKTOP_FACTS,
+      onResumableReturned: async () => {
+        await harness.adapter.writeBinary(
+          REMOTE_PATH,
+          new Uint8Array(BIG_BYTES).fill(0x61).buffer as ArrayBuffer,
+        );
+      },
+    });
+
+    const result = await harness.run();
+
+    expect(result.conflicts).toBe(0);
+    expect(result.errors).toBe(0);
+    expect(harness.files.get(REMOTE_PATH)?.byteLength).toBe(BIG_BYTES);
+    expect(await sha256Hex(harness.files.get(REMOTE_PATH) as ArrayBuffer)).toBe(harness.sha);
+    expect(harness.files.has(EXPECTED_TEMP_PATH)).toBe(false);
+    expect(harness.files.has(SIDECAR_PATH)).toBe(false);
+    expect(harness.cleanupResumeSidecar).toHaveBeenCalledTimes(1);
+  });
+
+  it("成功提交后侧车清理失败不把本轮成功改判失败；陈旧侧车留给下次 provider 清理", async () => {
+    const harness = await createRouteHarness({
+      size: BIG_BYTES,
+      platform: DESKTOP_FACTS,
+      cleanupFails: true,
+    });
+
+    const result = await harness.run();
+
+    expect(result.success).toBe(true);
+    expect(result.downloaded).toBe(1);
+    expect(result.errors).toBe(0);
+    expect(harness.cleanupResumeSidecar).toHaveBeenCalledTimes(1);
+    expect(harness.files.get(REMOTE_PATH)?.byteLength).toBe(BIG_BYTES);
+    // 清理抛错只记诊断（本夹具无 diag）：落位完成、侧车留在盘上，不阻塞本轮。
+    expect(harness.files.has(SIDECAR_PATH)).toBe(true);
+  });
+
+  it("移动端单流校验失败仍清理临时文件：.part 保留不外溢到非续传路径", async () => {
+    const harness = await createRouteHarness({
+      size: BIG_BYTES,
+      platform: MOBILE_APP_FACTS,
+      downloadToPathImpl: async (
+        _vaultName,
+        _filePath,
+        localPath,
+        adapter,
+        _downloadUrl,
+        _driveItemId,
+        size = 0,
+      ) => {
+        await adapter.writeBinary(
+          localPath,
+          new Uint8Array(size).fill(0x61).buffer as ArrayBuffer,
+        );
+        return { size, hash: "0".repeat(64) };
+      },
+    });
+
+    const result = await harness.run();
+
+    expect(result.downloaded).toBe(0);
+    expect(result.errors).toBeGreaterThanOrEqual(1);
+    expect(harness.files.has(REMOTE_PATH)).toBe(false);
+    expect(harness.files.has(EXPECTED_TEMP_PATH)).toBe(false);
+    expect(harness.cleanupResumeSidecar).not.toHaveBeenCalled();
   });
 });

@@ -959,7 +959,7 @@ export function makeHarness(input?: {
       size: 0,
       parentReference: { id: scope.filesRootId },
     }),
-    restoreDeletedDriveItemById: vi.fn(async (_driveItemId: string) => undefined),
+    restoreDeletedRemoteItemById: vi.fn(async (_driveItemId: string) => undefined),
     downloadFile: vi.fn(async (_vaultName: string, path: string) => {
       const content = input?.remoteFileContents?.[path];
       return content === undefined
@@ -1237,7 +1237,7 @@ export function makeHarness(input?: {
       }
       return byPath;
     }),
-    getDriveItemMetadata: vi.fn(async (_vaultName: string, path: string) => {
+    getRemoteItemMetadata: vi.fn(async (_vaultName: string, path: string) => {
       const item = findRemoteItemByPath(remoteItemState, path);
       if (item && changeNextParentVersion) {
         changeNextParentVersion = false;

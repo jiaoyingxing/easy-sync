@@ -60,6 +60,16 @@ export type FakeWebDavProfile =
   | "no-collection-etag"
   /** 服务器忽略 GET/HEAD 的 If-None-Match：条件读永远回 200。 */
   | "ignore-conditional-get"
+  /** 只认 If-Unmodified-Since：忽略 If-Match 与 RFC 4918 If 的 ETag 条件。 */
+  | "if-unmodified-since-only"
+  /** 只按 UTC 日比较 If-Unmodified-Since：同一日历日的任意旧时刻都接受。 */
+  | "if-unmodified-since-day-granularity"
+  /** 真正执行独占写锁与 lock token 校验的服务器。 */
+  | "lock-enforced"
+  /** 只回 Lock-Token，不拒绝无令牌写入的假锁服务器。 */
+  | "fake-lock"
+  /** lock-enforced 的偏差：PUT/DELETE 锁有效，但 MOVE 不检查锁令牌。 */
+  | "ignore-lock-on-move"
   /** 坚果云画像：请求过多时 503 + BlockedTemporarily XML。 */
   | "blocked-temporarily"
   /** 远端空间已满：写入（PUT／MKCOL）一律 507 Insufficient Storage。 */
@@ -104,7 +114,9 @@ export interface FakeWebDavRequest {
   readonly overwrite: string | null;
   readonly ifMatch: string | null;
   readonly ifNoneMatch: string | null;
+  readonly ifUnmodifiedSince: string | null;
   readonly ifHeader: string | null;
+  readonly lockToken: string | null;
   readonly authScheme: "Basic" | "Other" | null;
   status: number;
 }
@@ -136,6 +148,8 @@ export class FakeWebDavServer {
   private readonly initialProfiles: readonly FakeWebDavProfile[];
   private readonly resources = new Map<string, FakeWebDavResource>();
   private readonly ledger = new Map<string, MutationLedger>();
+  private readonly locks = new Map<string, string>();
+  private lockSequence = 0;
   /** Test-only forced MOVE failures keyed by decoded source path. */
   private readonly moveFailures = new Map<string, number>();
   private readonly sockets = new Set<Socket>();
@@ -185,6 +199,8 @@ export class FakeWebDavServer {
   reset(): void {
     this.resources.clear();
     this.ledger.clear();
+    this.locks.clear();
+    this.lockSequence = 0;
     this.moveFailures.clear();
     this.requests.length = 0;
     this.profiles = new Set(this.initialProfiles);
@@ -289,7 +305,9 @@ export class FakeWebDavServer {
       overwrite: header(request, "overwrite"),
       ifMatch: header(request, "if-match"),
       ifNoneMatch: header(request, "if-none-match"),
+      ifUnmodifiedSince: header(request, "if-unmodified-since"),
       ifHeader: header(request, "if"),
+      lockToken: header(request, "lock-token"),
       authScheme: authScheme(request),
       status: 0,
     };
@@ -335,8 +353,14 @@ export class FakeWebDavServer {
       case "MOVE":
         this.handleMove(response, record);
         return;
+      case "LOCK":
+        await this.handleLock(request, response, record);
+        return;
+      case "UNLOCK":
+        this.handleUnlock(response, record);
+        return;
       default:
-        this.respond(response, record, 405, { Allow: "PROPFIND, GET, HEAD, PUT, DELETE, MKCOL, MOVE" });
+        this.respond(response, record, 405, { Allow: "PROPFIND, GET, HEAD, PUT, DELETE, MKCOL, MOVE, LOCK, UNLOCK" });
     }
   }
 
@@ -577,6 +601,72 @@ export class FakeWebDavServer {
     this.respond(response, record, 201);
   }
 
+  private async handleLock(
+    request: IncomingMessage,
+    response: ServerResponse,
+    record: FakeWebDavRequest,
+  ): Promise<void> {
+    await readBody(request);
+    if (!this.profiles.has("lock-enforced") && !this.profiles.has("fake-lock")) {
+      this.respond(response, record, 405, {
+        Allow: "PROPFIND, GET, HEAD, PUT, DELETE, MKCOL, MOVE",
+      });
+      return;
+    }
+    const resource = this.resources.get(record.decodedPath);
+    if (!resource) {
+      this.respond(response, record, 404);
+      return;
+    }
+    if (resource.kind !== "file") {
+      this.respond(response, record, 405);
+      return;
+    }
+    if (this.locks.has(record.decodedPath)) {
+      this.respond(response, record, 423);
+      return;
+    }
+    const token = `opaquelocktoken:easysync-fake-${++this.lockSequence}`;
+    this.locks.set(record.decodedPath, token);
+    this.respond(
+      response,
+      record,
+      200,
+      {
+        "Content-Type": "application/xml; charset=utf-8",
+        "Lock-Token": `<${token}>`,
+      },
+      `<?xml version="1.0" encoding="utf-8"?><d:prop xmlns:d="DAV:"><d:lockdiscovery><d:activelock><d:locktoken><d:href>${token}</d:href></d:locktoken></d:activelock></d:lockdiscovery></d:prop>`,
+    );
+  }
+
+  private handleUnlock(
+    response: ServerResponse,
+    record: FakeWebDavRequest,
+  ): void {
+    if (!this.profiles.has("lock-enforced") && !this.profiles.has("fake-lock")) {
+      this.respond(response, record, 405, {
+        Allow: "PROPFIND, GET, HEAD, PUT, DELETE, MKCOL, MOVE",
+      });
+      return;
+    }
+    const current = this.locks.get(record.decodedPath);
+    if (current === undefined) {
+      this.respond(response, record, 409);
+      return;
+    }
+    const supplied = record.lockToken?.trim() ?? "";
+    const normalized = supplied.startsWith("<") && supplied.endsWith(">")
+      ? supplied.slice(1, -1)
+      : supplied;
+    if (normalized !== current) {
+      this.respond(response, record, 409);
+      return;
+    }
+    this.locks.delete(record.decodedPath);
+    this.respond(response, record, 204);
+  }
+
   private handleMove(response: ServerResponse, record: FakeWebDavRequest): void {
     if (this.profiles.has("no-move")) {
       this.respond(response, record, 405);
@@ -591,6 +681,16 @@ export class FakeWebDavServer {
     if (!source) {
       this.respond(response, record, 404);
       return;
+    }
+    if (this.profiles.has("lock-enforced") && !this.profiles.has("ignore-lock-on-move")) {
+      const activeLock = this.locks.get(record.decodedPath);
+      if (
+        activeLock !== undefined
+        && (record.ifHeader === null || !record.ifHeader.includes(`<${activeLock}>`))
+      ) {
+        this.respond(response, record, 423);
+        return;
+      }
     }
     if (record.destination === null) {
       this.respond(response, record, 400);
@@ -667,6 +767,12 @@ export class FakeWebDavServer {
       this.resources.set(destinationPath, source);
       this.touch(record.decodedPath, "move");
     }
+    for (const [path, token] of [...this.locks.entries()]) {
+      if (path === record.decodedPath || path.startsWith(`${record.decodedPath}/`)) {
+        this.locks.delete(path);
+        this.locks.set(`${destinationPath}${path.slice(record.decodedPath.length)}`, token);
+      }
+    }
     const moved = this.resources.get(destinationPath);
     this.respond(
       response,
@@ -680,9 +786,18 @@ export class FakeWebDavServer {
     record: FakeWebDavRequest,
     existing: FakeWebDavResource | undefined,
   ): number | null {
+    const lockToken = this.locks.get(record.decodedPath);
+    if (
+      this.profiles.has("lock-enforced")
+      && lockToken !== undefined
+      && (record.ifHeader === null || !record.ifHeader.includes(`<${lockToken}>`))
+    ) {
+      return 423;
+    }
     // `no-if-match` 表示服务器不认 ETag 条件头（If-Match 与 RFC 4918 If
     // 都不生效）；`if-header-only` 表示只认 RFC 4918 If，不认 If-Match。
     const ignoreIfMatch = this.profiles.has("no-if-match")
+      || this.profiles.has("if-unmodified-since-only")
       || (record.method === "DELETE" && this.profiles.has("ignore-delete-if-match"));
     if (!ignoreIfMatch) {
       if (!this.profiles.has("if-header-only") && record.ifMatch !== null) {
@@ -702,6 +817,22 @@ export class FakeWebDavServer {
         if (existing) return 412;
       } else if (existing && this.weakETagMatches(record.ifNoneMatch, existing)) {
         return 412;
+      }
+    }
+    if (
+      record.ifUnmodifiedSince !== null
+      && existing
+      && !this.profiles.has("no-if-match")
+    ) {
+      const since = Date.parse(record.ifUnmodifiedSince);
+      if (Number.isFinite(since)) {
+        if (this.profiles.has("if-unmodified-since-day-granularity")) {
+          const modifiedDay = Math.floor(existing.lastModified.getTime() / 86_400_000);
+          if (modifiedDay > Math.floor(since / 86_400_000)) return 412;
+        } else {
+          const modifiedSecond = Math.floor(existing.lastModified.getTime() / 1000) * 1000;
+          if (modifiedSecond > since) return 412;
+        }
       }
     }
     return null;

@@ -13,12 +13,13 @@
  * 本模块只做分类，不发请求，也不重试。
  */
 import { RemoteError, RemoteErrorType } from "../../remote/errors";
+import { parseRetryAfterValue } from "../../retry-after";
 import { findChild, parseXml, XmlParseError } from "../xml";
 
 /** 重试指令。`after-auth-refresh` 表示先刷新临时凭据再重试一次。 */
 export type S3RetryDirective = "none" | "backoff" | "respect-retry-after" | "after-auth-refresh";
 
-export interface S3ErrorClassification {
+interface S3ErrorClassification {
   readonly type: RemoteErrorType;
   /** S3 错误码；没有响应体时为空串。 */
   readonly code: string;
@@ -29,7 +30,7 @@ export interface S3ErrorClassification {
   readonly message: string;
 }
 
-export interface S3ErrorResponseInput {
+interface S3ErrorResponseInput {
   readonly status: number;
   readonly bodyText?: string;
   readonly headers?: Readonly<Record<string, string>>;
@@ -146,13 +147,13 @@ export function parseRetryAfterMs(
   value: string | null | undefined,
   now: Date = new Date(),
 ): number | undefined {
-  if (!value) return undefined;
-  const trimmed = value.trim();
-  if (trimmed.length === 0) return undefined;
-  if (/^\d+$/.test(trimmed)) return Number.parseInt(trimmed, 10) * 1000;
-  const at = Date.parse(trimmed);
-  if (!Number.isFinite(at)) return undefined;
-  return Math.max(0, at - now.getTime());
+  const parsed = parseRetryAfterValue(value, {
+    seconds: "digits",
+    httpDate: true,
+  });
+  if (parsed === null) return undefined;
+  if (parsed.kind === "seconds") return parsed.seconds * 1000;
+  return Math.max(0, parsed.atMs - now.getTime());
 }
 
 /** 响应头不区分大小写。 */

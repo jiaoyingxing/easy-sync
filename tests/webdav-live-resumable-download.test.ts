@@ -291,11 +291,13 @@ describe.skipIf(liveConfig === null)("live WebDAV resumable download (OpenList)"
       expect(result.hash).toBe(sourceHash);
       expect(progress[0]).toEqual([chunk, total]);
       expect(progress.at(-1)).toEqual([total, total]);
-      // provider 成功后只删侧车，`.part` 留给执行器提交。
+      // provider 成功后保留 `.part` 与侧车，交给执行器真正落位后清理。
       expect((await stat(localPath)).size).toBe(total);
       expect(
         createHash("sha256").update(await readFile(localPath)).digest("hex"),
       ).toBe(sourceHash);
+      expect(await fileExists(sidecarPath)).toBe(true);
+      await second.provider.resumableDownload.cleanupResumeSidecar?.(localPath, adapter);
       expect(await fileExists(sidecarPath)).toBe(false);
 
       const hashMatched = result.hash === sourceHash;

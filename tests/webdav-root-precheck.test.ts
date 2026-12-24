@@ -1,17 +1,18 @@
 /**
- * S3 根目录只读预检：三档结论（用户 2026-11-23 拍板 Q2A，不做「接管已有内容」）。
+ * S3 根目录只读预检：放行／拒绝结论（用户 2026-11-23 拍板 Q2A，不做「接管已有内容」）。
  *
- * 这一层只判**保存那一刻**该不该放行，不写任何远端状态。真正的安全闸仍在
- * 同步引导里（`ensureWebDavScopeMarker`＋`WebDavRuntimeNeedsConfirmationError`）。
+ * 这一层只判**保存那一刻**该不该放行，不写任何远端状态。无法验证同样拒绝
+ * 保存；本轮没有确认入口，不能把问题拖到同步轮变成「已连接但每轮失败」。
  *
  * 用假传输（按 method／path 路由）验证四处：
  * 1. 自己以前用过（标记身份与库名都对上）→ 放行；
  * 2. 全新但非空 → 拒绝（提示换空文件夹）；
  * 3. 被别的库占用 → 拒绝（并说明是别的库）；
- * 4. 预检执行失败 → 返回 null（＝没结论，照常保存，不把加固变成门槛）。
+ * 4. 预检执行失败／列表不完整／非 207 → unverifiable（拒绝保存）。
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { precheckWebDavRoot } from "../src/cloud/webdav-root-precheck";
+import { WebDavClientScopeIo } from "../src/providers/webdav/webdav-scope-io";
 import type {
   WebDavHttpRequest,
   WebDavHttpResponse,
@@ -21,6 +22,7 @@ import {
   buildWebDavScopeFields,
   buildWebDavScopeId,
   serializeWebDavScopeMarker,
+  webDavScopeFieldsToSyncScope,
 } from "../src/providers/webdav/webdav-scope";
 
 const COORDINATES = {
@@ -59,6 +61,8 @@ interface FakeRemote {
   readonly marker?: string;
   /** 让所有请求直接失败（模拟网络／服务器不支持）。 */
   readonly failAll?: boolean;
+  /** 根集合 PROPFIND 返回非 207（模拟服务器不支持 Depth 1）。 */
+  readonly rootListingStatus?: number;
 }
 
 const ROOT = "/EasySync";
@@ -101,6 +105,13 @@ function transport(remote: FakeRemote): WebDavTransport {
         };
       }
       if (isRoot) {
+        if (remote.rootListingStatus !== undefined) {
+          return {
+            status: remote.rootListingStatus,
+            headers: {},
+            body: new ArrayBuffer(0),
+          };
+        }
         return {
           status: 207,
           headers: { "content-type": "application/xml" },
@@ -138,6 +149,17 @@ async function markerFor(
     scopeId,
     createdAt: "2026-11-01T00:00:00.000Z",
   });
+}
+
+async function localScopeFor(
+  coordinates: { url: string; username: string; rootPrefix: string },
+) {
+  const fields = await buildWebDavScopeFields({
+    endpoint: new URL(coordinates.url).origin,
+    rootPath: `/${coordinates.rootPrefix}`,
+    username: coordinates.username,
+  });
+  return webDavScopeFieldsToSyncScope(fields);
 }
 
 describe("S3 根目录只读预检", () => {
@@ -263,9 +285,36 @@ describe("S3 根目录只读预检", () => {
     expect(verdict).toEqual({ action: "refuse", kind: "other-vault" });
   });
 
-  it("同一个库名但换了地址或账号（接管态）：按「已经有内容」拒绝", async () => {
-    // 本轮的边界（用户拍板 Q2A）：不做「接管已有内容」的同意通路，所以这一档
-    // 与「全新非空」同归为「请换一个空文件夹」，而不是静默接管别人的内容。
+  it("本机仓库改名（同 scope、库名变了、本地有这份根的状态）：放行", async () => {
+    const verdict = await precheckWebDavRoot({
+      coordinates: COORDINATES,
+      password: "pw",
+      vaultName: VAULT_NAME,
+      transport: transport({
+        marker: await markerFor("OldVaultName", COORDINATES),
+        rootEntries: [{ path: "/EasySync/note.md", isFolder: false }],
+      }),
+      localScope: await localScopeFor(COORDINATES),
+    });
+    expect(verdict).toEqual({ action: "allow", kind: "own" });
+  });
+
+  it("同 scope 但本地没有这份根的提交 state：仍按别的仓库拒绝", async () => {
+    const verdict = await precheckWebDavRoot({
+      coordinates: COORDINATES,
+      password: "pw",
+      vaultName: VAULT_NAME,
+      transport: transport({
+        marker: await markerFor("OldVaultName", COORDINATES),
+      }),
+      localScope: null,
+    });
+    expect(verdict).toEqual({ action: "refuse", kind: "other-vault" });
+  });
+
+  it("同一个库名但换了地址或账号（接管态）：单独归 takeover-required", async () => {
+    // 本轮的边界（用户拍板 Q2A）：不做接管确认，也不能把旧配置记录冒充成
+    // 「已经有内容」；用户需要恢复原配置或换空文件夹。
     const verdict = await precheckWebDavRoot({
       coordinates: COORDINATES,
       password: "pw",
@@ -277,20 +326,57 @@ describe("S3 根目录只读预检", () => {
         }),
       }),
     });
-    expect(verdict).toEqual({
-      action: "refuse",
-      kind: "existing-content",
-      entryCount: 0,
-    });
+    expect(verdict).toEqual({ action: "refuse", kind: "takeover-required" });
   });
 
-  it("预检执行失败：返回 null（照常保存，不把加固变成门槛）", async () => {
+  it("预检执行失败（网络异常）：拒绝保存为 unverifiable", async () => {
     const verdict = await precheckWebDavRoot({
       coordinates: COORDINATES,
       password: "pw",
       vaultName: VAULT_NAME,
       transport: transport({ failAll: true }),
     });
-    expect(verdict).toBeNull();
+    expect(verdict).toEqual({ action: "refuse", kind: "unverifiable" });
+  });
+
+  it("根列表非 207：拒绝保存为 unverifiable", async () => {
+    const verdict = await precheckWebDavRoot({
+      coordinates: COORDINATES,
+      password: "pw",
+      vaultName: VAULT_NAME,
+      transport: transport({ rootListingStatus: 405 }),
+    });
+    expect(verdict).toEqual({ action: "refuse", kind: "unverifiable" });
+  });
+
+  it("marker 读不出（内容损坏）：拒绝保存为 unverifiable", async () => {
+    const verdict = await precheckWebDavRoot({
+      coordinates: COORDINATES,
+      password: "pw",
+      vaultName: VAULT_NAME,
+      transport: transport({ marker: "{not-json" }),
+    });
+    expect(verdict).toEqual({ action: "refuse", kind: "unverifiable" });
+  });
+
+  it("根列表被截断：归 unverifiable，有可见条目也不冒充已有内容", async () => {
+    const listSpy = vi
+      .spyOn(WebDavClientScopeIo.prototype, "list")
+      .mockResolvedValue({
+        status: 207,
+        entries: [{ path: "/EasySync/a.md", isCollection: false, size: 1 }],
+        complete: false,
+      });
+    try {
+      const verdict = await precheckWebDavRoot({
+        coordinates: COORDINATES,
+        password: "pw",
+        vaultName: VAULT_NAME,
+        transport: transport({}),
+      });
+      expect(verdict).toEqual({ action: "refuse", kind: "unverifiable" });
+    } finally {
+      listSpy.mockRestore();
+    }
   });
 });

@@ -137,20 +137,14 @@ function attachLiveOneDriveSession(plugin: EasySyncPlugin, behavior: {
   const detectRemotelySaveRepository = vi.fn().mockResolvedValue(
     behavior.detectRs ?? false,
   );
-  const detectExistingEasySyncRepositories = vi.fn().mockResolvedValue({
-    kind: "none",
-    repositories: [],
-  });
   plugin.onedrive = {
     setAbortSignal: vi.fn(),
     ensureDriveAvailable,
     detectRemotelySaveRepository,
-    detectExistingEasySyncRepositories,
   } as never;
   return {
     ensureDriveAvailable,
     detectRemotelySaveRepository,
-    detectExistingEasySyncRepositories,
   };
 }
 
@@ -199,7 +193,6 @@ describe("cloud inquiry and verification gates follow the active cloud", () => {
     // 询问一台没有在用的云端＝串线：既不该发，检测失败也不该挡死首同步。
     expect(onedrive.ensureDriveAvailable).not.toHaveBeenCalled();
     expect(onedrive.detectRemotelySaveRepository).not.toHaveBeenCalled();
-    expect(onedrive.detectExistingEasySyncRepositories).not.toHaveBeenCalled();
     expect(dispatchSyncRun).toHaveBeenCalledTimes(1);
     expect(dispatchSyncRun).toHaveBeenCalledWith(
       expect.objectContaining({ mode: "first" }),
@@ -258,7 +251,6 @@ describe("cloud inquiry and verification gates follow the active cloud", () => {
 
     // 登录的是未被使用的云端：一次性提示不该替它发问。
     expect(onedrive.detectRemotelySaveRepository).not.toHaveBeenCalled();
-    expect(onedrive.detectExistingEasySyncRepositories).not.toHaveBeenCalled();
     expect(show).not.toHaveBeenCalled();
   });
 

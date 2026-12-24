@@ -91,6 +91,21 @@ export const EMPTY_CLOUD_SETTINGS: CloudSettingsV1 = {
   webdav: null,
 };
 
+/**
+ * 保存 WebDAV 连接记录时的活动云端规则：清空连接就把活动云端退回 OneDrive；
+ * 保存或测试一份连接本身不切换活动云端，切换只由测试通过后的显式动作完成
+ * （F3-c/A8）。调用方只负责保存与回滚，不再各写一遍这条规则。
+ */
+export function withSavedWebDavConnection(
+  previous: CloudSettingsV1,
+  connection: WebDavCloudConnectionV1 | null,
+): CloudSettingsV1 {
+  return {
+    provider: connection === null ? "onedrive" : previous.provider,
+    webdav: connection,
+  };
+}
+
 /** 失败类别 → i18n key 后缀；界面层按此取现役中性句子。 */
 const CLOUD_FAILURE_KIND_KEYS: Readonly<
   Record<CloudConnectionFailureKind, string>

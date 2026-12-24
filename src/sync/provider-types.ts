@@ -1,5 +1,5 @@
 /**
- * SyncProvider 合同的数据形状（provider-neutral 家，2026-11-29 迁入）。
+ * SyncProviderV2 合同的数据形状（provider-neutral 家，2026-11-29 迁入）。
  *
  * 这些形状由引擎↔云端唯一插座（`sync-provider.ts`）消费，OneDrive、WebDAV、
  * S3 三个实现各自映射：字段语义是「引擎需要的远端事实」，不再住在 OneDrive

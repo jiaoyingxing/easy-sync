@@ -340,11 +340,62 @@ export function applyScopeToggleRow(
     });
 }
 
-/** 社区插件范围缓存（跨行共享；进入范围页后台加载一次）。 */
-const scopeInventoryCache = new WeakMap<
-  EasySyncPlugin,
-  CommunityPluginInventoryItem[]
->();
+interface ScopeInventoryCache {
+  revision: number;
+  items: CommunityPluginInventoryItem[] | null;
+  pending: Promise<CommunityPluginInventoryItem[]> | null;
+}
+
+/** 社区插件范围缓存：按主插件的库存 revision 失效，并合并同一 revision 的加载。 */
+const scopeInventoryCache = new WeakMap<EasySyncPlugin, ScopeInventoryCache>();
+
+function scopeInventoryEntry(plugin: EasySyncPlugin): ScopeInventoryCache {
+  const revision = plugin.getCommunityPluginInventoryRevision();
+  const cached = scopeInventoryCache.get(plugin);
+  if (cached && cached.revision === revision) return cached;
+  const entry: ScopeInventoryCache = {
+    revision,
+    items: null,
+    pending: null,
+  };
+  scopeInventoryCache.set(plugin, entry);
+  return entry;
+}
+
+function readyScopeInventory(
+  plugin: EasySyncPlugin,
+): CommunityPluginInventoryItem[] | null {
+  const entry = scopeInventoryEntry(plugin);
+  if (entry.items !== null) return entry.items;
+  void loadScopeInventory(plugin).catch(() => {
+    // 清单加载失败：保持 chip 隐藏（与弹框同口径，错误由管理面承接）。
+  });
+  return null;
+}
+
+function loadScopeInventory(
+  plugin: EasySyncPlugin,
+): Promise<CommunityPluginInventoryItem[]> {
+  const entry = scopeInventoryEntry(plugin);
+  if (entry.items !== null) return Promise.resolve(entry.items);
+  if (entry.pending === null) {
+    const revision = entry.revision;
+    entry.pending = plugin.getCommunityPluginInventory().then(
+      (items) => {
+        if (entry.revision === revision) {
+          entry.items = items;
+          entry.pending = null;
+        }
+        return items;
+      },
+      (error: unknown) => {
+        if (entry.revision === revision) entry.pending = null;
+        throw error;
+      },
+    );
+  }
+  return entry.pending;
+}
 
 function isScopeParticipationEnabled(
   plugin: EasySyncPlugin,
@@ -381,14 +432,12 @@ export function applyCommunityPluginScopeRow(
   };
 
   const computeChipText = (): string => {
-    const inventory = scopeInventoryCache.get(plugin);
-    if (!inventory) {
-      void plugin.getCommunityPluginInventory().then((items) => {
-        scopeInventoryCache.set(plugin, items);
-        renderChip();
-      }).catch(() => {
-        // 清单加载失败：保持 chip 隐藏（与弹框同口径，错误由管理面承接）。
-      });
+    const inventory = readyScopeInventory(plugin);
+    if (inventory === null) {
+      void loadScopeInventory(plugin).then(
+        () => renderChip(),
+        () => undefined,
+      );
       return "";
     }
     const cleaned = plugin.getCommunityPluginCloudCleanupMarkers();
@@ -452,7 +501,10 @@ export function applyCommunityPluginScopeRow(
           new ConfigSyncModal(
             plugin,
             column === "files" ? "community-plugin-files" : "community-plugin-data",
-            () => renderChip(),
+            () => {
+              scopeInventoryCache.delete(plugin);
+              renderChip();
+            },
           ).open();
         });
       button.buttonEl.addClass("clickable-icon");
@@ -486,11 +538,9 @@ export function applyCommunityPluginScopeRow(
               await plugin.updateCommunityPluginFilesScope(value);
               return;
             }
-            let inventory = scopeInventoryCache.get(plugin) ?? [];
-            if (value && !scopeInventoryCache.has(plugin)) {
-              inventory = await plugin.getCommunityPluginInventory();
-              scopeInventoryCache.set(plugin, inventory);
-            }
+            const inventory = value
+              ? await loadScopeInventory(plugin)
+              : readyScopeInventory(plugin) ?? [];
             const knownPluginIds = inventory
               .filter((item) =>
                 isScopeParticipationEnabled(plugin, item.id, "files")
@@ -545,6 +595,7 @@ export function applyCommunityPluginScopeRow(
           } catch (error) {
             noticeForSyncPathSettingsError(plugin, error);
           } finally {
+            scopeInventoryCache.delete(plugin);
             pending = null;
             busy = false;
             refreshRow();
@@ -1034,7 +1085,7 @@ export function renderStatusIconLegendRow(
 }
 
 /**
- * S4 维护页「实验性」组：局域网加速开关。开关只改下载字节来源，默认关；
+ * S4 维护页「实验性」组：局域网加速开关。开关只改下载字节来源，默认开（实验性保留）；
  * 关掉后已注入的 dev 下载源也不会被使用（运行时门在客户端与执行器各一道）。
  */
 export function applyLanAccelerationRow(

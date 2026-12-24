@@ -64,15 +64,8 @@ interface ConflictRemoteDownloader {
 
 type ConflictRemoteSourcePlugin = Pick<
   EasySyncPlugin,
-  "activeCloudReadiness" | "onedrive"
-> & {
-  /** WebDAV runtime handle owned by the assembly root. It is read
-   *  structurally because no public getter is exposed yet; invalidating the
-   *  runtime clears it, so it is always the live provider once connected. */
-  webdavRuntime?: {
-    peek(): { provider?: ConflictRemoteDownloader } | null;
-  } | null;
-};
+  "activeCloudReadiness" | "onedrive" | "activeWebDavConflictReadProvider"
+>;
 
 /**
  * Resolve the content-read port for the active cloud.
@@ -88,7 +81,7 @@ export function resolveConflictRemoteDownloader(
   plugin: ConflictRemoteSourcePlugin,
 ): ConflictRemoteDownloader | null {
   if (plugin.activeCloudReadiness().provider === "webdav") {
-    return plugin.webdavRuntime?.peek()?.provider ?? null;
+    return plugin.activeWebDavConflictReadProvider();
   }
   return plugin.onedrive ?? null;
 }
@@ -511,10 +504,10 @@ export class ConflictDetailModal extends FileComparisonModal {
 
     loadingEl.setText(t("conflictDetail.fetchingRemote"));
     const vaultName = this.plugin.app.vault.getName();
-    // `EasySyncPlugin` keeps its WebDAV runtime private; the resolver reads it
-    // structurally through this narrow view instead of widening main's API.
+    // The resolver consumes only the public active-cloud read port; the
+    // WebDAV runtime stays private to the assembly root.
     const remoteDownloader = resolveConflictRemoteDownloader(
-      this.plugin as unknown as ConflictRemoteSourcePlugin,
+      this.plugin,
     );
     if (!remoteDownloader) {
       throw new Error("Active cloud has no content read port for conflict detail");
@@ -774,9 +767,9 @@ export class ConflictDetailModal extends FileComparisonModal {
         getConfigDir(this.plugin.app.vault),
         this.plugin.manifest.id,
       ),
-      oneDrive: this.plugin.activeCloudReadiness().provider === "onedrive",
+      provider: this.plugin.activeCloudReadiness().provider,
       // Cross-path identity conflict: keep-both only retires the tracking
-      // identity, so it does not depend on the OneDrive copy path.
+      // identity, so it does not depend on the ordinary copy providers.
       identityMovedTo: Boolean(this.item.identityMovedTo),
     });
     const alternativeAction = offerKeepBoth

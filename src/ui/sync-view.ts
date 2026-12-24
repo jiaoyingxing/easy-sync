@@ -26,6 +26,18 @@ import {
 } from "./vault-rename-row";
 import { renderMissingCloudRepositorySection } from "./cloud-repo-missing";
 import { releasePageUrl } from "../update-notes";
+import {
+  findNativeDrawerBottomAnchor,
+  registerHostNativeViewActions,
+  renderLegacySyncViewToolbar,
+  updateNativeHistoryButtonPresentation,
+  updateToolbarCollapseButton,
+  usesHostNativeViewActions,
+  type SyncViewToolbarActionHandlers,
+  type SyncViewToolbarLabels,
+} from "./sync-view-toolbar";
+import { countOmittedSyncHistorySuccessfulFiles, formatSyncHistoryCounts } from "./sync-view-history";
+export { countOmittedSyncHistorySuccessfulFiles, formatSyncHistoryCounts } from "./sync-view-history";
 import type EasySyncPlugin from "../main";
 import type { CommunityPluginAdoptionRow } from "../main";
 import { SyncActionType } from "../sync/types";
@@ -49,7 +61,6 @@ import {
   type FileProgress,
   isAnySyncActivityRunning,
   isPreExecutionSyncPhase,
-  isSuccessfulFileProgress,
   resolveRoundProgressCurrent,
   type RemoteScopeRecoveryVerificationProgress,
   type SyncProgressState,
@@ -105,7 +116,7 @@ import {
   shouldAutoSettleIdenticalRecovery,
   type MutationRecoveryDisplayState,
 } from "./mutation-recovery-presentation";
-import { formatSyncHistoryMeta, resolveSyncHistoryDisplayTimeMs, resolveSyncPendingAttentionCounts } from "./sync-result-presentation";
+import { formatSyncHistoryMeta, resolveSyncHistoryDisplayTimeMs } from "./sync-result-presentation";
 import type { LocalOnlyEntryRowV1 } from "../sync/local-only-copies";
 import { parseCommunityPluginBundlePath } from "../sync/community-plugin-bundle";
 import { collectLocalDeleteDecisionCoveredPaths } from "../sync/local-delete-decision";
@@ -1399,50 +1410,6 @@ export function buildSyncPlanDisplayGroups(
     .map(({ order: _order, ...group }) => group);
 }
 
-export function formatSyncHistoryCounts(
-  entry: SyncHistoryEntry,
-  t: (key: string) => string,
-): string {
-  const pending = resolveSyncPendingAttentionCounts(
-    entry.conflicts,
-    entry.files,
-    // New history entries carry the executor's direct split; legacy entries
-    // omit it and keep the retained-row inference.
-    entry.remoteDeletePending,
-  );
-  const values: Array<[keyof LocaleStrings, number]> = [
-    ["syncAction.group.upload", entry.uploaded],
-    ["syncAction.group.download", entry.downloaded],
-    ["syncAction.summary.fileMoves", entry.filesMoved ?? 0],
-    ["syncAction.summary.foldersCreated", entry.foldersCreated ?? 0],
-    ["syncAction.summary.foldersMoved", entry.foldersMoved ?? 0],
-    ["syncAction.summary.foldersDeleted", entry.foldersDeleted ?? 0],
-    ["syncAction.summary.filesDeleted", entry.deleted],
-    ["syncAction.group.conflict", pending.conflicts],
-    ["syncAction.summary.remoteDeletesPending", pending.remoteDeletes],
-    ["syncAction.summary.deferred", entry.deferred ?? 0],
-    ["syncAction.summary.skipped", entry.skipped],
-    ["syncAction.summary.errors", entry.errors],
-  ];
-  return values
-    .filter(([, count]) => count > 0)
-    .map(([key, count]) => `${t(key)} ${count}`)
-    .join(t("general.listSeparator"));
-}
-
-export function countOmittedSyncHistorySuccessfulFiles(
-  entry: SyncHistoryEntry,
-): number {
-  const successfulActionTotal = entry.uploaded + entry.downloaded
-    + (entry.filesMoved ?? 0) + (entry.foldersCreated ?? 0)
-    + (entry.foldersMoved ?? 0) + (entry.foldersDeleted ?? 0)
-    + entry.deleted;
-  const retainedSuccessfulTotal = entry.files
-    .filter(isSuccessfulFileProgress)
-    .length;
-  return Math.max(0, successfulActionTotal - retainedSuccessfulTotal);
-}
-
 export function resolveFileProgressPresentation(
   file: Pick<FileProgress, "path" | "sourcePath" | "status" | "actionType">,
 ): { icon: string; labelKey: keyof LocaleStrings | null } {
@@ -1912,6 +1879,9 @@ export class EasySyncSyncView extends ItemView {
   // 记住用户收起过它，否则正文重建会让它弹开）。
   private planGroupExpandedState = new Map<SyncActionGroup, boolean>();
   private collapseToggleButtonEl: HTMLButtonElement | null = null;
+  private nativeHistoryButtonEl: HTMLButtonElement | null = null;
+  private nativeCollapseButtonEl: HTMLButtonElement | null = null;
+  private nativeToolbarRegistered = false;
   private renderedBodyMode: SyncViewBodyMode = "idle";
   /** Latest round stopped before ordinary planning; folder decision rows are
    *  still from an older plan and must say so instead of implying this round
@@ -2137,6 +2107,8 @@ export class EasySyncSyncView extends ItemView {
       this.handlePlanViewportScroll,
       true,
     );
+    this.contentEl.removeClass("is-idle-shift");
+    this.contentEl.removeClass("is-idle-return");
   }
 
   private readonly handlePathLayoutToggle = (event: Event): void => {
@@ -2478,6 +2450,8 @@ export class EasySyncSyncView extends ItemView {
       preservedContentScrollTop,
       preservedHostScrollTop,
     } = args;
+    const useNativeViewActions = this.usesNativeViewActionMenu();
+    if (useNativeViewActions) this.ensureNativeToolbarActions();
     this.planVirtualRenderers.clear();
     if (this.planViewportFrameId !== null) {
       compatCancelAnimationFrame(this.planViewportFrameId);
@@ -2500,17 +2474,30 @@ export class EasySyncSyncView extends ItemView {
     this.currentFileTextEl = null;
     this.currentByteProgressEl = null;
     this.statusDetailMode = null;
-    this.collapseToggleButtonEl = null;
+    this.collapseToggleButtonEl = useNativeViewActions
+      ? this.nativeCollapseButtonEl
+      : null;
     // A full body rebuild detaches the inline update-notes DOM; unload its
     // markdown children with it. The next update row mounts fresh ones.
     this.clearUpdateNotesRenderChildren();
+    const hadView = container.hasClass("easy-sync-view");
+    const wasIdleEmpty = hadView && container.hasClass("is-idle-empty");
+    const idleEmpty = bodyMode === "idle" && !this.historyExpanded && !isRunning && !statusState.syncEntryInProgress;
+    const idleEmptyChanged = hadView && wasIdleEmpty !== idleEmpty;
     container.empty();
     container.addClass("easy-sync-view");
+    container.toggleClass("is-idle-empty", idleEmpty);
+    // 去程/回程用不同动画名，方向切换必能重新触发；普通重建不动类名。
+    if (idleEmptyChanged) {
+      container.removeClass("is-idle-shift");
+      container.removeClass("is-idle-return");
+      container.addClass(idleEmpty ? "is-idle-return" : "is-idle-shift");
+    }
     this.lastRunStalled = resolveLastRunStalled(
       syncState?.syncHistory ?? [],
     );
 
-    this.renderToolbar(container);
+    if (!useNativeViewActions) this.renderToolbar(container);
     this.renderStatusPanel(container, statusState);
     const content = container.createDiv("easy-sync-view-content");
 
@@ -2597,6 +2584,10 @@ export class EasySyncSyncView extends ItemView {
     this.applyHistoryRevealOpenState();
     this.planRowHeights.clear();
     this.planRowLayoutRevision += 1;
+    updateNativeHistoryButtonPresentation(
+      this.nativeHistoryButtonEl,
+      this.historyExpanded,
+    );
     this.updateCollapseTogglePresentation();
     this.schedulePlanViewportRender();
     if (preservedContentScrollTop !== null) {
@@ -3456,31 +3447,68 @@ export class EasySyncSyncView extends ItemView {
     this.render();
   }
 
-  private renderToolbar(container: HTMLElement): void {
+  private toolbarLabels(): SyncViewToolbarLabels {
     const t = this.plugin.i18n.t.bind(this.plugin.i18n);
-    const toolbar = container.createDiv("nav-header");
-    const buttons = toolbar.createDiv("nav-buttons-container");
+    return {
+      history: t("syncView.history.title"),
+      settings: t("syncView.openSettings"),
+      openScopeManage: t("syncView.openScopeManage"),
+      expandAll: t("syncView.expandAll"),
+      collapseAll: t("syncView.collapseAll"),
+    };
+  }
 
-    this.createIconButton(buttons, "history", t("syncView.history.title"), () => {
-      // 用户亲手开关历史即接管：本次显式展开不再强撑。
-      this.historyExpanded = !this.historyExpanded;
-      this.historyRevealEntryId = null;
-      this.render();
-    }, this.historyExpanded);
-    this.createIconButton(buttons, "settings", t("syncView.openSettings"), () => {
-      this.plugin.openPluginSettings();
-    });
-    // 管理入口浅化（切片 4）：范围管理弹框直达，保持设置页现状。
-    this.createIconButton(
-      buttons,
-      "sliders-horizontal",
-      t("syncView.openScopeManage"),
-      () => {
-        new ConfigSyncModal(this.plugin).open();
+  private toolbarActionHandlers(): SyncViewToolbarActionHandlers {
+    return {
+      onHistory: () => this.toggleHistoryExpandedFromToolbar(),
+      onSettings: () => this.plugin.openPluginSettings(),
+      onOpenScopeManage: () => { new ConfigSyncModal(this.plugin).open(); },
+      onToggleAllDetails: () => this.toggleAllDetailsFromToolbar(),
+    };
+  }
+
+  private renderToolbar(container: HTMLElement): void {
+    this.collapseToggleButtonEl = renderLegacySyncViewToolbar(
+      container,
+      this.toolbarLabels(),
+      {
+        historyExpanded: this.historyExpanded,
+        expand: this.shouldExpandAllDetails(),
       },
-    );
+      this.toolbarActionHandlers(),
+    ).collapse;
+  }
 
-    this.renderCollapseToggle(buttons);
+  private usesNativeViewActionMenu(): boolean {
+    return usesHostNativeViewActions(
+      this.app,
+      this.platformFacts?.isMobile ?? false,
+    );
+  }
+
+  /** Register the four sidebar actions through the public ItemView API when
+   *  the native mobile interface is active; the host owns the More menu. */
+  private ensureNativeToolbarActions(): void {
+    if (this.nativeToolbarRegistered) return;
+    const buttons = registerHostNativeViewActions(
+      (icon, title, callback) => this.addAction(icon, title, callback),
+      this.toolbarLabels(),
+      this.shouldExpandAllDetails(),
+      this.toolbarActionHandlers(),
+    );
+    this.nativeHistoryButtonEl = buttons.history;
+    this.nativeCollapseButtonEl = buttons.collapse;
+    this.collapseToggleButtonEl = buttons.collapse;
+    this.nativeToolbarRegistered = true;
+    updateNativeHistoryButtonPresentation(buttons.history, this.historyExpanded);
+    this.updateCollapseTogglePresentation();
+  }
+
+  private toggleHistoryExpandedFromToolbar(): void {
+    // 用户亲手开关历史即接管：本次显式展开不再强撑。
+    this.historyExpanded = !this.historyExpanded;
+    this.historyRevealEntryId = null;
+    this.render();
   }
 
   /** Passive connection-speed reading. Mobile: a compact fixed chip pinned
@@ -3514,33 +3542,39 @@ export class EasySyncSyncView extends ItemView {
     }
   }
 
-  /** Pin the mobile chip directly above the buttons row, wherever the host
-   *  currently places that row (bottom action bar on narrow phones, top of
-   *  the drawer in wide layouts): measure the row's live position and set
-   *  the chip's leaf-relative `top` from it. Layout-agnostic by
-   *  construction — no per-layout CSS guessing. */
+  /** Pin the mobile chip above the host's live bottom controls, wherever the
+   *  host places them: the legacy in-page buttons row, or the native bottom
+   *  strip that reserves the safe area under the native sidebar bar. Measure
+   *  the live position and set the chip's leaf-relative `top` from it. */
   private positionTransferRateFooter(indicator: HTMLElement): void {
-    const buttons = this.contentEl.querySelector<HTMLElement>(
-      ".nav-buttons-container",
-    );
-    if (!buttons) return; // nothing to measure yet — stay anchor-pending
-    const buttonsRect = buttons.getBoundingClientRect();
+    const anchor = this.findTransferRateAnchor();
+    if (!anchor) return; // nothing to measure yet — stay anchor-pending
+    const anchorRect = anchor.getBoundingClientRect();
     const containerRect = this.contentEl.getBoundingClientRect();
     // The first successful measurement clears the pending-invisible state;
     // from here on only a genuinely off-screen row hides the chip.
     indicator.removeClass("is-anchor-pending");
     const offScreen =
-      buttonsRect.bottom < containerRect.top
-      || buttonsRect.top > containerRect.bottom;
+      anchorRect.bottom < containerRect.top
+      || anchorRect.top > containerRect.bottom;
     indicator.toggleClass("is-hidden", offScreen);
     if (offScreen) return;
     indicator.style.setProperty(
       "--transfer-rate-top",
       `${Math.max(
         0,
-        Math.round(buttonsRect.top - containerRect.top - indicator.offsetHeight - 4),
+        Math.round(anchorRect.top - containerRect.top - indicator.offsetHeight - 4),
       )}px`,
     );
+  }
+
+  private findTransferRateAnchor(): HTMLElement | null {
+    const buttons = this.contentEl.querySelector<HTMLElement>(
+      ".nav-buttons-container",
+    );
+    if (buttons) return buttons;
+    if (!this.usesNativeViewActionMenu()) return null;
+    return findNativeDrawerBottomAnchor(this.contentEl);
   }
 
   private transferRatePositionFrameId: number | null = null;
@@ -3721,33 +3755,26 @@ export class EasySyncSyncView extends ItemView {
     }
   }
 
-  private renderCollapseToggle(container: HTMLElement): void {
-    const t = this.plugin.i18n.t.bind(this.plugin.i18n);
-    const shouldExpand = this.shouldExpandAllDetails();
-    const icon = shouldExpand ? "chevrons-up-down" : "chevrons-down-up";
-    const label = shouldExpand ? t("syncView.expandAll") : t("syncView.collapseAll");
-
-    this.collapseToggleButtonEl = this.createIconButton(container, icon, label, () => {
-      const expand = this.shouldExpandAllDetails();
-      // 一次用户动作同时覆盖计划面与待处理面：两处共用同一份会话级覆盖，
-      // 新出现的可展开项（含下一轮新计划）都服从它。
-      this.sessionOverride = expand ? "expanded" : "collapsed";
-      // 工具栏批量手势是更强的用户接管：撤销本次显式展开；展开时也清掉
-      // 用户逐轮收起的记忆，让「全部展开」真正铺开所有轮次。
-      this.historyRevealEntryId = null;
-      if (expand) this.historyRevealCollapsedIds.clear();
-      this.planGroupExpandedState.clear();
-      // 工具栏是全局手势：行级记忆也一并清空。否则行级选择会压过这次显式
-      // 选择，换窗重挂后部分行回到旧状态，按钮看起来失灵／混合（2026-10-29 现场）。
-      this.planRowExpandedState.clear();
-      // The recovery-file disclosure is a row-level gesture too: an explicit
-      // bulk expand/collapse overrides it, so drop the old gesture memory and
-      // let the new session override decide on the next rebuild.
-      this.recoveryDetailsUserSet = false;
-      this.recoveryDetailsOpen = false;
-      this.toggleAllDetails();
-      this.updateCollapseTogglePresentation();
-    });
+  private toggleAllDetailsFromToolbar(): void {
+    const expand = this.shouldExpandAllDetails();
+    // 一次用户动作同时覆盖计划面与待处理面：两处共用同一份会话级覆盖，
+    // 新出现的可展开项（含下一轮新计划）都服从它。
+    this.sessionOverride = expand ? "expanded" : "collapsed";
+    // 工具栏批量手势是更强的用户接管：撤销本次显式展开；展开时也清掉
+    // 用户逐轮收起的记忆，让「全部展开」真正铺开所有轮次。
+    this.historyRevealEntryId = null;
+    if (expand) this.historyRevealCollapsedIds.clear();
+    this.planGroupExpandedState.clear();
+    // 工具栏是全局手势：行级记忆也一并清空。否则行级选择会压过这次显式
+    // 选择，换窗重挂后部分行回到旧状态，按钮看起来失灵／混合（2026-10-29 现场）。
+    this.planRowExpandedState.clear();
+    // The recovery-file disclosure is a row-level gesture too: an explicit
+    // bulk expand/collapse overrides it, so drop the old gesture memory and
+    // let the new session override decide on the next rebuild.
+    this.recoveryDetailsUserSet = false;
+    this.recoveryDetailsOpen = false;
+    this.toggleAllDetails();
+    this.updateCollapseTogglePresentation();
   }
 
   private isSessionCollapsed(): boolean {
@@ -3767,15 +3794,15 @@ export class EasySyncSyncView extends ItemView {
   }
 
   private updateCollapseTogglePresentation(): void {
-    const button = this.collapseToggleButtonEl;
-    if (!button) return;
     const t = this.plugin.i18n.t.bind(this.plugin.i18n);
-    const shouldExpand = this.shouldExpandAllDetails();
-    const icon = shouldExpand ? "chevrons-up-down" : "chevrons-down-up";
-    const label = shouldExpand ? t("syncView.expandAll") : t("syncView.collapseAll");
-    setIcon(button, icon);
-    setTooltip(button, label);
-    button.ariaLabel = label;
+    updateToolbarCollapseButton(
+      this.collapseToggleButtonEl,
+      this.shouldExpandAllDetails(),
+      {
+        expandAll: t("syncView.expandAll"),
+        collapseAll: t("syncView.collapseAll"),
+      },
+    );
   }
 
   private toggleAllDetails(): void {
@@ -3841,27 +3868,6 @@ export class EasySyncSyncView extends ItemView {
     this.planRowHeights.clear();
     this.planRowLayoutRevision += 1;
     this.schedulePlanViewportRender();
-  }
-
-  private createIconButton(
-    container: HTMLElement,
-    icon: string,
-    label: string,
-    onClick: () => void,
-    pressed?: boolean,
-  ): HTMLButtonElement {
-    const button = container.createEl("button", {
-      cls: "clickable-icon nav-action-button",
-      attr: { "aria-label": label, type: "button" },
-    });
-    if (pressed !== undefined) {
-      button.setAttr("aria-pressed", String(pressed));
-      button.toggleClass("is-active", pressed);
-    }
-    setIcon(button, icon);
-    setTooltip(button, label);
-    button.addEventListener("click", onClick);
-    return button;
   }
 
   private renderStatusPanel(

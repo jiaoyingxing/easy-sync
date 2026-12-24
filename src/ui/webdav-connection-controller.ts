@@ -30,6 +30,7 @@ import {
   NOTICE_PRIORITY,
   type EasySyncNoticeCenter,
 } from "./notice-center";
+import type { SyncScope } from "../sync/types";
 
 /**
  * WebDAV 配置面的按需加载入口。
@@ -122,6 +123,8 @@ export interface WebDavConnectionControllerPorts {
 
   // 界面（4）
   isSyncPathBusy(): boolean;
+  /** 本地已提交的同步 scope；缺省＝没有（不接纳本机仓库改名）。 */
+  getLocalCommittedScope?(): SyncScope | null;
   showSyncModeBusyNotice(): void;
   refreshSettings(): void;
   refreshStatusBar(): void;
@@ -173,13 +176,6 @@ export class WebDavConnectionController {
       provider: this.ports.isWebDavProviderActive() ? "webdav" : "onedrive",
       webdav: this.ports.getWebDavConnection(),
     };
-  }
-
-  private set cloudSettings(value: {
-    provider: "onedrive" | "webdav";
-    webdav: WebDavCloudConnectionV1 | null;
-  }) {
-    this.ports.applyWebDavConnection(value.webdav);
   }
 
   private get hasSavedWebDavPassword(): boolean {
@@ -242,15 +238,9 @@ export class WebDavConnectionController {
     connection: WebDavCloudConnectionV1 | null,
   ): Promise<void> {
     const previousSettings = this.cloudSettings;
-    this.cloudSettings = {
-      // 激活由保存并测试成功后的 `switchActiveCloud` 完成（F3-c/A8）：
-      // 写连接本身不改「当前活动云端」。否则一次失败的连接测试也会把
-      // 活动云端偷走——用户还没看到测试结果，账本已经换了。
-      provider: connection === null
-        ? "onedrive"
-        : previousSettings.provider,
-      webdav: connection,
-    };
+    // 装配根按同一纯规则把连接写进 cloudSettings：激活仍由保存并测试成功后
+    // 的 `switchActiveCloud` 完成（F3-c/A8），失败的连接测试不会偷走活动云端。
+    this.ports.applyWebDavConnection(connection);
     try {
       await this.saveSyncSettings();
     } catch (error) {
@@ -479,9 +469,9 @@ export class WebDavConnectionController {
   /**
    * S3 的保存前预检。返回非空＝不要保存，直接把这句话交给弹窗。
    *
-   * 只读：不写标记、不建目录。任何执行失败（`precheckWebDavRoot` 返回 null）
-   * 都放行——预检是加固而不是新门槛，把它变成门槛只会在弱服务器上卡死正常
-   * 用户；真正的安全闸仍在同步引导里。
+   * 只读：不写标记、不建目录。所有非 `allow` 结论都在这里拦下（包括读取
+   * 失败／截断的 `unverifiable`）：本轮没有确认入口，放行只会留下「已连接
+   * 但每轮同步失败」的死路。
    */
   private async precheckWebDavRootBeforeSave(
     draft: CloudDraft,
@@ -511,12 +501,22 @@ export class WebDavConnectionController {
       password,
       vaultName: this.app.vault.getName(),
       transport: createRequestUrlWebDavTransport(),
+      localScope: this.ports.getLocalCommittedScope?.() ?? null,
     });
-    if (!verdict || verdict.action === "allow") return null;
+    if (verdict.action === "allow") return null;
     const message = verdict.kind === "other-vault"
       ? this.i18n.t("settings.webdav.rootPrefix.otherVault")
-      : this.i18n.t("settings.webdav.rootPrefix.existingContent");
+      : verdict.kind === "takeover-required"
+        ? this.i18n.t("settings.webdav.rootPrefix.takeoverRequired")
+        : verdict.kind === "unverifiable"
+          ? this.i18n.t("settings.webdav.rootPrefix.unverifiable")
+          : this.i18n.t("settings.webdav.rootPrefix.existingContent");
     // 字段级错误与 Notice 说同一句话：红框留在弹窗上，Notice 负责即时可见。
+    this.noticeCenter.show({
+      key: "webdav-root-precheck-refused",
+      message,
+      priority: NOTICE_PRIORITY.attention,
+    });
     return { ok: false, message, rootPrefixError: message };
   }
 
@@ -560,6 +560,12 @@ export class WebDavConnectionController {
       if (reason === "rate-limited") return webDavFailureMessage(this.i18n, "rateLimited");
       // 远端满盘（507）：与连接弹窗同一句「原因 + 下一步」，不再落成「原因未知」。
       if (reason === "storage-full") return webDavFailureMessage(this.i18n, "storageFull");
+      // 运行时已知原因：各自保留准确文案，不再统一折成「原因未知」。
+      if (reason === "other-vault") return this.i18n.t("settings.webdav.rootPrefix.otherVault");
+      if (reason === "root-unwritable") return this.i18n.t("notice.webdav.runtime.rootUnwritable");
+      if (reason === "root-missing") return this.i18n.t("syncView.failure.webdavRootMissing");
+      if (reason === "ledger-unrebuildable") return this.i18n.t("notice.webdav.runtime.ledgerUnrebuildable");
+      if (reason === "capability-missing") return this.i18n.t("syncView.failure.webdavCapabilityMissing");
       return webDavFailureMessage(this.i18n, "unknown");
     }
     return webDavFailureMessage(this.i18n, "unknown");

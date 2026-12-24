@@ -117,7 +117,7 @@ export interface RecoveryIndexDepsV1 {
     ): { hash: string; size: number; at: number } | undefined;
   };
   cloud: {
-    listDriveItemVersionsById(driveItemId: string): Promise<DriveItemVersion[]>;
+    listRemoteItemVersionsById(driveItemId: string): Promise<DriveItemVersion[]>;
     downloadDriveItemVersionContent(input: {
       driveItemId: string;
       versionId: string;
@@ -288,7 +288,7 @@ export class RecoveryIndexV1 {
     }
     let versions: DriveItemVersion[];
     try {
-      versions = await this.deps.cloud.listDriveItemVersionsById(
+      versions = await this.deps.cloud.listRemoteItemVersionsById(
         identity.remoteId,
       );
     } catch {

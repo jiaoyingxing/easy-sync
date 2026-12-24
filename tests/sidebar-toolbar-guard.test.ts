@@ -2,16 +2,15 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 /**
- * Structure guard for the sidebar toolbar — the bar Obsidian takes over on
- * mobile (bottom action area) and renders at the top on desktop. Its four
- * buttons must survive every indicator/refactor pass: this file pins the
- * takeover container, all four buttons, and keeps the display-only
- * transfer-rate indicator out of the operation container.
+ * Structure guard for the sidebar toolbar — the host-takeover bar on legacy
+ * desktop/mobile, now moved into its focused module together with the native
+ * ItemView.addAction registration. Its four buttons must survive every
+ * indicator/refactor pass.
  */
-const source = readFileSync(
-  new URL("../src/ui/sync-view.ts", import.meta.url),
-  "utf8",
-);
+const source = [
+  readFileSync(new URL("../src/ui/sync-view.ts", import.meta.url), "utf8"),
+  readFileSync(new URL("../src/ui/sync-view-toolbar.ts", import.meta.url), "utf8"),
+].join("\n");
 
 describe("sidebar toolbar guard (host-taken-over bar)", () => {
   it("keeps the host-takeover buttons container", () => {
@@ -22,7 +21,7 @@ describe("sidebar toolbar guard (host-taken-over bar)", () => {
     expect(source).toContain('"history"');
     expect(source).toContain('"settings"');
     expect(source).toContain('"sliders-horizontal"');
-    expect(source).toContain("this.renderCollapseToggle(buttons)");
+    expect(source).toContain("handlers.onToggleAllDetails");
     expect(source).toContain('"chevrons-up-down"');
     expect(source).toContain('"chevrons-down-up"');
   });

@@ -16,7 +16,7 @@ import { RemoteErrorType } from "../../remote/errors";
 import { S3Error } from "./s3-errors";
 import type { S3ListedObject } from "./s3-enum-checkpoint";
 
-export type S3Platform = "desktop" | "mobile";
+type S3Platform = "desktop" | "mobile";
 
 /** 单次 PUT 的安全切路阈值（客户端策略，不是服务端硬上限）。 */
 export const S3_MAX_SINGLE_PUT_BYTES_DESKTOP = 32 * 1024 * 1024;
@@ -51,7 +51,7 @@ export function s3Capabilities(platform: S3Platform = "desktop"): Readonly<Provi
 export const S3_CAPABILITIES: Readonly<ProviderCapabilities> = s3Capabilities("desktop");
 
 /** 协议事实：不是 14 位能力，但同样决定「这轮能不能安全地做」。 */
-export interface S3ProtocolFacts {
+interface S3ProtocolFacts {
   readonly listingConsistency: "strong" | "eventual";
   readonly maxSingleGetBytes: number;
   readonly conditionalCopyTarget: boolean;
@@ -68,7 +68,7 @@ export function s3ProtocolFacts(platform: S3Platform = "desktop"): Readonly<S3Pr
 }
 
 /** 探针只依赖这些结构化原语；由 `S3Client` 满足。 */
-export interface S3ProbeClient {
+interface S3ProbeClient {
   putObjectCreateOnly(key: string, body: ArrayBuffer): Promise<{ eTag: string | null }>;
   putObjectUpdate(
     key: string,
@@ -92,7 +92,7 @@ export interface S3ProbeClient {
   }): Promise<{ objects: readonly S3ListedObject[]; isTruncated: boolean; nextContinuationToken?: string }>;
 }
 
-export interface S3ProbeOptions {
+interface S3ProbeOptions {
   readonly platform?: S3Platform;
   /** 探针对象前缀；默认 `.easy-sync/probe`（调用方应带根前缀）。 */
   readonly keyPrefix?: string;
@@ -100,7 +100,7 @@ export interface S3ProbeOptions {
   readonly randomSuffix?: () => string;
 }
 
-export interface S3ProbeObservation {
+interface S3ProbeObservation {
   readonly step: string;
   readonly expected: string;
   readonly observed: string;

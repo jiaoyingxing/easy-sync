@@ -174,6 +174,34 @@ describe("OneDriveClient request retry policy", () => {
     expect(requestSpy).toHaveBeenCalledTimes(2);
   });
 
+  it("keeps OneDrive request retries on delta-seconds (HTTP-date stays unparsed)", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-11-19T00:00:00.000Z"));
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    const retryAt = new Date(Date.now() + 2_000).toUTCString();
+    const requestSpy = vi.spyOn(obsidian, "requestUrl")
+      .mockRejectedValueOnce({
+        status: 429,
+        headers: { "retry-after": retryAt },
+        json: { error: { code: "tooManyRequests", message: "slow down" } },
+      })
+      .mockResolvedValueOnce({
+        status: 200,
+        headers: {},
+        json: { id: "app-root", name: "EasySync", folder: {} },
+      });
+    const client = new OneDriveClient(async () => "token");
+
+    const pending = client.getAppFolder();
+    // The date would mean 2 s; the unchanged OneDrive path falls back to its
+    // first 500 ms exponential step instead.
+    await vi.advanceTimersByTimeAsync(499);
+    expect(requestSpy).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(pending).resolves.toMatchObject({ id: "app-root" });
+    expect(requestSpy).toHaveBeenCalledTimes(2);
+  });
+
   it("honors Retry-After before retrying a 503 service-unavailable response", async () => {
     vi.useFakeTimers();
     vi.spyOn(Math, "random").mockReturnValue(0);

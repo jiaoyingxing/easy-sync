@@ -236,7 +236,7 @@ describe("resolveFirstSyncVaultNameForEntry", () => {
       warn,
       deps: {
         controller: {
-          classifyFirstSyncVaultName: vi.fn().mockResolvedValue("create-fresh"),
+          inspectFirstSyncVaultName: vi.fn().mockResolvedValue({ kind: "create-fresh" }),
         } as never,
         app: {} as never,
         name: "奇奇怪怪",
@@ -251,10 +251,10 @@ describe("resolveFirstSyncVaultNameForEntry", () => {
   it("returns unverified with the generic notice when classification rejects", async () => {
     const { deps, noticeShow, warn } = entryDeps();
     (deps.controller as unknown as {
-      classifyFirstSyncVaultName: ReturnType<typeof vi.fn>;
-    }).classifyFirstSyncVaultName.mockRejectedValue(new Error("registry unreadable"));
+      inspectFirstSyncVaultName: ReturnType<typeof vi.fn>;
+    }).inspectFirstSyncVaultName.mockRejectedValue(new Error("registry unreadable"));
 
-    await expect(resolveFirstSyncVaultNameForEntry(deps)).resolves.toBe("unverified");
+    await expect(resolveFirstSyncVaultNameForEntry(deps)).resolves.toMatchObject({ kind: "unverified" });
     expect(warn).toHaveBeenCalledWith(
       "state",
       "EasySync repository name could not be verified; first sync deferred",
@@ -269,10 +269,10 @@ describe("resolveFirstSyncVaultNameForEntry", () => {
   it("returns unverified without classifying when the entry is already cancelled", async () => {
     const { deps, noticeShow, warn } = entryDeps({ isCancelled: () => true });
 
-    await expect(resolveFirstSyncVaultNameForEntry(deps)).resolves.toBe("unverified");
+    await expect(resolveFirstSyncVaultNameForEntry(deps)).resolves.toMatchObject({ kind: "unverified" });
     expect((deps.controller as unknown as {
-      classifyFirstSyncVaultName: ReturnType<typeof vi.fn>;
-    }).classifyFirstSyncVaultName).not.toHaveBeenCalled();
+      inspectFirstSyncVaultName: ReturnType<typeof vi.fn>;
+    }).inspectFirstSyncVaultName).not.toHaveBeenCalled();
     expect(warn).not.toHaveBeenCalled();
     expect(noticeShow).not.toHaveBeenCalled();
   });
@@ -280,10 +280,10 @@ describe("resolveFirstSyncVaultNameForEntry", () => {
   it("returns resume-incomplete without an occupied-name dialog or notice", async () => {
     const { deps, noticeShow, warn } = entryDeps();
     (deps.controller as unknown as {
-      classifyFirstSyncVaultName: ReturnType<typeof vi.fn>;
-    }).classifyFirstSyncVaultName.mockResolvedValue("resume-incomplete");
+      inspectFirstSyncVaultName: ReturnType<typeof vi.fn>;
+    }).inspectFirstSyncVaultName.mockResolvedValue({ kind: "resume-incomplete" });
 
-    await expect(resolveFirstSyncVaultNameForEntry(deps)).resolves.toBe("resume-incomplete");
+    await expect(resolveFirstSyncVaultNameForEntry(deps)).resolves.toMatchObject({ kind: "resume-incomplete" });
     expect(warn).not.toHaveBeenCalled();
     expect(noticeShow).not.toHaveBeenCalled();
   });
@@ -292,13 +292,13 @@ describe("resolveFirstSyncVaultNameForEntry", () => {
     let cancelled = false;
     const { deps, noticeShow, warn } = entryDeps({ isCancelled: () => cancelled });
     (deps.controller as unknown as {
-      classifyFirstSyncVaultName: ReturnType<typeof vi.fn>;
-    }).classifyFirstSyncVaultName.mockImplementation(async () => {
+      inspectFirstSyncVaultName: ReturnType<typeof vi.fn>;
+    }).inspectFirstSyncVaultName.mockImplementation(async () => {
       cancelled = true;
-      return "unavailable";
+      return { kind: "unavailable" };
     });
 
-    await expect(resolveFirstSyncVaultNameForEntry(deps)).resolves.toBe("unverified");
+    await expect(resolveFirstSyncVaultNameForEntry(deps)).resolves.toMatchObject({ kind: "unverified" });
     expect(warn).not.toHaveBeenCalled();
     expect(noticeShow).not.toHaveBeenCalled();
   });

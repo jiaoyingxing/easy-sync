@@ -63,7 +63,7 @@ const UUID_PATTERN = /^[0-9a-f]{32}$/;
 const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001f\u007f-\u009f]/;
 
 /** 账本状态；只有 `verified` 允许自动删除与自动改名。 */
-export type WebDavIdentityLedgerState =
+type WebDavIdentityLedgerState =
   | "verified"
   | "read-only"
   | "missing"
@@ -90,7 +90,7 @@ export interface WebDavIdentityLedgerV1 {
 }
 
 /** 校验失败的原因码；`too-large` 同时用于读取与序列化边界。 */
-export type WebDavIdentityLedgerValidationIssue =
+type WebDavIdentityLedgerValidationIssue =
   | "not-object"
   | "shape"
   | "schema-version"
@@ -104,7 +104,7 @@ export type WebDavIdentityLedgerValidationIssue =
   | "json";
 
 /** `validateLedger`／`parseIdentityLedger` 的结果；成功时带规范化副本。 */
-export interface WebDavIdentityLedgerValidation {
+interface WebDavIdentityLedgerValidation {
   readonly ok: boolean;
   readonly ledger: WebDavIdentityLedgerV1 | null;
   readonly issue: WebDavIdentityLedgerValidationIssue | null;
@@ -126,12 +126,12 @@ export interface WebDavIdentityLedgerLoadResult {
 }
 
 /** 写入期望：创建只允许安全新建；更新必须带读取时的强 ETag。 */
-export type WebDavIdentityLedgerWriteExpectation =
+type WebDavIdentityLedgerWriteExpectation =
   | { readonly kind: "create" }
   | { readonly kind: "update"; readonly eTag: string };
 
 /** 写后回读结果；`state` 只可能是 verified／read-only。 */
-export interface WebDavIdentityLedgerSaveResult {
+interface WebDavIdentityLedgerSaveResult {
   readonly ledger: WebDavIdentityLedgerV1;
   readonly state: "verified" | "read-only";
   readonly eTag: string | null;

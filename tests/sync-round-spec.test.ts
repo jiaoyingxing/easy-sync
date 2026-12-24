@@ -11,9 +11,7 @@ import {
   classifyRoundPreflight,
   legacyRunArgsToRoundSpec,
   roundPreflightResult,
-  roundSpecToLegacyOptions,
   type SyncRoundOrigin,
-  type SyncRoundBase,
   type SyncRoundSpec,
 } from "../src/sync/sync-round-spec";
 import type { CommunityPluginJoinAuthorization } from "../src/sync/community-plugin-join";
@@ -53,7 +51,6 @@ interface ProductionCombination {
   authorization?: PlanReviewAuthorization;
   options: Parameters<typeof legacyRunArgsToRoundSpec>[3];
   expectedSpec: SyncRoundSpec;
-  expectedOptions: ReturnType<typeof roundSpecToLegacyOptions>;
 }
 
 const productionCombinations: ProductionCombination[] = [
@@ -63,7 +60,6 @@ const productionCombinations: ProductionCombination[] = [
     skipConfirmation: false,
     options: {},
     expectedSpec: { kind: "sync", origin: "first" },
-    expectedOptions: {},
   },
   {
     name: "ordinary manual sync",
@@ -71,7 +67,6 @@ const productionCombinations: ProductionCombination[] = [
     skipConfirmation: false,
     options: {},
     expectedSpec: { kind: "sync", origin: "manual" },
-    expectedOptions: {},
   },
   {
     name: "confirmed reviewed plan execution",
@@ -85,7 +80,6 @@ const productionCombinations: ProductionCombination[] = [
       reviewed: reviewedAuthorization,
       acknowledgeMigrationRisk: true,
     },
-    expectedOptions: { acknowledgeMigrationRisk: true },
   },
   {
     name: "ordinary automatic sync",
@@ -93,7 +87,6 @@ const productionCombinations: ProductionCombination[] = [
     skipConfirmation: false,
     options: {},
     expectedSpec: { kind: "sync", origin: "auto" },
-    expectedOptions: {},
   },
   {
     name: "V2 corrupt-state evidence",
@@ -101,7 +94,6 @@ const productionCombinations: ProductionCombination[] = [
     skipConfirmation: false,
     options: { recoverV2CorruptState: true },
     expectedSpec: { kind: "recover-corrupt-state", origin: "first" },
-    expectedOptions: { recoverV2CorruptState: true },
   },
   {
     name: "held remote-scope recovery",
@@ -109,7 +101,6 @@ const productionCombinations: ProductionCombination[] = [
     skipConfirmation: false,
     options: { recoverV2RemoteScope: true },
     expectedSpec: { kind: "recover-remote-scope", origin: "manual" },
-    expectedOptions: { recoverV2RemoteScope: true },
   },
   {
     name: "scheduled mutation-ledger observation",
@@ -117,7 +108,6 @@ const productionCombinations: ProductionCombination[] = [
     skipConfirmation: false,
     options: { recoveryOnly: true },
     expectedSpec: { kind: "observe-ledger", origin: "auto" },
-    expectedOptions: { recoveryOnly: true },
   },
   {
     name: "reset observation",
@@ -128,10 +118,6 @@ const productionCombinations: ProductionCombination[] = [
       mutationRecoveryObservationOnly: true,
     },
     expectedSpec: { kind: "observe-reset", origin: "manual" },
-    expectedOptions: {
-      recoveryOnly: true,
-      mutationRecoveryObservationOnly: true,
-    },
   },
   {
     name: "Remotely Save adoption",
@@ -143,7 +129,6 @@ const productionCombinations: ProductionCombination[] = [
       origin: "auto",
       rsAdoptionPending: true,
     },
-    expectedOptions: { rsAdoptionPending: true },
   },
   {
     name: "read-only preview",
@@ -151,7 +136,6 @@ const productionCombinations: ProductionCombination[] = [
     skipConfirmation: false,
     options: { readOnlyPreview: true },
     expectedSpec: { kind: "preview", origin: "first" },
-    expectedOptions: { readOnlyPreview: true },
   },
   {
     name: "community plugin join",
@@ -163,16 +147,13 @@ const productionCombinations: ProductionCombination[] = [
       origin: "manual",
       communityPluginJoins: [joinAuthorization],
     },
-    expectedOptions: {
-      communityPluginJoinAuthorizations: [joinAuthorization],
-    },
   },
 ];
 
 describe("sync round spec", () => {
   it.each(productionCombinations)(
     "maps the production combination: $name",
-    ({ mode, skipConfirmation, authorization, options, expectedSpec, expectedOptions }) => {
+    ({ mode, skipConfirmation, authorization, options, expectedSpec }) => {
       const spec = legacyRunArgsToRoundSpec(
         mode,
         skipConfirmation,
@@ -181,17 +162,10 @@ describe("sync round spec", () => {
       );
 
       expect(spec).toEqual(expectedSpec);
-      expect(roundSpecToLegacyOptions(spec)).toEqual(expectedOptions);
-      expect(legacyRunArgsToRoundSpec(
-        spec.origin,
-        spec.reviewed !== undefined,
-        spec.reviewed,
-        roundSpecToLegacyOptions(spec),
-      )).toEqual(spec);
     },
   );
 
-  it("drops a persisted RS marker from an observation round it can never reach", () => {
+  it("drops a persisted RS marker from an observation round spec", () => {
     // dispatchSyncRun merges rsAdoptionPending into every round while the
     // marker is durable. Both observation kinds return before baseline
     // seeding, so the spec must stay an observation round without the marker.
@@ -203,7 +177,6 @@ describe("sync round spec", () => {
     );
 
     expect(spec).toEqual({ kind: "observe-ledger", origin: "auto" });
-    expect(roundSpecToLegacyOptions(spec)).toEqual({ recoveryOnly: true });
   });
 
   it("rejects runtime-representable illegal shapes with clear errors", () => {
@@ -267,19 +240,6 @@ describe("sync round spec", () => {
       undefined,
       { recoverV2CorruptState: true, recoverV2RemoteScope: true },
     )).toThrow(/cannot be combined/);
-  });
-
-  it("rejects illegal shapes at the type level", () => {
-    const base: SyncRoundBase = { origin: "manual" };
-    // @ts-expect-error automatic sync cannot originate a recovery round
-    const automaticRecovery: SyncRoundSpec = { kind: "recover-remote-scope", origin: "auto" };
-    // @ts-expect-error observation rounds cannot carry community plugin join authorizations
-    const observationJoin: SyncRoundSpec = { kind: "observe-ledger", origin: "manual", communityPluginJoins: [] };
-    // @ts-expect-error preview rounds cannot carry recovery flags
-    const previewRecovery: SyncRoundSpec = { kind: "preview", origin: "manual", recoverV2RemoteScope: true };
-
-    expect(base.origin).toBe("manual");
-    expect([automaticRecovery, observationJoin, previewRecovery]).toHaveLength(3);
   });
 });
 

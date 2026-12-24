@@ -248,7 +248,7 @@ function makeExecutor(input: {
         eTag: "etag-photo",
         cTag: "ctag-photo",
       } : null),
-    getDriveItemMetadata: vi.fn(async (_vault: string, path: string) =>
+    getRemoteItemMetadata: vi.fn(async (_vault: string, path: string) =>
       path === MOVED_FILE_PATH ? {
         id: FILE_ID,
         name: "photo.pdf",

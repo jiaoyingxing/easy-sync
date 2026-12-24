@@ -1,4 +1,4 @@
-// 云端回收站恢复（`OneDriveClient.restoreDeletedDriveItemById`）：
+// 云端回收站恢复（`OneDriveClient.restoreDeletedRemoteItemById`）：
 // URL／方法／不带请求体；2xx 一律当成功（真机实测 200 带响应体，204 同样接受）；
 // 失败按既有 `OneDriveError` 分类抛出，且不重试（恢复没有幂等保证）。
 
@@ -26,7 +26,7 @@ async function spyRequestUrl() {
   return vi.spyOn(obsidian, "requestUrl");
 }
 
-describe("OneDriveClient.restoreDeletedDriveItemById", () => {
+describe("OneDriveClient.restoreDeletedRemoteItemById", () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
@@ -36,7 +36,7 @@ describe("OneDriveClient.restoreDeletedDriveItemById", () => {
     requestSpy.mockResolvedValue(graphResponse({ status: 204 }));
     const client = new OneDriveClient(async () => "token");
 
-    await expect(client.restoreDeletedDriveItemById(ITEM_ID))
+    await expect(client.restoreDeletedRemoteItemById(ITEM_ID))
       .resolves.toBeUndefined();
 
     expect(requestSpy.mock.calls.map((call) => call[0])).toEqual([{
@@ -57,7 +57,7 @@ describe("OneDriveClient.restoreDeletedDriveItemById", () => {
     }));
     const client = new OneDriveClient(async () => "token");
 
-    await expect(client.restoreDeletedDriveItemById(ITEM_ID))
+    await expect(client.restoreDeletedRemoteItemById(ITEM_ID))
       .resolves.toBeUndefined();
 
     expect(requestSpy).toHaveBeenCalledTimes(1);
@@ -71,7 +71,7 @@ describe("OneDriveClient.restoreDeletedDriveItemById", () => {
     }));
     const client = new OneDriveClient(async () => "token");
 
-    const failure = await client.restoreDeletedDriveItemById(ITEM_ID)
+    const failure = await client.restoreDeletedRemoteItemById(ITEM_ID)
       .catch((error: unknown) => error);
 
     expect(failure).toBeInstanceOf(OneDriveError);
@@ -88,7 +88,7 @@ describe("OneDriveClient.restoreDeletedDriveItemById", () => {
     }));
     const client = new OneDriveClient(async () => "token");
 
-    const failure = await client.restoreDeletedDriveItemById(ITEM_ID)
+    const failure = await client.restoreDeletedRemoteItemById(ITEM_ID)
       .catch((error: unknown) => error);
 
     expect(failure).toBeInstanceOf(OneDriveError);
@@ -101,7 +101,7 @@ describe("OneDriveClient.restoreDeletedDriveItemById", () => {
     requestSpy.mockResolvedValue(graphResponse({ status: 500 }));
     const client = new OneDriveClient(async () => "token");
 
-    const failure = await client.restoreDeletedDriveItemById(ITEM_ID)
+    const failure = await client.restoreDeletedRemoteItemById(ITEM_ID)
       .catch((error: unknown) => error);
 
     expect(failure).toBeInstanceOf(OneDriveError);

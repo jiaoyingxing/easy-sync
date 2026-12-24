@@ -751,6 +751,63 @@ describe("sync mode switch transaction (片⑥)", () => {
     expect(harness.noticeShow).toHaveBeenCalled();
   });
 
+  it("allows the switch with only a healthy recovery-quarantine record and leaves recovery evidence untouched", async () => {
+    const plugin = makePlugin();
+    const harness = attachSyncModeHarness(plugin);
+    const state = plugin.state as never as {
+      mutationLedger: unknown[];
+      mutationRecoveryQuarantine: unknown[];
+    };
+    const quarantine = [{
+      kind: "mutation-recovery-quarantine",
+      operationId: "quarantined-upload",
+      record: { intent: { operationId: "quarantined-upload" } },
+    }];
+    state.mutationRecoveryQuarantine = quarantine;
+    const before = JSON.stringify({
+      ledger: state.mutationLedger,
+      quarantine: state.mutationRecoveryQuarantine,
+    });
+
+    await expect(plugin.updateSyncDirection("one-way")).resolves.toBe(true);
+
+    // Healthy quarantine is append-only audit evidence: it does not block a
+    // settings change and must not be copied back into the active ledger.
+    expect(state.mutationLedger).toEqual([]);
+    expect(state.mutationRecoveryQuarantine).toBe(quarantine);
+    expect(JSON.stringify({
+      ledger: state.mutationLedger,
+      quarantine: state.mutationRecoveryQuarantine,
+    })).toBe(before);
+    expect(harness.saveSyncSettings).toHaveBeenCalledOnce();
+    expect(harness.setSyncDirection).toHaveBeenCalledWith("one-way");
+  });
+
+  it.each([
+    {
+      name: "a corrupt recovery quarantine",
+      patch: { hasMutationRecoveryQuarantineCorruption: true },
+    },
+    {
+      name: "a V2 state load block",
+      patch: { hasV2StateLoadRecoveryBlock: true },
+    },
+  ])("rejects the switch on $name without any write", async ({ patch }) => {
+    const plugin = makePlugin();
+    const harness = attachSyncModeHarness(plugin);
+    Object.assign(
+      plugin.state as never as Record<string, unknown>,
+      patch,
+    );
+
+    await expect(plugin.updateSyncDirection("one-way")).resolves.toBe(false);
+
+    expect(plugin.syncDirection).toBe("two-way");
+    expect(harness.saveSyncSettings).not.toHaveBeenCalled();
+    expect(harness.setSyncDirection).not.toHaveBeenCalled();
+    expect(harness.noticeShow).toHaveBeenCalled();
+  });
+
   it("keeps the ledger untouched across both directions", async () => {
     const plugin = makePlugin();
     plugin.syncDirection = "one-way";

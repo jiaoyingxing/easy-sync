@@ -75,7 +75,7 @@ function makeOneDriveLanFake(): Record<string, unknown> {
     setLanContentSource: vi.fn(),
     setLanSourceProvider: vi.fn(),
     prewarmLanSource: vi.fn(),
-    getDriveItemMetadata: vi.fn(async () => ({ eTag: "onedrive-etag" })),
+    getRemoteItemMetadata: vi.fn(async () => ({ eTag: "onedrive-etag" })),
   };
 }
 
@@ -86,7 +86,7 @@ function makeWebDavLanFake(): Record<string, unknown> {
     setLanContentSource: vi.fn(),
     setLanSourceProvider: vi.fn(),
     prewarmLanSource: vi.fn(),
-    getDriveItemMetadata: vi.fn(async () => ({ eTag: "webdav-etag" })),
+    getRemoteItemMetadata: vi.fn(async () => ({ eTag: "webdav-etag" })),
   };
 }
 
@@ -240,14 +240,14 @@ describe("LAN wiring follows the active cloud", () => {
     const deps = plugin.lanController.serveGateDeps();
 
     await expect(deps.readRemoteETag("notes/a.md")).resolves.toBe("webdav-etag");
-    expect((webdav.getDriveItemMetadata as ReturnType<typeof vi.fn>))
+    expect((webdav.getRemoteItemMetadata as ReturnType<typeof vi.fn>))
       .toHaveBeenCalledWith("test-vault", "notes/a.md");
-    expect((onedrive.getDriveItemMetadata as ReturnType<typeof vi.fn>))
+    expect((onedrive.getRemoteItemMetadata as ReturnType<typeof vi.fn>))
       .not.toHaveBeenCalled();
 
     plugin.cloudSettings = { provider: "onedrive", webdav: null } as never;
     await expect(deps.readRemoteETag("notes/a.md")).resolves.toBe("onedrive-etag");
-    expect((onedrive.getDriveItemMetadata as ReturnType<typeof vi.fn>))
+    expect((onedrive.getRemoteItemMetadata as ReturnType<typeof vi.fn>))
       .toHaveBeenCalledWith("test-vault", "notes/a.md");
   });
 });

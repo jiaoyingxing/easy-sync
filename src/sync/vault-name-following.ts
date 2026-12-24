@@ -21,8 +21,12 @@ import {
 } from "../remote/errors";
 import type { LocaleStrings } from "../i18n/types";
 import { resolveVaultDirectoryNaming } from "./provider-naming-policy";
-import type { DriveItem } from "./provider-types";
-import type { SyncProviderV2 } from "./sync-provider";
+import type { DriveItem, RemoteVaultScope } from "./provider-types";
+import type {
+  ObservedVaultDirectory,
+  VaultRepositoryInventory,
+  SyncProviderV2,
+} from "./sync-provider";
 import type { SyncScope } from "./types";
 
 const VAULT_NAME_REGISTRY_VERSION = 1 as const;
@@ -541,16 +545,66 @@ function isCasConflict(error: unknown): boolean {
   );
 }
 
-/** Result of classifying the current vault name before a first-sync fallback
- *  or fresh/join offer. `resume-incomplete` reuses the same-name directory of
- *  an unfinished first sync; only explicit fresh creation may treat
- *  `join-existing` as occupied; `unverified` stops without claiming either. */
-export type FirstSyncVaultNameDecision =
-  | "join-existing"
-  | "create-fresh"
-  | "resume-incomplete"
-  | "unavailable"
-  | "unverified";
+/** The complete first-sync name decision. `offer` carries the whole observed
+ *  live-repository list and whether this same observation permits a new name;
+ *  callers present that fact rather than reading the cloud again. */
+export type FirstSyncVaultNameDecision = (
+  | { kind: "join-existing" }
+  | { kind: "resume-incomplete" }
+  | {
+      kind: "offer";
+      repositories: string[];
+      canCreateFresh: boolean;
+    }
+  | { kind: "create-fresh" }
+  | { kind: "unavailable" }
+  | { kind: "unverified" }
+) & { observationDegraded?: true };
+
+/** Result of a first-scope admission. `fresh` never adopts a name winner;
+ *  `existing` only accepts an exact live/resumable directory. */
+type FirstRemoteScopeAdmission =
+  | { kind: "ready"; scope: RemoteVaultScope }
+  | {
+      kind: "name-unavailable";
+      reason: "claimed" | "name-taken" | "not-joinable";
+    };
+
+/** Run-level signal that a first-scope name was refused by admission. */
+export class FirstRemoteScopeNameUnavailableError extends Error {
+  constructor(readonly reason: string) {
+    super("Cloud repository name is unavailable");
+    this.name = "FirstRemoteScopeNameUnavailableError";
+  }
+}
+
+/** Step 02's single first-scope route. Only a provider without stable naming
+ *  and the separately authorized Remotely Save adoption keep a legacy path. */
+export async function acquireFirstRemoteScopeForRound(args: {
+  provider: SyncProviderV2;
+  controller: VaultNameFollowingController | null;
+  vaultName: string;
+  intent: "existing" | "fresh" | undefined;
+  rsAdoptionPending: boolean;
+}): Promise<RemoteVaultScope> {
+  if (!args.provider.vaultNaming) {
+    return await args.provider.initVaultScope(args.vaultName);
+  }
+  if (args.intent === undefined && args.rsAdoptionPending) {
+    return await args.provider.initVaultScope(args.vaultName);
+  }
+  if (!args.controller) {
+    throw new Error("Cloud repository name admission is unavailable");
+  }
+  const admission = await args.controller.acquireFirstRemoteScope(
+    args.vaultName,
+    args.intent ?? "existing",
+  );
+  if (admission.kind === "name-unavailable") {
+    throw new FirstRemoteScopeNameUnavailableError(admission.reason);
+  }
+  return admission.scope;
+}
 
 /**
  * Evaluates and persists the cloud-name gate before a sync round scans or
@@ -853,36 +907,95 @@ export class VaultNameFollowingController {
     return { kind: "fallback-existing-recovery", reason: "registry-did-not-converge" };
   }
 
-  /** Resolve a never-synced vault's name from live facts before offering or
-   *  falling back to creation. A joinable same-name repository wins over the
-   *  fresh-name claims. When it is not live but names a recorded, unfinished
-   *  first-sync directory, reuse that directory instead of reporting its name
-   *  as occupied. An unknown probe or scaffold read stays unverified. */
-  async classifyFirstSyncVaultName(
+  /** Single first-sync name observation. It owns the exact/case-only/occupied
+   *  distinctions so callers never re-read the cloud to answer a sub-question. */
+  async inspectFirstSyncVaultName(
     name: string,
   ): Promise<FirstSyncVaultNameDecision> {
     const naming = this.provider.vaultNaming;
-    if (!naming) return "create-fresh";
+    if (!naming) return { kind: "create-fresh" };
     const displayName = vaultDisplayName(name);
-    const live = await naming.probeLiveRepositoryForVaultName(displayName);
-    if (live === "live") return "join-existing";
-    if (live === "unknown") return "unverified";
+    let inventory: VaultRepositoryInventory;
+    try {
+      inventory = await naming.observeVaultRepositories(displayName);
+    } catch {
+      return await this.inspectFirstSyncVaultNameWithoutInventory(
+        naming,
+        displayName,
+        true,
+      );
+    }
+    if (inventory.kind === "exact-live") return { kind: "join-existing" };
+    try {
+      if (inventory.kind === "listing-missing") {
+        if (inventory.exactProbe === "unknown") return { kind: "unverified" };
+        return await this.inspectFirstSyncVaultNameWithoutInventory(
+          naming,
+          displayName,
+          false,
+        );
+      }
+      const directories = inventory.directories;
+      if (directories.some(
+        (directory) => directory.live
+          && directory.displayName === displayName,
+      )) return { kind: "join-existing" };
+      if (inventory.exactProbe === "unknown") return { kind: "unverified" };
+      if (directories.some(
+        (directory) => directory.displayName === displayName,
+      )) return await this.classifyFirstSyncDirectory(displayName, directories);
+      const key = vaultNameKey(displayName);
+      const caseOnly = directories.filter(
+        (directory) => vaultNameKey(directory.displayName) === key,
+      );
+      const liveNames = directories
+        .filter((directory) => directory.live)
+        .map((directory) => directory.displayName);
+      if (caseOnly.length > 0) {
+        return caseOnly.some((directory) => directory.live)
+          ? { kind: "offer", repositories: liveNames, canCreateFresh: false }
+          : { kind: "unavailable" };
+      }
+      const snapshot = await this.readRegistrySnapshot(naming);
+      if (snapshot && registryClaimsVaultName(snapshot.registry, key)) {
+        return { kind: "unavailable" };
+      }
+      return liveNames.length > 0
+        ? { kind: "offer", repositories: liveNames, canCreateFresh: true }
+        : { kind: "create-fresh" };
+    } catch {
+      return { kind: "unverified" };
+    }
+  }
+
+  /** Exact directory that is not live: only a pristine same-name scaffold may
+   *  be resumed. Case-only directories stay occupied and never enter here as
+   *  an exact display-name match. */
+  private async classifyFirstSyncDirectory(
+    displayName: string,
+    directories: readonly ObservedVaultDirectory[],
+  ): Promise<FirstSyncVaultNameDecision> {
     const key = vaultNameKey(displayName);
-    const sameNameDirectories = (await naming.listVaultDirectories()).filter(
-      (directory) => typeof directory.name === "string"
-        && vaultNameKey(vaultDisplayName(directory.name)) === key,
+    const sameNameDirectories = directories.filter(
+      (directory) => vaultNameKey(directory.displayName) === key,
     );
     if (sameNameDirectories.length === 0) {
-      const snapshot = await this.readRegistrySnapshot(naming);
+      const snapshot = await this.readRegistrySnapshot(
+        this.provider.vaultNaming!,
+      );
       return !snapshot || !registryClaimsVaultName(snapshot.registry, key)
-        ? "create-fresh"
-        : "unavailable";
+        ? { kind: "create-fresh" }
+        : { kind: "unavailable" };
     }
-    if (sameNameDirectories.length > 1) return "unavailable";
+    if (sameNameDirectories.length > 1) return { kind: "unavailable" };
     const directory = sameNameDirectories[0];
+    if (directory.displayName !== displayName) return { kind: "unavailable" };
+    const naming = this.provider.vaultNaming!;
     const snapshot = await this.readRegistrySnapshot(naming);
     const ownEntry = snapshot?.registry.vaults[directory.id];
-    if (ownEntry && !isInitialFirstSyncEntry(ownEntry, key)) return "unavailable";
+    if (ownEntry && !isInitialFirstSyncEntry(ownEntry, key)) {
+      return { kind: "unavailable" };
+    }
     if (
       snapshot
       && Object.entries(snapshot.registry.vaults).some(
@@ -890,13 +1003,48 @@ export class VaultNameFollowingController {
           && vaultNameEntryClaimsKey(entry, key),
       )
     ) {
-      return "unavailable";
+      return { kind: "unavailable" };
     }
     const scaffold = await this.inspectFirstSyncScaffold(directory.id);
-    if (scaffold === "unknown") return "unverified";
-    if (scaffold === "blocked") return "unavailable";
-    if (scaffold === "empty" || ownEntry !== undefined) return "resume-incomplete";
-    return "unavailable";
+    if (scaffold === "unknown") return { kind: "unverified" };
+    if (scaffold === "blocked") return { kind: "unavailable" };
+    if (scaffold === "empty" || ownEntry !== undefined) {
+      return { kind: "resume-incomplete" };
+    }
+    return { kind: "unavailable" };
+  }
+
+  /** Preserve the old best-effort path when detection itself failed (or the
+   *  listing stayed 404): exact probe first, then list/enumeration only when
+   *  the probe says absent. It never offers other repositories, matching the
+   *  fallback's conservative original behavior. */
+  private async inspectFirstSyncVaultNameWithoutInventory(
+    naming: NonNullable<SyncProviderV2["vaultNaming"]>,
+    displayName: string,
+    degraded: boolean,
+  ): Promise<FirstSyncVaultNameDecision> {
+    const decorate = (outcome: FirstSyncVaultNameDecision) =>
+      degraded ? { ...outcome, observationDegraded: true as const } : outcome;
+    try {
+      const live = await naming.probeLiveRepositoryForVaultName(displayName);
+      if (live === "live") return decorate({ kind: "join-existing" });
+      if (live === "unknown") return decorate({ kind: "unverified" });
+      const directories = (await naming.listVaultDirectories()).flatMap(
+        (directory): ObservedVaultDirectory[] => typeof directory.name === "string"
+          ? [{
+              id: directory.id,
+              displayName: vaultDisplayName(directory.name),
+              live: false,
+            }]
+          : [],
+      );
+      return decorate(await this.classifyFirstSyncDirectory(
+        displayName,
+        directories,
+      ));
+    } catch {
+      return decorate({ kind: "unverified" });
+    }
   }
 
   /** A same-name directory is reusable only as a pristine first-sync scaffold:
@@ -937,41 +1085,66 @@ export class VaultNameFollowingController {
     return hasFiles ? "files-only" : "empty";
   }
 
-  /** Fresh vault creation admission: no live directory, canonical name,
-   *  reserved old name or in-flight target may already occupy the name. */
-  async isNewVaultNameAvailable(name: string): Promise<boolean> {
+  /** New-repository admission: re-read name ownership, then create the vault
+   *  folder create-only. A directory race returns name-taken without adopting
+   *  the winner or letting a later registration transfer look like ownership. */
+  async beginFreshVaultScope(name: string): Promise<FirstRemoteScopeAdmission> {
     const naming = this.provider.vaultNaming;
-    if (!naming) return true;
-    const key = vaultNameKey(vaultDisplayName(name));
-    const liveDirs = await naming.listVaultDirectories();
-    if (liveDirs.some(
+    if (!naming) {
+      throw new Error("Cloud repository name admission is unavailable");
+    }
+    const displayName = vaultDisplayName(name);
+    const key = vaultNameKey(displayName);
+    const directories = await naming.listVaultDirectories();
+    if (directories.some(
       (directory) => typeof directory.name === "string"
         && vaultNameKey(vaultDisplayName(directory.name)) === key,
     )) {
-      return false;
+      return { kind: "name-unavailable", reason: "claimed" };
     }
     const snapshot = await this.readRegistrySnapshot(naming);
-    if (!snapshot) return true;
-    return !registryClaimsVaultName(snapshot.registry, key);
+    if (snapshot && registryClaimsVaultName(snapshot.registry, key)) {
+      return { kind: "name-unavailable", reason: "claimed" };
+    }
+    // A transport/server failure here may have created the folder before its
+    // answer was lost. Leave the error to the caller's confirmed-rebuild retry
+    // path instead of reporting a clean "name unavailable" or adopting a winner.
+    const created = await naming.createFreshVaultScope(displayName);
+    return created.kind === "name-taken"
+      ? { kind: "name-unavailable", reason: "name-taken" }
+      : { kind: "ready", scope: created.scope };
   }
 
-  /** First sync has no committed scope yet: a live directory with the local
-   *  name may be the folder it is about to join/adopt, but a name that has no
-   *  live folder and is only reserved in the registry must not be created. */
-  async allowsFirstRemoteScope(name: string): Promise<boolean> {
+  /** Execution-time admission for a first remote scope. The first-sync entry
+   *  already showed any offer; this re-observe still stops when the chosen
+   *  route became unsafe while the user was answering. */
+  async acquireFirstRemoteScope(
+    name: string,
+    intent: "existing" | "fresh",
+  ): Promise<FirstRemoteScopeAdmission> {
     const naming = this.provider.vaultNaming;
-    if (!naming) return true;
-    const key = vaultNameKey(vaultDisplayName(name));
-    const liveDirs = await naming.listVaultDirectories();
-    if (liveDirs.some(
-      (directory) => typeof directory.name === "string"
-        && vaultNameKey(vaultDisplayName(directory.name)) === key,
-    )) {
-      return true;
+    if (!naming) {
+      throw new Error("Cloud repository name admission is unavailable");
     }
-    const snapshot = await this.readRegistrySnapshot(naming);
-    if (!snapshot) return true;
-    return !registryClaimsVaultName(snapshot.registry, key);
+    if (intent === "fresh") return await this.beginFreshVaultScope(name);
+    const decision = await this.inspectFirstSyncVaultName(name);
+    if (decision.kind === "unverified") {
+      // A failed read is not proof of an occupied name; keep it retryable
+      // instead of sending the user to the rename/occupied prompt.
+      throw new Error(
+        "Cloud repository name could not be verified; try again later",
+      );
+    }
+    if (decision.kind !== "join-existing" && decision.kind !== "resume-incomplete") {
+      return {
+        kind: "name-unavailable",
+        reason: "not-joinable",
+      };
+    }
+    return {
+      kind: "ready",
+      scope: await this.provider.initVaultScope(name),
+    };
   }
 
   /**

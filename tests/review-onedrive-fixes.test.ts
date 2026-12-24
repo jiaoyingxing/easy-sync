@@ -150,8 +150,8 @@ describe("OneDrive client: 404s keep the resolved storage binding", () => {
     const client = new OneDriveClient(async () => "token");
     bindLegacyScope(client);
 
-    await expect(client.detectExistingEasySyncRepositories(VAULT))
-      .resolves.toEqual({ kind: "none" });
+    await expect(client.vaultNaming.observeVaultRepositories(VAULT))
+      .resolves.toEqual({ kind: "listing-missing", exactProbe: "absent" });
     await client.uploadFile(VAULT, "probe.md", new ArrayBuffer(1));
 
     const uploadIndex = requestSpy.mock.calls.findIndex(([request]) =>

@@ -1,7 +1,7 @@
 /**
  * SyncExecutor — Main sync run orchestrator
  *
- * Ties together LocalScanner, the active SyncProvider (OneDrive, WebDAV or
+ * Ties together LocalScanner, the active SyncProviderV2 (OneDrive or WebDAV
  * S3), the canonical V2 planners, and StateManager to execute a complete
  * sync round. Handles:
  *  - First sync initialization (mode detection, plan preview)
@@ -37,8 +37,12 @@ import { BundleReviewBytesCache } from "./bundle-review-bytes-cache";
 import {
   classifyRoundPreflight,
   legacyRunArgsToRoundSpec,
+  roundCommunityPluginJoinAuthorizations,
+  roundIsReadOnlyPreview,
+  roundIsResetObservation,
   roundPreflightResult,
-  roundSpecToLegacyOptions,
+  roundRequestsRecoveryOnly,
+  roundRsAdoptionPending,
   type SyncRoundSpec,
 } from "./sync-round-spec";
 import { SyncRoundContext, stampSyncRunTiming } from "./sync-round-context";
@@ -87,6 +91,7 @@ import type {
   DeltaPageSnapshot,
   DeltaResponse,
   DriveItem,
+  RemoteVaultScope,
   UploadResult,
 } from "./provider-types";
 import { AuthError, AuthErrorType } from "../auth/types";
@@ -101,7 +106,7 @@ import {
 import {
   SyncActionType,
   planDigest,
-  isSameDriveId,
+  mergeCommittedProviderScopeFields,
   sameCanonicalPlanIdentityV2,
   sameSyncScope,
   SYNC_FILE_ERROR_TIERS,
@@ -114,7 +119,6 @@ import type {
 } from "../onedrive/client";
 import type {
   ProviderBootstrapGroup,
-  SyncProvider,
   SyncProviderV2,
 } from "./sync-provider";
 import { countChangedRemoteSnapshotItems } from "./remote-snapshot-stability";
@@ -147,7 +151,7 @@ import {
   MAX_MUTATION_CHECKPOINT_BATCH,
   StateManager,
 } from "./state-manager";
-import { downloadTempPathForVaultFile, shouldUseDesktopResumableDownload } from "./download-resume-policy";
+import { cleanupResumableSidecarAfterSuccess, downloadTempPathForVaultFile, shouldUseDesktopResumableDownload } from "./download-resume-policy";
 import type {
   MutationCheckpointCommitMetrics,
   PendingIssue,
@@ -281,7 +285,7 @@ import {
 } from "./sync-progress";
 import { OperationLifecycle } from "./operation-lifecycle";
 import { EasySyncNoticeCenter, NOTICE_PRIORITY } from "../ui/notice-center";
-import type { VaultNameFollowingController } from "./vault-name-following";
+import { FirstRemoteScopeNameUnavailableError, acquireFirstRemoteScopeForRound, type VaultNameFollowingController } from "./vault-name-following";
 import { runVaultNameFollowingGate } from "./vault-name-gate";
 import { TransferMetricsTracker, type TransferRateTickSnapshot } from "./transfer-rate";
 import { LocalRecoveryJournal } from "./local-recovery-journal";
@@ -437,6 +441,7 @@ import {
 import { localOnlyCopyPathV1 } from "./local-only-copies";
 import type { RetainedEmptyCollectionV1 } from "./retained-empty-collections";
 import type { PendingPathIdentityFolderMoveV1 } from "./pending-path-identity-folder-moves";
+import { markPlanDeferredByRecovery, pathIdentityFolderMoveContinuationKeys, retireStalledPathIdentityFolderMoveContinuations } from "./path-identity-folder-move-auto-finalize";
 import {
   collectOneWayLocalOnlyPaths,
   isExcludedFromConflictCopyPath,
@@ -649,6 +654,8 @@ export interface SyncResult {
   /** Explicit run facts for new executor results. Optional only for legacy
    * persisted data and older test doubles. */
   runFacts?: SyncRunFacts;
+  /** Runtime-only actual round kind for Main's classification; never persisted. */
+  roundKind?: SyncRoundSpec["kind"];
   /** Device-local plugin opt-outs inferred from a prior shared item disappearing locally. */
   communityPluginLocalIgnores?: CommunityPluginLocalIgnores;
   /** Explicit device-local rejoin authorizations whose remote content is now
@@ -690,6 +697,8 @@ export interface SyncResult {
   stateReloadTransient?: boolean;
   /** Stopped before planning for a vault-name wait; Main keeps the row/Notice. */
   vaultNameFollowingPending?: boolean;
+  /** First-scope admission found the name taken; Main re-enters the observation. */
+  firstRemoteScopeNameUnavailable?: boolean;
   metrics?: ExecutionMetrics;
 }
 
@@ -788,62 +797,6 @@ export function describeRemoteEnumScopeFingerprint(scope: SyncScope): string {
     scope.vaultFolderId,
     scope.filesRootId,
   ].join("|");
-}
-
-/**
- * 把匹配 scope 来源的 S0 provider 字段合并到四元 base（W2b2a／W2b2b2）。
- *
- * 引擎的多条 scope 重建路径只拿得到四元（`{accountId, ...RemoteVaultScope}`）：
- * Step 1.5 的 scope 恢复、delta 失效后的身份回读、V2 scope 恢复观测。WebDAV
- * 的 provider 字段（`providerKind/endpointId/containerId/rootPath/
- * credentialBindingId`）不在四元里；如果重建时丢掉它们，
- * `replaceRemoteStateEnvelopeV2` 会以「scope 不等」拒绝整轮提交。
- *
- * 来源可以是已提交 envelope（常规轮）或调用方传入的首同步 provider scope。
- * 只有在四元完全相同（`driveId` 沿用 OneDrive 16-hex 大小写兼容）时才合并
- * provider 字段；来源没有这些字段（OneDrive 旧 envelope）或四元不匹配时原样
- * 返回 `base`，不新增键、不改字节。
- */
-function mergeCommittedProviderScopeFields(
-  base: SyncScope,
-  committed: SyncScope | null | undefined,
-): SyncScope {
-  if (!committed) return base;
-  if (
-    base.accountId !== committed.accountId
-    || !isSameDriveId(base.driveId, committed.driveId)
-    || base.vaultFolderId !== committed.vaultFolderId
-    || base.filesRootId !== committed.filesRootId
-  ) {
-    return base;
-  }
-  if (
-    committed.providerKind === undefined
-    && committed.endpointId === undefined
-    && committed.containerId === undefined
-    && committed.rootPath === undefined
-    && committed.credentialBindingId === undefined
-  ) {
-    return base;
-  }
-  return {
-    ...base,
-    ...(committed.providerKind !== undefined
-      ? { providerKind: committed.providerKind }
-      : {}),
-    ...(committed.endpointId !== undefined
-      ? { endpointId: committed.endpointId }
-      : {}),
-    ...(committed.containerId !== undefined
-      ? { containerId: committed.containerId }
-      : {}),
-    ...(committed.rootPath !== undefined
-      ? { rootPath: committed.rootPath }
-      : {}),
-    ...(committed.credentialBindingId !== undefined
-      ? { credentialBindingId: committed.credentialBindingId }
-      : {}),
-  };
 }
 
 export function classifyRetryableObservationResult(
@@ -1028,6 +981,8 @@ export interface SyncRunOptions {
    *  migration transaction has already moved (or copied) the foreign content
    *  into files/ and the device-local marker is durable. */
   rsAdoptionPending?: boolean;
+  /** In-memory first-sync route admitted at the entry (never persisted). */
+  firstRemoteScopeIntent?: "existing" | "fresh";
   /** Observe and settle only the active V2 mutation ledger. Even when all
    *  records settle, return before baseline loading, planning, or mutation. */
   recoveryOnly?: boolean;
@@ -1908,7 +1863,7 @@ type EnsurePerRoundSharedProtocolGateReadyOutcome =
   | { terminated: null };
 
 type AcceptPreparedSyncScopeExpansionArgs = {
-  options: SyncRunOptions;
+  spec: SyncRoundSpec;
   remoteEntries: RemoteFileEntry[];
   syncScope: SyncScope;
   localEntries: LocalFileEntry[];
@@ -2136,6 +2091,8 @@ export class SyncExecutor {
   };
   /** Cloud repository-name gate installed by Main. */
   private vaultNameFollowing: VaultNameFollowingController | null = null;
+  /** In-process continuation after an uncertain confirmed rebuild create-only; a fresh process never adopts by name. */
+  private missingScopeBootstrapCreateOwner: { accountId: string; vaultName: string; previousVaultFolderId: string | null } | null = null;
   /** Committed sync direction; one-way drops cloud-bound user-content actions
    *  in the canonical plan and forces the remote delete follow. */
   private syncDirection: SyncDirection = DEFAULT_SYNC_DIRECTION;
@@ -5591,7 +5548,7 @@ export class SyncExecutor {
     if (intersecting.length === 0) return;
     const intersectingSet = new Set(intersecting);
     plan.items = plan.items.filter((item) => !intersectingSet.has(item));
-    result.deferred += intersecting.length;
+    result.deferred += intersecting.length; markPlanDeferredByRecovery(plan);
     this.diag?.warn(
       "plan",
       "plan items deferred by protected mutation recovery",
@@ -7224,13 +7181,10 @@ export class SyncExecutor {
       string,
       { driveId: string; eTag: string; size: number } | null
     >();
-    const batchRead = (
-      this.provider as Partial<Pick<SyncProvider, "getFileMetadataByPaths">>
-    ).getFileMetadataByPaths;
+    const batchRead = this.provider.getFileMetadataByPaths.bind(this.provider);
     if (typeof batchRead === "function") {
       try {
-        const byPath = await batchRead.call(
-          this.provider,
+        const byPath = await batchRead(
           this.vaultName,
           uniquePaths,
           "other",
@@ -10158,6 +10112,8 @@ export class SyncExecutor {
     /** 透传给 `restorableLocalMtime`；只有「取回已释放文件」会带
      *  `allowMobile`（见该函数的例外说明）。 */
     mtimeOptions?: RestoreMtimeOptions,
+    /** 桌面续传 `.part`：提交失败时保留，作为下一轮前缀。 */
+    preserveTempOnFailure = false,
   ): Promise<{ size: number; mtime?: number } | null> {
     const mtime = restorableLocalMtime(remoteMtime, this.platform, mtimeOptions);
     const recoveryPath = `${targetPath}${EASY_SYNC_RECOVERY_SUFFIX}`;
@@ -10165,22 +10121,22 @@ export class SyncExecutor {
     let originalBytes: ArrayBuffer | null = null;
     if (expected) {
       if (!existing) {
-        await this.removePathIfExists(tempPath);
+        if (!preserveTempOnFailure) await this.removePathIfExists(tempPath);
         throw new LocalCommitPreconditionError(`Local file disappeared before replacement: ${targetPath}`);
       }
       originalBytes = await adapter.readBinary(targetPath);
       if (originalBytes.byteLength !== expected.size || await sha256Hex(originalBytes) !== expected.hash) {
-        await this.removePathIfExists(tempPath);
+        if (!preserveTempOnFailure) await this.removePathIfExists(tempPath);
         throw new LocalCommitPreconditionError(`Local file changed before replacement: ${targetPath}`);
       }
     } else if (existing) {
-      await this.removePathIfExists(tempPath);
+      if (!preserveTempOnFailure) await this.removePathIfExists(tempPath);
       throw new LocalCommitPreconditionError(`Local file appeared before replacement: ${targetPath}`);
     }
 
     const tempStat = await adapter.stat(tempPath);
     if (!tempStat || tempStat.size !== downloaded.size) {
-      await this.removePathIfExists(tempPath);
+      if (!preserveTempOnFailure) await this.removePathIfExists(tempPath);
       throw new Error(`Downloaded temp file verification failed: ${targetPath}`);
     }
     const tempBytes = await adapter.readBinary(tempPath);
@@ -10188,7 +10144,7 @@ export class SyncExecutor {
       tempBytes.byteLength !== downloaded.size
       || await sha256Hex(tempBytes) !== downloaded.hash
     ) {
-      await this.removePathIfExists(tempPath);
+      if (!preserveTempOnFailure) await this.removePathIfExists(tempPath);
       throw new Error(`Downloaded temp file verification failed: ${targetPath}`);
     }
 
@@ -10278,7 +10234,7 @@ export class SyncExecutor {
       // this is intent cleanup, not crash attribution. A second restore attempt
       // here would only mask the typed write error.
       await journal.recover();
-      await this.removePathIfExists(tempPath);
+      if (!preserveTempOnFailure) await this.removePathIfExists(tempPath);
       if (error instanceof LocalReplacementTruncatedError) {
         // 我们自己写坏了（目标只剩我们写入内容的前缀）：写入器已尝试把旧内容放回。
         // 回放没成功时本机就停在被写坏的状态上，上层不得再说「文件未因此改变」。
@@ -10486,7 +10442,7 @@ export class SyncExecutor {
    *  per-round shared-protocol gate, and accept prepared scope expansions.
    *  Returns the terminated result when the round must stop, otherwise the
    *  remote-side outputs consumed by later steps. */
-  private async runStep07GetRemoteFileList(args: { round: ExecutorRound; callbacks: SyncCallbacks; enterPhase: (nextPhase: SyncRunPhase) => void; mode: SyncMode; options: SyncRunOptions; skipConfirmation: boolean; reviewedAuthorization: PlanReviewAuthorization | undefined; prepareV2MigrationCandidate: boolean; public113MigrationInput: Awaited<
+  private async runStep07GetRemoteFileList(args: { round: ExecutorRound; callbacks: SyncCallbacks; enterPhase: (nextPhase: SyncRunPhase) => void; mode: SyncMode; skipConfirmation: boolean; reviewedAuthorization: PlanReviewAuthorization | undefined; prepareV2MigrationCandidate: boolean; public113MigrationInput: Awaited<
       ReturnType<StateManager["readPublic113MigrationInput"]>
     > | null; forceCompleteRemoteIdentitySnapshot: boolean; perRoundProtocolGate: boolean; perRoundProtocolBinding: SharedSyncProtocolBinding | null; prestartedProtocolObservation:
       | Promise<SharedSyncProtocolObservationSettled>
@@ -10506,7 +10462,7 @@ export class SyncExecutor {
     let { localEntries, localFolders, localFolderScanComplete } = round.local;
     let syncScope = round.scope.syncScope!;
     let { restoredCommittedScopeFromDeltaCache, committedScope } = round.scope;
-    const { callbacks, enterPhase, mode, options, skipConfirmation, reviewedAuthorization, prepareV2MigrationCandidate, public113MigrationInput, forceCompleteRemoteIdentitySnapshot, perRoundProtocolGate, perRoundProtocolBinding, prestartedProtocolObservation, scopeExpansionPreparation } = args;
+    const { callbacks, enterPhase, mode, skipConfirmation, reviewedAuthorization, prepareV2MigrationCandidate, public113MigrationInput, forceCompleteRemoteIdentitySnapshot, perRoundProtocolGate, perRoundProtocolBinding, prestartedProtocolObservation, scopeExpansionPreparation } = args;
 
     enterPhase("remoteChanges");
     this.progressStore?.setPhase("checking");
@@ -10586,7 +10542,7 @@ export class SyncExecutor {
     });
     if (protocolGate.terminated) return protocolGate;
     await this.acceptPreparedSyncScopeExpansion({
-      options,
+      spec: round.spec,
       remoteEntries,
       syncScope,
       localEntries,
@@ -10722,12 +10678,13 @@ export class SyncExecutor {
    *  output of its own. */
   private async acceptPreparedSyncScopeExpansion(args: AcceptPreparedSyncScopeExpansionArgs): Promise<void> {
     const {
-      options, remoteEntries, syncScope, localEntries,
+      spec, remoteEntries, syncScope, localEntries,
       localFolders, localFolderScanComplete, scopeExpansionPreparation,
     } = args;
     if (scopeExpansionPreparation.status === "ready") {
+      const joinAuthorizations = roundCommunityPluginJoinAuthorizations(spec);
       const sourceBoundCommunityPluginJoinRoots = [
-        ...(options.communityPluginJoinAuthorizations ?? []),
+        ...joinAuthorizations,
       ].flatMap((authorization) => {
         if (
           validateCommunityPluginJoinAuthorization(
@@ -10800,7 +10757,7 @@ export class SyncExecutor {
    *  base entries consumed by planning. */
   private async runStep08LoadBaseSnapshot(args: { round: ExecutorRound; cloudBootstrapV2Json: string | null; public113MigrationInput: Awaited<
       ReturnType<StateManager["readPublic113MigrationInput"]>
-    > | null; rsAdoptionPending: boolean }): Promise<
+    > | null }): Promise<
     | { terminated: SyncResult }
     | {
         terminated: null;
@@ -10822,8 +10779,9 @@ export class SyncExecutor {
     );
     let seededBaseEntries: BaseFileEntry[] = [];
     let seededBaseEntriesPersisted = false;
+    const rsAdoptionPending = roundRsAdoptionPending(round.spec);
     if (
-      args.rsAdoptionPending
+      rsAdoptionPending
       && baseEntries.length === 0
       && !this.state.isV2StateActive
     ) {
@@ -10956,7 +10914,7 @@ export class SyncExecutor {
    *  entry sets. Returns the terminated result when the round must stop,
    *  otherwise the policy-filtered entries plus the post-authority publisher
    *  consumed by later steps. */
-  private async runStep10PrepareCommunityPluginPlanInputs(args: { round: ExecutorRound; options: SyncRunOptions; prepareV2MigrationCandidate: boolean }): Promise<
+  private async runStep10PrepareCommunityPluginPlanInputs(args: { round: ExecutorRound; prepareV2MigrationCandidate: boolean }): Promise<
     | { terminated: SyncResult }
     | {
         terminated: null;
@@ -10970,11 +10928,12 @@ export class SyncExecutor {
     let { localEntries } = round.local;
     let { remoteEntries, baseEntries } = round.remote;
     let syncScope = round.scope.syncScope!;
-    const { options, prepareV2MigrationCandidate } = args;
+    const { prepareV2MigrationCandidate } = args;
+    const joinAuthorizations = roundCommunityPluginJoinAuthorizations(round.spec);
     const configDir = getConfigDir(this.scanner.vault);
     const communityPluginJoinBlocks: CommunityPluginJoinBlock[] = [];
     const joinAuthorizationsByPluginId = new Map(
-      (options.communityPluginJoinAuthorizations ?? []).map(
+      joinAuthorizations.map(
         (authorization) => [authorization.pluginId, authorization],
       ),
     );
@@ -11004,8 +10963,7 @@ export class SyncExecutor {
       ).length;
     };
     const identityBlocks: CommunityPluginJoinBlock[] = [];
-    for (const authorization of
-      options.communityPluginJoinAuthorizations ?? []) {
+    for (const authorization of joinAuthorizations) {
       const validation = validateCommunityPluginJoinAuthorization(
         authorization,
         remoteEntries,
@@ -15212,11 +15170,10 @@ export class SyncExecutor {
       this.scheduleHealthyCloudBootstrapPublication(operationEpoch);
       // A fast-path round with no remote mutation already validated the
       // manifest; publishing again would spend a second manifest GET and
-      // defeat the fast path. Mutating rounds and full scans still publish.
-      const hasRemoteMutation = result.uploaded > 0
-        || result.downloaded > 0
-        || result.deleted > 0
-        || (result.filesMoved ?? 0) > 0;
+      // defeat the fast path. Mutating rounds (folder-only included) and full scans still publish.
+      const hasRemoteMutation = result.uploaded + result.downloaded + result.deleted
+        + (result.filesMoved ?? 0) + (result.foldersCreated ?? 0)
+        + (result.foldersMoved ?? 0) + (result.foldersDeleted ?? 0) > 0;
       if (!this.remoteSnapshotFastPathHit || hasRemoteMutation) {
         this.scheduleWebDavRemoteSnapshotPublication(
           operationEpoch,
@@ -15298,7 +15255,7 @@ export class SyncExecutor {
    *  committed scope (delta cache, then identity read-back), recover a lost
    *  committed scope, or initialize a fresh one. The phase closure stays in
    *  run() and arrives here by reference. */
-  private async runStep02PrepareRemoteVaultScope(args: { round: ExecutorRound; callbacks: SyncCallbacks; mode: SyncMode; options: SyncRunOptions; prepareV2MigrationCandidate: boolean; reviewedAuthorization: PlanReviewAuthorization | undefined; enterPhase: (nextPhase: SyncRunPhase) => void }): Promise<
+  private async runStep02PrepareRemoteVaultScope(args: { round: ExecutorRound; callbacks: SyncCallbacks; mode: SyncMode; prepareV2MigrationCandidate: boolean; reviewedAuthorization: PlanReviewAuthorization | undefined; enterPhase: (nextPhase: SyncRunPhase) => void }): Promise<
     | { terminated: SyncResult }
     | { terminated: null }
   > {
@@ -15307,7 +15264,7 @@ export class SyncExecutor {
     let { operationEpoch, automaticHandlingPolicy } = round.runtime;
     let communityPluginSyncPolicy = round.execution.communityPluginSyncPolicy!;
     let { recoveryOnly } = round.facts;
-    const { callbacks, mode, options, prepareV2MigrationCandidate, reviewedAuthorization, enterPhase } = args;
+    const { callbacks, mode, prepareV2MigrationCandidate, reviewedAuthorization, enterPhase } = args;
     // Step 1.5: Resolve and initialize the remote vault directory.
     enterPhase("remotePrepare");
     this.progressStore?.setPhase("preparing");
@@ -15353,11 +15310,11 @@ export class SyncExecutor {
       && committedRemoteScope !== null
       && !prepareV2MigrationCandidate
       && reviewedAuthorization === undefined
-      && options.readOnlyPreview !== true
+      && !roundIsReadOnlyPreview(round.spec)
       && !recoveryOnly
       && (this.state.activeSyncScopeExpansion ?? null) === null
       && (this.state.activeV2MigrationHold ?? null) === null
-      && (options.communityPluginJoinAuthorizations?.length ?? 0) === 0
+      && roundCommunityPluginJoinAuthorizations(round.spec).length === 0
       && this.provider.fastPath !== undefined
       && typeof this.state.getWebDavRemoteSnapshotCache === "function"
     ) {
@@ -15419,7 +15376,7 @@ export class SyncExecutor {
         await this.stageV2CommittedScopeRecovery(result, scopeLoss);
         if (
           mode !== "auto"
-          && options.readOnlyPreview !== true
+          && !roundIsReadOnlyPreview(round.spec)
         ) {
           const recoveryResult = await this.runV2RemoteScopeRecovery({
             result,
@@ -15444,18 +15401,18 @@ export class SyncExecutor {
           vaultFolderId: committedScope!.vaultFolderId,
           filesRootId: committedScope!.filesRootId,
         }
-      : options.readOnlyPreview || recoveryOnly
+      : roundIsReadOnlyPreview(round.spec) || recoveryOnly
         ? await this.provider.initVaultScope(this.vaultName, { createMissing: false })
-        : await (async () => {
-            if (
-              this.vaultNameFollowing
-              && this.provider.vaultNaming
-              && !await this.vaultNameFollowing.allowsFirstRemoteScope(this.vaultName)
-            ) {
-              throw new Error("Cloud repository name is unavailable");
-            }
-            return await this.provider.initVaultScope(this.vaultName);
-          })();
+        : await acquireFirstRemoteScopeForRound({
+            provider: this.provider,
+            controller: this.vaultNameFollowing,
+            vaultName: this.vaultName,
+            intent: round.spec.kind === "sync"
+              ? round.spec.firstRemoteScopeIntent
+              : undefined,
+            rsAdoptionPending: round.spec.kind === "sync"
+              && round.spec.rsAdoptionPending === true,
+          });
     // W2b2b2：首同步还没有已提交 envelope 时，调用方可提供本次连接的
     // provider scope。只有四元相同才合并 provider 字段；不按 provider 类型
     // 猜字段。已有已提交 envelope 时不应用，避免把旧的四元 envelope 静默
@@ -15476,7 +15433,7 @@ export class SyncExecutor {
   /** Between Steps 1.5 and 2: classify a fresh V2 activation by observing the
    *  shared sync protocol profile — first device, legacy V2 join, healthy
    *  join, or blocked. Non-migration rounds fall through unchanged. */
-  private async runStep03ClassifyFreshV2Activation(args: { round: ExecutorRound; prepareV2MigrationCandidate: boolean; pendingFirstSyncProtocolBinding: SharedSyncProtocolBindingV2 | null; rsAdoptionPending: boolean }): Promise<
+  private async runStep03ClassifyFreshV2Activation(args: { round: ExecutorRound; prepareV2MigrationCandidate: boolean; pendingFirstSyncProtocolBinding: SharedSyncProtocolBindingV2 | null }): Promise<
     | { terminated: SyncResult }
     | { terminated: null }
   > {
@@ -15526,12 +15483,12 @@ export class SyncExecutor {
         );
         return { terminated: result };
       }
-      activationReviewKind = args.rsAdoptionPending
+      activationReviewKind = roundRsAdoptionPending(round.spec)
         ? "v2-rs-adoption"
         : "v2-first-sync";
       this.diag?.log(
         "state",
-        args.rsAdoptionPending
+        roundRsAdoptionPending(round.spec)
           ? "fresh V2 device classified as a Remotely Save adoption of the adopted foreign vault content"
           : "fresh V2 device classified as the first device for this sync state",
         { mutations: 0 },
@@ -15742,7 +15699,7 @@ export class SyncExecutor {
    *  records, refresh the local scan after an interrupted merge, and stop
    *  before baseline/planning in recovery-only rounds. Skipped when the
    *  public-1.1.3 ledger takeover already owns the round. */
-  private async runStep04RecoverMutationLedger(args: { round: ExecutorRound; callbacks: SyncCallbacks; options: SyncRunOptions; skipConfirmation: boolean; reviewedAuthorization: PlanReviewAuthorization | undefined }): Promise<
+  private async runStep04RecoverMutationLedger(args: { round: ExecutorRound; callbacks: SyncCallbacks; skipConfirmation: boolean; reviewedAuthorization: PlanReviewAuthorization | undefined }): Promise<
     | { terminated: SyncResult }
     | { terminated: null }
   > {
@@ -15753,7 +15710,7 @@ export class SyncExecutor {
     let { takeOverPublic113MutationLedger, recoveryOnly, recoveryRecordsAtStart, mutationRecordsAtRunStart } = round.facts;
     let { localEntries, localFolders, localFolderScanComplete } = round.local;
     let syncScope = round.scope.syncScope!;
-    const { callbacks, options, skipConfirmation, reviewedAuthorization } = args;
+    const { callbacks, skipConfirmation, reviewedAuthorization } = args;
 
     if (takeOverPublic113MutationLedger) {
       round.recovery.protectedMutationRecoveryRecords =
@@ -15788,7 +15745,7 @@ export class SyncExecutor {
         result,
         syncScope,
         localEntries,
-        options.mutationRecoveryObservationOnly !== true,
+        !roundIsResetObservation(round.spec),
         preserveReviewedSourceCommitSeq,
       );
       if (this.shouldStop(result, operationEpoch)) return { terminated: result };
@@ -15814,7 +15771,7 @@ export class SyncExecutor {
         syncScope,
         automaticHandlingMetrics,
         operationEpoch,
-        options.mutationRecoveryObservationOnly === true,
+        roundIsResetObservation(round.spec),
         recoveryObservationCommitSeq,
         result,
         preserveReviewedSourceCommitSeq,
@@ -15832,7 +15789,7 @@ export class SyncExecutor {
       const isolated = this.isolatableMutationRecoveryRecords(
         error.summary,
         syncScope,
-        { allowManagedConfigPaths: options.mutationRecoveryObservationOnly !== true },
+        { allowManagedConfigPaths: !roundIsResetObservation(round.spec) },
       );
       if (!isolated) {
         if (error.summary.state !== "network-unavailable") throw error;
@@ -15973,7 +15930,7 @@ export class SyncExecutor {
    *  observation (its network round trips overlap the delta), prepare the
    *  device-local scope expansion, and validate the remote delta cache
    *  against this vault identity before the remote scan. */
-  private async runStep05PreparePerRoundProtocolAndScope(args: { round: ExecutorRound; options: SyncRunOptions; prepareV2MigrationCandidate: boolean }): Promise<
+  private async runStep05PreparePerRoundProtocolAndScope(args: { round: ExecutorRound; prepareV2MigrationCandidate: boolean }): Promise<
     | { terminated: SyncResult }
     | {
         terminated: null;
@@ -15992,7 +15949,7 @@ export class SyncExecutor {
     let { result } = round.output;
     let { operationEpoch } = round.runtime;
     let syncScope = round.scope.syncScope!;
-    const { options, prepareV2MigrationCandidate } = args;
+    const { prepareV2MigrationCandidate } = args;
     // Step 1.5 already ran the same preflight before the root stat when it
     // could; only pay a second manifest read when that earlier attempt missed
     // or was ineligible.
@@ -16002,7 +15959,7 @@ export class SyncExecutor {
       && this.state.isV2StateActive
       && !this.state.activeSyncScopeExpansion
       && this.state.activeV2MigrationHold === null
-      && options.readOnlyPreview !== true
+      && !roundIsReadOnlyPreview(round.spec)
       && !prepareV2MigrationCandidate
     ) {
       const reused = await this.tryReuseWebDavRemoteSnapshot(syncScope, {
@@ -16029,7 +15986,7 @@ export class SyncExecutor {
       this.state.isV2StateActive
       && !this.state.activeSyncScopeExpansion
       && this.state.activeV2MigrationHold === null
-      && options.readOnlyPreview !== true
+      && !roundIsReadOnlyPreview(round.spec)
     ) {
       perRoundProtocolGate = true;
       perRoundProtocolBinding = await this.state.getActiveV2ProtocolBinding();
@@ -16085,7 +16042,7 @@ export class SyncExecutor {
     let forceCompleteRemoteIdentitySnapshot =
       prepareV2MigrationCandidate
       || scopeExpansionPreparation.status === "ready"
-      || (options.communityPluginJoinAuthorizations?.length ?? 0) > 0;
+      || roundCommunityPluginJoinAuthorizations(round.spec).length > 0;
     if (
       this.state.remoteDeltaLink
       && !this.provider.isDeltaLinkForVault(
@@ -16312,7 +16269,7 @@ export class SyncExecutor {
    *  the authority handoff, or stage/refresh the migration hold. The
    *  retire/publish/review closures stay in run() and arrive here by
    *  reference. */
-  private async runStep18RunV2ReviewTransaction(args: { round: ExecutorRound; callbacks: SyncCallbacks; reviewedAuthorization: PlanReviewAuthorization | undefined; skipConfirmation: boolean; options: SyncRunOptions; migrationCandidateEnvelope: SyncStateEnvelopeV2 | null; public113MigrationInput: Awaited<
+  private async runStep18RunV2ReviewTransaction(args: { round: ExecutorRound; callbacks: SyncCallbacks; reviewedAuthorization: PlanReviewAuthorization | undefined; skipConfirmation: boolean; migrationCandidateEnvelope: SyncStateEnvelopeV2 | null; public113MigrationInput: Awaited<
       ReturnType<StateManager["readPublic113MigrationInput"]>
     > | null; retireFirstSyncVerificationEvidence: () => Promise<void>; publishCommunityPluginPostAuthorityState: () => Promise<void>; waitForReview: (review: () => Promise<boolean>) => Promise<boolean> }): Promise<
     | { terminated: SyncResult }
@@ -16326,7 +16283,7 @@ export class SyncExecutor {
     let { plan } = round.planning;
     let { activationReviewKind, freshSharedProtocolBinding } = round.protocol;
     let syncScope = round.scope.syncScope!;
-    const { callbacks, reviewedAuthorization, skipConfirmation, options, migrationCandidateEnvelope, public113MigrationInput, retireFirstSyncVerificationEvidence, publishCommunityPluginPostAuthorityState, waitForReview } = args;
+    const { callbacks, reviewedAuthorization, skipConfirmation, migrationCandidateEnvelope, public113MigrationInput, retireFirstSyncVerificationEvidence, publishCommunityPluginPostAuthorityState, waitForReview } = args;
 
     if (!attemptV2Activation) {
       round.execution.migrationAuthorityCommittedThisRun =
@@ -16364,7 +16321,7 @@ export class SyncExecutor {
           callbacks,
           reviewKind,
           activeReviewedAuthorization,
-          options,
+          spec: round.spec,
           freshSharedProtocolBinding,
           migrationCandidateEnvelope,
           canonicalIdentity: plan.canonicalIdentity,
@@ -16431,7 +16388,7 @@ export class SyncExecutor {
     callbacks: SyncCallbacks;
     reviewKind: V2ActivationReviewKind;
     activeReviewedAuthorization: PlanReviewAuthorization;
-    options: SyncRunOptions;
+    spec: SyncRoundSpec;
     freshSharedProtocolBinding: SharedSyncProtocolBindingV3 | null;
     migrationCandidateEnvelope: SyncStateEnvelopeV2;
     canonicalIdentity: CanonicalPlanIdentityV2;
@@ -16460,7 +16417,7 @@ export class SyncExecutor {
       plan,
       callbacks,
       reviewKind,
-      options,
+      spec,
       freshSharedProtocolBinding,
       migrationCandidateEnvelope,
       canonicalIdentity,
@@ -16536,7 +16493,7 @@ export class SyncExecutor {
         await this.revalidateReviewedV2ProtocolBinding({
           result,
           reviewKind,
-          options,
+          spec,
           syncScope,
           existingConfirmed,
           activeReviewedAuthorization,
@@ -16651,7 +16608,7 @@ export class SyncExecutor {
   private async revalidateReviewedV2ProtocolBinding(args: {
     result: SyncResult;
     reviewKind: V2ActivationReviewKind;
-    options: SyncRunOptions;
+    spec: SyncRoundSpec;
     syncScope: SyncScope;
     existingConfirmed: StateManager["activeV2MigrationHold"];
     activeReviewedAuthorization: PlanReviewAuthorization;
@@ -16669,7 +16626,7 @@ export class SyncExecutor {
     const {
       result,
       reviewKind,
-      options,
+      spec,
       syncScope,
       existingConfirmed,
       migrationCandidateEnvelope,
@@ -16684,7 +16641,7 @@ export class SyncExecutor {
     // initial record; cloud join must only adopt an existing record.
     if (
       reviewKind === "v2-migration"
-      && options.acknowledgeMigrationRisk !== true
+      && spec.acknowledgeMigrationRisk !== true
     ) {
       this.markPlanReviewPaused(result);
       this.diag?.warn(
@@ -16960,13 +16917,13 @@ export class SyncExecutor {
   /** Step 5.10: enforce an explicit read-only preview — publish the plan
    *  to the review callback and stop before any mutation. The review closure
    *  stays in run() and arrives here by reference. */
-  private async runStep19PublishReadOnlyPreview(args: { round: ExecutorRound; callbacks: SyncCallbacks; options: SyncRunOptions; waitForReview: (review: () => Promise<boolean>) => Promise<boolean> }): Promise<{ terminated: SyncResult } | { terminated: null }> {
+  private async runStep19PublishReadOnlyPreview(args: { round: ExecutorRound; callbacks: SyncCallbacks; waitForReview: (review: () => Promise<boolean>) => Promise<boolean> }): Promise<{ terminated: SyncResult } | { terminated: null }> {
     const { round } = args;
     let { result } = round.output;
     let { plan } = round.planning;
     let syncScope = round.scope.syncScope!;
-    const { callbacks, options, waitForReview } = args;
-    if (!options.readOnlyPreview) {
+    const { callbacks, waitForReview } = args;
+    if (!roundIsReadOnlyPreview(round.spec)) {
       return { terminated: null };
     }
     const publishPreview = callbacks.onFirstSyncPreview ?? callbacks.onConfirmThreshold;
@@ -17286,21 +17243,21 @@ export class SyncExecutor {
 
   /** V2 状态／范围前置短路。返回非空即本轮提前结束；五个分支次序不变。 */
   private async stepResolveV2Preflight(args: {
-    result: SyncResult; callbacks: SyncCallbacks; options: SyncRunOptions;
-    mode: SyncMode; skipConfirmation: boolean;
-    reviewedAuthorization?: PlanReviewAuthorization; operationEpoch: number;
+    result: SyncResult; callbacks: SyncCallbacks; spec: SyncRoundSpec;
+    skipConfirmation: boolean; operationEpoch: number;
     automaticHandlingPolicy: AutomaticHandlingPolicy;
     communityPluginSyncPolicy: CommunityPluginSyncPolicyV1;
     prepareV2MigrationCandidate: boolean;
     enterPhase: (nextPhase: SyncRunPhase) => void;
   }): Promise<SyncResult | null> {
     const {
-      result, callbacks, options, mode, skipConfirmation, reviewedAuthorization,
+      result, callbacks, spec, skipConfirmation,
       operationEpoch, automaticHandlingPolicy, communityPluginSyncPolicy,
       prepareV2MigrationCandidate, enterPhase,
     } = args;
+    const reviewedAuthorization = spec.reviewed;
     if (this.state.hasV2StateLoadRecoveryBlock
-      && options.recoverV2CorruptState === true && mode !== "auto"
+      && spec.kind === "recover-corrupt-state"
       && this.state.v2CorruptStateRecoveryEvidence) {
       return await this.runV2CorruptStateEvidenceCollection({
         result, callbacks, operationEpoch, automaticHandlingPolicy,
@@ -17319,7 +17276,7 @@ export class SyncExecutor {
       return result;
     }
     if (this.state.hasV2RemoteScopeRecovery) {
-      if (options.recoverV2RemoteScope === true && mode !== "auto") {
+      if (spec.kind === "recover-remote-scope") {
         const recoveryResult = await this.runV2RemoteScopeRecovery({
           result, callbacks, operationEpoch, automaticHandlingPolicy,
           communityPluginSyncPolicy, enterPhase,
@@ -17362,7 +17319,7 @@ export class SyncExecutor {
     }
     if (prepareV2MigrationCandidate
       && (this.state.hasMutationLedgerCorruption
-        || (options.readOnlyPreview === true && this.state.mutationLedger.length > 0))) {
+        || (roundIsReadOnlyPreview(spec) && this.state.mutationLedger.length > 0))) {
       result.errors = 1;
       result.message = this.t("result.legacyRecoveryNeedsMigration");
       this.diag?.warn(
@@ -17381,12 +17338,13 @@ export class SyncExecutor {
 
   /** Step 0：完成上次中断的本地替换回滚。返回非空即本轮提前结束。 */
   private async stepRecoverLocalJournal(args: {
-    result: SyncResult; options: SyncRunOptions; operationEpoch: number;
+    result: SyncResult; spec: SyncRoundSpec; operationEpoch: number;
   }): Promise<SyncResult | null> {
-    const { result, options, operationEpoch } = args;
+    const { result, spec, operationEpoch } = args;
+    const observationOnly = roundIsResetObservation(spec);
     try {
       const journal = this.getRecoveryJournal();
-      if (options.mutationRecoveryObservationOnly === true
+      if (observationOnly
         && await journal.hasPendingRecovery()) {
         result.errors = 1;
         result.message = this.t("result.localRecoveryFailed");
@@ -17397,7 +17355,7 @@ export class SyncExecutor {
         );
         return result;
       }
-      const recoveryOutcome = options.mutationRecoveryObservationOnly === true
+      const recoveryOutcome = observationOnly
         ? "none"
         : await this.recoverLocalJournal(journal);
       if (recoveryOutcome !== "none") {
@@ -17450,15 +17408,14 @@ export class SyncExecutor {
 
   /** 前导段：轮次复位、策略派生、阶段计时与轮级派生事实。 */
   private async beginRound(args: {
-    spec: SyncRoundSpec; result: SyncResult; mode: SyncMode;
-    skipConfirmation: boolean; reviewedAuthorization?: PlanReviewAuthorization;
-    options: SyncRunOptions;
+    spec: SyncRoundSpec; result: SyncResult;
   }): Promise<SyncRoundContext<
     SharedSyncProtocolObjects,
     SharedSyncProtocolObservationResult,
     WebDavIncrementalCandidateV1
   >> {
-    const { spec, reviewedAuthorization, options } = args;
+    const { spec } = args;
+    const reviewedAuthorization = spec.reviewed;
     this.running = true;
     this.cancelled = false;
     this.provider.fastPath?.applyIdentityObservation(null);
@@ -17553,13 +17510,13 @@ export class SyncExecutor {
       prepareV2MigrationCandidate && public113MigrationEvidence
       && this.state.mutationLedger.length > 0;
     const attemptV2Activation =
-      prepareV2MigrationCandidate && options.readOnlyPreview !== true;
+      prepareV2MigrationCandidate && !roundIsReadOnlyPreview(spec);
     const resumeCommittedV2Migration =
-      reviewedActivationRequested && options.readOnlyPreview !== true
+      reviewedActivationRequested && !roundIsReadOnlyPreview(spec)
       && this.state.isV2StateActive
       && this.state.activeV2MigrationHold !== null;
     const recoveryOnly =
-      options.recoveryOnly === true && this.state.isV2StateActive
+      roundRequestsRecoveryOnly(spec) && this.state.isV2StateActive
       && !prepareV2MigrationCandidate;
     const mutationRecordsAtRunStart = this.state.mutationLedger.length;
     const recoveryRecordsAtStart = recoveryOnly ? mutationRecordsAtRunStart : 0;
@@ -17892,6 +17849,7 @@ export class SyncExecutor {
     recoveryRecordsAtStart: number;
   }): void {
     const { error: e, result, operationEpoch, recoveryRecordsAtStart } = args;
+    if (e instanceof FirstRemoteScopeNameUnavailableError) result.firstRemoteScopeNameUnavailable = true;
         if (isAuthFailure(e)) {
           this.invalidateLifecycle("auth-expired");
           result.authExpired = true;
@@ -17966,12 +17924,8 @@ export class SyncExecutor {
               describeError(e),
             );
           } else {
-            // `run()` 内层 catch 必有本轮；另一工作线的临时探针仍以 `activeRound`
-            // 桩调用本方法，保留只读兜底；该探针更新后删除（3.5b2a 遗留）。
-            const unexpectedFailureFlags = this.round?.flags
-              ?? (this as unknown as {
-                activeRound?: { flags: { unexpectedFailure: boolean } };
-              }).activeRound?.flags;
+            // 生产调用只来自 `run()` 内层 catch；此处必有本轮上下文。
+            const unexpectedFailureFlags = this.round?.flags;
             if (unexpectedFailureFlags) {
               unexpectedFailureFlags.unexpectedFailure = true;
             }
@@ -18009,12 +17963,12 @@ export class SyncExecutor {
 
   /** 主 finally 的收尾；与旧内联块逐 token 等价。 */
   private finishRound(args: {
-    result: SyncResult; mode: SyncMode; options: SyncRunOptions;
-    callbacks: SyncCallbacks;
+    result: SyncResult; callbacks: SyncCallbacks;
   }): void {
-    const { result, mode, options, callbacks } = args;
+    const { result, callbacks } = args;
     // Capture everything the cleanup reads before the round slot is released.
     const round = this.currentRound;
+    const mode = round.spec.origin;
     const lastScanMetrics = round.local.lastScanMetrics;
     const cancelled = this.cancelled;
     const {
@@ -18093,7 +18047,7 @@ export class SyncExecutor {
                 : round.flags.unexpectedFailure || result.errors > 0
                   ? "failed"
                   : "stopped",
-          readOnlyPreview: options.readOnlyPreview === true,
+          readOnlyPreview: roundIsReadOnlyPreview(round.spec),
           counts: projectSyncRunPhaseSummaryCounts(result),
           phasesMs,
           ...(planningDetailSnapshot ? { planningDetail: planningDetailSnapshot } : {}),
@@ -18170,15 +18124,15 @@ export class SyncExecutor {
       reviewedAuthorization,
       options,
     );
-    options = { ...options, ...roundSpecToLegacyOptions(spec) };
-
-    const initialResult = this.createRoundResult();
-    let runMetricsStarted = false;
-    let mainTryEntered = false;
+    mode = spec.origin;
+    reviewedAuthorization = spec.reviewed;
+    const readOnlyPreview = roundIsReadOnlyPreview(spec);
+    const recoveryOnlyRequested = roundRequestsRecoveryOnly(spec);
+    const initialResult = this.createRoundResult(); initialResult.roundKind = spec.kind;
+    let runMetricsStarted = false; let mainTryEntered = false;
     try {
       const round = await this.beginRound({
-        spec, result: initialResult, mode, skipConfirmation,
-        reviewedAuthorization, options,
+        spec, result: initialResult,
       });
       const result = round.output.result;
       runMetricsStarted = round.flags.runMetricsStarted;
@@ -18192,19 +18146,19 @@ export class SyncExecutor {
       };
       mainTryEntered = true;
       try {
-        const vaultNameGate = options.readOnlyPreview === true
+        const vaultNameGate = readOnlyPreview
           ? { terminated: null }
           : await this.runVaultNameFollowingGate(result);
         if (vaultNameGate.terminated) return vaultNameGate.terminated;
         // Step 0: finish rollback from any interrupted local replacement before
         // scanning. This journal is independent of sync/base/remote state.
         const localJournalStop = await this.stepRecoverLocalJournal({
-result, options, operationEpoch,
+result, spec, operationEpoch,
         });
         if (localJournalStop) return localJournalStop;
         const v2PreflightStop = await this.stepResolveV2Preflight({
-result, callbacks, options,
-mode, skipConfirmation, reviewedAuthorization,
+result, callbacks, spec,
+        skipConfirmation,
 operationEpoch, automaticHandlingPolicy, communityPluginSyncPolicy: round.execution.communityPluginSyncPolicy!,
 prepareV2MigrationCandidate: round.facts.prepareV2MigrationCandidate, enterPhase,
         });
@@ -18233,15 +18187,15 @@ round, callbacks, enterPhase,
 
         const step1_5 = await this.runStep02PrepareRemoteVaultScope({
 round, callbacks, mode,
-options, prepareV2MigrationCandidate: round.facts.prepareV2MigrationCandidate, reviewedAuthorization,
+prepareV2MigrationCandidate: round.facts.prepareV2MigrationCandidate, reviewedAuthorization,
 enterPhase,
         });
         if (step1_5.terminated) return step1_5.terminated;
         if (
           !hadCommittedScopeBeforeRound
           && round.scope.syncScope
-          && options.readOnlyPreview !== true
-          && options.recoveryOnly !== true
+          && !readOnlyPreview
+          && !recoveryOnlyRequested
         ) {
           const nameRegistration = await this.runVaultNameFollowingGate(
             result, round.scope.syncScope, true,
@@ -18250,16 +18204,15 @@ enterPhase,
         }
         const step1_6 = await this.runStep03ClassifyFreshV2Activation({
 round, prepareV2MigrationCandidate: round.facts.prepareV2MigrationCandidate, pendingFirstSyncProtocolBinding: round.facts.pendingFirstSyncProtocolBinding,
-rsAdoptionPending: options.rsAdoptionPending === true,
         });
         if (step1_6.terminated) return step1_6.terminated;
         const step1_7 = await this.runStep04RecoverMutationLedger({
-round, callbacks, options,
+round, callbacks,
 skipConfirmation, reviewedAuthorization,
         });
         if (step1_7.terminated) return step1_7.terminated;
         const step1_8 = await this.runStep05PreparePerRoundProtocolAndScope({
-round, options, prepareV2MigrationCandidate: round.facts.prepareV2MigrationCandidate,
+round, prepareV2MigrationCandidate: round.facts.prepareV2MigrationCandidate,
         });
         if (step1_8.terminated) return step1_8.terminated;
         const perRoundProtocolGate = step1_8.perRoundProtocolGate;
@@ -18286,7 +18239,7 @@ prepareV2MigrationCandidate: round.facts.prepareV2MigrationCandidate, public113M
         // gate and scope-expansion acceptance live in runStep07GetRemoteFileList.
         const step3 = await this.runStep07GetRemoteFileList({
 round, callbacks, enterPhase,
-mode, options, skipConfirmation,
+mode, skipConfirmation,
 reviewedAuthorization, prepareV2MigrationCandidate: round.facts.prepareV2MigrationCandidate, public113MigrationInput: round.facts.public113MigrationInput,
 forceCompleteRemoteIdentitySnapshot, perRoundProtocolGate, perRoundProtocolBinding,
 prestartedProtocolObservation, scopeExpansionPreparation,
@@ -18298,7 +18251,6 @@ prestartedProtocolObservation, scopeExpansionPreparation,
         // projection — see runStep08LoadBaseSnapshot).
         const step4 = await this.runStep08LoadBaseSnapshot({
 round, cloudBootstrapV2Json, public113MigrationInput: round.facts.public113MigrationInput,
-rsAdoptionPending: options.rsAdoptionPending === true,
         });
         if (step4.terminated) return step4.terminated;
         const seededBaseEntriesPersisted = step4.seededBaseEntriesPersisted;
@@ -18312,7 +18264,7 @@ round, prepareV2MigrationCandidate: round.facts.prepareV2MigrationCandidate,
         });
         if (step4b.terminated) return step4b.terminated;
         const step4c = await this.runStep10PrepareCommunityPluginPlanInputs({
-round, options, prepareV2MigrationCandidate: round.facts.prepareV2MigrationCandidate,
+round, prepareV2MigrationCandidate: round.facts.prepareV2MigrationCandidate,
         });
         if (step4c.terminated) return step4c.terminated;
         const publishCommunityPluginPostAuthorityState =
@@ -18418,7 +18370,7 @@ waitForReview, publishCommunityPluginPostAuthorityState,
         const reviewStartedAt = performance.now();
         const step5_8 = await this.runStep18RunV2ReviewTransaction({
 round, callbacks, reviewedAuthorization,
-skipConfirmation, options, migrationCandidateEnvelope: round.planning.migrationCandidateEnvelope,
+skipConfirmation, migrationCandidateEnvelope: round.planning.migrationCandidateEnvelope,
 public113MigrationInput: round.facts.public113MigrationInput, retireFirstSyncVerificationEvidence, publishCommunityPluginPostAuthorityState,
 waitForReview,
         });
@@ -18427,7 +18379,7 @@ waitForReview,
 
         const reviewTailStartedAt = performance.now();
         const step5_10 = await this.runStep19PublishReadOnlyPreview({
-round, callbacks, options,
+round, callbacks,
 waitForReview,
         });
         if (step5_10.terminated) return step5_10.terminated;
@@ -18493,7 +18445,7 @@ round,
 error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRecordsAtStart,
         });
       } finally {
-        this.finishRound({ result, mode, options, callbacks });
+        this.finishRound({ result, callbacks });
       }
 
       return result;
@@ -18629,6 +18581,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       automaticHandlingMetrics,
       communityPluginSyncPolicy,
     );
+    const pendingPathIdentityFolderMovesBeforeRound = pathIdentityFolderMoveContinuationKeys(this.state);
 
     // B3a: persist the source→target meaning before the first create runs. A
     // round that dies half-way must leave the next plan able to tell an
@@ -18719,6 +18672,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     // folder-delete phase). Finish the folder-anchor rebind and remember the
     // source shells so the next remote scan does not recreate them locally.
     await this.settlePathIdentityFolderMoveRebinds();
+    await retireStalledPathIdentityFolderMoveContinuations({ plan, state: this.state, pendingBeforeRound: pendingPathIdentityFolderMovesBeforeRound, hasDeferredWork: result.deferred > 0, diag: this.diag });
 
     // Warm start for the next round (2026-11-19): the depth this round settled
     // on is the best available estimate of what the link carries. A round that
@@ -22353,7 +22307,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     const diagnostics = this.provider.diagnostics;
     if (!diagnostics) return null;
     const stats = diagnostics.roundStats();
-    const capabilities = diagnostics.capabilities;
+    const capabilities = this.provider.profile.capabilities;
     return {
       ...stats,
       capabilities: {
@@ -30356,7 +30310,9 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
   }
 
 
-  /** Extracted verbatim from the executeItem switch (case Download). */
+  /** Extracted verbatim from the executeItem switch (case Download). 桌面续传 `.part`／侧车
+   * 仅成功收口后清理（provider 成功返回时两者都保留；失败出口留给下一轮）；
+   * 移动端与普通整包口径不变。 */
   private async executeDownloadItem(args: {
     item: SyncPlanItem;
     result: SyncResult;
@@ -30417,7 +30373,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       // 有界写入把预下载内容落到临时路径，再交给既有的提交门做完整字节核对。
       if ((streamAdapter || resumable) && tempDownloadPath && content) {
         await this.ensureParentDirs(tempDownloadPath);
-        await this.removePathIfExists(tempDownloadPath);
+        if (!resumable) await this.removePathIfExists(tempDownloadPath);
         await this.writeBinaryTempFileWithAndroidZeroByteRetry(
           item.path,
           tempDownloadPath,
@@ -30583,7 +30539,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
           downloaded,
         );
       } catch (error) {
-        if (tempDownloadPath) await this.removePathIfExists(tempDownloadPath);
+        if (tempDownloadPath && !resumable) await this.removePathIfExists(tempDownloadPath);
         throw error;
       } finally {
         metrics.fileTransfers.download.stagesMs.remoteVersionVerify +=
@@ -30591,9 +30547,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       }
     }
     if (!this.canContinue(operationEpoch, result)) {
-      if (tempDownloadPath) {
-        await this.removePathIfExists(tempDownloadPath);
-      }
+      if (tempDownloadPath && !resumable) await this.removePathIfExists(tempDownloadPath);
       return { executed: false };
     }
     if (factsChangedPolicy === "throw") {
@@ -30605,13 +30559,13 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
         size: item.remote.size,
         sha256Hash: item.remote.sha256Hash,
       })) {
-        if (tempDownloadPath) await this.removePathIfExists(tempDownloadPath);
+        if (tempDownloadPath && !resumable) await this.removePathIfExists(tempDownloadPath);
         throw new MutationNotAppliedError(
           new Error(`Manual download remote facts changed: ${item.path}`),
         );
       }
       if (!this.canContinue(operationEpoch, result)) {
-        if (tempDownloadPath) await this.removePathIfExists(tempDownloadPath);
+        if (tempDownloadPath && !resumable) await this.removePathIfExists(tempDownloadPath);
         throw new MutationNotAppliedError(new Error("Manual mutation was cancelled"));
       }
     }
@@ -30626,9 +30580,8 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     metrics.fileTransfers.download.stagesMs.localVersionGuard +=
       Date.now() - secondLocalGuardStartedAt;
     if (beforeWrite) {
-      if (tempDownloadPath) {
-        await this.removePathIfExists(tempDownloadPath);
-      }
+      if (tempDownloadPath && (!resumable || beforeWrite.executed)) await this.removePathIfExists(tempDownloadPath);
+      if (beforeWrite.executed) await cleanupResumableSidecarAfterSuccess({ group: resumable ? resumableDownload : undefined, localPath: tempDownloadPath, adapter: downloadAdapter, diag: this.diag });
       return beforeWrite;
     }
     // 片② 单向模式：先把当前本机字节留成笔记库内独立副本（"本机改动"），副本
@@ -30638,7 +30591,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       try {
         await this.ensureLocalOnlyCopyBeforeOverwrite(item, operationEpoch);
       } catch (copyError) {
-        if (tempDownloadPath) await this.removePathIfExists(tempDownloadPath);
+        if (tempDownloadPath && !resumable) await this.removePathIfExists(tempDownloadPath);
         this.diag?.warn(
           "execute",
           `local-only copy not kept; the cloud version will not take ${item.path} over this round`,
@@ -30672,15 +30625,14 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
         if (currentHash !== item.local.hash) {
           this.diag?.warn("execute", `download blocked — ${item.path} was modified locally since scan (${item.local.hash.slice(0, 8)}… → ${currentHash.slice(0, 8)}…)`);
           if (factsChangedPolicy === "throw") {
-            if (tempDownloadPath) await this.removePathIfExists(tempDownloadPath);
+            if (tempDownloadPath && !resumable) await this.removePathIfExists(tempDownloadPath);
             throw new MutationNotAppliedError(
               new Error(`Manual download local facts changed: ${item.path}`),
             );
           }
           if (this.localMatchesRemoteHash({ hash: currentHash, size: currentContent.byteLength }, item.remote)) {
-            if (tempDownloadPath) {
-              await this.removePathIfExists(tempDownloadPath);
-            }
+            if (tempDownloadPath) await this.removePathIfExists(tempDownloadPath);
+            await cleanupResumableSidecarAfterSuccess({ group: resumable ? resumableDownload : undefined, localPath: tempDownloadPath, adapter: downloadAdapter, diag: this.diag });
             return {
               executed: true,
               baseUpsert: StateManager.toBaseEntry(
@@ -30690,9 +30642,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
             };
           }
           const stat = await this.scanner.vault.adapter.stat(item.path);
-          if (tempDownloadPath) {
-            await this.removePathIfExists(tempDownloadPath);
-          }
+          if (tempDownloadPath && !resumable) await this.removePathIfExists(tempDownloadPath);
           return this.queuePendingConflict({
             ...item,
             type: SyncActionType.Conflict,
@@ -30718,7 +30668,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
             tempDownloadPath,
             item.local,
             streamedDownload,
-            item.remote.mtime,
+            item.remote.mtime, undefined, resumable,
           );
         } else {
           // Compatibility path for isolated/legacy scanner doubles. The
@@ -30734,6 +30684,8 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
             throw new MutationNotAppliedError(writeErr);
           }
           const guarded = await this.guardDownloadLocalVersion(item, result, operationEpoch);
+          if (guarded?.executed && tempDownloadPath) await this.removePathIfExists(tempDownloadPath);
+          if (guarded?.executed) await cleanupResumableSidecarAfterSuccess({ group: resumable ? resumableDownload : undefined, localPath: tempDownloadPath, adapter: downloadAdapter, diag: this.diag });
           if (guarded) return guarded;
           result.deferred++;
           return {
@@ -30806,6 +30758,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     if (content) {
       this.state.cacheBaseContent(item.path, content);
     }
+    await cleanupResumableSidecarAfterSuccess({ group: resumable ? resumableDownload : undefined, localPath: tempDownloadPath, adapter: downloadAdapter, diag: this.diag });
     return {
       executed: true,
       mutationApplied: true,
@@ -32770,10 +32723,53 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     committedScope?: SyncScope | null,
   ): Promise<SyncScope> {
     this.provider.invalidateVaultScope(this.vaultName);
-    const created = await this.provider.initVaultScope(
-      this.vaultName,
-      { createMissing: true },
-    );
+    const createOwner = { accountId, vaultName: this.vaultName, previousVaultFolderId: committedScope?.vaultFolderId ?? null };
+    const sameCreateAttempt = this.missingScopeBootstrapCreateOwner?.accountId
+      === createOwner.accountId
+      && this.missingScopeBootstrapCreateOwner.vaultName === createOwner.vaultName
+      && this.missingScopeBootstrapCreateOwner.previousVaultFolderId
+        === createOwner.previousVaultFolderId;
+    let created: RemoteVaultScope;
+    if (this.vaultNameFollowing && this.provider.vaultNaming) {
+      if (sameCreateAttempt) {
+        // The prior create-only attempt in this process may have created the
+        // folder before its response was lost. Continue that exact confirmed
+        // rebuild idempotently; a fresh process has no such ownership proof.
+        created = await this.provider.initVaultScope(
+          this.vaultName,
+          { createMissing: true },
+        );
+      } else {
+        let admission;
+        try {
+          admission = await this.vaultNameFollowing.beginFreshVaultScope(
+            this.vaultName,
+          );
+        } catch (error) {
+          // Only an uncertain transport result may have created the directory; a definite refusal must not enable adopt-by-name.
+          this.missingScopeBootstrapCreateOwner = isNetworkClassFailure(error)
+            ? createOwner
+            : null;
+          throw error;
+        }
+        if (admission.kind === "name-unavailable") {
+          this.missingScopeBootstrapCreateOwner = null;
+          this.diag?.warn(
+            "state",
+            "missing-repository rebuild refused a name that is already occupied",
+            { reason: admission.reason, mutations: 0 },
+          );
+          throw new FirstRemoteScopeNameUnavailableError(admission.reason);
+        }
+        created = admission.scope;
+        this.missingScopeBootstrapCreateOwner = createOwner;
+      }
+    } else {
+      created = await this.provider.initVaultScope(
+        this.vaultName,
+        { createMissing: true },
+      );
+    }
     this.provider.invalidateVaultScope(this.vaultName);
     const restored = await this.provider.restoreVaultScopeByIdentity(
       this.vaultName,
@@ -32813,13 +32809,15 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
         nextName: folder.name,
       });
     }
-    return mergeCommittedProviderScopeFields(
+    const completed = mergeCommittedProviderScopeFields(
       {
         accountId,
         ...restored,
       },
       committedScope,
     );
+    this.missingScopeBootstrapCreateOwner = null;
+    return completed;
   }
 
   private async observeCurrentV2RecoveryScope(

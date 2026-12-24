@@ -298,11 +298,11 @@ function makeState(input: {
 
 function makeCloud(input: { versions?: DriveItemVersion[] }) {
   return {
-    listDriveItemVersionsById: vi.fn(
+    listRemoteItemVersionsById: vi.fn(
       async (_driveItemId: string) => input.versions ?? [],
     ),
     downloadDriveItemVersionContent: vi.fn(async () => utf8("云端版本内容")),
-    restoreDeletedDriveItemById: vi.fn(async () => undefined),
+    restoreDeletedRemoteItemById: vi.fn(async () => undefined),
   };
 }
 
@@ -561,9 +561,9 @@ describe("RecoveryModal detail", () => {
 
     clickByText(content, i18n.t("recovery.restoreFromCloud"));
     await vi.waitFor(() => {
-      expect(cloud.restoreDeletedDriveItemById).toHaveBeenCalledTimes(1);
+      expect(cloud.restoreDeletedRemoteItemById).toHaveBeenCalledTimes(1);
     });
-    expect(cloud.restoreDeletedDriveItemById).toHaveBeenCalledWith(REMOTE_ID);
+    expect(cloud.restoreDeletedRemoteItemById).toHaveBeenCalledWith(REMOTE_ID);
     await vi.waitFor(() => {
       expect(show).toHaveBeenCalledWith(expect.objectContaining({
         priority: NOTICE_PRIORITY.action,
@@ -926,9 +926,9 @@ describe("RecoveryModal read-only opening", () => {
     expect(adapter.calls.write).toEqual([]);
     expect(adapter.calls.rename).toEqual([]);
     expect(adapter.calls.remove).toEqual([]);
-    expect(cloud.restoreDeletedDriveItemById).not.toHaveBeenCalled();
+    expect(cloud.restoreDeletedRemoteItemById).not.toHaveBeenCalled();
     // 总列表不扫云端（定案）。
-    expect(cloud.listDriveItemVersionsById).not.toHaveBeenCalled();
+    expect(cloud.listRemoteItemVersionsById).not.toHaveBeenCalled();
   });
 
   it("reads one path's cloud versions without writing when opened preselected", async () => {
@@ -945,7 +945,7 @@ describe("RecoveryModal read-only opening", () => {
       ],
     });
     await vi.waitFor(() => {
-      expect(cloud.listDriveItemVersionsById).toHaveBeenCalledWith(REMOTE_ID);
+      expect(cloud.listRemoteItemVersionsById).toHaveBeenCalledWith(REMOTE_ID);
     });
     await vi.waitFor(() => {
       expect(rowsOf(content).length).toBeGreaterThan(0);
@@ -954,7 +954,7 @@ describe("RecoveryModal read-only opening", () => {
     expect(adapter.calls.write).toEqual([]);
     expect(adapter.calls.rename).toEqual([]);
     expect(adapter.calls.remove).toEqual([]);
-    expect(cloud.restoreDeletedDriveItemById).not.toHaveBeenCalled();
+    expect(cloud.restoreDeletedRemoteItemById).not.toHaveBeenCalled();
 
     // 窗口诚实：云端历史介绍句自带时限口径（内容读取本身也仍然是只读）。
     rowsOf(content)[0].__click?.();
@@ -1140,7 +1140,7 @@ describe("RecoveryModal official shell", () => {
     expect(adapter.calls.write).toEqual([]);
     expect(adapter.calls.rename).toEqual([]);
     expect(adapter.calls.remove).toEqual([]);
-    expect(cloud.restoreDeletedDriveItemById).not.toHaveBeenCalled();
+    expect(cloud.restoreDeletedRemoteItemById).not.toHaveBeenCalled();
   });
 
   it("keeps the list scroll position when a selection redraws the list", async () => {

@@ -96,7 +96,7 @@ export interface RemoteFolderEntry {
 }
 
 /** S0 新增的同步后端种类；缺失按 `"onedrive"` 解读（设计 §2.1）。 */
-export type SyncProviderKind = "onedrive" | "s3" | "webdav";
+type SyncProviderKind = "onedrive" | "s3" | "webdav";
 
 const SYNC_PROVIDER_KINDS: readonly string[] = ["onedrive", "s3", "webdav"];
 
@@ -1000,6 +1000,49 @@ export function isSameDriveId(left: string | undefined, right: string | undefine
   return ONEDRIVE_PERSONAL_DRIVE_ID_PATTERN.test(left)
     && ONEDRIVE_PERSONAL_DRIVE_ID_PATTERN.test(right)
     && left.toLowerCase() === right.toLowerCase();
+}
+
+/** 把匹配 scope 来源的 S0 provider 字段合并到四元 base（W2b2a／W2b2b2）。 */
+export function mergeCommittedProviderScopeFields(
+  base: SyncScope,
+  committed: SyncScope | null | undefined,
+): SyncScope {
+  if (!committed) return base;
+  if (
+    base.accountId !== committed.accountId
+    || !isSameDriveId(base.driveId, committed.driveId)
+    || base.vaultFolderId !== committed.vaultFolderId
+    || base.filesRootId !== committed.filesRootId
+  ) {
+    return base;
+  }
+  if (
+    committed.providerKind === undefined
+    && committed.endpointId === undefined
+    && committed.containerId === undefined
+    && committed.rootPath === undefined
+    && committed.credentialBindingId === undefined
+  ) {
+    return base;
+  }
+  return {
+    ...base,
+    ...(committed.providerKind !== undefined
+      ? { providerKind: committed.providerKind }
+      : {}),
+    ...(committed.endpointId !== undefined
+      ? { endpointId: committed.endpointId }
+      : {}),
+    ...(committed.containerId !== undefined
+      ? { containerId: committed.containerId }
+      : {}),
+    ...(committed.rootPath !== undefined
+      ? { rootPath: committed.rootPath }
+      : {}),
+    ...(committed.credentialBindingId !== undefined
+      ? { credentialBindingId: committed.credentialBindingId }
+      : {}),
+  };
 }
 
 export function sameSyncScope(left: SyncScope | null, right: SyncScope | null): boolean {

@@ -347,4 +347,29 @@ describe("sync round kinds behavior safety net", () => {
     expect(scanAll).not.toHaveBeenCalled();
     expect(getDelta).not.toHaveBeenCalled();
   });
+
+  it("stamps the actual round kind on the runtime result without persisting it", async () => {
+    const ordinary = await makeThresholdRound();
+    const manualConfirm = vi.fn().mockResolvedValue(false);
+    const paused = await ordinary.executor.run("manual", {
+      onConfirmThreshold: manualConfirm,
+    });
+
+    expect(paused.message).toBe("result.pausedForReview");
+    expect(paused.roundKind).toBe("sync");
+    expect(paused.runFacts).not.toHaveProperty("roundKind");
+
+    const observation = await makeThresholdRound();
+    const observed = await observation.executor.run(
+      "auto",
+      {},
+      false,
+      undefined,
+      { recoveryOnly: true },
+    );
+
+    expect(observed.roundKind).toBe("observe-ledger");
+    expect(observed.runFacts).not.toHaveProperty("roundKind");
+    expect(observation.uploadFile).not.toHaveBeenCalled();
+  });
 });

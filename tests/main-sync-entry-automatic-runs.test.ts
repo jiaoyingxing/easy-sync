@@ -905,9 +905,15 @@ describe("main sync entry guards", () => {
     const run = vi.fn()
       .mockResolvedValueOnce({
         ...okResult(),
+        roundKind: "recover-corrupt-state",
         continueAfterV2CorruptStateRecovery: true,
       })
-      .mockResolvedValueOnce(okResult());
+      .mockResolvedValueOnce({
+        ...okResult(),
+        roundKind: "sync",
+        // A second handoff must be ignored: the continuation budget is one.
+        continueAfterV2CorruptStateRecovery: true,
+      });
     plugin.syncExecutor = { isRunning: false, run } as never;
 
     await (plugin as never as {
@@ -927,9 +933,63 @@ describe("main sync entry guards", () => {
     expect(run).toHaveBeenCalledTimes(2);
     expect(run.mock.calls[0]?.[2]).toBe(true);
     expect(run.mock.calls[0]?.[3]).toEqual(authorization);
+    expect(run.mock.calls[0]?.[4]).toEqual({ recoverV2CorruptState: true });
     expect(run.mock.calls[1]?.[2]).toBe(true);
     expect(run.mock.calls[1]?.[3]).toEqual(authorization);
+    // The continuation is an ordinary sync round, not a second corrupt-state
+    // evidence round: the recovery flag must not be reused.
+    expect(run.mock.calls[1]?.[4]).toEqual({});
   });
+
+  it.each([
+    {
+      requested: { recoveryOnly: true },
+      actualKind: "sync" as const,
+      expectedRecoveryOnly: false,
+    },
+    {
+      requested: {},
+      actualKind: "observe-ledger" as const,
+      expectedRecoveryOnly: true,
+    },
+  ])(
+    "classifies result handling from the executor round kind ($actualKind) rather than the requested options",
+    async ({ requested, actualKind, expectedRecoveryOnly }) => {
+      const plugin = makePlugin();
+      vi.spyOn(plugin as never, "beginSyncNotice")
+        .mockImplementation(() => undefined);
+      plugin.state = {
+        isV2StateActive: true,
+        mutationLedger: [],
+      } as never;
+      const handleSyncResult = vi.mocked(
+        (plugin as never as {
+          handleSyncResult: (
+            result: SyncResult,
+            mode: string,
+            recoveryOnly?: boolean,
+          ) => Promise<void>;
+        }).handleSyncResult,
+      );
+      plugin.syncExecutor = {
+        isRunning: false,
+        run: vi.fn().mockResolvedValue({
+          ...okResult(),
+          roundKind: actualKind,
+        }),
+      } as never;
+
+      await (plugin as never as {
+        dispatchSyncRun: (request: {
+          mode: "manual";
+          options: typeof requested;
+        }) => Promise<SyncResult | null>;
+      }).dispatchSyncRun({ mode: "manual", options: requested });
+
+      expect(handleSyncResult).toHaveBeenCalledOnce();
+      expect(handleSyncResult.mock.calls[0]?.[2]).toBe(expectedRecoveryOnly);
+    },
+  );
 
   it("persists the migration auto-pause before a precommit executor snapshots public state", async () => {
     const plugin = makePlugin();

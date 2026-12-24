@@ -20,7 +20,7 @@ export const S3_SCOPE_SCHEMA_VERSION = 1;
 export const S3_CREDENTIAL_BINDING_PREFIX = "easysync/scope/v1|s3|";
 
 /** S0 新增字段里的 S3 部分。 */
-export interface S3ScopeFields {
+interface S3ScopeFields {
   readonly providerKind: "s3";
   readonly endpointId: string;
   readonly containerId: string;
@@ -28,7 +28,7 @@ export interface S3ScopeFields {
   readonly credentialBindingId: string;
 }
 
-export interface S3ScopeInput {
+interface S3ScopeInput {
   readonly endpoint: string;
   readonly region: string;
   readonly bucket: string;
@@ -36,7 +36,7 @@ export interface S3ScopeInput {
   readonly accessKeyId: string;
 }
 
-export interface NormalizedS3Endpoint {
+interface NormalizedS3Endpoint {
   readonly origin: string;
   readonly protocol: "http:" | "https:";
   readonly hostname: string;
@@ -163,7 +163,7 @@ async function hashPrefix(value: string, length: number): Promise<string> {
 }
 
 /** `<root>/.easy-sync/scope.json` 的内容。字段顺序固定，便于逐字节比较。 */
-export interface S3ScopeMarkerV1 {
+interface S3ScopeMarkerV1 {
   readonly schemaVersion: 1;
   readonly providerKind: "s3";
   readonly vaultName: string;
@@ -171,7 +171,7 @@ export interface S3ScopeMarkerV1 {
   readonly createdAt: string;
 }
 
-export interface BuildS3ScopeMarkerInput {
+interface BuildS3ScopeMarkerInput {
   readonly vaultName: string;
   readonly scopeId: string;
   readonly createdAt?: Date;
@@ -260,18 +260,18 @@ export function s3ControlDirectoryKey(rootPath: string): string {
     : `${root}/${S3_CONTROL_DIRECTORY}/`;
 }
 
-export type S3ScopeMarkerAction =
+type S3ScopeMarkerAction =
   | "initialize"
   | "accept"
   | "takeover-required"
   | "refuse";
 
-export interface S3ScopeMarkerDecision {
+interface S3ScopeMarkerDecision {
   readonly action: S3ScopeMarkerAction;
   readonly reason: string;
 }
 
-export interface S3LocalScopeIdentity {
+interface S3LocalScopeIdentity {
   readonly scopeId: string;
   readonly vaultName: string;
   /** 本地是否已有同步状态（baseline／ledger 等）。 */
@@ -345,7 +345,7 @@ export interface S3ScopeMarkerIo {
   }>;
 }
 
-export type S3ScopeInitAction =
+type S3ScopeInitAction =
   | "initialize"
   | "accept"
   | "takeover-required"
@@ -353,7 +353,7 @@ export type S3ScopeInitAction =
   | "existing-content-confirm"
   | "refuse";
 
-export interface S3ScopeInitInput {
+interface S3ScopeInitInput {
   readonly io: S3ScopeMarkerIo;
   readonly rootPath: string;
   /** 本地准备写入的标记（已含 scopeId 与 vaultName）。 */
@@ -368,7 +368,7 @@ export interface S3ScopeInitInput {
   readonly maxKeys?: number;
 }
 
-export interface S3ScopeInitResult {
+interface S3ScopeInitResult {
   readonly action: S3ScopeInitAction;
   /** 是否允许本轮生成写入计划；未确认的确认态一律 false。 */
   readonly mayWrite: boolean;

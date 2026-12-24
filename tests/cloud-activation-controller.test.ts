@@ -271,6 +271,22 @@ describe("CloudActivationController", () => {
     expect(fixture.state.bindAccount).toHaveBeenCalledTimes(2);
   });
 
+  it("reinstalls WebDAV after a busy invalidate leaves the OneDrive restore pending", async () => {
+    const fixture = makeController();
+
+    await expect(fixture.controller.ensureWebDavSyncReady()).resolves.toBe(true);
+    fixture.executor.setProvider.mockReturnValueOnce(false);
+    fixture.controller.invalidateWebDavRuntime();
+    expect(fixture.executor.setProvider).toHaveBeenCalledTimes(2);
+
+    await expect(fixture.controller.ensureWebDavSyncReady()).resolves.toBe(true);
+
+    expect(fixture.executor.setProvider).toHaveBeenCalledTimes(3);
+    expect(fixture.executor.setProvider.mock.calls[2]?.[0]).toMatchObject({
+      id: "webdav-provider",
+    });
+  });
+
   it("keeps the OneDrive activation intent across a busy switch and retries once idle (C5)", async () => {
     vi.useFakeTimers();
     try {

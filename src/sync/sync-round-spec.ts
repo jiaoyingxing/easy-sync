@@ -1,14 +1,14 @@
 /**
- * 同步轮次规格（刀 3 / 3.1）。
+ * 同步轮次规格。
  *
  * 把执行器入口的 `mode`＋`SyncRunOptions` 映射成判别联合 `SyncRoundSpec`，
- * 并在入口拦下类型可表达、业务非法的组合。本模块只有类型与纯函数：
- * 不 import 任何运行时模块（`SyncRunOptions` 等只为 `import type`），
+ * 并在入口拦下类型可表达、业务非法的组合。执行器保存并只按该规格读取
+ * 轮次种类；`run()` 的旧参数仅是仍保留的调用兼容壳。本模块只有类型与
+ * 纯函数：不 import 任何运行时模块（`SyncRunOptions` 等只为 `import type`），
  * 不依赖界面或具体云端。
  *
- * 兼容策略：`run()` 仍接收旧参数；适配函数在入口校验并派生规格，
- * `roundSpecToLegacyOptions()` 把规格还原成今天的选项对象，供执行器
- * 函数体继续逐字读取。3.3–3.5 才把 `run()` 真正改为收规格。
+ * 兼容策略：`run()` 仍接收旧参数，由适配函数校验并派生规格；执行器内部
+ * 已不再回写旧布尔开关，步骤通过 `round.spec` 取得轮次种类与修饰事实。
  *
  * 规则与取舍见 docs/topics/源码结构与分层约束.md §5、
  * docs/archive/2026-12/20261205-043010 刀3 轮次显式化设计稿（待过目）.md §2.2／§2.3。
@@ -30,7 +30,7 @@ type AttendedSyncRoundOrigin = Exclude<SyncRoundOrigin, "auto">;
  * `reviewed` 是已经确认的计划审阅授权；`acknowledgeMigrationRisk` 是一次性
  * 允许创建共享 V2 协议的授权。两者不参与轮次判别。
  */
-export interface SyncRoundBase {
+interface SyncRoundBase {
   origin: SyncRoundOrigin;
   reviewed?: PlanReviewAuthorization;
   acknowledgeMigrationRisk?: true;
@@ -41,6 +41,8 @@ type SyncRoundSync = SyncRoundBase & {
   kind: "sync";
   /** Remotely Save 采纳标记；只有普通同步轮可以携带。 */
   rsAdoptionPending?: true;
+  /** 首同步入口准入选择的新建/已有路线；只用于本轮建立首个远端范围。 */
+  firstRemoteScopeIntent?: "existing" | "fresh";
   /** 设备本地恢复授权；只有普通同步轮可以携带。 */
   communityPluginJoins?: readonly CommunityPluginJoinAuthorization[];
 };
@@ -201,6 +203,7 @@ export function legacyRunArgsToRoundSpec(
   const remoteScope = options.recoverV2RemoteScope === true;
   const preview = options.readOnlyPreview === true;
   const rsAdoptionPending = options.rsAdoptionPending === true;
+  const firstRemoteScopeIntent = options.firstRemoteScopeIntent;
   const joinAuthorizations = options.communityPluginJoinAuthorizations;
   // `rsAdoptionPending` comes from a persisted marker that `dispatchSyncRun`
   // merges into every round. Observation/recovery rounds return before
@@ -271,6 +274,7 @@ export function legacyRunArgsToRoundSpec(
     ...base,
     kind: "sync",
     ...(rsAdoptionPending ? { rsAdoptionPending: true } : {}),
+    ...(firstRemoteScopeIntent ? { firstRemoteScopeIntent } : {}),
     ...(joinAuthorizations && joinAuthorizations.length > 0
       ? { communityPluginJoins: joinAuthorizations }
       : {}),
@@ -278,42 +282,54 @@ export function legacyRunArgsToRoundSpec(
 }
 
 /**
- * 从轮次规格派生今天的 `SyncRunOptions`。
- *
- * 只写真实打开的开关，缺省一律省略；`reviewed` 不属于选项对象，
- * 仍由 `run()` 的位置参数承载。3.3–3.5 重写 `run()` 后，本函数逐步退场。
+ * Parameters for the single ordinary round that continues after a terminated
+ * V2 recovery round: drop every recovery-only marker while keeping ordinary
+ * modifiers (RS adoption marker, plugin joins, migration acknowledgement).
+ * The caller carries the reviewed authorization and skip-confirmation policy
+ * in their existing positions.
  */
-export function roundSpecToLegacyOptions(spec: SyncRoundSpec): SyncRunOptions {
-  const options: SyncRunOptions = {};
-  if (spec.acknowledgeMigrationRisk === true) {
-    options.acknowledgeMigrationRisk = true;
-  }
-  switch (spec.kind) {
-  case "sync":
-    if (spec.rsAdoptionPending === true) {
-      options.rsAdoptionPending = true;
-    }
-    if (spec.communityPluginJoins && spec.communityPluginJoins.length > 0) {
-      options.communityPluginJoinAuthorizations =
-        spec.communityPluginJoins;
-    }
-    break;
-  case "recover-corrupt-state":
-    options.recoverV2CorruptState = true;
-    break;
-  case "recover-remote-scope":
-    options.recoverV2RemoteScope = true;
-    break;
-  case "observe-ledger":
-    options.recoveryOnly = true;
-    break;
-  case "observe-reset":
-    options.recoveryOnly = true;
-    options.mutationRecoveryObservationOnly = true;
-    break;
-  case "preview":
-    options.readOnlyPreview = true;
-    break;
-  }
-  return options;
+export function ordinaryContinuationRunOptions(
+  options: SyncRunOptions,
+): SyncRunOptions {
+  const next = { ...options };
+  delete next.readOnlyPreview;
+  delete next.recoverV2RemoteScope;
+  delete next.recoverV2CorruptState;
+  delete next.recoveryOnly;
+  delete next.mutationRecoveryObservationOnly;
+  return next;
+}
+
+/** 只读预览轮。 */
+export function roundIsReadOnlyPreview(spec: SyncRoundSpec): boolean {
+  return spec.kind === "preview";
+}
+
+/** 重置前的纯观察轮。 */
+export function roundIsResetObservation(spec: SyncRoundSpec): boolean {
+  return spec.kind === "observe-reset";
+}
+
+/** 只观察并结算未完成操作账本的轮次（含重置前观察）。 */
+export function roundRequestsRecoveryOnly(spec: SyncRoundSpec): boolean {
+  return roundKindIsRecoveryOnly(spec.kind);
+}
+
+/** The recovery-only kinds: observe the active ledger (optionally for reset). */
+export function roundKindIsRecoveryOnly(
+  kind: SyncRoundSpec["kind"],
+): boolean {
+  return kind === "observe-ledger" || kind === "observe-reset";
+}
+
+/** 只有普通同步轮可携带社区插件加入授权。 */
+export function roundCommunityPluginJoinAuthorizations(
+  spec: SyncRoundSpec,
+): readonly CommunityPluginJoinAuthorization[] {
+  return spec.kind === "sync" ? spec.communityPluginJoins ?? [] : [];
+}
+
+/** 只有普通同步轮可携带 Remotely Save 采纳标记。 */
+export function roundRsAdoptionPending(spec: SyncRoundSpec): boolean {
+  return spec.kind === "sync" && spec.rsAdoptionPending === true;
 }

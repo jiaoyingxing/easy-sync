@@ -120,7 +120,7 @@ describe("cloud-deleted folder with local-only content", () => {
       makeMockOneDrive({
         createFolderByParentId,
         uploadFile,
-        getDriveItemMetadata: vi.fn(async (_vault: string, path: string) =>
+        getRemoteItemMetadata: vi.fn(async (_vault: string, path: string) =>
           createdFolders.get(path.split("/").pop() ?? "") ?? null),
         getDriveItemMetadataById: vi.fn(async (id: string) => {
           if (id === TEST_SYNC_SCOPE.filesRootId) {

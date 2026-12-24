@@ -114,6 +114,12 @@ export class EasySyncSettingTab extends EasySyncSettingTabBase {
     // 插件整栏被宿主隐藏，由 styles.css 只放开我们自己那一行）。
     this.icon = SETTINGS_TAB_ICON;
     this.observeRootRowIcons();
+    const stopInventoryRevision = this.plugin.onCommunityPluginInventoryRevision?.(
+      () => this.refreshSyncState(),
+    );
+    if (typeof stopInventoryRevision === "function") {
+      this.plugin.register(stopInventoryRevision);
+    }
   }
 
   refreshAuthState(): void {

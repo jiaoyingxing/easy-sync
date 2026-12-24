@@ -24,7 +24,7 @@ describe("WebDAV failure copy (2026-11-29)", () => {
     expect(en["settings.cloudTest.failed.unknown"]).toBe("Unknown reason");
   });
 
-  it("pins the five short sync reasons and brand-neutral replacements", () => {
+  it("pins the short sync reasons and brand-neutral replacements", () => {
     expect(zhCN["syncView.failure.webdavListingIncomplete"])
       .toBe("云端目录太大，列表未完整返回");
     expect(zhCN["syncView.failure.webdavUploadLocked"])
@@ -35,6 +35,22 @@ describe("WebDAV failure copy (2026-11-29)", () => {
       .toBe("这个云端不支持安全删除文件夹");
     expect(zhCN["syncView.failure.webdavRootMissing"])
       .toBe("云端的同步目录不存在");
+    expect(zhCN["syncView.failure.webdavCapabilityMissing"])
+      .toBe("这个云端不支持这项操作");
+    expect(en["syncView.failure.webdavCapabilityMissing"])
+      .toBe("This cloud does not support this operation");
+    expect(zhCN["syncView.failure.webdavPayloadTooLarge"])
+      .toContain("超过这个云端允许的单次上传大小");
+    expect(zhCN["syncView.failure.webdavPayloadTooLarge"])
+      .not.toContain("已跳过");
+    expect(en["syncView.failure.webdavPayloadTooLarge"])
+      .toContain("single-upload size limit");
+    expect(zhCN["reason.providerUploadLimit"])
+      .toContain("100 MiB");
+    expect(zhCN["reason.providerUploadLimit"])
+      .toContain("32 MiB");
+    expect(en["reason.providerUploadLimit"])
+      .toContain("100 MiB");
     expect(zhCN["syncView.failure.rateLimited"]).toBe("云端请求过于频繁");
     expect(zhCN["syncView.failure.storageFull"]).toBe("云端存储空间不足");
     expect(en["syncView.failure.rateLimited"]).toBe("The cloud is rate limiting requests");

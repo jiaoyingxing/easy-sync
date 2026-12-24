@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { webDavFailureReasonKey } from "../src/i18n/error-presentation";
 
 describe("WebDAV failure reason mapping", () => {
-  it("maps the five evidence-backed codes to short reasons", () => {
+  it("maps the evidence-backed codes to short reasons", () => {
     expect(webDavFailureReasonKey("webdav-listing-incomplete"))
       .toBe("syncView.failure.webdavListingIncomplete");
     expect(webDavFailureReasonKey("webdav-upload-locked"))
@@ -13,6 +13,10 @@ describe("WebDAV failure reason mapping", () => {
       .toBe("syncView.failure.webdavUnsafeDelete");
     expect(webDavFailureReasonKey("webdav-root-missing"))
       .toBe("syncView.failure.webdavRootMissing");
+    expect(webDavFailureReasonKey("capability-missing"))
+      .toBe("syncView.failure.webdavCapabilityMissing");
+    expect(webDavFailureReasonKey("webdav-payload-too-large"))
+      .toBe("syncView.failure.webdavPayloadTooLarge");
   });
 
   it("leaves unproven codes on the generic or conflict path", () => {

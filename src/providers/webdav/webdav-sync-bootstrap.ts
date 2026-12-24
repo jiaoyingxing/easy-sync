@@ -45,6 +45,7 @@ import {
   buildWebDavScopeMarker,
   ensureWebDavScopeMarker,
   webDavScopeFieldsToSyncScope,
+  webDavScopeFieldsMatchCommittedScope,
   type WebDavScopeFields,
   type WebDavScopeInitResult,
 } from "./webdav-scope";
@@ -80,6 +81,12 @@ export interface WebDavSyncBootstrapOptions {
   readonly transport: WebDavTransport;
   readonly vaultName: string;
   readonly localStatePresent: boolean;
+  /**
+   * 本地已提交的同步 scope。与本次算出的 scope 字段逐项相等时，才把
+   * 「同 scopeId、不同库名」按本机仓库改名接纳（见 `webDavScopeFieldsMatchCommittedScope`）。
+   * 缺省 undefined＝不接纳改名，保持旧拒绝。
+   */
+  readonly committedLocalScope?: SyncScope | null;
   readonly confirmTakeover?: boolean;
   readonly confirmExistingContent?: boolean;
   readonly now?: () => Date;
@@ -94,6 +101,10 @@ export interface WebDavSyncBootstrapOptions {
    * 缺省 null＝照旧完整探测（未接线的调用方与测试逐字不变）。
    */
   readonly cachedCapabilityProfile?: WebDavCapabilityProfile | null;
+  /** 本机从 413 学到的最小失败大小减一；只影响上传跳过阈值，不冒充探针能力。 */
+  readonly learnedSinglePutLimitBytes?: number;
+  /** 运行期 413 压低上界时通知调用方持久化；不改变上传失败本身。 */
+  readonly onSinglePutLimitLearned?: (limitBytes: number) => void;
   /** 插件版本；参与画像校验。 */
   readonly pluginVersion?: string;
   /** 探针阶段回调（只用于展示）。 */
@@ -150,6 +161,7 @@ function mayContinue(marker: WebDavScopeInitResult): boolean {
   return (
     (marker.action === "initialize"
       || marker.action === "accept"
+      || marker.action === "rename"
       || marker.action === "takeover")
     && marker.mayWrite
   );
@@ -208,6 +220,10 @@ export async function bootstrapWebDavSync(
     username: options.credentials.username,
   });
   const scopeId = await buildWebDavScopeId(scopeFields);
+  const localStateMatchesScope = webDavScopeFieldsMatchCommittedScope(
+    scopeFields,
+    options.committedLocalScope ?? null,
+  );
   const marker = buildWebDavScopeMarker({
     vaultName: options.vaultName,
     scopeId,
@@ -218,6 +234,7 @@ export async function bootstrapWebDavSync(
     rootPath: client.rootPath,
     marker,
     localStatePresent: options.localStatePresent,
+    localStateMatchesScope,
     confirmTakeover: options.confirmTakeover,
     confirmExistingContent: options.confirmExistingContent,
   });
@@ -232,6 +249,12 @@ export async function bootstrapWebDavSync(
     client,
     driveId: scopeFields.endpointId,
     now,
+    ...(options.learnedSinglePutLimitBytes !== undefined
+      ? { learnedSinglePutLimitBytes: options.learnedSinglePutLimitBytes }
+      : {}),
+    ...(options.onSinglePutLimitLearned
+      ? { onSinglePutLimitLearned: options.onSinglePutLimitLearned }
+      : {}),
   });
 
   const loaded = await loadIdentityLedger(client);

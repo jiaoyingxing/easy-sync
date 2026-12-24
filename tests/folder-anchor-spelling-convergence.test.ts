@@ -381,8 +381,8 @@ describe("folder spelling convergence round", () => {
       "etag-a-after-parent-rename";
     // OneDrive path addressing ignores case: the source spelling still
     // resolves to the same live item as the target.
-    const original = harness.client.getDriveItemMetadata;
-    harness.client.getDriveItemMetadata = vi.fn(
+    const original = harness.client.getRemoteItemMetadata;
+    harness.client.getRemoteItemMetadata = vi.fn(
       async (vaultName: string, path: string) =>
         await original(vaultName, path)
         ?? findRemoteItemByPath(harness.remoteItemState, "NOTES/a.md"),

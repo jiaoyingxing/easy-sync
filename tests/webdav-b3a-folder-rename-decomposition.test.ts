@@ -445,3 +445,79 @@ describe("B3a 边界：保持失败关闭的形状", () => {
     }
   }, 120_000);
 });
+
+describe("B3a 自动收尾：零动作完整轮后结束跟随", () => {
+  it("另一设备向旧文件夹新增文件：剩余文件移动并下载新文件后，下一轮零动作自动结束跟随，不删不搬", async () => {
+    const harness = await createWebDavColdStartHarness({
+      profiles: [...NUTSTORE_PROFILES, "no-collection-etag"],
+      localFiles: {
+        [WEBDAV_COLD_START_USER_PATH]: "hello",
+        "docs/a.md": "alpha",
+      },
+      localFolders: ["docs"],
+    });
+    try {
+      await firstSync(harness, 2);
+      const root = harness.fake.rootPath;
+      harness.renameLocalFolder("docs", "renamed");
+      harness.fake.failMoveFor(`${root}/docs/a.md`, 409);
+      const partial = await harness.runRound("manual");
+      expect(partial).toMatchObject({
+        success: true,
+        errors: 0,
+        deferred: 1,
+        filesMoved: 0,
+      });
+      expect(harness.state.pendingPathIdentityFolderMoves).toHaveLength(1);
+      expect(harness.remoteText(`${root}/docs/a.md`)).toBe("alpha");
+
+      // 另一台设备在旧文件夹里放了一个新文件；原文件移动恢复后，这一轮
+      // 仍有真实进展（移动 1、下载 1），所以不得在本轮自动收尾。
+      harness.fake.clearMoveFailures();
+      expect(await harness.putRemote(`${root}/docs/new.md`, "new")).toBe(201);
+      const progressed = await harness.runRound("manual");
+      expect(progressed).toMatchObject({
+        success: true,
+        errors: 0,
+        downloaded: 1,
+        filesMoved: 1,
+        deleted: 0,
+        conflicts: 0,
+        deferred: 0,
+      });
+      expect(harness.state.pendingPathIdentityFolderMoves).toHaveLength(1);
+      expect(harness.files.get("docs/new.md")).toBe("new");
+      expect(harness.remoteText(`${root}/docs/new.md`)).toBe("new");
+      expect(harness.remoteText(`${root}/renamed/new.md`)).toBeNull();
+      expect(harness.remoteText(`${root}/renamed/a.md`)).toBe("alpha");
+
+      // 下一轮对这次改名零动作：自动结束跟随（只清 pending）。新文件留在
+      // 旧文件夹、原名文件在目标文件夹；不删除、不搬运、不重绑。
+      const stalled = await harness.runRound("manual");
+      expect(stalled).toMatchObject({
+        success: true,
+        errors: 0,
+        uploaded: 0,
+        downloaded: 0,
+        deleted: 0,
+        filesMoved: 0,
+        foldersCreated: 0,
+        conflicts: 0,
+        deferred: 0,
+      });
+      expect(harness.state.pendingPathIdentityFolderMoves).toEqual([]);
+      expect(harness.files.get("docs/new.md")).toBe("new");
+      expect(harness.files.get("renamed/a.md")).toBe("alpha");
+      expect(harness.remoteText(`${root}/docs/new.md`)).toBe("new");
+      expect(harness.remoteText(`${root}/docs/a.md`)).toBeNull();
+      expect(harness.remoteText(`${root}/renamed/new.md`)).toBeNull();
+      expect(harness.remoteText(`${root}/renamed/a.md`)).toBe("alpha");
+      expect(retainedPaths(harness)).toEqual([]);
+
+      // 收尾后按两个普通文件夹继续，不再反复续做或产生删除。
+      expectZeroPlan(await harness.runRound("manual"));
+    } finally {
+      await harness.dispose();
+    }
+  }, 120_000);
+});

@@ -348,9 +348,9 @@ describe("conflict detail remote content uses the active provider", () => {
     const plugin = {
       activeCloudReadiness: () => ({ provider: "webdav" }),
       onedrive: { downloadFile: oneDriveDownload },
-      webdavRuntime: {
-        peek: () => ({ provider: { downloadFile: webDavDownload } }),
-      },
+      activeWebDavConflictReadProvider: () => ({
+        downloadFile: webDavDownload,
+      }),
     };
     const downloader = resolveConflictRemoteDownloader(
       plugin as unknown as Parameters<typeof resolveConflictRemoteDownloader>[0],
@@ -372,7 +372,7 @@ describe("conflict detail remote content uses the active provider", () => {
     const plugin = {
       activeCloudReadiness: () => ({ provider: "webdav" }),
       onedrive: { downloadFile: oneDriveDownload },
-      webdavRuntime: { peek: () => null },
+      activeWebDavConflictReadProvider: () => null,
     };
     expect(resolveConflictRemoteDownloader(
       plugin as unknown as Parameters<typeof resolveConflictRemoteDownloader>[0],
@@ -385,7 +385,9 @@ describe("conflict detail remote content uses the active provider", () => {
     const plugin = {
       activeCloudReadiness: () => ({ provider: "onedrive" }),
       onedrive: { downloadFile: oneDriveDownload },
-      webdavRuntime: { peek: () => ({ provider: { downloadFile: vi.fn() } }) },
+      activeWebDavConflictReadProvider: () => ({
+        downloadFile: vi.fn(),
+      }),
     };
     const downloader = resolveConflictRemoteDownloader(
       plugin as unknown as Parameters<typeof resolveConflictRemoteDownloader>[0],

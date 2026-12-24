@@ -36,13 +36,16 @@ const NUTSTORE_PROFILE: readonly FakeWebDavProfile[] = [
 
 function makeClient(
   profiles: readonly FakeWebDavProfile[] = ["strict"],
-  options: { capabilities?: ReturnType<typeof webdavCapabilities> } = {},
+  options: {
+    capabilities?: ReturnType<typeof webdavCapabilities>;
+    transport?: typeof fixture.transport;
+  } = {},
 ): WebDavClient {
   fixture.fake.setProfiles(profiles);
   return new WebDavClient({
     endpoint,
     credentials,
-    transport: fixture.transport,
+    transport: options.transport ?? fixture.transport,
     ...(options.capabilities ? { capabilities: options.capabilities } : {}),
   });
 }
@@ -100,6 +103,409 @@ describe("strict server round-trip", () => {
       type: RemoteErrorType.Conflict,
     });
   });
+});
+
+describe("RFC 4918 If-only server", () => {
+  it("probes webdav-if and sends If for update and delete instead of If-Match", async () => {
+    const client = makeClient(["if-header-only"]);
+    const probe = await client.initialize();
+    expect(probe.capabilities).toMatchObject({
+      conditionalUpdate: true,
+      conditionalDelete: true,
+    });
+    expect(probe.protocolFacts.updateStrategy).toBe("webdav-if");
+    expect(probe.protocolFacts.deleteStrategy).toBe("webdav-if");
+
+    await client.createFile("note.md", bytesOf("v1"));
+    const meta = await client.stat("note.md");
+    const beforeUpdate = fixture.fake.requests.length;
+    await client.updateFile("note.md", bytesOf("v2"), meta!.eTag!);
+    const updateRequests = fixture.fake.requests.slice(beforeUpdate);
+    expect(updateRequests.some((request) =>
+      request.method === "PUT"
+      && request.ifHeader !== null
+      && request.ifHeader.includes(meta!.eTag!),
+    )).toBe(true);
+    expect(updateRequests.some((request) =>
+      request.method === "PUT" && request.ifMatch !== null,
+    )).toBe(false);
+    expect(fixture.fake.readText("/vault/note.md")).toBe("v2");
+
+    await expect(
+      client.updateFile("note.md", bytesOf("v3"), meta!.eTag!),
+    ).rejects.toBeInstanceOf(WebDavPreconditionFailedError);
+    expect(fixture.fake.readText("/vault/note.md")).toBe("v2");
+
+    const current = await client.stat("note.md");
+    const beforeDelete = fixture.fake.requests.length;
+    await client.deleteFile("note.md", {
+      confirmed: true,
+      ifMatch: current!.eTag,
+    });
+    const deleteRequests = fixture.fake.requests.slice(beforeDelete);
+    expect(deleteRequests.some((request) =>
+      request.method === "DELETE"
+      && request.ifHeader !== null
+      && request.ifHeader.includes(current!.eTag!),
+    )).toBe(true);
+    expect(deleteRequests.some((request) =>
+      request.method === "DELETE" && request.ifMatch !== null,
+    )).toBe(false);
+    expect(await client.stat("note.md")).toBeNull();
+  });
+});
+
+describe("If-Unmodified-Since fallback", () => {
+  it("probes the date precondition and updates only after the observed second settles", async () => {
+    const client = makeClient(["if-unmodified-since-only", "ignore-if-none-match"]);
+    const probe = await client.initialize();
+    expect(probe.capabilities).toMatchObject({
+      conditionalCreate: false,
+      conditionalUpdate: true,
+    });
+    expect(probe.protocolFacts.updateStrategy).toBe("if-unmodified-since");
+
+    await client.createFile("note.md", bytesOf("v1"));
+    const meta = await client.stat("note.md");
+    const beforeUpdate = fixture.fake.requests.length;
+    await client.updateFile("note.md", bytesOf("v2"), meta!.eTag!);
+    const updateRequests = fixture.fake.requests.slice(beforeUpdate);
+    expect(updateRequests.some((request) =>
+      request.method === "PUT" && request.ifUnmodifiedSince !== null,
+    )).toBe(true);
+    expect(updateRequests.some((request) =>
+      request.method === "PUT" && request.ifMatch !== null,
+    )).toBe(false);
+    expect(fixture.fake.readText("/vault/note.md")).toBe("v2");
+
+    await expect(
+      client.updateFile("note.md", bytesOf("v3"), meta!.eTag!),
+    ).rejects.toBeInstanceOf(WebDavPreconditionFailedError);
+    expect(fixture.fake.readText("/vault/note.md")).toBe("v2");
+  }, 20_000);
+
+  it("refuses MOVE when only If-Unmodified-Since is proven: If-Match is untrusted and no MOVE date precondition exists", async () => {
+    const client = makeClient(["if-unmodified-since-only", "ignore-if-none-match"]);
+    const probe = await client.initialize();
+    expect(probe.protocolFacts.updateStrategy).toBe("if-unmodified-since");
+    await client.createFile("ius-move-src.md", bytesOf("v1"));
+    const source = await client.stat("ius-move-src.md");
+    const before = fixture.fake.requests.length;
+
+    await expect(
+      client.moveFile("ius-move-src.md", "ius-move-dst.md", {
+        ifMatch: source!.eTag!,
+        kind: "file",
+      }),
+    ).rejects.toThrow(/If-Unmodified-Since does not prove a MOVE source precondition/);
+
+    const requests = fixture.fake.requests.slice(before);
+    expect(requests.some((request) => request.method === "MOVE")).toBe(false);
+    expect(fixture.fake.readText("/vault/ius-move-src.md")).toBe("v1");
+    expect(fixture.fake.readText("/vault/ius-move-dst.md")).toBeNull();
+  }, 20_000);
+
+  it("refuses MOVE when the probe proved no source precondition at all", async () => {
+    const client = makeClient([
+      "if-unmodified-since-only",
+      "if-unmodified-since-day-granularity",
+    ]);
+    const probe = await client.initialize();
+    expect(probe.protocolFacts.updateStrategy).toBe("none");
+    fixture.fake.seedFile("/vault/none-move-src.md", "v1");
+    const source = await client.stat("none-move-src.md");
+    const before = fixture.fake.requests.length;
+
+    await expect(
+      client.moveFile("none-move-src.md", "none-move-dst.md", {
+        ifMatch: source!.eTag!,
+        kind: "file",
+      }),
+    ).rejects.toThrow("no proven source precondition for MOVE");
+
+    const requests = fixture.fake.requests.slice(before);
+    expect(requests.some((request) => request.method === "MOVE")).toBe(false);
+    expect(fixture.fake.readText("/vault/none-move-src.md")).toBe("v1");
+    expect(fixture.fake.readText("/vault/none-move-dst.md")).toBeNull();
+  }, 20_000);
+});
+
+describe("LOCK-protected update", () => {
+  it("probes exclusive write locks and updates inside LOCK/UNLOCK when If-Match is ignored", async () => {
+    const client = makeClient(["no-if-match", "lock-enforced"]);
+    const probe = await client.initialize();
+    expect(probe.capabilities.conditionalUpdate).toBe(true);
+    expect(probe.capabilities.conditionalDelete).toBe(true);
+    expect(probe.protocolFacts.updateStrategy).toBe("lock");
+    expect(probe.protocolFacts.deleteStrategy).toBe("lock");
+    expect(probe.protocolFacts.lockMove).toBe(true);
+
+    await client.createFile("note.md", bytesOf("v1"));
+    const meta = await client.stat("note.md");
+    const beforeUpdate = fixture.fake.requests.length;
+    await client.updateFile("note.md", bytesOf("v2"), meta!.eTag!);
+    const requests = fixture.fake.requests.slice(beforeUpdate);
+    expect(requests.some((request) => request.method === "LOCK")).toBe(true);
+    expect(requests.some((request) =>
+      request.method === "PUT"
+      && request.ifHeader !== null
+      && request.ifHeader.includes("opaquelocktoken:"),
+    )).toBe(true);
+    expect(requests.some((request) => request.method === "UNLOCK")).toBe(true);
+    expect(fixture.fake.readText("/vault/note.md")).toBe("v2");
+
+    await expect(
+      client.updateFile("note.md", bytesOf("v3"), meta!.eTag!),
+    ).rejects.toBeInstanceOf(WebDavPreconditionFailedError);
+    expect(fixture.fake.readText("/vault/note.md")).toBe("v2");
+    const current = await client.stat("note.md");
+    await client.updateFile("note.md", bytesOf("v3"), current!.eTag!);
+    expect(fixture.fake.readText("/vault/note.md")).toBe("v3");
+  }, 20_000);
+
+  it("deletes through LOCK when If-Match is ignored and refuses a stale reviewed ETag", async () => {
+    const client = makeClient(["no-if-match", "lock-enforced"]);
+    await client.initialize();
+    await client.createFile("delete-me.md", bytesOf("v1"));
+    const meta = await client.stat("delete-me.md");
+
+    await expect(
+      client.deleteFile("delete-me.md", { ifMatch: '"stale-delete"', confirmed: true }),
+    ).rejects.toBeInstanceOf(WebDavPreconditionFailedError);
+    expect(fixture.fake.readText("/vault/delete-me.md")).toBe("v1");
+
+    const beforeDelete = fixture.fake.requests.length;
+    await client.deleteFile("delete-me.md", { ifMatch: meta!.eTag!, confirmed: true });
+    const requests = fixture.fake.requests.slice(beforeDelete);
+    expect(requests.some((request) => request.method === "LOCK")).toBe(true);
+    expect(requests.some((request) =>
+      request.method === "DELETE"
+      && request.ifHeader !== null
+      && request.ifHeader.includes("opaquelocktoken:"),
+    )).toBe(true);
+    expect(fixture.fake.readText("/vault/delete-me.md")).toBeNull();
+  }, 20_000);
+
+  it("rejects a server that returns a Lock-Token without enforcing the lock", async () => {
+    const client = makeClient(["no-if-match", "fake-lock"]);
+    const probe = await client.initialize();
+    expect(probe.capabilities.conditionalUpdate).toBe(false);
+    expect(probe.protocolFacts.updateStrategy).toBe("none");
+    expect(
+      probe.observations.find((observation) => observation.step === "conditionalUpdate:lock")?.passed,
+    ).toBe(false);
+  }, 20_000);
+
+  it("moves inside LOCK when If-Match is ignored and refuses a stale reviewed source ETag", async () => {
+    const client = makeClient(["no-if-match", "lock-enforced"]);
+    await client.initialize();
+    await client.createFile("move-src.md", bytesOf("v1"));
+    const source = await client.stat("move-src.md");
+
+    await expect(
+      client.moveFile("move-src.md", "stale-move.md", { ifMatch: '"stale-move"' }),
+    ).rejects.toBeInstanceOf(WebDavPreconditionFailedError);
+    expect(fixture.fake.readText("/vault/move-src.md")).toBe("v1");
+    expect(fixture.fake.readText("/vault/stale-move.md")).toBeNull();
+
+    const beforeMove = fixture.fake.requests.length;
+    const moved = await client.moveFile("move-src.md", "move-dst.md", {
+      ifMatch: source!.eTag!,
+    });
+    const requests = fixture.fake.requests.slice(beforeMove);
+    expect(moved.eTag).not.toBeNull();
+    expect(fixture.fake.readText("/vault/move-src.md")).toBeNull();
+    expect(fixture.fake.readText("/vault/move-dst.md")).toBe("v1");
+    expect(requests.some((request) => request.method === "LOCK")).toBe(true);
+    expect(requests.some((request) =>
+      request.method === "MOVE"
+      && request.ifHeader !== null
+      && request.ifHeader.includes("opaquelocktoken:"),
+    )).toBe(true);
+    expect(requests.some((request) => request.method === "UNLOCK")).toBe(true);
+  }, 20_000);
+
+  it("does not grant lockMove when the server enforces the lock on PUT but ignores it on MOVE", async () => {
+    const client = makeClient(["no-if-match", "lock-enforced", "ignore-lock-on-move"]);
+    const probe = await client.initialize();
+    expect(probe.protocolFacts.updateStrategy).toBe("lock");
+    expect(probe.protocolFacts.deleteStrategy).toBe("lock");
+    expect(probe.protocolFacts.lockMove).toBe(false);
+    expect(
+      probe.observations.find((observation) => observation.step === "move:lock")?.passed,
+    ).toBe(false);
+    await client.createFile("lock-move-src.md", bytesOf("v1"));
+    const source = await client.stat("lock-move-src.md");
+    await expect(
+      client.moveFile("lock-move-src.md", "lock-move-dst.md", { ifMatch: source!.eTag! }),
+    ).rejects.toThrow("no proven source precondition");
+    expect(fixture.fake.readText("/vault/lock-move-src.md")).toBe("v1");
+  }, 20_000);
+
+  it("releases the destination lock when MOVE landed but target readback fails", async () => {
+    let failTargetStat = false;
+    const transport: typeof fixture.transport = async (request) => {
+      if (
+        failTargetStat
+        && request.method === "PROPFIND"
+        && request.url.endsWith("/vault/move-down-dst.md")
+      ) {
+        return { status: 500, headers: {}, body: new ArrayBuffer(0) };
+      }
+      return await fixture.transport(request);
+    };
+    const client = makeClient(["no-if-match", "lock-enforced"], { transport });
+    await client.initialize();
+    await client.createFile("move-down-src.md", bytesOf("v1"));
+    const source = await client.stat("move-down-src.md");
+    const before = fixture.fake.requests.length;
+    failTargetStat = true;
+    const error = await client.moveFile("move-down-src.md", "move-down-dst.md", {
+      ifMatch: source!.eTag!,
+      kind: "file",
+    }).then(() => null, (caught: unknown) => caught);
+    failTargetStat = false;
+
+    expect(error).not.toBeNull();
+    expect(fixture.fake.readText("/vault/move-down-src.md")).toBeNull();
+    expect(fixture.fake.readText("/vault/move-down-dst.md")).toBe("v1");
+    const unlocks = fixture.fake.requests
+      .slice(before)
+      .filter((request) => request.method === "UNLOCK");
+    expect(unlocks).toHaveLength(1);
+    expect(unlocks[0].rawUrl).toContain("/vault/move-down-dst.md");
+
+    // The target lock was released: the next locked update can take it again.
+    const target = await client.stat("move-down-dst.md");
+    await client.updateFile("move-down-dst.md", bytesOf("v2"), target!.eTag!);
+    expect(fixture.fake.readText("/vault/move-down-dst.md")).toBe("v2");
+  }, 20_000);
+
+  it("refuses a collection MOVE before sending a file LOCK (with or without explicit kind)", async () => {
+    const client = makeClient(["no-if-match", "lock-enforced"]);
+    const probe = await client.initialize();
+    expect(probe.protocolFacts.lockMove).toBe(true);
+    await client.ensureCollection("lock-folder");
+    const meta = await client.stat("lock-folder");
+    const before = fixture.fake.requests.length;
+
+    await expect(
+      client.moveFile("lock-folder", "lock-folder-moved", {
+        ifMatch: meta!.eTag!,
+        kind: "collection",
+      }),
+    ).rejects.toThrow(/LOCK move covers files only/);
+    // A caller that omits kind must not probe a collection with a file LOCK either.
+    await expect(
+      client.moveFile("lock-folder", "lock-folder-moved", { ifMatch: meta!.eTag! }),
+    ).rejects.toThrow(/LOCK move covers files only/);
+
+    const requests = fixture.fake.requests.slice(before);
+    expect(requests.some((request) =>
+      request.method === "LOCK" || request.method === "MOVE",
+    )).toBe(false);
+    expect(await client.stat("lock-folder")).not.toBeNull();
+    expect(await client.stat("lock-folder-moved")).toBeNull();
+  }, 20_000);
+});
+
+describe("collection delete preconditions follow deleteStrategy", () => {
+  it("if-header-only: collection DELETE uses RFC 4918 If, rejects a stale ETag and deletes the current shell", async () => {
+    const client = makeClient(["if-header-only"]);
+    const probe = await client.initialize();
+    expect(probe.protocolFacts.deleteStrategy).toBe("webdav-if");
+    await client.ensureCollection("if-empty");
+    const meta = await client.stat("if-empty");
+    const before = fixture.fake.requests.length;
+
+    await expect(
+      client.deleteEmptyCollection("if-empty", { confirmed: true, ifMatch: '"stale"' }),
+    ).rejects.toBeInstanceOf(WebDavPreconditionFailedError);
+    expect(await client.stat("if-empty")).not.toBeNull();
+
+    await client.deleteEmptyCollection("if-empty", {
+      confirmed: true,
+      ifMatch: meta!.eTag!,
+    });
+    const deletes = fixture.fake.requests
+      .slice(before)
+      .filter((request) => request.method === "DELETE");
+    expect(deletes).toHaveLength(2);
+    for (const request of deletes) {
+      expect(request.ifMatch).toBeNull();
+      expect(request.ifHeader).not.toBeNull();
+    }
+    expect(deletes[0].ifHeader).toContain('"stale"');
+    expect(deletes[1].ifHeader).toContain(meta!.eTag!);
+    expect(await client.stat("if-empty")).toBeNull();
+  }, 20_000);
+
+  it("lock strategy: refuses a collection DELETE because only file-level LOCK was proven", async () => {
+    const client = makeClient(["no-if-match", "lock-enforced"]);
+    const probe = await client.initialize();
+    expect(probe.protocolFacts.deleteStrategy).toBe("lock");
+    await client.ensureCollection("lock-empty");
+    const meta = await client.stat("lock-empty");
+    const before = fixture.fake.requests.length;
+
+    await expect(
+      client.deleteEmptyCollection("lock-empty", {
+        confirmed: true,
+        ifMatch: meta!.eTag!,
+      }),
+    ).rejects.toBeInstanceOf(WebDavUnsafeDeleteError);
+
+    const requests = fixture.fake.requests.slice(before);
+    expect(requests.some((request) =>
+      request.method === "DELETE" || request.method === "LOCK",
+    )).toBe(false);
+    expect(await client.stat("lock-empty")).not.toBeNull();
+  }, 20_000);
+
+  it("conditionalDelete=true without an ETag: refuses instead of sending an unconditional collection DELETE", async () => {
+    const client = makeClient();
+    const probe = await client.initialize();
+    expect(probe.capabilities.conditionalDelete).toBe(true);
+    await client.ensureCollection("no-key-empty");
+    const before = fixture.fake.requests.length;
+
+    await expect(
+      client.deleteEmptyCollection("no-key-empty", { confirmed: true, ifMatch: "" }),
+    ).rejects.toBeInstanceOf(WebDavUnsafeDeleteError);
+
+    expect(fixture.fake.requests.slice(before).some((request) => request.method === "DELETE"))
+      .toBe(false);
+    expect(await client.stat("no-key-empty")).not.toBeNull();
+  }, 20_000);
+
+  it("no-if-match server (conditionalDelete=false): rechecks a stale ETag before DELETE; current ETag deletes", async () => {
+    const client = makeClient(["no-if-match"]);
+    const probe = await client.initialize();
+    expect(probe.capabilities.conditionalDelete).toBe(false);
+    await client.ensureCollection("fallback-empty");
+    const meta = await client.stat("fallback-empty");
+    const before = fixture.fake.requests.length;
+
+    await expect(
+      client.deleteEmptyCollection("fallback-empty", { confirmed: true, ifMatch: '"stale"' }),
+    ).rejects.toBeInstanceOf(WebDavPreconditionFailedError);
+    expect(fixture.fake.requests.slice(before).some((request) => request.method === "DELETE"))
+      .toBe(false);
+    expect(await client.stat("fallback-empty")).not.toBeNull();
+
+    const beforeDelete = fixture.fake.requests.length;
+    await client.deleteEmptyCollection("fallback-empty", {
+      confirmed: true,
+      ifMatch: meta!.eTag!,
+    });
+    const deletes = fixture.fake.requests
+      .slice(beforeDelete)
+      .filter((request) => request.method === "DELETE");
+    expect(deletes).toHaveLength(1);
+    expect(deletes[0].ifMatch).toBeNull();
+    expect(deletes[0].ifHeader).toBeNull();
+    expect(await client.stat("fallback-empty")).toBeNull();
+  }, 20_000);
 });
 
 describe("listing completeness (2026-11-29)", () => {

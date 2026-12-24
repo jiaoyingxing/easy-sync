@@ -49,10 +49,10 @@ const MULTIPART_MAX_PARTS = 10_000;
 const MULTIPART_PART_MAX_BYTES = 5 * 1024 * 1024 * 1024;
 const MULTIPART_PART_MIN_BYTES = 5 * 1024 * 1024;
 
-export type S3AddressingStyle = "auto" | "path" | "virtual";
-export type ResolvedAddressingStyle = "path" | "virtual";
+type S3AddressingStyle = "auto" | "path" | "virtual";
+type ResolvedAddressingStyle = "path" | "virtual";
 
-export interface S3Address {
+interface S3Address {
   readonly host: string;
   /** 未编码的路径，以 `/` 开头。 */
   readonly path: string;
@@ -61,7 +61,7 @@ export interface S3Address {
   readonly style: ResolvedAddressingStyle;
 }
 
-export interface S3CopyObjectArgs {
+interface S3CopyObjectArgs {
   readonly sourceKey: string;
   readonly targetKey: string;
   /** 源对象 ETag；COPY 必须携带源侧条件（设计 §5.3、§10.1）。 */
@@ -73,12 +73,12 @@ export interface S3CopyObjectArgs {
   readonly sourceSize?: number;
 }
 
-export interface S3DeleteVerifiedResult {
+interface S3DeleteVerifiedResult {
   readonly deleted: boolean;
   readonly verifiedAbsent: boolean;
 }
 
-export interface S3RetryOptions {
+interface S3RetryOptions {
   readonly maxAttempts?: number;
   readonly backoffBaseMs?: number;
   readonly maxBackoffMs?: number;
@@ -155,7 +155,7 @@ function shouldUsePathStyle(hostname: string, bucket: string): boolean {
   return /^\d{1,3}(\.\d{1,3}){3}$/.test(hostname);
 }
 
-export interface S3HeadResult {
+interface S3HeadResult {
   readonly exists: boolean;
   readonly eTag: string | null;
   readonly contentLength: number | null;
@@ -163,11 +163,11 @@ export interface S3HeadResult {
   readonly metadata: Readonly<Record<string, string>>;
 }
 
-export interface S3GetOptions {
+interface S3GetOptions {
   readonly range?: { readonly offset: number; readonly length: number };
 }
 
-export interface S3GetResult {
+interface S3GetResult {
   readonly status: number;
   readonly body: ArrayBuffer;
   readonly eTag: string | null;
@@ -177,7 +177,7 @@ export interface S3GetResult {
   readonly rangeAccepted: boolean;
 }
 
-export interface S3MultipartPart {
+interface S3MultipartPart {
   readonly partNumber: number;
   readonly eTag: string;
   readonly size?: number;

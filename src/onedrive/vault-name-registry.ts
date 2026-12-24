@@ -9,6 +9,10 @@
 import { requestUrl, type RequestUrlResponse } from "obsidian";
 import { compatClearTimeout, compatSetTimeout } from "../obsidian-compat";
 import { resolveVaultDirectoryNaming } from "../sync/provider-naming-policy";
+import type {
+  ObservedVaultDirectory,
+  VaultRepositoryInventory,
+} from "../sync/sync-provider";
 import { rethrowUncancellableRequestTimeout } from "./download-stream-guards";
 import { assertDeclaredRemoteSize, assertResponseByteBudget } from "./response-capacity";
 import {
@@ -23,9 +27,13 @@ import {
 const VAULT_NAME_REGISTRY_MAX_BYTES = 512 * 1024;
 const VAULT_NAME_REGISTRY_READ_TIMEOUT_MS = 30_000;
 const EASYSYNC_CONTROL_SLOT_NAMES = ["protocol-v2.json", "protocol-v3.json"] as const;
+/** Page budget for listing vaults/ during first-sync name admission. */
+const EASYSYNC_VAULTS_MAX_PAGES = 5;
+/** Path probes in flight at a time during the repository observation. */
+const EASYSYNC_VAULTS_PROBE_CONCURRENCY = 4;
 type RegistryDriveItem = DriveItem & { id: string; eTag: string };
 
-export function hasEasySyncControlSlot(children: readonly DriveItem[]): boolean {
+function hasEasySyncControlSlot(children: readonly DriveItem[]): boolean {
   return children.some((item) =>
     (EASYSYNC_CONTROL_SLOT_NAMES as readonly string[]).includes(item.name));
 }
@@ -85,6 +93,7 @@ interface VaultNameRegistryHost {
     folderPath: string,
     suppressMetrics?: boolean,
   ): Promise<DriveItem | null>;
+  warn?(category: "onedrive", message: string, detail?: unknown): void;
 }
 
 function requireVersion(value: unknown, label: string): { id: string; eTag: string } {
@@ -311,6 +320,9 @@ export class OneDriveVaultNameRegistry {
     return items;
   }
 
+  /** Probe an exact display-name live repository. Graph resolves this path
+   *  case-insensitively, so the returned folder name must have the requested
+   *  spelling; a case-only directory is occupied, not a same-name join. */
   async probeLiveRepositoryForVaultName(
     vaultName: string,
   ): Promise<"live" | "absent" | "unknown"> {
@@ -331,7 +343,22 @@ export class OneDriveVaultNameRegistry {
           { expectedNotFound: true, suppressMetrics: true },
         );
         const children = (response.json as { value?: DriveItem[] }).value ?? [];
-        if (hasEasySyncControlSlot(children)) return "live";
+        if (!hasEasySyncControlSlot(children)) continue;
+        const folderResponse = await this.host.request(
+          "GET",
+          `/me/drive/special/approot:/vaults/${storage}?$select=id,name`,
+          undefined,
+          undefined,
+          { expectedNotFound: true, suppressMetrics: true },
+        );
+        const folder = folderResponse.json as DriveItem;
+        if (!folder || typeof folder.name !== "string") {
+          sawUnknown = true;
+          continue;
+        }
+        if (resolveVaultDirectoryNaming(folder.name).display === displayName) {
+          return "live";
+        }
       } catch (error) {
         if (!(
           error instanceof OneDriveError
@@ -342,5 +369,122 @@ export class OneDriveVaultNameRegistry {
       }
     }
     return sawUnknown ? "unknown" : "absent";
+  }
+
+  /** Read the list of vault folders and which of them are live repositories.
+   *  The exact-name probe starts alongside the listing so an exact live join
+   *  still avoids probing every other folder. No mutation happens here. */
+  async observeVaultRepositories(
+    vaultName: string,
+  ): Promise<VaultRepositoryInventory> {
+    const displayName = resolveVaultDirectoryNaming(vaultName).display;
+    const exactProbePromise = this.probeLiveRepositoryForVaultName(displayName);
+    const candidates: DriveItem[] = [];
+    let url: string | null =
+      "/me/drive/special/approot:/vaults:/children?$top=200&$select=id,name,folder";
+    let pages = 0;
+    let attempts = 0;
+    while (url) {
+      if (pages >= EASYSYNC_VAULTS_MAX_PAGES) {
+        throw new Error("EasySync repository observation exceeded its page budget");
+      }
+      let response;
+      try {
+        response = await this.host.request("GET", url, undefined, undefined, {
+          expectedNotFound: true,
+        });
+      } catch (error) {
+        if (
+          error instanceof OneDriveError
+          && error.type === OneDriveErrorType.NotFound
+        ) {
+          if (attempts++ === 0) {
+            this.host.warn?.(
+              "onedrive",
+              "vaults listing returned 404; retrying before treating the cloud as empty",
+              { mutations: 0 },
+            );
+            continue;
+          }
+          const exactProbe = await exactProbePromise;
+          if (exactProbe === "live") return { kind: "exact-live" };
+          return {
+            kind: "listing-missing",
+            exactProbe: exactProbe === "unknown" ? "unknown" : "absent",
+          };
+        }
+        throw error;
+      }
+      const data = response.json as {
+        value?: DriveItem[];
+        "@odata.nextLink"?: unknown;
+      };
+      for (const item of data.value ?? []) {
+        if (item.folder && item.name && item.name !== ".easy-sync") {
+          candidates.push(item);
+        }
+      }
+      const nextLink = data["@odata.nextLink"];
+      if (nextLink === undefined) {
+        url = null;
+      } else if (typeof nextLink === "string" && nextLink.length > 0) {
+        url = nextLink;
+      } else {
+        throw new Error("EasySync repository listing continuation is invalid");
+      }
+      pages++;
+    }
+    const exactProbe = await exactProbePromise;
+    if (exactProbe === "live") return { kind: "exact-live" };
+
+    const directories: ObservedVaultDirectory[] = [];
+    for (
+      let index = 0;
+      index < candidates.length;
+      index += EASYSYNC_VAULTS_PROBE_CONCURRENCY
+    ) {
+      const batch = candidates.slice(
+        index,
+        index + EASYSYNC_VAULTS_PROBE_CONCURRENCY,
+      );
+      const probed = await Promise.all(
+        batch.map(async (candidate): Promise<ObservedVaultDirectory | null> => {
+          if (!candidate.id || !candidate.name) return null;
+          const naming = resolveVaultDirectoryNaming(candidate.name);
+          let children: DriveItem[];
+          try {
+            const response = await this.host.request(
+              "GET",
+              `/me/drive/special/approot:/vaults/${naming.storage}/.easy-sync:/children?$select=id,name`,
+              undefined,
+              undefined,
+              { expectedNotFound: true },
+            );
+            children = (response.json as { value?: DriveItem[] }).value ?? [];
+          } catch (error) {
+            if (
+              error instanceof OneDriveError
+              && error.type === OneDriveErrorType.NotFound
+            ) {
+              return { id: candidate.id, displayName: naming.display, live: false };
+            }
+            throw error;
+          }
+          return {
+            id: candidate.id,
+            displayName: naming.display,
+            live: hasEasySyncControlSlot(children),
+          };
+        }),
+      );
+      for (const directory of probed) {
+        if (directory !== null) directories.push(directory);
+      }
+    }
+    return {
+      kind: "complete",
+      exactProbe: exactProbe === "unknown" ? "unknown" : "absent",
+      directories,
+    };
   }
 }

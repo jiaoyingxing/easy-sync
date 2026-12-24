@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { RemoteErrorType } from "../src/remote/errors";
-import { webdavCapabilities } from "../src/providers/webdav/webdav-probe";
+import {
+  webdavCapabilities,
+  type WebDavTransport,
+} from "../src/providers/webdav/webdav-probe";
 import {
   WebDavClient,
   WebDavRangeMismatchError,
@@ -13,13 +16,34 @@ const credentials = { username: "user", password: "app-password" };
 const bytesOf = (text: string): Uint8Array => new TextEncoder().encode(text);
 const textOf = (bytes: Uint8Array): string => new TextDecoder().decode(bytes);
 
-function makeClient(server: FakeRangeWebDavServer): WebDavClient {
+function makeClient(
+  server: FakeRangeWebDavServer,
+  transport: WebDavTransport = server.transport,
+): WebDavClient {
   return new WebDavClient({
     endpoint: ENDPOINT,
     credentials,
-    transport: server.transport,
+    transport,
     capabilities: webdavCapabilities(),
   });
+}
+
+/** 自查用 transport 包装：206 响应按指定形态去掉或清空 Content-Range。 */
+function malformedContentRange(
+  server: FakeRangeWebDavServer,
+  mode: "missing" | "blank",
+): WebDavTransport {
+  return async (request) => {
+    const response = await server.transport(request);
+    if (response.status !== 206) return response;
+    const headers = Object.fromEntries(
+      Object.entries(response.headers).filter(
+        ([name]) => name.toLowerCase() !== "content-range",
+      ),
+    );
+    if (mode === "blank") headers["Content-Range"] = " ";
+    return { ...response, headers };
+  };
 }
 
 function seedBigFile(server: FakeRangeWebDavServer, content = "0123456789"): void {
@@ -103,6 +127,27 @@ describe("WebDAV Range 读取（W6 C1）", () => {
     });
     seedBigFile(server);
     const client = makeClient(server);
+
+    await expect(
+      client.readFileRange("big.bin", { start: 0, end: 3 }),
+    ).rejects.toBeInstanceOf(WebDavRangeMismatchError);
+  });
+
+  it("206 缺少 Content-Range 时拒绝，不把无区间证据的 body 当作前缀", async () => {
+    const server = new FakeRangeWebDavServer();
+    seedBigFile(server);
+    const client = makeClient(server, malformedContentRange(server, "missing"));
+
+    await expect(
+      client.readFileRange("big.bin", { start: 0, end: 3 }),
+    ).rejects.toBeInstanceOf(WebDavRangeMismatchError);
+    expect(server.getRequests().at(-1)?.status).toBe(206);
+  });
+
+  it("206 的 Content-Range 为空值同样拒绝", async () => {
+    const server = new FakeRangeWebDavServer();
+    seedBigFile(server);
+    const client = makeClient(server, malformedContentRange(server, "blank"));
 
     await expect(
       client.readFileRange("big.bin", { start: 0, end: 3 }),

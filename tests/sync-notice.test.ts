@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ProgressBarComponent } from "obsidian";
 import { I18n } from "../src/i18n";
 import {
+  createNativeSyncProgressNoticeMessage,
   createSyncProgressNoticeMessage,
   formatSyncProgressNoticeLabel,
   resolveSyncProgressNoticePresentation,
@@ -628,5 +629,41 @@ describe("createSyncProgressNoticeMessage", () => {
     )?.[1] ?? "";
     expect(phoneBlock).toMatch(/align-self:\s*center/);
     expect(phoneBlock).toMatch(/width:\s*fit-content/);
+  });
+
+  it("builds the native progress notice as text plus one bare progress element", () => {
+    const doc = {
+      createDocumentFragment: () => new FakeNode(),
+      createElement: (tag: string) =>
+        Object.assign(new FakeNode(), { nodeName: tag.toUpperCase() }),
+      createTextNode: (text: string) =>
+        Object.assign(new FakeNode(), { nodeType: 3, textContent: text }),
+    };
+    vi.stubGlobal("activeDocument", doc);
+    vi.stubGlobal("createFragment", () => doc.createDocumentFragment());
+
+    const message = createNativeSyncProgressNoticeMessage(
+      "Syncing 3/12",
+      21,
+      true,
+    ) as unknown as FakeNode;
+
+    expect(message.children).toHaveLength(2);
+    expect(message.children[0].textContent).toBe("Syncing 3/12");
+    expect(message.children[0].nodeType).toBe(3);
+    const progress = message.children[1];
+    expect(progress.nodeName).toBe("PROGRESS");
+    expect(Object.fromEntries(progress.attributes)).toEqual({
+      max: "100",
+      value: "21",
+    });
+    expect(progress.children).toHaveLength(0);
+    expect(progress.className).toBe("");
+  });
+
+  it("keeps the native progress notice as text when there is no trusted progress", () => {
+    expect(
+      createNativeSyncProgressNoticeMessage("Starting sync", 0, false),
+    ).toBe("Starting sync");
   });
 });

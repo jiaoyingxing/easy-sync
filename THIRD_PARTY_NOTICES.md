@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-EasySync bundles the `structuredClone` ponyfill from `core-js-pure`, the
+EasySync bundles the `structuredClone` ponyfill from `core-js-pure` 3.51.0, the
 `idb` 8.0.4 IndexedDB wrapper, and the `fflate` 0.8.4 inflater when
 building its JavaScript artifact.
 

@@ -15,6 +15,9 @@ export const NOTICE_PRIORITY = {
 } as const;
 
 export type EasySyncNoticeMessage = string | DocumentFragment;
+type EasySyncNoticeMessageSource =
+  | EasySyncNoticeMessage
+  | ((native: boolean) => EasySyncNoticeMessage);
 
 /**
  * Notice category declared by call sites. Only `ambient` requests participate
@@ -29,13 +32,15 @@ export type EasySyncNotificationPopupsLevel = "all" | "important" | "off";
 export interface EasySyncNoticeHandle {
   noticeEl?: HTMLElement;
   messageEl?: HTMLElement;
+  /** Runtime-only on Obsidian 1.16.2; used to tell whether the host already closed a native notice. */
+  isHidden?(): boolean;
   setMessage(message: EasySyncNoticeMessage): unknown;
   hide(): void;
 }
 
 interface EasySyncNoticeRequest {
   key: string;
-  message: EasySyncNoticeMessage | (() => EasySyncNoticeMessage);
+  message: EasySyncNoticeMessageSource;
   priority: number;
   /** Zero keeps the notice visible until it is replaced or cleared. */
   durationMs?: number;
@@ -63,28 +68,82 @@ interface ActiveNotice {
 const DEFAULT_NOTICE_DURATION_MS = 5_000;
 
 /**
+ * Obsidian 1.16.2 installs `Notice.nativePresenter` on every iOS/Android app
+ * as soon as native chrome is offered — also while the user has turned the
+ * native interface off. Actual native presentation requires the host body's
+ * `has-native-chrome` class, which the host toggles with that setting. When
+ * it is absent the host renders page notices, so keep the existing
+ * page-rendered path (message shape, classes, timers) instead of guessing
+ * from the presenter's presence alone.
+ */
+function hasNativeNoticePresenter(): boolean {
+  if (
+    typeof activeDocument === "undefined"
+    || activeDocument.body?.classList?.contains("has-native-chrome") !== true
+  ) return false;
+  const notice = Notice as unknown as {
+    nativePresenter?: unknown;
+    prototype?: { isHidden?: unknown };
+  };
+  return typeof notice.nativePresenter === "function"
+    && typeof notice.prototype?.isHidden === "function";
+}
+
+/**
  * Thin display mutex for EasySync floating notices.
  *
  * Callers retain ownership of wording, rendering, duration and business state.
- * This class only owns the single visible slot, priority, deduplication,
- * expiration and restoration of a resumable progress notice.
+ * Page-rendered hosts keep the single visible slot, priority, deduplication,
+ * expiration and restoration of a resumable progress notice. On Obsidian
+ * 1.16.2 native mobile notices the host owns display timing; this class keeps
+ * the same priority/drop rules for transient notices, keeps one persistent
+ * progress notice, and reads the host's hidden state to retire a transient.
  */
 export class EasySyncNoticeCenter {
   private active: ActiveNotice | null = null;
+  private nativeTransient: ActiveNotice | null = null;
+  private nativeProgress: ActiveNotice | null = null;
   private expiryTimer: TimeoutHandle | null = null;
   private resumable: EasySyncNoticeRequest | null = null;
   private notificationPopups: EasySyncNotificationPopupsLevel;
   private disposed = false;
+  private readonly nativeNoticeAvailable: () => boolean;
+  private lastNativeMode: boolean;
 
   constructor(
     private readonly factory: EasySyncNoticeFactory = (message, durationMs) =>
       new Notice(message, durationMs),
     initialNotificationPopups: EasySyncNotificationPopupsLevel = "all",
+    nativeNoticeAvailable: () => boolean = hasNativeNoticePresenter,
   ) {
     this.notificationPopups = initialNotificationPopups;
+    this.nativeNoticeAvailable = nativeNoticeAvailable;
+    this.lastNativeMode = nativeNoticeAvailable();
+  }
+
+  private isNativeMode(): boolean {
+    return this.nativeNoticeAvailable();
+  }
+
+  /** Drop handles that belonged to the other display path after a live toggle. */
+  private hideStaleModeHandles(native: boolean): void {
+    if (native === this.lastNativeMode) return;
+    this.lastNativeMode = native;
+    if (native) {
+      this.hideActive();
+      this.resumable = null;
+    } else {
+      this.hideNativeTransient();
+      this.hideNativeProgress();
+    }
   }
 
   get activeKey(): string | null {
+    if (this.isNativeMode()) {
+      return this.liveNativeTransient()?.request.key
+        ?? this.nativeProgress?.request.key
+        ?? null;
+    }
     return this.active?.request.key ?? null;
   }
 
@@ -96,6 +155,18 @@ export class EasySyncNoticeCenter {
    */
   setNotificationPopups(level: EasySyncNotificationPopupsLevel): void {
     this.notificationPopups = level;
+    const native = this.isNativeMode();
+    this.hideStaleModeHandles(native);
+    if (native) {
+      const transient = this.liveNativeTransient();
+      if (transient && !this.isAmbientAllowed(transient.request)) {
+        this.hideNativeTransient();
+      }
+      if (this.nativeProgress && !this.isAmbientAllowed(this.nativeProgress.request)) {
+        this.hideNativeProgress();
+      }
+      return;
+    }
     if (this.active && !this.isAmbientAllowed(this.active.request)) {
       this.hideActive();
     }
@@ -110,13 +181,16 @@ export class EasySyncNoticeCenter {
     // a rejected request never occupies the slot and never restores.
     if (!this.isAmbientAllowed(request)) return false;
     const normalized = { ...request };
+    const native = this.isNativeMode();
+    this.hideStaleModeHandles(native);
+    if (native) return this.showNative(normalized);
     if (normalized.resumable) this.resumable = normalized;
 
     if (this.active?.request.key === normalized.key) {
       const previousClassName = this.active.request.className;
       this.active.request = normalized;
       this.applyClasses(this.active.handle, normalized.className, previousClassName);
-      this.active.handle.setMessage(this.materialize(normalized.message));
+      this.active.handle.setMessage(this.materialize(normalized.message, false));
       this.scheduleExpiry(normalized);
       return true;
     }
@@ -131,6 +205,8 @@ export class EasySyncNoticeCenter {
   }
 
   clear(key: string): void {
+    if (this.nativeProgress?.request.key === key) this.hideNativeProgress();
+    if (this.nativeTransient?.request.key === key) this.hideNativeTransient();
     if (this.resumable?.key === key) this.resumable = null;
     if (this.active?.request.key === key) this.hideActive();
   }
@@ -138,6 +214,8 @@ export class EasySyncNoticeCenter {
   dispose(): void {
     this.disposed = true;
     this.resumable = null;
+    this.hideNativeTransient();
+    this.hideNativeProgress();
     this.hideActive();
   }
 
@@ -153,8 +231,75 @@ export class EasySyncNoticeCenter {
     }
   }
 
+  private showNative(request: EasySyncNoticeRequest): boolean {
+    if (request.resumable) return this.showNativeProgress(request);
+
+    const active = this.liveNativeTransient();
+    if (active && active.request.key === request.key) {
+      this.hideNativeTransient();
+      this.displayNativeTransient(request);
+      return true;
+    }
+    if (active && request.priority < active.request.priority) return false;
+    if (
+      !active
+      && this.nativeProgress
+      && request.priority < this.nativeProgress.request.priority
+    ) {
+      return false;
+    }
+    if (active) this.hideNativeTransient();
+    this.displayNativeTransient(request);
+    return true;
+  }
+
+  private showNativeProgress(request: EasySyncNoticeRequest): boolean {
+    const message = this.materialize(request.message, true);
+    if (this.nativeProgress?.request.key === request.key) {
+      if (this.nativeProgress.handle.isHidden?.() !== true) {
+        this.nativeProgress.request = request;
+        this.nativeProgress.handle.setMessage(message);
+        return true;
+      }
+      // The user dismissed this notice (or the host dropped it); rebuild the
+      // persistent progress handle instead of updating a dead one.
+      this.nativeProgress = null;
+    }
+    if (this.nativeProgress) this.hideNativeProgress();
+    const durationMs = request.durationMs ?? DEFAULT_NOTICE_DURATION_MS;
+    const handle = this.factory(message, durationMs);
+    this.nativeProgress = { request, handle };
+    return true;
+  }
+
+  private displayNativeTransient(request: EasySyncNoticeRequest): void {
+    const durationMs = request.durationMs ?? DEFAULT_NOTICE_DURATION_MS;
+    const handle = this.factory(
+      this.materialize(request.message, true),
+      durationMs,
+    );
+    this.nativeTransient = { request, handle };
+  }
+
+  private liveNativeTransient(): ActiveNotice | null {
+    if (this.nativeTransient?.handle.isHidden?.()) {
+      this.nativeTransient = null;
+    }
+    return this.nativeTransient;
+  }
+
+  private hideNativeTransient(): void {
+    if (this.nativeTransient) this.nativeTransient.handle.hide();
+    this.nativeTransient = null;
+  }
+
+  private hideNativeProgress(): void {
+    if (this.nativeProgress) this.nativeProgress.handle.hide();
+    this.nativeProgress = null;
+  }
+
   private display(request: EasySyncNoticeRequest): void {
-    const handle = this.factory(this.materialize(request.message), 0);
+    const handle = this.factory(this.materialize(request.message, false), 0);
     this.applyClasses(handle, request.className);
     this.active = { request, handle };
     this.scheduleExpiry(request);
@@ -162,8 +307,9 @@ export class EasySyncNoticeCenter {
 
   private materialize(
     message: EasySyncNoticeRequest["message"],
+    native: boolean,
   ): EasySyncNoticeMessage {
-    return typeof message === "function" ? message() : message;
+    return typeof message === "function" ? message(native) : message;
   }
 
   private applyClasses(

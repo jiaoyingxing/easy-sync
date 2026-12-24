@@ -38,6 +38,7 @@ describe("WebDAV 诊断摘要", () => {
           requests: { total: number; byMethod: Record<string, number> };
           listings: { calls: number; maxPages: number };
           capabilities: Record<string, unknown>;
+          writeStrategies?: { update: string | null; delete: string | null };
         };
       };
       expect(data.webdav).toBeDefined();
@@ -53,6 +54,10 @@ describe("WebDAV 诊断摘要", () => {
         serverSideMove: true,
         rangeDownload: false,
         resumableUpload: false,
+      });
+      expect(data.webdav!.writeStrategies).toEqual({
+        update: "if-match",
+        delete: "none",
       });
     } finally {
       await harness.dispose();

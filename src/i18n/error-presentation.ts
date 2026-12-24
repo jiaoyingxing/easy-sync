@@ -31,7 +31,9 @@ type PresentLocale = "en" | "zh-cn";
  * WebDAV graph codes that have a short, evidence-backed user conclusion.
  *
  * The sync failure row is a single-line terminal reason (2026-11-29 scale
- * rule): map only the five codes observed in the field. Pagination/readback/
+ * rule): map only evidence-backed codes. `capability-missing` is the WebDAV
+ * provider's graphCode for an unsupported operation, so it gets a direct
+ * sentence instead of falling back to the generic reason. Pagination/readback/
  * version/target-conflict codes stay on the generic or conflict copy until a
  * real scenario proves the sentence and the action.
  */
@@ -39,6 +41,8 @@ const WEBDAV_FAILURE_REASON_KEYS: Readonly<Record<string, keyof LocaleStrings>> 
   "webdav-listing-incomplete": "syncView.failure.webdavListingIncomplete",
   "webdav-upload-locked": "syncView.failure.webdavUploadLocked",
   "webdav-capability-inconclusive": "syncView.failure.webdavCapabilityInconclusive",
+  "capability-missing": "syncView.failure.webdavCapabilityMissing",
+  "webdav-payload-too-large": "syncView.failure.webdavPayloadTooLarge",
   "webdav-unsafe-delete": "syncView.failure.webdavUnsafeDelete",
   "webdav-root-missing": "syncView.failure.webdavRootMissing",
 };

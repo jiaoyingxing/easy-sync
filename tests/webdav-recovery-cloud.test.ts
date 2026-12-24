@@ -11,7 +11,7 @@ import { RemoteError, RemoteErrorType } from "../src/remote/errors";
 describe("WebDAV 找回云适配器", () => {
   it("版本列表恒为空", async () => {
     const cloud = createWebDavRecoveryCloud();
-    await expect(cloud.listDriveItemVersionsById("note.md")).resolves.toEqual([]);
+    await expect(cloud.listRemoteItemVersionsById("note.md")).resolves.toEqual([]);
   });
 
   it("版本内容按 capability-missing 失败", async () => {
@@ -28,7 +28,7 @@ describe("WebDAV 找回云适配器", () => {
 
   it("回收站恢复按 capability-missing 失败", async () => {
     const cloud = createWebDavRecoveryCloud();
-    const error = await cloud.restoreDeletedDriveItemById("note.md")
+    const error = await cloud.restoreDeletedRemoteItemById("note.md")
       .catch((caught: unknown) => caught);
 
     expect(error).toBeInstanceOf(RemoteError);

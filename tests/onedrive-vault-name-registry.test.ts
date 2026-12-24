@@ -327,12 +327,26 @@ describe("OneDrive shared vault-name registry", () => {
   });
 
   it("probes canonical and legacy-encoded same-name repositories without hiding unknown failures", async () => {
-    const canonicalPath = "/vaults/%E6%88%91%E7%9A%84%E5%BA%93/.easy-sync:/children";
-    const legacyPath = "/vaults/%25E6%2588%2591%25E7%259A%2584%25E5%25BA%2593/.easy-sync:/children";
+    const encoded = encodeURIComponent("我的库");
+    const legacyEncoded = encodeURIComponent(encoded);
+    const canonicalPath = `/vaults/${encoded}/.easy-sync:/children`;
+    const legacyPath = `/vaults/${legacyEncoded}/.easy-sync:/children`;
+    const canonicalMetaPath = `/vaults/${encoded}?$select=id,name`;
+    const legacyMetaPath = `/vaults/${legacyEncoded}?$select=id,name`;
     const live = {
       status: 200,
       headers: {},
       json: { value: [{ id: "slot", name: "protocol-v3.json" }] },
+    };
+    const canonicalMeta = {
+      status: 200,
+      headers: {},
+      json: { id: "canonical-vault", name: "我的库", folder: {} },
+    };
+    const legacyMeta = {
+      status: 200,
+      headers: {},
+      json: { id: "legacy-vault", name: encoded, folder: {} },
     };
     const noSlot = {
       status: 200,
@@ -356,7 +370,11 @@ describe("OneDrive shared vault-name registry", () => {
       legacy: typeof live,
     ) => {
       requests.push(input.url);
-      return input.url.includes(legacyPath) ? legacy : canonical;
+      if (input.url.includes(legacyPath)) return legacy;
+      if (input.url.includes(canonicalPath)) return canonical;
+      if (input.url.includes(legacyMetaPath)) return legacyMeta;
+      if (input.url.includes(canonicalMetaPath)) return canonicalMeta;
+      throw new Error(`unexpected request: ${input.url}`);
     };
     let canonical = live;
     let legacy = live;
@@ -366,17 +384,19 @@ describe("OneDrive shared vault-name registry", () => {
 
     await expect(client.vaultNaming.probeLiveRepositoryForVaultName("我的库"))
       .resolves.toBe("live");
-    expect(requests).toHaveLength(1);
+    expect(requests).toHaveLength(2);
     expect(requests[0]).toContain(canonicalPath);
+    expect(requests[1]).toContain(canonicalMetaPath);
 
     requests.length = 0;
     canonical = notFound;
     legacy = live;
     await expect(client.vaultNaming.probeLiveRepositoryForVaultName("我的库"))
       .resolves.toBe("live");
-    expect(requests).toHaveLength(2);
+    expect(requests).toHaveLength(3);
     expect(requests[0]).toContain(canonicalPath);
     expect(requests[1]).toContain(legacyPath);
+    expect(requests[2]).toContain(legacyMetaPath);
 
     requests.length = 0;
     canonical = noSlot;
@@ -392,5 +412,33 @@ describe("OneDrive shared vault-name registry", () => {
       .resolves.toBe("unknown");
     expect(requests.some((url) => url.includes(canonicalPath))).toBe(true);
     expect(requests.some((url) => url.includes(legacyPath))).toBe(true);
+  });
+
+  it("does not treat a case-variant directory as the exact same-name live repository", async () => {
+    const requests: string[] = [];
+    vi.spyOn(obsidian, "requestUrl").mockImplementation(async (input) => {
+      const url = (input as { url: string }).url;
+      requests.push(url);
+      if (url.includes("/vaults/Notes/.easy-sync:/children")) {
+        return {
+          status: 200,
+          headers: {},
+          json: { value: [{ id: "slot", name: "protocol-v3.json" }] },
+        };
+      }
+      if (url.includes("/vaults/Notes?$select=id,name")) {
+        return {
+          status: 200,
+          headers: {},
+          json: { id: "lower-id", name: "notes", folder: {} },
+        };
+      }
+      throw new Error(`unexpected request: ${url}`);
+    });
+    const client = new OneDriveClient(async () => "token");
+
+    await expect(client.vaultNaming.probeLiveRepositoryForVaultName("Notes"))
+      .resolves.toBe("absent");
+    expect(requests.some((url) => url.includes("?$select=id,name"))).toBe(true);
   });
 });

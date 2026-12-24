@@ -159,7 +159,7 @@ const makeFolderRecordRound = (args: {
       uploadFile,
       // The folder-by-path inspection (used by the unreceipted classification)
       // asks for a metadata resource the shared mock does not carry by default.
-      getDriveItemMetadata: vi.fn().mockResolvedValue(null),
+      getRemoteItemMetadata: vi.fn().mockResolvedValue(null),
       getDelta: vi.fn().mockResolvedValue({
         value: [],
         "@odata.deltaLink": "https://graph.example/delta-folder-isolation",

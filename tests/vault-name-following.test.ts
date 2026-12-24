@@ -33,6 +33,8 @@ class FakeNaming {
   renameCalls = 0;
   probeCalls = 0;
   probeStatus: "live" | "absent" | "unknown" = "absent";
+  freshCreateStatus: "created" | "name-taken" = "created";
+  freshCreateCalls = 0;
 
   seedRegistry(registry: VaultNameRegistryV1): void {
     this.registry = {
@@ -115,6 +117,36 @@ class FakeNaming {
     return this.probeStatus;
   }
 
+  async observeVaultRepositories(vaultName: string) {
+    const status = await this.probeLiveRepositoryForVaultName(vaultName);
+    const directories = (await this.listVaultDirectories()).map((item) => ({
+      id: item.id,
+      displayName: item.name,
+      live: false,
+    }));
+    if (status === "live") return { kind: "exact-live" };
+    return {
+      kind: "complete",
+      exactProbe: status === "unknown" ? "unknown" : "absent",
+      directories,
+    };
+  }
+
+  async createFreshVaultScope(name: string) {
+    this.freshCreateCalls += 1;
+    if (this.freshCreateStatus === "name-taken") return { kind: "name-taken" };
+    const id = `fresh-${this.folders.size + 1}`;
+    this.seedFolder(id, name);
+    return {
+      kind: "created",
+      scope: {
+        driveId: "drive",
+        vaultFolderId: id,
+        filesRootId: `files-${id}`,
+      },
+    };
+  }
+
   async readFolder(id: string): Promise<DriveItem | null> {
     const folder = this.folders.get(id);
     if (!folder) return null;
@@ -155,9 +187,13 @@ function fakeProvider(naming: FakeNaming): SyncProviderV2 {
       createVaultNameRegistry: (content) => naming.createVaultNameRegistry(content),
       updateVaultNameRegistry: (id, eTag, content) =>
         naming.updateVaultNameRegistry(id, eTag, content),
-    listVaultDirectories: () => naming.listVaultDirectories(),
-    probeLiveRepositoryForVaultName: (name: string) =>
-      naming.probeLiveRepositoryForVaultName(name),
+      listVaultDirectories: () => naming.listVaultDirectories(),
+      probeLiveRepositoryForVaultName: (name: string) =>
+        naming.probeLiveRepositoryForVaultName(name),
+      observeVaultRepositories: (name: string) =>
+        naming.observeVaultRepositories(name),
+      createFreshVaultScope: (name: string) =>
+        naming.createFreshVaultScope(name),
     },
     listFolderChildrenById: (id: string) => naming.listFolderChildrenById(id),
     getDriveItemMetadataById: (id: string) => naming.readFolder(id),
@@ -689,7 +725,7 @@ describe("vault name following", () => {
     expect(naming.folders.get(SCOPE_A.vaultFolderId)?.name).toBe("recorded");
   });
 
-  it("rejects fresh vault names claimed by canonical, retained, intent or live directory names", async () => {
+  it("blocks fresh vault names claimed by canonical, retained, intent or live directory names", async () => {
     const naming = new FakeNaming();
     const registry = createVaultNameRegistry();
     registry.vaults["vault-a"] = entry("Alpha", { d: 1 }, {
@@ -713,13 +749,12 @@ describe("vault name following", () => {
       local.store,
     );
 
-    await expect(controller.isNewVaultNameAvailable("fresh")).resolves.toBe(true);
+    await expect(controller.inspectFirstSyncVaultName("fresh"))
+      .resolves.toMatchObject({ kind: "create-fresh" });
     for (const blocked of ["alpha", "old beta", "ADOPTING", "physical"]) {
-      await expect(controller.isNewVaultNameAvailable(blocked)).resolves.toBe(false);
+      await expect(controller.inspectFirstSyncVaultName(blocked))
+        .resolves.toMatchObject({ kind: "unavailable" });
     }
-    await expect(controller.allowsFirstRemoteScope("alpha")).resolves.toBe(true);
-    await expect(controller.allowsFirstRemoteScope("Physical")).resolves.toBe(true);
-    await expect(controller.allowsFirstRemoteScope("old beta")).resolves.toBe(false);
   });
 
   it("classifies first-sync names by live repository, empty scaffold, then fresh-name claims", async () => {
@@ -732,18 +767,18 @@ describe("vault name following", () => {
 
     naming.probeStatus = "live";
     naming.seedFolder("vault-a", "Fresh");
-    await expect(controller.classifyFirstSyncVaultName("Fresh")).resolves.toBe("join-existing");
+    await expect(controller.inspectFirstSyncVaultName("Fresh")).resolves.toMatchObject({ kind: "join-existing" });
 
     naming.probeStatus = "unknown";
     const before = naming.readCalls;
-    await expect(controller.classifyFirstSyncVaultName("Fresh")).resolves.toBe("unverified");
+    await expect(controller.inspectFirstSyncVaultName("Fresh")).resolves.toMatchObject({ kind: "unverified" });
     expect(naming.readCalls).toBe(before);
 
     naming.probeStatus = "absent";
-    await expect(controller.classifyFirstSyncVaultName("Fresh")).resolves.toBe("resume-incomplete");
+    await expect(controller.inspectFirstSyncVaultName("Fresh")).resolves.toMatchObject({ kind: "resume-incomplete" });
 
     naming.folders.clear();
-    await expect(controller.classifyFirstSyncVaultName("Fresh")).resolves.toBe("create-fresh");
+    await expect(controller.inspectFirstSyncVaultName("Fresh")).resolves.toMatchObject({ kind: "create-fresh" });
     expect(naming.probeCalls).toBe(4);
   });
 
@@ -764,8 +799,8 @@ describe("vault name following", () => {
       makeStore(null).store,
     );
 
-    await expect(controller.classifyFirstSyncVaultName("Fresh"))
-      .resolves.toBe("resume-incomplete");
+    await expect(controller.inspectFirstSyncVaultName("Fresh"))
+      .resolves.toMatchObject({ kind: "resume-incomplete" });
   });
 
   it("does not claim an unregistered same-name directory that already holds files", async () => {
@@ -782,8 +817,23 @@ describe("vault name following", () => {
       makeStore(null).store,
     );
 
-    await expect(controller.classifyFirstSyncVaultName("Fresh"))
-      .resolves.toBe("unavailable");
+    await expect(controller.inspectFirstSyncVaultName("Fresh"))
+      .resolves.toMatchObject({ kind: "unavailable" });
+  });
+
+  it("does not resume a case-variant unfinished directory as the exact name", async () => {
+    const naming = new FakeNaming();
+    naming.probeStatus = "absent";
+    naming.seedFolder("vault-a", "fresh");
+    naming.seedChildren("vault-a", [{ name: "files", folder: true }]);
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => "Fresh",
+      makeStore(null).store,
+    );
+
+    await expect(controller.inspectFirstSyncVaultName("Fresh"))
+      .resolves.toMatchObject({ kind: "unavailable" });
   });
 
   it("resumes a pristine same-name scaffold even when only its files folder exists", async () => {
@@ -796,8 +846,8 @@ describe("vault name following", () => {
       makeStore(null).store,
     );
 
-    await expect(controller.classifyFirstSyncVaultName("Fresh"))
-      .resolves.toBe("resume-incomplete");
+    await expect(controller.inspectFirstSyncVaultName("Fresh"))
+      .resolves.toMatchObject({ kind: "resume-incomplete" });
   });
 
   it("does not claim a same-name directory with an unexpected root entry", async () => {
@@ -817,8 +867,8 @@ describe("vault name following", () => {
       makeStore(null).store,
     );
 
-    await expect(controller.classifyFirstSyncVaultName("Fresh"))
-      .resolves.toBe("unavailable");
+    await expect(controller.inspectFirstSyncVaultName("Fresh"))
+      .resolves.toMatchObject({ kind: "unavailable" });
   });
 
   it("refuses to resume a registered unfinished repository carrying old control state", async () => {
@@ -839,8 +889,8 @@ describe("vault name following", () => {
       makeStore(null).store,
     );
 
-    await expect(controller.classifyFirstSyncVaultName("Fresh"))
-      .resolves.toBe("unavailable");
+    await expect(controller.inspectFirstSyncVaultName("Fresh"))
+      .resolves.toMatchObject({ kind: "unavailable" });
   });
 
   it("refuses to resume a registered directory whose name record is no longer initial", async () => {
@@ -864,8 +914,8 @@ describe("vault name following", () => {
       makeStore(null).store,
     );
 
-    await expect(controller.classifyFirstSyncVaultName("Fresh"))
-      .resolves.toBe("unavailable");
+    await expect(controller.inspectFirstSyncVaultName("Fresh"))
+      .resolves.toMatchObject({ kind: "unavailable" });
   });
 
   it("treats a failed same-name scaffold read as unverified, not empty", async () => {
@@ -879,8 +929,8 @@ describe("vault name following", () => {
       makeStore(null).store,
     );
 
-    await expect(controller.classifyFirstSyncVaultName("Fresh"))
-      .resolves.toBe("unverified");
+    await expect(controller.inspectFirstSyncVaultName("Fresh"))
+      .resolves.toMatchObject({ kind: "unverified" });
   });
 
   it("keeps a name reserved by another vault unavailable even when an empty folder exists", async () => {
@@ -895,8 +945,8 @@ describe("vault name following", () => {
       makeStore(null).store,
     );
 
-    await expect(controller.classifyFirstSyncVaultName("Fresh"))
-      .resolves.toBe("unavailable");
+    await expect(controller.inspectFirstSyncVaultName("Fresh"))
+      .resolves.toMatchObject({ kind: "unavailable" });
   });
 
   it("keeps a reserved-only first-sync name unavailable when the live name probe is absent", async () => {
@@ -910,7 +960,108 @@ describe("vault name following", () => {
       makeStore(null).store,
     );
 
-    await expect(controller.classifyFirstSyncVaultName("Fresh")).resolves.toBe("unavailable");
+    await expect(controller.inspectFirstSyncVaultName("Fresh")).resolves.toMatchObject({ kind: "unavailable" });
+  });
+
+  it("refuses fresh scope creation for a case-variant directory or a claimed name without calling create", async () => {
+    const naming = new FakeNaming();
+    naming.seedFolder("vault-a", "fresh");
+    const registry = createVaultNameRegistry();
+    registry.vaults["other-vault"] = entry("Old Name", { "device-b": 1 });
+    naming.seedRegistry(registry);
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => "Fresh",
+      makeStore(null).store,
+    );
+
+    await expect(controller.beginFreshVaultScope("Fresh")).resolves.toEqual({
+      kind: "name-unavailable",
+      reason: "claimed",
+    });
+    naming.folders.clear();
+    await expect(controller.beginFreshVaultScope("Old Name")).resolves.toEqual({
+      kind: "name-unavailable",
+      reason: "claimed",
+    });
+    expect(naming.freshCreateCalls).toBe(0);
+  });
+
+  it("returns name-taken when the exclusive create loses a directory race", async () => {
+    const naming = new FakeNaming();
+    naming.freshCreateStatus = "name-taken";
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => "Fresh",
+      makeStore(null).store,
+    );
+
+    await expect(controller.beginFreshVaultScope("Fresh")).resolves.toEqual({
+      kind: "name-unavailable",
+      reason: "name-taken",
+    });
+    expect(naming.freshCreateCalls).toBe(1);
+    expect(naming.folders.size).toBe(0);
+  });
+
+  it("keeps name-listing and join failures as errors instead of claiming the name is occupied", async () => {
+    const naming = new FakeNaming();
+    naming.listVaultDirectories = async () => {
+      throw new Error("network down");
+    };
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => "Fresh",
+      makeStore(null).store,
+    );
+    await expect(controller.beginFreshVaultScope("Fresh"))
+      .rejects.toThrow("network down");
+    expect(naming.freshCreateCalls).toBe(0);
+
+    const liveNaming = new FakeNaming();
+    liveNaming.probeStatus = "live";
+    const provider = fakeProvider(liveNaming) as unknown as {
+      initVaultScope: (name: string) => Promise<unknown>;
+    };
+    provider.initVaultScope = async () => {
+      throw new Error("auth expired");
+    };
+    const liveController = new VaultNameFollowingController(
+      provider as never,
+      () => "Fresh",
+      makeStore(null).store,
+    );
+    await expect(liveController.acquireFirstRemoteScope("Fresh", "existing"))
+      .rejects.toThrow("auth expired");
+
+    const unknownNaming = new FakeNaming();
+    unknownNaming.probeStatus = "unknown";
+    const unknownController = new VaultNameFollowingController(
+      fakeProvider(unknownNaming),
+      () => "Fresh",
+      makeStore(null).store,
+    );
+    await expect(unknownController.acquireFirstRemoteScope("Fresh", "existing"))
+      .rejects.toThrow("could not be verified");
+  });
+
+  it("returns a created first remote scope only through the exclusive provider path", async () => {
+    const naming = new FakeNaming();
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => "Fresh",
+      makeStore(null).store,
+    );
+
+    await expect(controller.beginFreshVaultScope("Fresh")).resolves.toEqual({
+      kind: "ready",
+      scope: {
+        driveId: "drive",
+        vaultFolderId: "fresh-1",
+        filesRootId: "files-fresh-1",
+      },
+    });
+    expect(naming.freshCreateCalls).toBe(1);
   });
 
   it("removes a reset device from the waiting set and releases confirmed old names", async () => {
@@ -1193,7 +1344,10 @@ describe("vault name following — confirmation and undo guards", () => {
       makeStore(null).store,
     );
 
-    await expect(controller.isNewVaultNameAvailable("新名字")).resolves.toBe(false);
-    await expect(controller.allowsFirstRemoteScope("新名字")).resolves.toBe(true);
+    await expect(controller.beginFreshVaultScope("新名字")).resolves.toEqual({
+      kind: "name-unavailable",
+      reason: "claimed",
+    });
+    expect(naming.freshCreateCalls).toBe(0);
   });
 });

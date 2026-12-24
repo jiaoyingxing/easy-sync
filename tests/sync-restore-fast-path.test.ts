@@ -140,7 +140,7 @@ function installRestore(
   harness: Harness,
   item: DriveItem,
 ): void {
-  harness.mutations.restoreDeletedDriveItemById.mockImplementationOnce(async () => {
+  harness.mutations.restoreDeletedRemoteItemById.mockImplementationOnce(async () => {
     harness.remoteItemState.push(item);
   });
 }
@@ -156,7 +156,7 @@ describe("restore fast path for keeping a large remote-deleted file", () => {
 
     await harness.executor.rejectRemoteDelete(filePath);
 
-    expect(harness.mutations.restoreDeletedDriveItemById)
+    expect(harness.mutations.restoreDeletedRemoteItemById)
       .toHaveBeenCalledWith(fileId);
     expect(harness.mutations.uploadFile).not.toHaveBeenCalled();
     expect(harness.state.pendingRemoteDeletes).toHaveLength(0);
@@ -202,7 +202,7 @@ describe("restore fast path for keeping a large remote-deleted file", () => {
     const { harness, filePath, fileId } = makeBigFileHarness();
     await activateAndLoseRemote(harness, fileId);
     harness.mutations.uploadFile.mockClear();
-    harness.mutations.restoreDeletedDriveItemById.mockRejectedValueOnce(
+    harness.mutations.restoreDeletedRemoteItemById.mockRejectedValueOnce(
       new OneDriveError(OneDriveErrorType.NotFound, "not in recycle bin", 404),
     );
     harness.mutations.uploadFile.mockResolvedValueOnce({
@@ -214,7 +214,7 @@ describe("restore fast path for keeping a large remote-deleted file", () => {
 
     await harness.executor.rejectRemoteDelete(filePath);
 
-    expect(harness.mutations.restoreDeletedDriveItemById).toHaveBeenCalledTimes(1);
+    expect(harness.mutations.restoreDeletedRemoteItemById).toHaveBeenCalledTimes(1);
     expect(harness.mutations.uploadFile).toHaveBeenCalledTimes(1);
     const call = harness.mutations.uploadFile.mock.calls[0];
     expect(call[4]).toBeUndefined();
@@ -227,13 +227,13 @@ describe("restore fast path for keeping a large remote-deleted file", () => {
     const { harness, filePath, fileId } = makeBigFileHarness();
     await activateAndLoseRemote(harness, fileId);
     harness.mutations.uploadFile.mockClear();
-    harness.mutations.restoreDeletedDriveItemById.mockRejectedValueOnce(
+    harness.mutations.restoreDeletedRemoteItemById.mockRejectedValueOnce(
       new OneDriveError(OneDriveErrorType.NetworkError, "offline"),
     );
 
     await harness.executor.rejectRemoteDelete(filePath);
 
-    expect(harness.mutations.restoreDeletedDriveItemById).toHaveBeenCalledTimes(1);
+    expect(harness.mutations.restoreDeletedRemoteItemById).toHaveBeenCalledTimes(1);
     expect(harness.mutations.uploadFile).not.toHaveBeenCalled();
     expect(harness.state.pendingRemoteDeletes.map((item) => item.path))
       .toContain(filePath);
@@ -246,7 +246,7 @@ describe("restore fast path for keeping a large remote-deleted file", () => {
     });
     await activateAndLoseRemote(harness, fileId);
     harness.mutations.uploadFile.mockClear();
-    harness.mutations.restoreDeletedDriveItemById.mockClear();
+    harness.mutations.restoreDeletedRemoteItemById.mockClear();
     const baseGetById = harness.client.getDriveItemMetadataById
       .getMockImplementation()!;
     harness.client.getDriveItemMetadataById.mockImplementation(async (id: string) => {
@@ -271,7 +271,7 @@ describe("restore fast path for keeping a large remote-deleted file", () => {
 
     await harness.executor.rejectRemoteDelete(filePath);
 
-    expect(harness.mutations.restoreDeletedDriveItemById).not.toHaveBeenCalled();
+    expect(harness.mutations.restoreDeletedRemoteItemById).not.toHaveBeenCalled();
     expect(harness.mutations.uploadFile).toHaveBeenCalledTimes(1);
     expect(harness.mutations.uploadFile.mock.calls[0][5]).toBeUndefined();
     expect(harness.state.pendingRemoteDeletes).toHaveLength(0);
@@ -306,7 +306,7 @@ describe("restore fast path for keeping a large remote-deleted file", () => {
     });
     await activateAndLoseRemote(harness, "file-small");
     harness.mutations.uploadFile.mockClear();
-    harness.mutations.restoreDeletedDriveItemById.mockClear();
+    harness.mutations.restoreDeletedRemoteItemById.mockClear();
     harness.mutations.uploadFile.mockResolvedValueOnce({
       id: "file-small-uploaded",
       eTag: "etag-small-uploaded",
@@ -316,7 +316,7 @@ describe("restore fast path for keeping a large remote-deleted file", () => {
 
     await harness.executor.rejectRemoteDelete("small.md");
 
-    expect(harness.mutations.restoreDeletedDriveItemById).not.toHaveBeenCalled();
+    expect(harness.mutations.restoreDeletedRemoteItemById).not.toHaveBeenCalled();
     expect(harness.mutations.uploadFile).toHaveBeenCalledTimes(1);
     expect(harness.state.pendingRemoteDeletes).toHaveLength(0);
   });
@@ -327,7 +327,7 @@ describe("restore fast path for keeping a large remote-deleted file", () => {
     });
     await activateAndLoseRemote(harness, fileId);
     harness.mutations.uploadFile.mockClear();
-    harness.mutations.restoreDeletedDriveItemById.mockClear();
+    harness.mutations.restoreDeletedRemoteItemById.mockClear();
     harness.mutations.uploadFile.mockResolvedValueOnce({
       id: "file-big-uploaded",
       eTag: "etag-big-uploaded",
@@ -337,7 +337,7 @@ describe("restore fast path for keeping a large remote-deleted file", () => {
 
     await harness.executor.rejectRemoteDelete(filePath);
 
-    expect(harness.mutations.restoreDeletedDriveItemById).not.toHaveBeenCalled();
+    expect(harness.mutations.restoreDeletedRemoteItemById).not.toHaveBeenCalled();
     expect(harness.mutations.uploadFile).toHaveBeenCalledTimes(1);
     expect(harness.state.pendingRemoteDeletes).toHaveLength(0);
   });

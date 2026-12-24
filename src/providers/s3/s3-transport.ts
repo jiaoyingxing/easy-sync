@@ -34,7 +34,7 @@ export type S3Transport = (request: S3HttpRequest) => Promise<S3HttpResponse>;
 
 export type RequestUrlFunction = (params: RequestUrlParam) => Promise<RequestUrlResponse>;
 
-export interface RequestUrlTransportOptions {
+interface RequestUrlTransportOptions {
   /** 测试可注入；缺省使用宿主 `requestUrl`。 */
   readonly requestUrlFn?: RequestUrlFunction;
 }

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { WebDavTransport } from "../src/providers/webdav/webdav-probe";
 import { WebDavClient } from "../src/providers/webdav/webdav-client";
+import { retryAfterMs } from "./helpers/live-webdav";
 
 /**
  * 真实坚果云分页 L2（B1 验收门）。
@@ -54,16 +55,6 @@ const transport: WebDavTransport = async (request) => {
 };
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-
-function retryAfterMs(headers: Record<string, string>, fallbackMs = 30 * 60 * 1000): number {
-  const raw = headers["retry-after"];
-  if (!raw) return fallbackMs;
-  const seconds = Number(raw);
-  if (Number.isFinite(seconds) && seconds >= 0) return Math.max(0, seconds * 1000);
-  const date = Date.parse(raw);
-  if (Number.isFinite(date)) return Math.max(0, date - Date.now());
-  return fallbackMs;
-}
 
 async function raw(
   method: string,

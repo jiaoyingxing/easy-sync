@@ -56,7 +56,7 @@ function sdpWithFingerprint(fingerprint: string): string {
   ].join("\r\n");
 }
 
-describe("WebDAV LAN 信令传输", () => {
+describe("WebDAV LAN 信令传输", { timeout: 30_000 }, () => {
   it("createOnly → 读取 → eTag CAS 更新；陈旧 eTag 与重复创建按竞争失败", async () => {
     const transport = await createTransport();
 

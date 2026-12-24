@@ -685,6 +685,90 @@ describe("V1 to V2 controlled production activation", () => {
     expectNoFileMutations(harness.mutations);
   });
 
+  const firstSyncAdmissionHarness = async () => {
+    const harness = makeHarness({
+      base: [],
+      local: [],
+      localFolders: [],
+      remoteItems: [],
+      pluginData: {
+        "easy-sync-generation": 0,
+        "easy-sync-last-sync-time": 0,
+      },
+    });
+    await harness.state.load();
+    (harness.client as unknown as { vaultNaming?: unknown }).vaultNaming = {};
+    const acquireFirstRemoteScope = vi.fn().mockResolvedValue({
+      kind: "ready",
+      scope: {
+        driveId: scope.driveId,
+        vaultFolderId: scope.vaultFolderId,
+        filesRootId: scope.filesRootId,
+      },
+    });
+    harness.executor.setVaultNameFollowing({
+      acquireFirstRemoteScope,
+      evaluate: vi.fn().mockResolvedValue({ kind: "proceed" }),
+    } as never);
+    return { harness, acquireFirstRemoteScope };
+  };
+
+  it("routes a fresh first-sync round through the admission result instead of creating scope directly", async () => {
+    const { harness, acquireFirstRemoteScope } = await firstSyncAdmissionHarness();
+
+    const result = await harness.executor.run(
+      "first",
+      {},
+      false,
+      undefined,
+      { firstRemoteScopeIntent: "fresh" },
+    );
+
+    expect(result.message).toBe("result.pausedForReview");
+    expect(acquireFirstRemoteScope).toHaveBeenCalledWith("testVault", "fresh");
+    expect(
+      vi.mocked(harness.client.initVaultScope).mock.calls.filter(
+        ([, options]) => options?.createMissing === true,
+      ),
+    ).toHaveLength(0);
+  });
+
+  it("does not create a first scope through the legacy path when a reviewed manual round has no intent", async () => {
+    const { harness, acquireFirstRemoteScope } = await firstSyncAdmissionHarness();
+
+    const result = await harness.executor.run(
+      "manual",
+      { onConfirmThreshold: vi.fn().mockResolvedValue(false) },
+    );
+
+    expect(result.message).toBe("result.pausedForReview");
+    expect(acquireFirstRemoteScope).toHaveBeenCalledWith("testVault", "existing");
+    expect(
+      vi.mocked(harness.client.initVaultScope).mock.calls.filter(
+        ([, options]) => options?.createMissing === true,
+      ),
+    ).toHaveLength(0);
+  });
+
+  it("marks a refused first-scope admission on the round result for Main's name-unavailable prompt", async () => {
+    const { harness, acquireFirstRemoteScope } = await firstSyncAdmissionHarness();
+    acquireFirstRemoteScope.mockResolvedValueOnce({
+      kind: "name-unavailable",
+      reason: "claimed",
+    });
+
+    const result = await harness.executor.run("first");
+
+    expect(result.success).toBe(false);
+    expect(result.firstRemoteScopeNameUnavailable).toBe(true);
+    expect(acquireFirstRemoteScope).toHaveBeenCalledWith("testVault", "existing");
+    expect(
+      vi.mocked(harness.client.initVaultScope).mock.calls.filter(
+        ([, options]) => options?.createMissing === true,
+      ),
+    ).toHaveLength(0);
+  });
+
   it("classifies an empty device and empty cloud as first V2 sync", async () => {
     const harness = makeHarness({
       base: [],
