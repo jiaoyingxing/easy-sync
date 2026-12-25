@@ -34,7 +34,7 @@ Two-way and one-way sync modes are both supported.
 > 2. **Set up every device separately.** Setting it up on one device doesn't make sync work everywhere: on each device you need to install EasySync, sign in to the same OneDrive account, configure its own settings, and run the sync.
 > 3. **You don't need the OneDrive app.** The plugin connects to your OneDrive account directly — installing EasySync and signing in is all it takes; it doesn't rely on the OneDrive client.
 > 4. **Use the same vault name on every device.** Vaults with different names are treated as two unrelated vaults and never sync with each other. For renaming a vault and using multiple vaults, see [section 1.5](#15-multiple-vaults-renaming-and-joining-an-existing-cloud-repository).
-> 5. **Run the first sync on the device with the most complete content. Review the sync plan the plugin shows and confirm it, then wait for this first device to show “Sync complete” or “Synced” before setting up sync on your other devices.** The first sync builds the baseline and is slower than everyday syncs — that's normal.
+> 5. **Run the first sync on the device with the most complete content: review the sync plan the plugin shows and select “Confirm and execute”, then wait for this device to show “Sync complete” or “Synced” before setting up sync on your other devices.** The first sync builds the baseline and is slower than everyday syncs — that's normal.
 
 ### 1.1 Install the plugin
 
@@ -66,44 +66,45 @@ Sign-in opens your system browser for Microsoft authorization; on mobile, return
 
 ### 1.4 Run the first sync
 
-Start on the device with the most complete copy and select **Sync now**: EasySync shows the sync plan first, and nothing is uploaded, overwritten, moved, or deleted until you confirm it. To exclude some folders or large files first, use **Adjust scope** on the plan page. Confirm the plan, wait for this round to finish, and then sync your other devices.
+Open the vault on the device with the most complete content and select **Sync now**. EasySync shows the sync plan first; nothing is uploaded, overwritten, moved, or deleted until you confirm. To exclude some folders or large files first, select **Adjust scope** on the plan page. When the plan looks right, select **Confirm and execute** and wait until the status shows **Sync complete** or **Synced**, then sync your other devices.
 
-If this vault previously synced with Remotely Save and remote encryption is off, the first sync may ask whether to adopt the old repository automatically — no re-upload needed (conditions and limits in [5.2](#52-from-remotely-save)).
+If a new device has no content yet, create an empty vault with the same name, install EasySync and sign in, select **Sync now**, and wait for the cloud files to finish downloading. If the cloud already has an active EasySync repository with the same name, the new device connects to it directly and shows the first-sync plan; if the cloud only has active repositories under different names (including names that differ only in letter case), a join choice screen appears — see [section 1.5](#15-multiple-vaults-renaming-and-joining-an-existing-cloud-repository).
 
-If a new device has no content yet:
+When upgrading from an older version, update EasySync on your other devices first, then confirm the switch to the new sync method when prompted. If this vault previously synced with Remotely Save and remote encryption is off, the first sync may ask whether to adopt the old repository automatically — no re-upload needed (conditions and limits in [5.2](#52-from-remotely-save)).
 
-1. Create an empty vault with the same name.
-2. Install EasySync and sign in.
-3. Select **Sync now**.
-4. Wait for the cloud files to finish downloading.
-
-If the cloud already has an active EasySync repository with the same name, the new device connects to it directly and shows the first-sync plan. If the cloud has active repositories under different names (including names that differ only in letter case), a join choice screen appears — see [section 1.5](#15-multiple-vaults-renaming-and-joining-an-existing-cloud-repository). When upgrading from an older version, the first sync may first ask you to confirm switching to the new sync method; update EasySync on your other devices first, then follow the prompt.
-
-The first sync scans every file, computes fingerprints, and establishes a shared baseline, so it takes noticeably longer than later syncs on large vaults or slow networks. After that, syncs mainly check incremental changes, large files use chunked uploads, and mobile downloads are verified before replacing local files.
+The first sync scans every file and builds a baseline, so it takes noticeably longer than later syncs on large vaults or slow networks.
 
 ### 1.5 Multiple vaults, renaming, and joining an existing cloud repository
 
 These rules apply to OneDrive; WebDAV is experimental and does not follow repository renames.
 
-**Multiple vaults**
+#### 1.5.1 Using multiple vaults
 
-One OneDrive account can sync multiple vaults, each with a different name. Install and enable EasySync separately in each vault, and sign in and sync for each one. Repository names are unique within an account, and names that differ only in letter case count as duplicates; the same vault must use the exact same name on every device (spaces, punctuation, and full-width versus half-width characters all count as different characters). Devices using the same name sync the same cloud repository; to create an independent repository, choose a name that has never been used. Each repository keeps its own notes, sync records, and settings.
+One OneDrive account can sync multiple vaults, each with a different name. Every device that syncs a vault must have EasySync installed and enabled separately, with its own sign-in and sync setup.
 
-**Renaming a vault**
+Repository names cannot be repeated within one account; names that differ only in letter case count as duplicates. The same vault must use exactly the same name on every device — differences in spaces, punctuation, or full-width versus half-width characters all count as different names. Devices using the same vault name sync the same cloud repository; each repository keeps its own notes, sync records, and settings. To start another independent repository, choose a name that has never been used.
 
-First update EasySync to the latest version on every device that syncs this vault, and wait for any sync in progress to finish. Start the rename on one device only: close this vault's window (or switch to another vault), rename the vault in Obsidian's vault manager, and reopen it. On desktop you can also quit Obsidian, rename the vault folder, and open it again. Then select **Sync now**.
+#### 1.5.2 Renaming a vault
 
-After the rename succeeds, other devices show **Repository needs rename** the next time they sync (if auto sync is off, select **Sync now** once): follow the prompt to give the local vault the same new name, reopen it, and continue syncing. The old name is not released immediately: it stays reserved until every device that has synced this vault with the newer EasySync has confirmed the new name (including devices that have not been opened for a while), with no manual release or timeout. For a device you no longer use, sign out of EasySync or reset its sync state there first. Until then, no other repository can use the old name. Start a rename on one device only, don't rename several devices to different names at once, and don't use "create a new vault and copy the content" as a rename. Don't rename the cloud folder directly on the OneDrive website or in the OneDrive app; if it has already been renamed there, EasySync stops and asks you to **Restore original** or **Adopt new name**.
+First update EasySync to the latest version on every device that syncs this vault, and wait for any sync in progress to finish. Start a rename on one device only: close this vault's window on that device (or switch to another vault), rename the vault in Obsidian's vault manager, and reopen it. On desktop you can also quit Obsidian, rename the vault folder, and open it again; select **Sync now** once the vault is open.
 
-**Joining an existing cloud repository**
+Don't use "create a new vault and copy the content" as a rename.
 
-A same-name repository that another device already syncs with EasySync can be joined directly: create an empty vault on this device with exactly the same name as the cloud repository, install EasySync, sign in, and select **Sync now**. EasySync connects to that repository directly and reviews the first-sync plan before downloading and reconciling cloud content; nothing changes until you confirm.
+Once the rename succeeds, other devices show **Repository needs rename** the next time they sync (if auto sync is off, select **Sync now** once), follow the prompt to give the local vault the same new name, reopen it, and continue syncing.
 
-A new device must join using the cloud repository's current name. An old name that the cloud still reserves cannot be used to join either: a first sync under the old name reports **Repository name unavailable** and does not show the join choice screen.
+The old name does not become available right away: every device that has synced this vault with the newer EasySync must confirm the new name first, including devices that have not been opened for a while. There is no way to release it early, and it never expires automatically. For a device you no longer use, sign out of EasySync or reset its sync state there first. Don't rename the cloud folder directly on the OneDrive website or in the OneDrive app; if it has already been changed there, EasySync stops and asks you to **Restore original** or **Adopt new name**.
 
-If the cloud only has active EasySync repositories with different names, the first sync shows a choice screen: rename this vault to one of the existing cloud names and sync again to join it, or confirm syncing the current name as a new repository. The choice screen lists only other active repositories; a reserved old name or other leftover directories are not included. If the current name differs from an existing cloud repository only in letter case, it cannot be used as a new repository: rename this vault to the cloud repository's actual name to join it, or choose a genuinely different name. New and old repositories never sync with each other. If the first sync fails or is cancelled partway because of a temporary problem such as a dropped connection or timeout, keep the vault name unchanged and retry as prompted; don't rename the vault, create another one, or reset sync state. **Repository name unavailable** is not a temporary failure of this kind — see [section 7.6](#76-what-if-the-first-sync-reports-repository-name-unavailable).
+#### 1.5.3 Joining an existing cloud repository
 
-EasySync creates its own cloud repositories. It cannot see, and will not use, a regular folder you created yourself elsewhere in OneDrive. If you copy notes by hand into `Apps/EasySync/vaults/<vault-name>/files/` beforehand, the first sync reports **Repository name unavailable**. To migrate, keep your local content and an independent backup, and complete the first sync from this device as described in [section 5](#5-migrating-from-other-sync-methods); do not copy files into EasySync's cloud folder by hand first.
+A new device joins using the cloud repository's current name. If the cloud already has an active repository with the same name, create an empty vault on the new device with exactly that name, install EasySync and sign in, then select **Sync now**. EasySync connects to it directly and shows the first-sync plan; nothing changes until you confirm.
+
+If the cloud only has active repositories under different names, the first sync shows a choice screen: rename this vault to one of those names and sync again to join it, or sync the current name as a new repository. The new and existing repositories never sync with each other.
+
+An old name that the cloud still reserves cannot be used to join either: a first sync under the old name reports **Repository name unavailable** and does not show the join choice screen. The choice screen lists only other active repositories; reserved old names and leftover directories are not listed. If the current name differs from an existing cloud repository only in letter case, it cannot be used as a new repository — rename the vault to the cloud repository's actual name to join it, or choose a name that has never been used.
+
+If the first sync fails or is cancelled partway because of a temporary problem such as a dropped connection or timeout, keep the vault name unchanged and retry as prompted. Don't rename the vault, create another one, or reset sync state. **Repository name unavailable** is not a temporary problem — see [section 7.6](#76-what-if-the-first-sync-reports-repository-name-unavailable).
+
+EasySync can only join cloud repositories that it created and syncs. EasySync cannot see or use a regular folder you created elsewhere in OneDrive; if you copy notes by hand into `Apps/EasySync/vaults/<vault-name>/files/` beforehand, the first sync reports **Repository name unavailable**. To migrate an existing vault, keep your local content and an independent backup, and complete the first sync from this device as described in [section 5](#5-migrating-from-other-sync-methods); don't copy files into EasySync's cloud folder by hand first.
 
 ### 1.6 Everyday usage
 
@@ -131,9 +132,9 @@ The `files` directory contains the vault files included in sync, and you can bro
 
 Synced files stay in your own OneDrive account. EasySync connects directly to Microsoft sign-in and Microsoft Graph with no third-party relay, and its sync paths are limited to the app folder `Apps/EasySync/`. Every upload recomputes each file's content hash to confirm nothing changed in transit, and downloads are verified before overwriting local files.
 
-When a computer on the same local network is signed in to the same account, is syncing the same vault, and has Obsidian open, files at or above the **Trigger file size** (8 MB by default) are taken straight from that computer during a phone download; if it cannot connect, the phone gets them from OneDrive instead. This is **LAN acceleration** (experimental, on by default): pairing information is exchanged through your own OneDrive folder, and file content travels directly between the two devices with no third-party server in between. To turn it off, go to Settings → Maintenance → Experimental.
+If a computer on the same local network is signed in to the same account, is syncing the same vault, and has Obsidian open, the phone takes files at or above the **Trigger file size** (8 MB by default) straight from that computer; if it cannot connect, the phone gets them from OneDrive instead. This is **LAN acceleration** (experimental, on by default): pairing information is exchanged through your own OneDrive folder, and file content travels directly between the two devices with no third-party server in between. To turn it off, go to Settings → Maintenance → Experimental.
 
-The plugin checks for a new version through GitHub raw files (`raw.githubusercontent.com`) first, falling back to a public CDN (jsDelivr); it reads the latest version number only. When the sidebar shows an update prompt, it reads that version’s public release notes from GitHub Releases (`api.github.com`). Neither request uploads anything; if the check still fails, it silently retries after one hour.
+The plugin checks for the latest version via GitHub raw files first, falling back to a public CDN (jsDelivr); it reads only the version number. When the sidebar shows an update prompt, it then reads that version’s release notes from GitHub Releases. Neither request uploads anything; if the check fails, it silently retries after one hour.
 
 The current Microsoft permissions are:
 
@@ -145,9 +146,9 @@ No telemetry, ads, or behavioral analytics; diagnostic logs stay in the local pl
 
 ### 2.3 Recovering files and backups
 
-When EasySync deletes a cloud file or folder on your behalf, it records a recovery clue. Deleted files and folders can be brought back from the plugin's **Sync recycle bin** (Settings → Maintenance → Advanced): records are kept for about 30 days, and restoring asks OneDrive to put the file back at its original location, returning to your devices on the next sync.
+When EasySync deletes a cloud file or folder, it leaves a recovery clue so you can bring it back from the plugin's **Sync recycle bin** (Settings → Maintenance → Advanced). Records are kept for about 30 days, and restored files return to your devices on the next sync.
 
-In the file context menu, **Recover previous versions** shows the history OneDrive keeps, earlier local versions kept on the device (up to 8, for 30 days), and local versions discarded during conflicts. Restoring only creates a copy and never overwrites existing files (see [section 4](#4-how-conflicts-are-handled)).
+Open **Recover previous versions** from the file context menu to see the versions OneDrive saves automatically, earlier local versions kept on the device (up to 8, for 30 days), and local versions discarded during conflicts. Restoring only creates a copy and never overwrites existing files.
 
 Recovery and the Recycle Bin still do not replace an independent backup — keep important content backed up regularly, in a place no sync tool manages.
 
@@ -187,9 +188,7 @@ When the corresponding option is enabled, these objects under `.obsidian` are sy
 - Community plugins: the three plugin files (`main.js`, `manifest.json`, `styles.css`) of plugins participating in sync on this device; plugin data (`data.json`) requires a separate opt-in under **Community plugin data**, and devices with it on share one copy of those settings
 - EasySync itself: the plugin files propagate to other devices, controlled by the **EasySync self-sync** switch on the **Sync scope** page (on by default)
 
-Community plugin **enable state is not part of the sync scope**: each device can enable or disable plugins independently.
-
-Community plugins don't delete across devices either: uninstalling affects only that device, and a deleted cloud copy comes back as long as some other device still syncs the plugin. To delete one everywhere: uninstall it on every device, then use the delete icon on its row in Settings → Community plugin sync → Manage community plugins to clear the cloud copy.
+Community plugin **enable state is not part of the sync scope**: each device can enable or disable plugins independently. Uninstalling a plugin only affects the current device too: if any device still syncs it, the cloud copy is restored. To delete one everywhere, uninstall it on every device first, then use the delete icon on its row in Settings → Community plugin sync → Manage community plugins to clear the cloud copy.
 
 Note: even with automatic merging of non-overlapping text edits enabled, files under `.obsidian` are never merged automatically — conflicts there always require you to choose the local or the remote side.
 
@@ -207,7 +206,7 @@ Note: even with automatic merging of non-overlapping text edits enabled, files u
 Two-way sync is the default: changes on this device and in the cloud sync to each other. Under **Sync mode** in settings you can switch to one-way sync:
 
 - This device no longer uploads notes or attachments to the cloud automatically; files changed or deleted in the cloud are updated or deleted here too;
-- New and edited files stay on this device: an edited file reverts to the cloud version and your changes are saved as a separate copy; a new file stays as it is. Both are listed in the sync panel, where you can upload them to the cloud or keep them on this device;
+- New files stay on this device as they are; an edited file reverts to the cloud version and your changes are saved as a separate copy. Both are listed in the sync panel, where you can upload them to the cloud or keep them on this device;
 - This mode only applies to notes and attachments; plugins and other configuration keep syncing as usual.
 
 It suits setups where one device maintains the content and the others only read from it. Switching requires manual confirmation; when you switch back to two-way sync, everything not yet uploaded from this device is synced to the cloud.
@@ -245,7 +244,7 @@ These normally require your decision or another review:
 
 EasySync does not overwrite one side merely because a file "looks newer".
 
-When both sides changed the same file's content, **Keep both** is available alongside **Keep local** and **Keep cloud**: the local version stays where it is, and the cloud version is saved next to it as a conflict copy, so both survive. When a file ends up at different paths on the two devices and its content differs too, the same three options apply.
+When both sides have conflicting content, **Keep both** is available alongside **Keep local** and **Keep cloud**: the local version stays where it is, and the cloud version is saved next to it as a conflict copy, so both survive. If the file ends up at different paths on the two devices and its content differs too, the same three options apply.
 
 When you choose the cloud version in a conflict, the local version being discarded is safely archived first; discarded content and deleted files can be recovered through the entrances in [section 2.3](#23-recovering-files-and-backups).
 
@@ -283,25 +282,17 @@ Reopen Obsidian and verify that notes, attachments, and folders are complete bef
 
 EasySync is a cross-device file sync tool, not a real-time collaboration service; do not edit the same file on several devices at the same time either.
 
-Two other points are not repeated here: do not mix EasySync with other sync tools (see item 1 of [**Read this first**](#1-installation-and-usage) at the top), and sync is not a substitute for an independent backup (see [section 2.3](#23-recovering-files-and-backups)).
-
 ## 7. FAQ
 
 ### 7.1 Can I sync multiple vaults?
 
-Yes. How many you can use depends on your OneDrive storage. Under one account, each vault syncs separately when it has its own name; devices using the same vault name sync the same repository. For renaming a vault and reusing old names, see [section 1.5](#15-multiple-vaults-renaming-and-joining-an-existing-cloud-repository).
+Yes. How many you can use depends on your OneDrive storage. Vaults with different names sync separately; devices using the same vault name sync the same repository. For naming, renaming, and joining, see [section 1.5](#15-multiple-vaults-renaming-and-joining-an-existing-cloud-repository).
 
 ### 7.2 Is my data safe? Is there end-to-end encryption?
 
-EasySync does not provide end-to-end encryption: the cloud copies are plain files stored in your own OneDrive, where you can view them at any time (see [section 2](#2-data-and-privacy)).
+EasySync does not provide end-to-end encryption: the cloud copies are plain files stored in your own OneDrive, where you can view them at any time.
 
-Data safety rests mainly on three points:
-
-- Files stay in your own OneDrive account, with a direct connection to Microsoft and no third-party server;
-- Sensitive operations such as deletion have confirmation and protection mechanisms; mistakenly deleted files can be recovered from the plugin's Sync recycle bin (kept for about 30 days), or from the OneDrive Recycle Bin according to your account policy;
-- Sign-in protection and optional two-step verification on your OneDrive account protect these files too; enabling two-step verification is recommended.
-
-If you need end-to-end encryption where even the cloud provider cannot read the content, EasySync does not offer it today.
+Files stay in your OneDrive account and EasySync connects directly to Microsoft, with no third-party server. Sensitive actions such as deletion have confirmation and protection, and deleted files can be recovered from the **Sync recycle bin** for about 30 days, or from the OneDrive Recycle Bin according to your account policy. Sign-in protection and optional two-step verification on your OneDrive account protect these files too; enabling two-step verification is recommended.
 
 ### 7.3 Why no S3, Google Drive, or other backends?
 
@@ -317,7 +308,7 @@ Yes. EasySync is open source under the [MIT License](LICENSE), and all features 
 
 ### 7.5 Why are uploads fast but downloads slow?
 
-Different routes: uploads go straight into Microsoft's storage service, while downloads are fetched from Microsoft's file-delivery endpoint — the quality of that leg depends on your network, which the plugin cannot control. On weak cellular, during evening peaks, or on a poor carrier route, downloads can drop to tens of KB/s or fail intermittently; this is not a plugin fault. Interrupted downloads resume from their breakpoint and never restart from zero.
+Uploads go straight to Microsoft's storage service, while downloads come from Microsoft's file-delivery endpoint; the quality of that leg depends on your network, which the plugin cannot control. On weak cellular, during evening peaks, or on poor carrier routes, downloads may drop to tens of KB/s or fail intermittently; this is not a plugin fault, and interrupted downloads resume from the breakpoint.
 
 If a computer signed in to the same account and syncing the same vault is nearby, keep the phone and the computer on the same local network with Obsidian open on the computer: files at or above the trigger size are taken straight from the computer instead of over this route (see [2.2](#22-how-data-is-transferred)).
 
