@@ -19,7 +19,11 @@ function pending(sourcePath: string, targetPath: string): PendingPathIdentityFol
 
 function plan(
   items: SyncPlanItem[],
-  folderMoveDecompositions: Array<{ sourcePath: string; targetPath: string }>,
+  folderMoveDecompositions: Array<{
+    sourcePath: string;
+    targetPath: string;
+    remainingMemberCount?: number;
+  }>,
 ): SyncPlan {
   return {
     items,
@@ -110,6 +114,39 @@ describe("B3a 自动收尾的纯选择条件", () => {
       pending: [entry],
       pendingBeforeRound,
     })).toEqual([]);
+    expect(selectStalledPathIdentityFolderMoveContinuations({
+      plan: plan([], [{ sourcePath: "docs", targetPath: "renamed" }]),
+      pending: [entry],
+      pendingBeforeRound,
+    })).toEqual([entry]);
+  });
+
+  it("仍有可移动但未批的成员（remainingMemberCount>0）时，零动作轮不自动收尾", () => {
+    const entry = pending("docs", "renamed");
+    const pendingBeforeRound = pathIdentityFolderMoveContinuationKeys({
+      pendingPathIdentityFolderMoves: [entry],
+    });
+    // 本轮零动作（例如未来 pacing 暂缓本批），但计划记下还有 2 个合格成员
+    // 等后续批次：不能把它当成“已无可做动作”而清掉 pending。
+    expect(selectStalledPathIdentityFolderMoveContinuations({
+      plan: plan([], [{
+        sourcePath: "docs",
+        targetPath: "renamed",
+        remainingMemberCount: 2,
+      }]),
+      pending: [entry],
+      pendingBeforeRound,
+    })).toEqual([]);
+    // 剩余归零（或旧计划未带该字段）时仍按原规则自动收尾。
+    expect(selectStalledPathIdentityFolderMoveContinuations({
+      plan: plan([], [{
+        sourcePath: "docs",
+        targetPath: "renamed",
+        remainingMemberCount: 0,
+      }]),
+      pending: [entry],
+      pendingBeforeRound,
+    })).toEqual([entry]);
     expect(selectStalledPathIdentityFolderMoveContinuations({
       plan: plan([], [{ sourcePath: "docs", targetPath: "renamed" }]),
       pending: [entry],

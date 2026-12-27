@@ -4036,6 +4036,10 @@ describe("community plugin enablement runtime", () => {
       "delta-token-rebuilt",
       SCOPE,
       [],
+      {
+        bindPathOnlyAnchorsFromRemovedRemote: true,
+        confirmAbsentRemoteIds: expect.any(Function),
+      },
     );
   });
 

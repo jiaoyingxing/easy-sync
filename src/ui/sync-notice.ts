@@ -286,7 +286,7 @@ export function createNativeSyncProgressNoticeMessage(
   if (!showProgressBar || typeof activeDocument === "undefined") return label;
   const fragment = createFragment();
   fragment.appendChild(activeDocument.createTextNode(label));
-  const progress = activeDocument.createElement("progress");
+  const progress = createEl("progress");
   progress.setAttribute("max", "100");
   progress.setAttribute(
     "value",

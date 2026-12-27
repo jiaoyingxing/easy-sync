@@ -1,5 +1,11 @@
 import { identityPath } from "./recovery-anchor-v2";
 import {
+  runPlanningStepsAsync,
+  runPlanningStepsSync,
+  type PlanningYieldHost,
+  type PlanningYieldPoint,
+} from "./planning-yield-steps";
+import {
   projectRemoteIndexV2,
   type RemoteNodeV2,
 } from "./remote-index-v2";
@@ -78,6 +84,26 @@ interface SamePathFolderReplacementInputV2 {
 export function convergeSamePathFolderReplacementsV2(
   input: SamePathFolderReplacementInputV2,
 ): SamePathFolderReplacementResultV2 {
+  return runPlanningStepsSync(
+    convergeSamePathFolderReplacementsStepsV2(input),
+  );
+}
+
+export async function convergeSamePathFolderReplacementsAsyncV2(
+  input: SamePathFolderReplacementInputV2,
+  yieldHost: PlanningYieldHost,
+): Promise<SamePathFolderReplacementResultV2> {
+  return runPlanningStepsAsync(
+    convergeSamePathFolderReplacementsStepsV2(input),
+    yieldHost,
+  );
+}
+
+const FOLDER_REPLACEMENT_CHUNK_SIZE = 512;
+
+function* convergeSamePathFolderReplacementsStepsV2(
+  input: SamePathFolderReplacementInputV2,
+): Generator<PlanningYieldPoint, SamePathFolderReplacementResultV2, void> {
   if (!input.localFolderScanComplete) {
     return { status: "rejected", reason: "local-folder-scan-incomplete" };
   }
@@ -88,6 +114,9 @@ export function convergeSamePathFolderReplacementsV2(
   if (!input.envelope.folderAnchors) {
     return { status: "unchanged", envelope: input.envelope };
   }
+  const folderAnchors = Object.values(input.envelope.folderAnchors.byAnchorId);
+  // 即使没有可退休的锚点，也要先走完下面的身份冲突校验；提前返回会把
+  // 本地/远端同名身份碰撞当成 unchanged 放给后续规划。
 
   const pathById = projectRemoteIndexV2(input.envelope.remoteIndex);
   const remoteFoldersByIdentity = new Map<
@@ -95,6 +124,7 @@ export function convergeSamePathFolderReplacementsV2(
     { id: string; path: string; node: RemoteNodeV2 }
   >();
   const remotePathsByIdentity = new Map<string, string>();
+  let processed = 0;
   for (const [id, path] of pathById) {
     const node = input.envelope.remoteIndex.itemsById[id];
     if (!node) continue;
@@ -107,35 +137,48 @@ export function convergeSamePathFolderReplacementsV2(
     if (node.kind === "folder") {
       remoteFoldersByIdentity.set(key, { id, path, node });
     }
+    processed += 1;
+    if (processed % FOLDER_REPLACEMENT_CHUNK_SIZE === 0) yield "chunk";
   }
+  yield "stage";
 
   const localFolderKeys = new Set<string>();
+  processed = 0;
   for (const folder of input.localFolders) {
     const key = identityPath(folder.path);
     if (localFolderKeys.has(key)) {
       return { status: "rejected", reason: "local-identity-conflict" };
     }
     localFolderKeys.add(key);
+    processed += 1;
+    if (processed % FOLDER_REPLACEMENT_CHUNK_SIZE === 0) yield "chunk";
   }
+  yield "stage";
   const localFileKeys = new Set<string>();
+  processed = 0;
   for (const file of input.localFiles) {
     const key = identityPath(file.path);
     if (localFileKeys.has(key) || localFolderKeys.has(key)) {
       return { status: "rejected", reason: "local-identity-conflict" };
     }
     localFileKeys.add(key);
+    processed += 1;
+    if (processed % FOLDER_REPLACEMENT_CHUNK_SIZE === 0) yield "chunk";
   }
+  yield "stage";
   const localPathExists = (path: string): boolean => {
     const key = identityPath(path);
     return localFileKeys.has(key) || localFolderKeys.has(key);
   };
 
-  const folderAnchors = Object.values(input.envelope.folderAnchors.byAnchorId);
   const fileAnchors = Object.values(input.envelope.anchors.byAnchorId);
   const preserve = input.preserveFolderPath ?? (() => false);
   const candidates: FolderAnchorV2[] = [];
 
+  processed = 0;
   for (const anchor of folderAnchors) {
+    processed += 1;
+    if (processed % FOLDER_REPLACEMENT_CHUNK_SIZE === 0) yield "chunk";
     const path = anchor.lastPath;
     if (!input.includeFolderPath(path) || preserve(path)) continue;
     // The recorded remote object must be provably gone; a live id means the

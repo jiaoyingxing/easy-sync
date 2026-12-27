@@ -1,8 +1,10 @@
-// 文件夹同步 Slice 4：情况一 A（不同路径保留两个）与已释放文件保持仅云端。
+// 文件夹同步 Slice 4：其它合法来源的 active-forget 与已释放文件保持仅云端。
 //
 // 这一组从执行器入口跑真实轮次，覆盖两条用户可观察结果：
-//   1. active-forget 只退休旧跟踪；旧云端文件夹保留，下一轮普通同步把它重新
-//      下载回旧路径，本机最终看到两个文件夹，任何一侧的独有内容都不删；
+//   1. 非普通改名撞名称的 active-forget 只退休旧跟踪；旧云端文件夹保留，下一轮
+//      普通同步把它重新下载回旧路径，本机最终看到两个文件夹，任何一侧的独有内容
+//      都不删。普通改名撞目标占用不再进入这一路径（见
+//      folder-rename-target-occupied.test.ts）；
 //   2. 已释放（仅云端）文件在旧文件夹重新出现/同路径文件夹身份替换后保持仅
 //      云端，不因文件夹重新采纳而重新下载。
 import "fake-indexeddb/auto";
@@ -151,42 +153,6 @@ function expectNoDeletions(harness: ReturnType<typeof makeHarness>): void {
 }
 
 describe("Slice 4: active-forget keeps both folders", () => {
-  it("re-creates the old cloud folder at its old path after active-forget", async () => {
-    // target-occupied：本机把 Notes 移到 Archive，云端目标位置被另一个仍在的
-    // 文件夹占用。active-forget 后旧云端 Notes 必须保留，并在下一轮回到旧路径。
-    const harness = makeHarness({
-      initialFiles: { "Notes/a.md": NOTE_CONTENT },
-      remoteFileContents: { "Notes/a.md": NOTE_CONTENT },
-    });
-    await activate(harness);
-
-    await renameLocalFolder(harness, "Notes", "Archive");
-    expect(await harness.state.recordLocalFolderMoveHint("Notes", "Archive"))
-      .toBe(true);
-    harness.remoteItemState.push(
-      folderItem("folder-archive-occupant", "Archive", scope.filesRootId),
-    );
-
-    expect((await harness.executor.run("manual")).errors).toBe(0);
-    await retireActiveForget(harness, "Notes", "target-occupied");
-    expect(harness.state.pendingIssues).toEqual([]);
-    // 忘记只退休本机跟踪；云端旧文件夹仍在。
-    expect(findRemoteItemByPath(harness.remoteItemState, "Notes")?.id)
-      .toBe("folder-notes");
-
-    const next = await harness.executor.run("manual");
-    expect(next.errors).toBe(0);
-
-    // 本机最终同时看到旧路径的新文件夹和用户移动后的文件夹。
-    expect(harness.localFolderPaths.has("Notes")).toBe(true);
-    expect(harness.localFolderPaths.has("Archive")).toBe(true);
-    expect(harness.localEntryState.map((entry) => entry.path))
-      .toContain("Archive/a.md");
-    expect(findRemoteItemByPath(harness.remoteItemState, "Notes")?.id)
-      .toBe("folder-notes");
-    expectNoDeletions(harness);
-  });
-
   it("downloads the old folder's cloud-only content back to its old path", async () => {
     // 旧云端文件夹里有一个本机从未拿到的普通文件：它不属于本机移动的那棵
     // 子树，active-forget 后随旧文件夹一起重新下载，不被当作删除或冲突。
@@ -282,7 +248,10 @@ describe("Slice 4: active-forget keeps both folders", () => {
 
 describe("Slice 4: released files stay cloud-only", () => {
   async function prepareReleasedFileHarness(
-    options: { recordEvidence?: "strong" | "etag" } = {},
+    options: {
+      recordEvidence?: "strong" | "etag";
+      extraRemoteContents?: Record<string, string>;
+    } = {},
   ) {
     const harness = makeHarness({
       base: [
@@ -310,6 +279,7 @@ describe("Slice 4: released files stay cloud-only", () => {
       remoteFileContents: {
         "Notes/a.md": NOTE_CONTENT,
         "Notes/big.pdf": PDF_CONTENT,
+        ...options.extraRemoteContents,
       },
       pluginData: {
         "easy-sync-cloud-only-records": cloudOnlyFamily([{
@@ -357,24 +327,34 @@ describe("Slice 4: released files stay cloud-only", () => {
   }
 
   it("keeps the released file cloud-only through active-forget and re-download", async () => {
-    const { harness } = await prepareReleasedFileHarness();
+    const { harness } = await prepareReleasedFileHarness({
+      extraRemoteContents: { "Notes/extra.md": EXTRA_CONTENT },
+    });
 
+    // 普通改名撞目标占用已不再走 active-forget；这里用云端旧夹里还有另一份
+    // 内容（remote-subtree-changed）的合法来源验证：active-forget 仍允许，
+    // 旧文件夹回本机时已释放文件继续保持仅云端。
     await renameLocalFolder(harness, "Notes", "Archive");
     expect(await harness.state.recordLocalFolderMoveHint("Notes", "Archive"))
       .toBe(true);
-    harness.remoteItemState.push(
-      folderItem("folder-archive-occupant", "Archive", scope.filesRootId),
-    );
+    harness.remoteItemState.push(fileItem({
+      id: "file-extra",
+      name: "extra.md",
+      parentId: "folder-notes",
+      content: EXTRA_CONTENT,
+      hash: extraHash,
+    }),
+    folderItem("folder-archive-occupant", "Archive", scope.filesRootId));
 
     expect((await harness.executor.run("manual")).errors).toBe(0);
-    await retireActiveForget(harness, "Notes", "target-occupied");
+    await retireActiveForget(harness, "Notes", "remote-subtree-changed");
 
     const next = await harness.executor.run("manual");
     expect(next.errors).toBe(0);
-    // 旧文件夹回到旧路径，用户移动后的文件仍在...
     expect(harness.localFolderPaths.has("Notes")).toBe(true);
     expect(harness.files.get("Archive/a.md")).toBe(NOTE_CONTENT);
-    // ...但已释放文件保持仅云端，记录不被破坏。
+    expect(harness.files.get("Notes/extra.md")).toBe(EXTRA_CONTENT);
+    // 已释放文件保持仅云端，记录不被破坏。
     expect(harness.files.has("Notes/big.pdf")).toBe(false);
     expect(
       harness.localEntryState.some((entry) => entry.path === "Notes/big.pdf"),
@@ -388,7 +368,6 @@ describe("Slice 4: released files stay cloud-only", () => {
     expect(findRemoteItemByPath(harness.remoteItemState, "Notes/big.pdf")?.id)
       .toBe("file-big");
 
-    // main.ts 每轮结束后的对账不得退休记录。
     await reconcileLikeProduction(harness);
     expect(harness.state.cloudOnlyPaths).toEqual(["Notes/big.pdf"]);
 

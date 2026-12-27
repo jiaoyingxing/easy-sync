@@ -21,7 +21,7 @@ import {
   type DataAdapter,
   type FileManager,
 } from "obsidian";
-import { quickXorHashBase64, sha256Hex } from "../crypto";
+import { quickXorHashBase64Async, sha256Hex } from "../crypto";
 import {
   compatSetTimeout,
   describeError,
@@ -31,6 +31,7 @@ import {
   isEasySyncSelfSyncFilePath,
   isRecord,
   normalizeVaultPathKey,
+  yieldToHost, createCancellablePlanningYield,
   type HostPlatformFacts,
 } from "../obsidian-compat";
 import { BundleReviewBytesCache } from "./bundle-review-bytes-cache";
@@ -46,6 +47,7 @@ import {
   type SyncRoundSpec,
 } from "./sync-round-spec";
 import { SyncRoundContext, stampSyncRunTiming } from "./sync-round-context";
+import { noteResumableDeferral } from "./visible-sync-continuation";
 import {
   EASY_SYNC_RECOVERY_SUFFIX,
   LocalReplacementTruncatedError,
@@ -96,7 +98,11 @@ import type {
 } from "./provider-types";
 import { AuthError, AuthErrorType } from "../auth/types";
 import { PLAN_REASON } from "./plan-reason";
-import { buildPendingIssueFromPlanItem, isPendingIssueAction } from "./pending-issue-facts";
+import {
+  buildPendingIssueFromPlanItem,
+  isPendingIssueAction,
+  PLANNER_DERIVED_PENDING_ISSUE_CODES,
+} from "./pending-issue-facts";
 import {
   isV2BaseUpsertRejectionError,
   isV2RemoteUpsertParentMismatchError,
@@ -127,7 +133,7 @@ import {
   isEasySyncInternalPath,
   isHostIndexInvisibleUserPath,
 } from "./local-scanner";
-import type { LocalFileInspection, LocalFileStatInspection, LocalScanMetrics, LocalScanner } from "./local-scanner";
+import type { LocalFileInspection, LocalFileStatInspection, LocalScanner } from "./local-scanner";
 import {
   hasOneDriveInvalidNamePath,
   isObsidianManagedConfigPath,
@@ -285,7 +291,7 @@ import {
 } from "./sync-progress";
 import { OperationLifecycle } from "./operation-lifecycle";
 import { EasySyncNoticeCenter, NOTICE_PRIORITY } from "../ui/notice-center";
-import { FirstRemoteScopeNameUnavailableError, acquireFirstRemoteScopeForRound, type VaultNameFollowingController } from "./vault-name-following";
+import { FirstRemoteScopeNameUnavailableError, acquireFirstRemoteScopeForRound, type FirstRemoteScopeNameUnavailableReason, type VaultNameFollowingController } from "./vault-name-following";
 import { runVaultNameFollowingGate } from "./vault-name-gate";
 import { TransferMetricsTracker, type TransferRateTickSnapshot } from "./transfer-rate";
 import { LocalRecoveryJournal } from "./local-recovery-journal";
@@ -330,9 +336,10 @@ import {
   isFolderMutationIntent,
   scanFolderDeleteDescendantsV2,
 } from "./folder-state-reducer-v2";
-import { deriveMissingFolderMappingCandidatesV2 } from "./folder-state-v2";
+import { deriveMissingFolderMappingCandidatesAsyncV2 } from "./folder-state-v2";
 import {
-  buildCanonicalPlanCandidateFromStateV2,
+  buildCanonicalPlanCandidateAsyncV2,
+  buildCanonicalPlanCandidateFromStateAsyncV2,
   buildCanonicalPlanCandidateV2,
   canonicalPlanDigestV2,
   describeCanonicalPlanItemFactsDriftV2,
@@ -360,6 +367,7 @@ import {
   buildUploadConcurrencyOptions,
   isConcurrencyNeutralUploadFailure,
   largeUploadConcurrency,
+  throttleRetryAfter,
   UploadConcurrencyPolicy,
   type UploadConcurrencyChange,
 } from "./upload-concurrency-policy";
@@ -537,6 +545,7 @@ import {
   type UploadTransferObservation,
 } from "./executor-metrics";
 import { queueWaitObservation } from "./queue-wait-observation";
+import { tryAutomaticConflictResolution } from "./automatic-conflict-resolution";
 import type {
   CommitReviewedFolderLocationResolutionArgs,
   CommitReviewedFolderLocationResolutionOutcome,
@@ -595,8 +604,14 @@ export interface SyncResult {
    *  Incremented in the same branch as `conflicts`, so
    *  `conflicts = conflictsOnly + remoteDeletePending` always holds. */
   remoteDeletePending: number;
-  /** Files safely left for the next round because their version changed in flight. */
+  /** Files still deferred after this visible sync because their facts changed in flight. */
   deferred: number;
+  /** Runtime-only: unwritten deferred paths safe to re-observe in this visible sync. */
+  resumableDeferredPaths?: string[];
+  /** Runtime-only: execution stopped before any mutation (for example a
+   *  folder-move snapshot that could not be persisted); the final pass did
+   *  not re-observe earlier resumable deferrals. */
+  deferredBeforeMutation?: boolean;
   skippedLarge: number;
   skippedIgnored: number;
   /** Files/folders skipped because the name cannot complete sync on this
@@ -697,8 +712,8 @@ export interface SyncResult {
   stateReloadTransient?: boolean;
   /** Stopped before planning for a vault-name wait; Main keeps the row/Notice. */
   vaultNameFollowingPending?: boolean;
-  /** First-scope admission found the name taken; Main re-enters the observation. */
-  firstRemoteScopeNameUnavailable?: boolean;
+  /** First-scope admission found the name taken; Main re-enters observation and shows the reason-specific exit. */
+  firstRemoteScopeNameUnavailable?: boolean; firstRemoteScopeNameUnavailableReason?: FirstRemoteScopeNameUnavailableReason;
   metrics?: ExecutionMetrics;
 }
 
@@ -1164,12 +1179,14 @@ const ANDROID_TEMP_WRITE_MAX_ATTEMPTS = 3;
 const WEBDAV_INCREMENTAL_MAX_CHANGED_FOLDERS = 64;
 const WEBDAV_INCREMENTAL_MAX_SCANNED_FOLDERS = 128;
 /**
- * B3a：路径身份 provider 的小文件夹改名拆解上限（2026-11-24 用户拍板）。
- * 每个文件约 4 次请求，16 个文件仍在坚果云 600 请求/30 分钟预算内；更大的
- * 文件夹保持可见的 FolderDeferred，等下一刀的真实读数再放宽。
+ * B3a：路径身份 provider 的文件夹改名拆解批次（2026-12-25 A 第四阶段）。
+ * 首轮冻结全量成员快照（空夹 [] 也合法）；每轮全局最多搬 32 个合格成员，
+ * 其余精确 held 等待后续轮，不按文件数或字节数拒绝整夹。A+B 去重后 fake
+ * 实测 32 文件约 250 次请求（7/文件＋26）。
+ * 限流/失败/重启只保留 pending，下一轮手动或自动恢复后按锚点重选；本轮不做
+ * 服务器额度计时器，也不自动解除 429 暂停。
  */
-const PATH_IDENTITY_FOLDER_MOVE_MAX_FILES = 16;
-const PATH_IDENTITY_FOLDER_MOVE_MAX_BYTES = 16 * 1024 * 1024;
+const PATH_IDENTITY_FOLDER_MOVE_BATCH_FILES = 32;
 /**
  * 同一依赖波内的并发建夹上限（全部 provider 族）。
  *
@@ -1426,6 +1443,9 @@ export interface SyncCallbacks {
      *  only. Callers may persist them into `FileProgress.error`; they never
      *  feed a decision and never replace `reason`. */
     error?: SyncFileErrorFactV1,
+    /** True when this row was counted in `result.deferred`; false makes a
+     *  non-deferred RetryLater/breaker row explicit for new history entries. */
+    deferred?: boolean,
   ) => void;
   /** A completion reported by `onFileComplete` turned out not to be durable:
    *  the file's own transport work succeeded (the row was already shown as
@@ -1923,7 +1943,7 @@ type PublishExactDescendantEvidenceForUnanchoredFolderArgs = {
   };
   syncScope: SyncScope;
   acceptConfirmedDescendantFolders: () => ReturnType<StateManager["acceptConfirmedDescendantFolderAnchors"]>;
-  rebuildCanonicalPlanCandidate: (envelope: SyncStateEnvelopeV2) => CanonicalPlanCandidateV2;
+  rebuildCanonicalPlanCandidate: (envelope: SyncStateEnvelopeV2) => Promise<CanonicalPlanCandidateV2>;
 };
 
 type PublishExactDescendantEvidenceForUnanchoredFolderOutcome =
@@ -2020,6 +2040,7 @@ export class SyncExecutor {
   private sideActionBatchTotal = 0;
   private sideActionBatchSettled = 0;
   private cancelled = false;
+  private readonly yieldPlanningTurn = createCancellablePlanningYield(yieldToHost, () => this.cancelled);
   private cancelController: AbortController | null = null;
   private mutationSequence = 0;
   /** Cleanup-wave collector for cloud deletion ledger entries: while set, a
@@ -2265,7 +2286,7 @@ export class SyncExecutor {
   private buildPendingIssueForPlanItem(item: SyncPlanItem): PendingIssue {
     const issue = buildPendingIssueFromPlanItem(
       item,
-      (key) => this.t(key),
+      (key, params) => this.t(key, params),
       Date.now(),
     );
     const carriedCause = this.breakerCarriedCauseForPlanItem(item);
@@ -5789,7 +5810,7 @@ export class SyncExecutor {
         if (
           !child
           || !expectedById.has(child.id)
-          || child.name !== folderSubtreeLeafName(expected.path)
+          || child.name !== folderName(expected.path)
           || !folderSubtreeMemberMatchesDriveItem(expected, child)
         ) return false;
       }
@@ -7698,7 +7719,7 @@ export class SyncExecutor {
     }
     if (bytes.byteLength !== remote.size) return false;
     if (remote.quickXorHash) {
-      return quickXorHashBase64(bytes) === remote.quickXorHash;
+      return await quickXorHashBase64Async(bytes, yieldToHost) === remote.quickXorHash;
     }
     return true;
   }
@@ -11182,14 +11203,15 @@ export class SyncExecutor {
     const envelope = args.committedV2Envelope;
     if (!envelope || !args.localFolderScanComplete) return null;
     if (!this.state.hasCompleteRemoteFolderIndex) return null;
-    const candidates = deriveMissingFolderMappingCandidatesV2({
+    const candidates = await deriveMissingFolderMappingCandidatesAsyncV2({
       envelope,
       localFiles: args.localEntries,
       localFolders: args.localFolders,
       localFolderScanComplete: args.localFolderScanComplete,
       includeFolderPath: args.includeFolderPath,
       preserveFolderPath: args.preserveFolderPath,
-    });
+      localMoveHints: this.state.localFolderMoveHints,
+    }, this.yieldPlanningTurn);
     if (candidates.length === 0) return null;
     const accepted = await this.state.acceptDerivedFolderMappings({
       scope: args.syncScope,
@@ -12049,6 +12071,7 @@ export class SyncExecutor {
       localFiles: planningLocalEntries,
       remoteEntries,
     });
+    await this.yieldPlanningTurn(); // the plan build below is the longest synchronous stretch
     // Released files are absent locally on purpose. Read them once per plan
     // build so a released path can never be read as a local deletion, and pass
     // the identities as well so the rename planner follows the file instead of
@@ -12056,11 +12079,11 @@ export class SyncExecutor {
     // action, not a plan input: it never reaches this planner.
     const cloudOnlyPaths = this.state.cloudOnlyPaths;
     const cloudOnlyRemoteIds = this.state.cloudOnlyRemoteIds;
-    const rebuildCanonicalPlanCandidate = (
+    const rebuildCanonicalPlanCandidate = async (
       envelope: SyncStateEnvelopeV2,
-    ): CanonicalPlanCandidateV2 => {
+    ): Promise<CanonicalPlanCandidateV2> => {
       const startedAt = performance.now();
-      const candidate = buildCanonicalPlanCandidateV2({
+      const candidate = await buildCanonicalPlanCandidateAsyncV2({
         namingPolicy: this.providerNamingPolicy, localFileNameLimitBytes: localFileNameLimitBytesFor(this.platform),
         envelope,
         localFiles: planningLocalEntries,
@@ -12087,7 +12110,7 @@ export class SyncExecutor {
           this.pathIdentityFolderMoveDecompositionInput(),
         allowCaseOnlyFolderRename: this.providerKeepsStableIdentity(),
         allowSamePathSharedFolderReview: this.allowSamePathSharedFolderReview(),
-      });
+      }, this.yieldPlanningTurn);
       planningDetail?.recordPlanBuild(startedAt);
       return candidate;
     };
@@ -12095,7 +12118,7 @@ export class SyncExecutor {
     let committedV2Envelope = args.committedV2Envelope;
     let canonicalPlanCandidate: CanonicalPlanCandidateV2 | null = null;
     if (migrationPlannerState) {
-      canonicalPlanCandidate = buildCanonicalPlanCandidateFromStateV2({
+      canonicalPlanCandidate = await buildCanonicalPlanCandidateFromStateAsyncV2({
         namingPolicy: this.providerNamingPolicy, localFileNameLimitBytes: localFileNameLimitBytesFor(this.platform),
         state: migrationPlannerState,
         localFiles: planningLocalEntries,
@@ -12123,9 +12146,9 @@ export class SyncExecutor {
         // every released file without them.
         cloudOnlyPaths,
         cloudOnlyRemoteIds,
-      });
+      }, this.yieldPlanningTurn);
     } else if (canonicalSourceEnvelope) {
-      canonicalPlanCandidate = rebuildCanonicalPlanCandidate(canonicalSourceEnvelope);
+      canonicalPlanCandidate = await rebuildCanonicalPlanCandidate(canonicalSourceEnvelope);
     }
     // A fresh planning round may retire a same-path replacement whose occupied
     // bytes are provably the committed anchor's bytes. The retirement is
@@ -12190,7 +12213,7 @@ export class SyncExecutor {
         canonicalSourceEnvelope = replacementSettlement.envelope;
         committedV2Envelope = replacementSettlement.envelope;
         canonicalPlanCandidate =
-          rebuildCanonicalPlanCandidate(canonicalSourceEnvelope);
+          await rebuildCanonicalPlanCandidate(canonicalSourceEnvelope);
       }
       if (identityVerificationEntered) {
         this.progressStore?.setPhase("planning");
@@ -12414,7 +12437,7 @@ export class SyncExecutor {
     ) => Promise<string>;
     rebuildCanonicalPlanCandidate: (
       envelope: SyncStateEnvelopeV2,
-    ) => CanonicalPlanCandidateV2;
+    ) => Promise<CanonicalPlanCandidateV2>;
   }): Promise<
     | { terminated: SyncResult }
     | {
@@ -12534,7 +12557,7 @@ export class SyncExecutor {
           "Confirmed descendant folder reconstruction lost V2 authority",
         );
       }
-      canonicalPlanCandidate = rebuildCanonicalPlanCandidate(canonicalSourceEnvelope);
+      canonicalPlanCandidate = await rebuildCanonicalPlanCandidate(canonicalSourceEnvelope);
     } else if (reconstructed.status === "rejected") {
       this.diag?.warn(
         "state",
@@ -12647,7 +12670,7 @@ export class SyncExecutor {
               "Exact descendant evidence publication lost V2 authority",
             );
           }
-          canonicalPlanCandidate = rebuildCanonicalPlanCandidate(canonicalSourceEnvelope);
+          canonicalPlanCandidate = await rebuildCanonicalPlanCandidate(canonicalSourceEnvelope);
           reconstructed = await acceptConfirmedDescendantFolders();
         }
       }
@@ -12696,7 +12719,7 @@ export class SyncExecutor {
     deferRemoteVersionVerify?: boolean;
     rebuildCanonicalPlanCandidate: (
       envelope: SyncStateEnvelopeV2,
-    ) => CanonicalPlanCandidateV2;
+    ) => Promise<CanonicalPlanCandidateV2>;
   }): Promise<
     | { terminated: SyncResult }
     | {
@@ -12808,7 +12831,7 @@ export class SyncExecutor {
     deferRemoteVersionVerify?: boolean;
     rebuildCanonicalPlanCandidate: (
       envelope: SyncStateEnvelopeV2,
-    ) => CanonicalPlanCandidateV2;
+    ) => Promise<CanonicalPlanCandidateV2>;
   }): Promise<
     | { terminated: SyncResult }
     | {
@@ -13041,7 +13064,7 @@ export class SyncExecutor {
     await this.state.completeConfirmedDescendantFileReconstruction?.(
       syncScope,
     );
-    canonicalPlanCandidate = rebuildCanonicalPlanCandidate(canonicalSourceEnvelope!);
+    canonicalPlanCandidate = await rebuildCanonicalPlanCandidate(canonicalSourceEnvelope!);
     this.diag?.log(
       "state",
       "completed source-bound descendant file baseline reconstruction",
@@ -13081,7 +13104,7 @@ export class SyncExecutor {
     migrationCandidateEnvelope: SyncStateEnvelopeV2 | null;
     rebuildCanonicalPlanCandidate: (
       envelope: SyncStateEnvelopeV2,
-    ) => CanonicalPlanCandidateV2;
+    ) => Promise<CanonicalPlanCandidateV2>;
     resolveCanonicalRemoteContentHash: (
       item: Readonly<SyncPlanItem>,
       progress: { current: number; total: number },
@@ -13415,7 +13438,7 @@ export class SyncExecutor {
         "Descendant file baseline publication lost V2 authority",
       );
     }
-    canonicalPlanCandidate = rebuildCanonicalPlanCandidate(canonicalSourceEnvelope);
+    canonicalPlanCandidate = await rebuildCanonicalPlanCandidate(canonicalSourceEnvelope);
     return accumulators(false);
   }
 
@@ -13815,6 +13838,7 @@ export class SyncExecutor {
           "V2 canonical sealing requires both source and committed envelopes",
         );
       }
+      await this.yieldPlanningTurn(); // split finalize from seal on large vaults
       const sealStartedAt = performance.now();
       const sealed = sealCanonicalPlanV2({
         finalized: finalizedCanonicalPlan,
@@ -17147,7 +17171,6 @@ export class SyncExecutor {
     else this.sideActionScope = value;
   }
 
-  private get lastScanMetrics(): LocalScanMetrics | undefined { return this.round?.local.lastScanMetrics; }
   private get startGeneration(): number { return this.round?.remote.startGeneration ?? 0; }
   private get completeRemoteItems(): DriveItem[] | null { return this.round?.remote.completeRemoteItems ?? null; }
   private get remoteRecoveryPreviewRequired(): boolean { return this.round?.recovery.remotePreviewRequired ?? false; }
@@ -17621,6 +17644,7 @@ export class SyncExecutor {
       name: string,
       run: () => Promise<SyncStateEnvelopeV2 | null>,
     ): Promise<SyncStateEnvelopeV2 | null> => {
+      await this.yieldPlanningTurn(); // each pass starts on a fresh macrotask (see yieldToHost)
       const startedAt = performance.now();
       const value = await run();
       planningDetail.recordPass(name, startedAt, value !== null);
@@ -17742,7 +17766,7 @@ export class SyncExecutor {
       const remoteContent = await this.provider.downloadFile(
         this.vaultName, item.path, remote.downloadUrl, remote.driveId, remote.size,
       );
-      const downloadedHash = await sha256Hex(remoteContent);
+      const downloadedHash = await sha256Hex(remoteContent, this.yieldPlanningTurn);
       const deferRemoteVersionVerify =
         options?.deferRemoteVersionVerify === true && round.verification.firstSyncVerificationOperationId === null;
       if (deferRemoteVersionVerify) {
@@ -17849,7 +17873,7 @@ export class SyncExecutor {
     recoveryRecordsAtStart: number;
   }): void {
     const { error: e, result, operationEpoch, recoveryRecordsAtStart } = args;
-    if (e instanceof FirstRemoteScopeNameUnavailableError) result.firstRemoteScopeNameUnavailable = true;
+    if (e instanceof FirstRemoteScopeNameUnavailableError) { result.firstRemoteScopeNameUnavailable = true; result.firstRemoteScopeNameUnavailableReason = e.reason; }
         if (isAuthFailure(e)) {
           this.invalidateLifecycle("auth-expired");
           result.authExpired = true;
@@ -18316,6 +18340,7 @@ round, public113MigrationInput: round.facts.public113MigrationInput, prepareV2Mi
           firstSyncVerificationTools.retireFirstSyncVerificationEvidence;
         const refreshVerificationDownloadUrls =
           firstSyncVerificationTools.refreshVerificationDownloadUrls;
+        await this.yieldPlanningTurn(); // longest CPU stretch of a round: fresh macrotask first
         const step13StartedAt = performance.now();
         const step5c = await this.runStep13PrepareCanonicalPlanCandidate({
 round, callbacks, migrationPlannerState: round.planning.migrationPlannerState,
@@ -18341,7 +18366,7 @@ migrationPlannerState: round.planning.migrationPlannerState, canonicalSourceEnve
         });
         planningDetail.recordPhase("step14", step14StartedAt);
         if (step5d.terminated) return step5d.terminated;
-
+        await this.yieldPlanningTurn(); // finalize (seal) starts on a fresh macrotask
         const step15StartedAt = performance.now();
         const step5_5 = await this.runStep15FinalizeCanonicalContent({
 round, canonicalPlanCandidate: round.planning.canonicalPlanCandidate, migrationCandidateEnvelope: round.planning.migrationCandidateEnvelope,
@@ -18444,6 +18469,7 @@ round,
         this.classifyRoundFailure({
 error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRecordsAtStart,
         });
+        await this.applyFolderMoveRateLimitWait(e);
       } finally {
         this.finishRound({ result, callbacks });
       }
@@ -18583,12 +18609,25 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     );
     const pendingPathIdentityFolderMovesBeforeRound = pathIdentityFolderMoveContinuationKeys(this.state);
 
-    // B3a: persist the source→target meaning before the first create runs. A
-    // round that dies half-way must leave the next plan able to tell an
-    // in-progress rename from a user delete. Best-effort by design: without
-    // the record no anchor is rebound and the next round reports the ordinary
-    // folder conflict instead of silently recreating anything.
-    await this.recordPathIdentityFolderMoveDecompositions(plan);
+    // B3a: persist the source→target meaning plus its initial member snapshot
+    // before the first create/file move runs. A round that dies half-way must
+    // leave the next plan able to tell an in-progress rename from a user
+    // delete. Fail-closed: if the record cannot be made durable, no plan item
+    // (including any unrelated item in this round) may execute.
+    if (!(await this.recordPathIdentityFolderMoveDecompositions(plan))) {
+      const deferred = Math.max(
+        1,
+        plan.folderMoveDecompositions?.length ?? 0,
+      );
+      result.deferred = Math.max(result.deferred, deferred);
+      result.deferredBeforeMutation = true;
+      this.diag?.warn(
+        "execute",
+        "path-identity folder move snapshot was not recorded; round deferred before mutation",
+        { deferred, mutations: 0 },
+      );
+      return;
+    }
 
     await this.runSequentialPlanPhases(plan, result, callbacks, operationEpoch, automaticHandlingPolicy, run);
 
@@ -18776,10 +18815,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       isFolderDelete,
       uploadPolicy: new UploadConcurrencyPolicy(
         this.platform.isMobileApp,
-        buildUploadConcurrencyOptions(
-          this.providerKeepsStableIdentity(),
-          this.uploadConcurrencyMemory ?? undefined,
-        ),
+        buildUploadConcurrencyOptions(this.uploadConcurrencyMemory ?? undefined),
       ),
       downloadPolicy: new DownloadConcurrencyPolicy(
         this.platform.isMobileApp
@@ -19277,7 +19313,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
         const issue = this.buildPendingIssueForPlanItem(item);
         const reason = issue.reason ?? this.t("syncView.failure.local");
         pendingIssues.push(issue);
-        callbacks.onFileComplete?.(item.path, item.type, false, reason, fileSize);
+        callbacks.onFileComplete?.(item.path, item.type, false, reason, fileSize, undefined, undefined, item.type === SyncActionType.FolderDeferred);
         return { terminated: undefined };
       }
       if (item.type === SyncActionType.SkipLargeFile) {
@@ -19362,7 +19398,10 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
           },
         };
       }
-      if (item.renameFrom) {
+      if (itemResult.retainedFolder === true) {
+        // Informational retention note, never part of `result.deferred`.
+        callbacks.onFileComplete?.(item.path, completionActionType, true, itemResult.completionReason, completionFileSize, item.renameFrom, undefined, false);
+      } else if (item.renameFrom) {
         callbacks.onFileComplete?.(
           item.path,
           completionActionType,
@@ -19552,7 +19591,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
           "execute",
           `[${position}/${run.total}] download deferred — remote version changed during download: ${item.path}`,
         );
-        result.deferred++;
+        noteResumableDeferral(result, item.path);
         const reason = this.failureReason(e, item.path);
         // A3: evidence-only facts of the deferral; `reason` and the deferral
         // classification above are untouched by this object.
@@ -19569,7 +19608,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
           issueCode: "transfer-remote-moving" as const,
           ...(error ? { error } : {}),
         });
-        callbacks.onFileComplete?.(item.path, item.type, false, reason, fileSize, undefined, error);
+        callbacks.onFileComplete?.(item.path, item.type, false, reason, fileSize, undefined, error, true);
         return;
       }
       const dbFingerprint = fingerprintIndexedDbError(e);
@@ -19596,6 +19635,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
         result.networkFailureErrors =
           (result.networkFailureErrors ?? 0) + 1;
       }
+      await this.applyFolderMoveRateLimitWait(e);
       if (e instanceof CommunityPluginIdentityBlockError) {
         result.identityBlockedErrors =
           (result.identityBlockedErrors ?? 0) + 1;
@@ -21248,7 +21288,6 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     // has been downloaded raises the same `x/y` counter and bar immediately,
     // instead of waiting for the whole verify/commit group. It is presentation
     // only; `run.settled` and the durable checkpoint semantics are unchanged.
-    let processedDownloadTransfers = 0;
 
     // Commit-group bookkeeping (2026-11-08). The transfer lane keeps forming
     // `downloadPolicy.limit` batches; prepared batches append to one open
@@ -21565,8 +21604,17 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
           // The file's bytes are local: raise the visible x/y immediately.
           // The durable settlement still lands per group; `finish()` clears
           // this lookahead so the result view only reports settled items.
-          processedDownloadTransfers++;
-          this.progressStore?.setProcessedCurrent(processedDownloadTransfers);
+          if (this.progressStore) {
+            // A continuation pass starts from the previous settled count;
+            // count one more than the current visible position so the
+            // accumulated base stays included (same rule as
+            // previewDownloadContentLanded).
+            const visible = Math.max(
+              this.progressStore.state.current,
+              this.progressStore.state.processedCurrent ?? 0,
+            );
+            this.progressStore.setProcessedCurrent(visible + 1);
+          }
           // Same moment, same item: show the row itself too. Otherwise a round
           // whose group never fills only reveals its details when the window
           // drains (user report 2026-11-27: small rounds saw the rows flash at
@@ -22325,15 +22373,21 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
 
   /**
    * B3a planner input. Only path-identity providers need it: a collection MOVE
-   * is impossible there, so the planner decomposes a small pure local folder
-   * rename into target creates plus per-file remote moves. Device-local
-   * pending records keep an interrupted decomposition converging.
+   * is impossible there, so the planner decomposes a pure local folder rename
+   * into target creates plus per-file remote moves. Each round moves one
+   * global batch of snapshot members; pending records keep an interrupted
+   * decomposition converging.
    */
   private pathIdentityFolderMoveDecompositionInput():
     | {
-        maxFiles: number;
-        maxBytes: number;
-        pending: Array<{ sourcePath: string; targetPath: string }>;
+        maxBatchFiles: number;
+        now: number;
+        pending: Array<{
+          sourcePath: string;
+          targetPath: string;
+          members?: PendingPathIdentityFolderMoveV1["members"];
+          notBefore?: PendingPathIdentityFolderMoveV1["notBefore"];
+        }>;
       }
     | undefined {
     if (this.providerKeepsStableIdentity()) return undefined;
@@ -22341,15 +22395,54 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       pendingPathIdentityFolderMoves?: readonly {
         sourcePath: string;
         targetPath: string;
+        members?: PendingPathIdentityFolderMoveV1["members"];
+        notBefore?: PendingPathIdentityFolderMoveV1["notBefore"];
       }[];
     };
     return {
-      maxFiles: PATH_IDENTITY_FOLDER_MOVE_MAX_FILES,
-      maxBytes: PATH_IDENTITY_FOLDER_MOVE_MAX_BYTES,
+      maxBatchFiles: PATH_IDENTITY_FOLDER_MOVE_BATCH_FILES,
+      now: Date.now(),
       pending: [...(state.pendingPathIdentityFolderMoves ?? [])].map(
-        ({ sourcePath, targetPath }) => ({ sourcePath, targetPath }),
+        ({ sourcePath, targetPath, members, notBefore }) => ({
+          sourcePath,
+          targetPath,
+          ...(members !== undefined ? { members } : {}),
+          ...(notBefore !== undefined ? { notBefore } : {}),
+        }),
       ),
     };
+  }
+
+  /**
+   * 服务器压力反馈 → 下一批最早时间：服务器 429/509 或 503 明确给出了 `Retry-After` 时，
+   * 把已有文件夹改名 pending 根的 `notBefore` 推到至少 `now + Retry-After`。
+   * 只更新已存在的 pending；不新建、不改成员、不清 pending，无 `Retry-After`
+   * 时什么也不编造。自动暂停模型不变（errors→暂停仍由既有规则决定）；这条
+   * 只保证下一次尝试不早于服务器要求的时刻。
+   */
+  private async applyFolderMoveRateLimitWait(error: unknown): Promise<void> {
+    if (!(error instanceof RemoteError) || (error.type !== RemoteErrorType.RateLimited && error.statusCode !== 503)) return;
+    const seconds = error.retryAfterSeconds;
+    if (seconds === null || !Number.isFinite(seconds) || seconds <= 0) return;
+    const pending = this.state.pendingPathIdentityFolderMoves ?? [];
+    if (pending.length === 0) return;
+    const until = Date.now() + Math.ceil(seconds) * 1_000;
+    for (const entry of pending) {
+      if (entry.notBefore !== undefined && entry.notBefore >= until) continue;
+      try {
+        await this.state.recordPendingPathIdentityFolderMove({
+          sourcePath: entry.sourcePath,
+          targetPath: entry.targetPath,
+          notBefore: until,
+        });
+      } catch (feedbackError) {
+        this.diag?.warn(
+          "state",
+          "folder-move rate-limit wait could not be recorded",
+          describeError(feedbackError),
+        );
+      }
+    }
   }
 
   /**
@@ -28039,6 +28132,9 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       automaticHandlingPolicy,
     );
     if (automatic?.resolvedConflict || automatic?.executed === false) return automatic;
+    const autoResolved = await tryAutomaticConflictResolution(
+      this as never, item, result, metrics, callbacks, operationEpoch);
+    if (autoResolved?.resolvedConflict || autoResolved?.executed === false) return autoResolved;
     result.conflicts++;
     return automatic ?? { executed: true };
   }
@@ -29297,7 +29393,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
         item.folder.remoteId,
         item.folder.remoteETag,
         folderName(item.path),
-        item.folder.parentRemoteId,
+        item.folder.parentRemoteId, "collection",
       );
     } catch (error) {
       if (!(error instanceof RemoteError) || !isRemoteMutationConflict(error)) throw error;
@@ -29792,7 +29888,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
           new Error(`Manual upload source disappeared: ${item.path}`),
         );
       }
-      if (countResult) result.deferred++;
+      if (countResult) noteResumableDeferral(result, item.path);
       return {
         executed: false,
         completionActionType: SyncActionType.RetryLater,
@@ -29816,7 +29912,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
           new Error(`Manual upload source changed: ${item.path}`),
         );
       }
-      if (countResult) result.deferred++;
+      if (countResult) noteResumableDeferral(result, item.path);
       return {
         executed: false,
         completionActionType: SyncActionType.RetryLater,
@@ -29858,7 +29954,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
         // (never a throughput sample).
         observation.outcome = "failure";
         observation.transferMs = uploadElapsedMs;
-        observation.ignoreConcurrencyFailure = isConcurrencyNeutralUploadFailure(e);
+        observation.ignoreConcurrencyFailure = isConcurrencyNeutralUploadFailure(e, this.providerKeepsStableIdentity());
         const throttle = throttleRetryAfter(e);
         if (throttle !== null) {
           observation.throttled = true;
@@ -30830,7 +30926,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
             item.remote.driveId,
             item.remote.eTag,
             folderName(item.path),
-            item.targetParentRemoteId,
+            item.targetParentRemoteId, "file",
           )
         : await this.provider.renameItem(
             this.vaultName,
@@ -33001,7 +33097,30 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     else if (checkedFolders.skippedForVolume) this.diag?.log("onedrive", "remote folder removal batch is a bulk change — committed without folder verification");
     const retainedAncestors = retainedFolders.length - checkedFolders.folders.length;
     if (retainedAncestors > 0) this.diag?.log("onedrive", "retained committed ancestor folders for kept files", { retained: retainedAncestors, firstPath: retainedFolders[checkedFolders.folders.length]?.path });
-    await this.state.setRemoteState(verified.entries as RemoteFileEntry[], deltaLink, scope, retainedFolders);
+    const confirmAbsentRemoteIds = async (
+      remoteIds: readonly string[],
+    ): Promise<ReadonlySet<string>> => {
+      const confirmed = new Set<string>();
+      for (const remoteId of remoteIds) {
+        try {
+          const live = await this.provider.getDriveItemMetadataById(remoteId);
+          // Missing, trash-tombstoned or by-id-absent only. Any error or other
+          // answer is unknown/live, so the id stays unconfirmed and the anchor
+          // remains path-only; the followed delete itself is never blocked.
+          if (live === null || live.deleted !== undefined) {
+            confirmed.add(remoteId);
+          }
+        } catch {
+          // Fail closed: an unconfirmed old id is not bound.
+        }
+      }
+      return confirmed;
+    };
+    await yieldToHost(); // remote projection commit is CPU-heavy on large vaults
+    await this.state.setRemoteState(verified.entries as RemoteFileEntry[], deltaLink, scope, retainedFolders, {
+      bindPathOnlyAnchorsFromRemovedRemote: this.providerKeepsStableIdentity(),
+      confirmAbsentRemoteIds,
+    });
     this.isolatedMutationRecoveryPathCache = null;
   }
 
@@ -33224,7 +33343,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     );
     const deletedSet = new Set(deleted);
     for (const path of deleted) {
-      const parent = parentPathOf(path);
+      const parent = parentFolderPath(path);
       if (
         path !== ""
         && !changed.has(parent)
@@ -33363,7 +33482,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     }
     for (const file of this.state.remoteSnapshot) {
       const parentId = file.parentId
-        ?? (parentPathOf(file.path) || rootId);
+        ?? (parentFolderPath(file.path) || rootId);
       items.push({
         id: file.driveId,
         name: file.path.split("/").pop() ?? file.path,
@@ -33903,7 +34022,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
         this.vaultName,
         deltaLink,
       );
-      const projection = this.applyRemoteDelta(
+      const projection = await this.applyRemoteDelta(
         this.state.remoteSnapshot,
         this.state.remoteFolders,
         delta.value,
@@ -33911,6 +34030,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       );
       const entries = projection.entries;
       if (!this.canContinue(operationEpoch, result)) return { terminated: { entries, scope: currentScope } };
+      await yieldToHost(); // give the host a turn before the projection commit
       await persistRemoteProjection({
         entries,
         folders: projection.folders,
@@ -34059,7 +34179,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
         committedDeltaLink!,
       );
       if (!this.canContinue(operationEpoch, result)) return;
-      const projection = this.applyRemoteDelta(
+      const projection = await this.applyRemoteDelta(
         this.state.remoteSnapshot,
         this.state.remoteFolders,
         delta.value,
@@ -34273,10 +34393,10 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     const retainedPaths = new Set(retained.map((entry) => entry.path));
     const foldersWithChildren = new Set<string>();
     for (const entry of entries) {
-      let parent = parentPathOf(entry.path);
+      let parent = parentFolderPath(entry.path);
       while (parent) {
         foldersWithChildren.add(parent);
-        parent = parentPathOf(parent);
+        parent = parentFolderPath(parent);
       }
     }
     // A non-retained child folder is a child even when its whole subtree is
@@ -34289,10 +34409,10 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     // the next zero-plan round.
     for (const folder of folders) {
       if (retainedPaths.has(folder.path)) continue;
-      let parent = parentPathOf(folder.path);
+      let parent = parentFolderPath(folder.path);
       while (parent) {
         foldersWithChildren.add(parent);
-        parent = parentPathOf(parent);
+        parent = parentFolderPath(parent);
       }
     }
     const nextRetained: RetainedEmptyCollectionV1[] = [];
@@ -34315,26 +34435,46 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
 
   /**
    * B3a execution start: persist one device-local continuation record per
-   * decomposed folder rename before any target create runs. The planner reads
-   * them back next round and the settlement below consumes them.
+   * decomposed folder rename before any target create runs. The record carries
+   * the complete first-round member snapshot (an empty `[]` snapshot included);
+   * the planner reads it back next round and the settlement below consumes it.
+   * The plan's next wait is recorded here too, before any mutation: a first
+   * round that fails still leaves the conservative window in place.
+   * Returns false when the durable record could not be established, so the
+   * caller can defer the whole round before any mutation.
    */
   private async recordPathIdentityFolderMoveDecompositions(
     plan: SyncPlan,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const decompositions = plan.folderMoveDecompositions;
-    if (!decompositions || decompositions.length === 0) return;
+    if (!decompositions || decompositions.length === 0) return true;
     const state = this.state as {
       recordPendingPathIdentityFolderMove?: (input: {
         sourcePath: string;
         targetPath: string;
+        members?: NonNullable<
+          SyncPlan["folderMoveDecompositions"]
+        >[number]["members"];
+        notBefore?: number | null;
       }) => Promise<boolean>;
     };
-    if (typeof state.recordPendingPathIdentityFolderMove !== "function") return;
+    if (typeof state.recordPendingPathIdentityFolderMove !== "function") {
+      this.diag?.warn(
+        "state",
+        "folder move decomposition has no state writer; round cannot persist its snapshot",
+        { mutations: 0 },
+      );
+      return false;
+    }
     for (const entry of decompositions) {
       try {
         const recorded = await state.recordPendingPathIdentityFolderMove({
           sourcePath: entry.sourcePath,
           targetPath: entry.targetPath,
+          ...(entry.members !== undefined ? { members: entry.members } : {}),
+          ...(entry.notBefore !== undefined
+            ? { notBefore: entry.notBefore }
+            : {}),
         });
         if (!recorded) {
           this.diag?.warn(
@@ -34346,6 +34486,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
               mutations: 0,
             },
           );
+          return false;
         }
       } catch (error) {
         this.diag?.warn(
@@ -34358,8 +34499,10 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
             mutations: 0,
           },
         );
+        return false;
       }
     }
+    return true;
   }
 
   /**
@@ -34789,12 +34932,12 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     return counts;
   }
 
-  private applyRemoteDelta(
+  private async applyRemoteDelta(
     cachedEntries: RemoteFileEntry[],
     cachedFolders: RemoteFolderEntry[],
     changes: DriveItem[],
     filesRootId: string,
-  ): RemoteProjection {
+  ): Promise<RemoteProjection> {
     const syncableCachedEntries = cachedEntries.filter(
       (entry) => this.shouldIncludeRemotePath(entry.path),
     );
@@ -34804,9 +34947,13 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     const folderPathById = new Map<string, string>([[filesRootId, ""]]);
     const folderIdByPathKey = new Map<string, string>([[normalizeRemotePathKey(""), filesRootId]]);
     const foldersById = new Map<string, RemoteFolderEntry>();
+    await yieldToHost();
+    let processedFolders = 0;
     for (const folder of [...cachedFolders].sort(
       (left, right) => left.path.split("/").length - right.path.split("/").length,
     )) {
+      processedFolders += 1;
+      if (processedFolders % 512 === 0) await yieldToHost();
       const separator = folder.path.lastIndexOf("/");
       const expectedName = separator >= 0
         ? folder.path.slice(separator + 1)
@@ -34830,7 +34977,11 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       folderIdByPathKey.set(pathKey, folder.driveId);
       foldersById.set(folder.driveId, folder);
     }
+    await yieldToHost();
+    let processedEntries = 0;
     for (const entry of syncableCachedEntries) {
+      processedEntries += 1;
+      if (processedEntries % 512 === 0) await yieldToHost();
       const key = normalizeRemotePathKey(entry.path);
       const owner = driveIdByPathKey.get(key);
       if (owner && owner !== entry.driveId) {
@@ -34853,6 +35004,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
         folderIdByPathKey.set(folderKey, entry.parentId);
       }
     }
+    await yieldToHost();
     for (const [driveId, path] of folderPathById) {
       if (driveId === filesRootId || foldersById.has(driveId) || !path) continue;
       const separator = path.lastIndexOf("/");
@@ -34868,8 +35020,11 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     }
     const latestById = new Map<string, DriveItem>();
     for (const change of changes) latestById.set(change.id, change);
-
+    await yieldToHost();
+    let processedChanges = 0;
     for (const change of latestById.values()) {
+      processedChanges += 1;
+      if (processedChanges % 256 === 0) await yieldToHost();
       this.applyRemoteDeltaChange({
         change,
         byPath,
@@ -37999,12 +38154,12 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
   ): Promise<void> {
     const sink = this.deleteRequestTimingSink;
     if (!sink) {
-      await this.provider.deleteItem(this.vaultName, path, matchTag, driveItemId);
+      await this.provider.deleteItem(this.vaultName, path, matchTag, driveItemId, "file");
       return;
     }
     const startedAt = performance.now();
     try {
-      await this.provider.deleteItem(this.vaultName, path, matchTag, driveItemId);
+      await this.provider.deleteItem(this.vaultName, path, matchTag, driveItemId, "file");
     } finally {
       sink.push(performance.now() - startedAt);
     }
@@ -39371,7 +39526,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
         this.vaultName,
         path,
         restored.eTag ?? undefined,
-        restored.id,
+        restored.id, "file",
       );
       return true;
     } catch (error) {
@@ -39528,26 +39683,6 @@ function fileSizeForAction(
  */
 const CLOUD_ONLY_RECORDS_ISSUE_PATH = "";
 
-/**
- * Issue codes emitted by the folder/identity planners. Rows carrying one of
- * these are pure UI state derived from the fresh plan, so they can be retired
- * as soon as the plan stops producing them — even while a review gate holds.
- */
-const PLANNER_DERIVED_PENDING_ISSUE_CODES: ReadonlySet<  NonNullable<PendingIssue["issueCode"]>
-> = new Set([
-  "anchored-folder-missing-local",
-  "anchored-folder-missing-remote",
-  "identity-replacement-ambiguous",
-  "unanchored-shared-folder",
-  "folder-location-choice",
-  "local-rename-evidence-conflict",
-  "local-subtree-changed",
-  "remote-subtree-changed",
-  "target-occupied",
-  "parent-chain-incomplete",
-  "scope-crossing",
-]);
-
 /** Unified auth failure check — covers OneDrive token expiry and AuthModule
  *  errors, excluding transient refresh NetworkErrors: those keep the session
  *  logged in and retry later, so they must surface as ordinary failures, not
@@ -39589,34 +39724,6 @@ function isNetworkClassFailure(error: unknown): boolean {
   }
   return error instanceof RemoteError
     && (error.type === RemoteErrorType.NetworkError || error.statusCode === 408);
-}
-
-/**
- * A 429/509 that reached the executor: the client's request-level budget
- * (three attempts, Retry-After honored) is already spent, so the plan-level
- * upload pool is the next responder — it pauses the whole upload direction for
- * Retry-After and halves its concurrency.
- *
- * `null` means "not a rate limit"; `retryAfterSeconds` is `null` when the
- * response carried no usable header (the pool then uses its own fallback).
- */
-function throttleRetryAfter(
-  error: unknown,
-): { retryAfterSeconds: number | null } | null {
-  if (
-    !(error instanceof RemoteError)
-    || error.type !== RemoteErrorType.RateLimited
-  ) {
-    return null;
-  }
-  const retryAfter = error.retryAfterSeconds;
-  return {
-    retryAfterSeconds: retryAfter !== null
-      && Number.isFinite(retryAfter)
-      && retryAfter >= 0
-      ? retryAfter
-      : null,
-  };
 }
 
 /**
@@ -39835,11 +39942,6 @@ function folderSubtreeMemberMatchesDriveItem(
       || actual.file?.hashes?.quickXorHash === expected.quickXorHash);
 }
 
-function folderSubtreeLeafName(path: string): string {
-  const separator = path.lastIndexOf("/");
-  return separator >= 0 ? path.slice(separator + 1) : path;
-}
-
 function assertNeverMutationAction(action: never): never {
   throw new Error(`Unsupported mutation recovery action: ${String(action)}`);
 }
@@ -39863,11 +39965,6 @@ function folderDeleteCheckpoint(path: string, driveId: string): MutationCheckpoi
     folderDeletes: [{ path, driveId }],
     folderMoveHintRemovals: [driveId],
   };
-}
-
-function parentPathOf(path: string): string {
-  const index = path.lastIndexOf("/");
-  return index < 0 ? "" : path.slice(0, index);
 }
 
 function folderName(path: string): string {

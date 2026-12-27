@@ -24,7 +24,10 @@ export function markPlanDeferredByRecovery(plan: SyncPlan): void {
  *
  * 只处理本轮开始前就存在的记录：本轮新记下的续做记录仍须先得到执行机会。
  * 有移动、建夹、下载、冲突或延后触及任一路径的轮次都算有工作，不自动收尾
- * （包括临时失败）；planner 本轮没有接受该记录时也保留。
+ * （包括临时失败）；planner 本轮没有接受该记录时也保留。计划内
+ * `remainingMemberCount > 0` 表示本轮仍因批次上限留下了有合法移动的成员：
+ * 即使本轮没有产生任何动作（例如未来 pacing 暂缓），也不能当成“没有可做
+ * 动作”而清掉续做记录。
  */
 export function pathIdentityFolderMoveContinuationKeys(
   state: unknown,
@@ -51,10 +54,14 @@ export function selectStalledPathIdentityFolderMoveContinuations(input: {
   const { plan, pending, pendingBeforeRound } = input;
   if (pending.length === 0) return [];
   if (input.hasDeferredWork === true || recoveryDeferredPlans.has(plan)) return [];
-  const accepted = new Set(
-    (plan.folderMoveDecompositions ?? []).map(
-      (entry) => `${entry.sourcePath}\u0000${entry.targetPath}`,
-    ),
+  const accepted = new Map<
+    string,
+    NonNullable<SyncPlan["folderMoveDecompositions"]>[number]
+  >(
+    (plan.folderMoveDecompositions ?? []).map((entry) => [
+      `${entry.sourcePath}\u0000${entry.targetPath}`,
+      entry,
+    ]),
   );
   const itemPaths: string[] = [];
   for (const item of plan.items) {
@@ -63,7 +70,12 @@ export function selectStalledPathIdentityFolderMoveContinuations(input: {
   const stalled: PendingPathIdentityFolderMoveV1[] = [];
   for (const entry of pending) {
     const key = `${entry.sourcePath}\u0000${entry.targetPath}`;
-    if (!pendingBeforeRound.has(key) || !accepted.has(key)) continue;
+    const decomposition = accepted.get(key);
+    if (!pendingBeforeRound.has(key) || !decomposition) continue;
+    if ((decomposition.remainingMemberCount ?? 0) > 0) continue;
+    // A future Retry-After wait still owns this root: the target may not even
+    // exist yet, so a blocked wait round is not a zero-work completion.
+    if (decomposition.notBefore != null) continue;
     const hasWork = itemPaths.some((path) =>
       isAtOrBelowPath(path, entry.sourcePath)
       || isAtOrBelowPath(path, entry.targetPath));

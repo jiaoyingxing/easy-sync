@@ -1,3 +1,4 @@
+import { isRecord } from "../obsidian-compat";
 import { stableHash64 } from "./sync-idle-observation";
 import {
   sameCanonicalPlanIdentityV2,
@@ -89,10 +90,6 @@ const FILE_DECISION_PATH_FACT_VERSION = "local-delete-decision-path-v2";
 const FOLDER_DECISION_PATH_FACT_VERSION = "local-folder-delete-decision-path-v1";
 const FILE_RECORD_TOKEN_PREFIX = "local-delete:";
 const FOLDER_RECORD_TOKEN_PREFIX = "local-folder-delete:";
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function isDecisionScope(value: unknown): value is SyncDecisionToken["scope"] {
   return isRecord(value)

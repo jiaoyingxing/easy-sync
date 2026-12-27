@@ -4,7 +4,7 @@ import {
   hostPlatformFacts,
   type HostPlatformFacts,
 } from "../obsidian-compat";
-import { toStrictUtf8Bytes } from "./ancestor-store-v2";
+import { sameBytes, toStrictUtf8Bytes } from "./ancestor-store-v2";
 
 export const EASY_SYNC_RECOVERY_SUFFIX = ".easy-sync-recovery";
 
@@ -331,13 +331,6 @@ function isStrictPrefixOf(candidate: ArrayBuffer, content: ArrayBuffer): boolean
   const left = new Uint8Array(candidate);
   const right = new Uint8Array(content);
   return left.every((value, index) => value === right[index]);
-}
-
-function sameBytes(left: ArrayBuffer, right: ArrayBuffer): boolean {
-  if (left.byteLength !== right.byteLength) return false;
-  const a = new Uint8Array(left);
-  const b = new Uint8Array(right);
-  return a.every((value, index) => value === b[index]);
 }
 
 function canonicalUtf8Text(content: ArrayBuffer): string | null {

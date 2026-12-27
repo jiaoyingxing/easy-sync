@@ -1,5 +1,5 @@
 import { SIGNIFICANT_THROUGHPUT_DROP_RATIO } from "./transfer-throughput-threshold";
-import { RemoteError } from "../remote/errors";
+import { RemoteError, RemoteErrorType } from "../remote/errors";
 
 export const ADAPTIVE_UPLOAD_MAX_BYTES = 8 * 1024 * 1024;
 export const DESKTOP_UPLOAD_MAX_CONCURRENCY = 8;
@@ -42,6 +42,41 @@ export function largeUploadConcurrency(isMobile: boolean): number {
     : LARGE_UPLOAD_CONCURRENCY_DESKTOP;
 }
 
+/**
+ * Upload-pool Retry-After feedback from one failed file.
+ *
+ * A 429/509 that reached the executor: the client's request-level budget is
+ * already spent, so the plan-level upload pool pauses the whole direction
+ * (without a header it uses its own fallback) and halves its concurrency.
+ * A non-rate-limit 5xx (such as 503) pauses only when the server supplied a
+ * positive Retry-After (lightweight S1 hands long waits here). `null` means
+ * this failure is not a direction-wide throttle.
+ */
+export function throttleRetryAfter(
+  error: unknown,
+): { retryAfterSeconds: number | null } | null {
+  if (!(error instanceof RemoteError)) return null;
+  const retryAfter = error.retryAfterSeconds;
+  if (error.type === RemoteErrorType.RateLimited) {
+    return {
+      retryAfterSeconds: retryAfter !== null
+        && Number.isFinite(retryAfter)
+        && retryAfter >= 0
+        ? retryAfter
+        : null,
+    };
+  }
+  if (
+    error.type === RemoteErrorType.ServerError
+    && retryAfter !== null
+    && Number.isFinite(retryAfter)
+    && retryAfter > 0
+  ) {
+    return { retryAfterSeconds: retryAfter };
+  }
+  return null;
+}
+
 /** Why the pool's concurrency changed. `ramp-up` and `regression` are the
  *  AIMD steps; `throttle` is the 429/509 response (halve + global pause). */
 type UploadConcurrencyChangeReason = "ramp-up" | "regression" | "throttle";
@@ -61,54 +96,35 @@ type UploadConcurrencyChangeCause =
  *  down inside the new round. */
 interface UploadConcurrencyPolicyOptions {
   initialConcurrency?: number;
-  /** Per-provider ceiling, clamped into the platform range. Path-identity
-   *  WebDAV servers (no stable object IDs) measured 3 concurrent tiny PUTs as
-   *  the safe sweet spot; the default platform ceiling still applies to
-   *  stable-ID providers. */
+  /** Per-provider ceiling, clamped into the platform range. */
   maxConcurrency?: number;
 }
 
 /**
- * Path-identity providers (WebDAV/S3) start at three and may climb to five.
- *
- * Measured 2026-11-29 against OpenList + Quark: 1 upload = 3.21 s/file,
- * 2 = 1.40 s, 3 = 0.95 s, 4 = 1.06 s. Three is therefore the safe starting
- * depth. The ceiling is five because the 2026-12-02 Jianguoyun run and
- * Remotely Save's five-way pool both completed without throttling; the AIMD
- * ramp only climbs after measured healthy windows, and any 429/509 halves the
- * depth again. This option only sets the starting depth and ceiling —
- * throttle halving and genuine failure streaks still step down.
+ * 平台通用上传并发选项：桌面 2→8、手机 1→3 的默认档由 UploadConcurrencyPolicy
+ * 自己给出，这里只透传跨轮记忆的起点。不给任何服务器身份留专用默认。
  */
-export const PATH_IDENTITY_UPLOAD_INITIAL_CONCURRENCY = 3;
-export const PATH_IDENTITY_UPLOAD_MAX_CONCURRENCY = 5;
-
 export function buildUploadConcurrencyOptions(
-  stableIdentity: boolean,
   remembered: number | undefined,
 ): UploadConcurrencyPolicyOptions {
-  if (stableIdentity) {
-    return remembered === undefined
-      ? {}
-      : { initialConcurrency: remembered };
-  }
-  return {
-    initialConcurrency: remembered ?? PATH_IDENTITY_UPLOAD_INITIAL_CONCURRENCY,
-    maxConcurrency: PATH_IDENTITY_UPLOAD_MAX_CONCURRENCY,
-  };
+  return remembered === undefined ? {} : { initialConcurrency: remembered };
 }
 
 /**
  * A settled PUT failure that says nothing about how many uploads the link can
- * sustain. 409/412 are file-level conflicts; 500 is the gateway's own
- * create-race (OpenList can answer 500 after the object was written). These
- * must not lower the pool — the executor already retries/observes them, and
- * treating them as congestion is what kept the first sync at one upload.
+ * sustain. 409/412 are file-level conflicts for every provider. Stable-identity
+ * providers keep the legacy rule that 500 is a gateway create-race and must
+ * not lower the pool (OneDrive zero-regression); path-identity servers treat
+ * 500 as a real failure that may lower concurrency.
  */
-export function isConcurrencyNeutralUploadFailure(error: unknown): boolean {
-  return error instanceof RemoteError
-    && (error.statusCode === 409
-      || error.statusCode === 412
-      || error.statusCode === 500);
+export function isConcurrencyNeutralUploadFailure(
+  error: unknown,
+  stableIdentity = false,
+): boolean {
+  if (!(error instanceof RemoteError)) return false;
+  return error.statusCode === 409
+    || error.statusCode === 412
+    || (stableIdentity && error.statusCode === 500);
 }
 
 export interface UploadConcurrencyChange {
@@ -192,7 +208,7 @@ export class UploadConcurrencyPolicy {
   private pausedUntilMs = 0;
 
   constructor(
-    private readonly mobile: boolean,
+    mobile: boolean,
     options: UploadConcurrencyPolicyOptions = {},
   ) {
     const platformMax = mobile

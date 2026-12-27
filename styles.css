@@ -1349,7 +1349,8 @@ body.is-mobile.is-phone.has-native-chrome
 /* 空闲居中态 ↔ 顶部状态切换时给持久视图容器一次入场；去程与回程用不同
    动画名，方向切换必能重新触发，后续状态重建不会替换或打断动画（去程从下
    往上浮入顶部，回程从上往下落进居中位；只动 opacity/transform，合成层完成，
-   不触发布局、不占常驻定时器）。 */
+   不触发布局、不占常驻定时器）。速度胶囊挂在动画根之外，不随状态区淡入或
+   位移，保持原有显隐与锚定逻辑。 */
 body.is-mobile.is-phone.has-native-chrome
   .view-content.easy-sync-view.is-idle-shift {
   animation: easy-sync-view-shift-in 280ms cubic-bezier(.22, 1, .36, 1);
@@ -1554,10 +1555,6 @@ body.is-mobile.is-phone.has-native-chrome
   min-width: 0;
   margin: 0;
   overflow-wrap: anywhere;
-}
-
-.easy-sync-recovery-path {
-  font-family: var(--font-monospace);
 }
 
 .easy-sync-tree-status-icon,

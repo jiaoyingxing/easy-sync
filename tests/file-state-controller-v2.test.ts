@@ -76,6 +76,27 @@ const baseB: BaseFileEntry = {
   eTag: remoteB.eTag,
 };
 
+/** Committed snapshot with a matching remote file and only a path identity. */
+function pathOnlyAnchorEnvelope(): SyncStateEnvelopeV2 {
+  const remoteState = replaceRemoteStateEnvelopeV2(emptyEnvelope(), {
+    entries: [remoteA],
+    folders: [folder],
+    deltaLink: "delta-1",
+    scope,
+    committedAt: 2,
+  });
+  const withBase = replaceBaseStateEnvelopeV2(remoteState, [baseA], 3);
+  const pathOnly = structuredClone(withBase);
+  const anchorId = Object.keys(pathOnly.anchors.byAnchorId)[0];
+  const anchor = pathOnly.anchors.byAnchorId[anchorId];
+  delete pathOnly.anchors.byAnchorId[anchorId];
+  anchor.anchorId = `file-path:${anchor.lastPath}`;
+  delete anchor.remoteId;
+  pathOnly.anchors.byAnchorId[anchor.anchorId] = anchor;
+  pathOnly.meta = { ...pathOnly.meta, commitSeq: 4, committedAt: 4 };
+  return pathOnly;
+}
+
 describe("V2 file-state controller", () => {
   it("replaces and projects the complete remote identity state without volatile URLs", () => {
     const initial = emptyEnvelope();
@@ -332,5 +353,84 @@ describe("V2 file-state controller", () => {
   it("refuses to invent a base identity not present in remote state or prior anchors", () => {
     expect(() => replaceBaseStateEnvelopeV2(emptyEnvelope(), [baseA]))
       .toThrow("no remote identity");
+  });
+
+  it("binds path-only anchors from removed remote entries only when the replacement hook is enabled", () => {
+    const pathOnly = pathOnlyAnchorEnvelope();
+
+    const withoutHook = replaceRemoteStateEnvelopeV2(pathOnly, {
+      entries: [],
+      folders: [folder],
+      deltaLink: "delta-2",
+      scope,
+      committedAt: 9,
+    });
+    expect(
+      Object.values(withoutHook.anchors.byAnchorId)[0].remoteId,
+    ).toBeUndefined();
+
+    const bound = replaceRemoteStateEnvelopeV2(pathOnly, {
+      entries: [],
+      folders: [folder],
+      deltaLink: "delta-2",
+      scope,
+      committedAt: 9,
+      bindPathOnlyAnchorsFromRemovedRemote: true,
+      confirmedAbsentRemoteIds: new Set([remoteA.driveId]),
+    });
+    expect(bound.remoteIndex.itemsById[remoteA.driveId]).toBeUndefined();
+    expect(Object.values(bound.anchors.byAnchorId)).toEqual([
+      expect.objectContaining({
+        remoteId: remoteA.driveId,
+        remoteETag: remoteA.eTag,
+        remoteCTag: remoteA.cTag,
+        confirmedAt: 9,
+        confirmedBy: "equal-read",
+      }),
+    ]);
+    expect(projectStatePathViewV2(bound).baseEntries).toEqual([baseA]);
+
+    const replay = replaceRemoteStateEnvelopeV2(bound, {
+      entries: [],
+      folders: [folder],
+      deltaLink: "delta-2",
+      scope,
+      committedAt: 10,
+      bindPathOnlyAnchorsFromRemovedRemote: true,
+      confirmedAbsentRemoteIds: new Set([remoteA.driveId]),
+    });
+    expect(replay).toBe(bound);
+  });
+
+  it("does not bind without a live proof and leaves an old file id reused by a folder untouched", () => {
+    const pathOnly = pathOnlyAnchorEnvelope();
+    const unconfirmed = replaceRemoteStateEnvelopeV2(pathOnly, {
+      entries: [],
+      folders: [folder],
+      deltaLink: "delta-2",
+      scope,
+      committedAt: 9,
+      bindPathOnlyAnchorsFromRemovedRemote: true,
+    });
+    expect(Object.values(unconfirmed.anchors.byAnchorId)[0].remoteId)
+      .toBeUndefined();
+
+    const reusedIdFolder: RemoteFolderEntry = {
+      path: "Archive",
+      driveId: remoteA.driveId,
+      parentId: scope.filesRootId,
+      name: "Archive",
+    };
+    const next = replaceRemoteStateEnvelopeV2(pathOnly, {
+      entries: [],
+      folders: [folder, reusedIdFolder],
+      deltaLink: "delta-2",
+      scope,
+      committedAt: 9,
+      bindPathOnlyAnchorsFromRemovedRemote: true,
+      confirmedAbsentRemoteIds: new Set([remoteA.driveId]),
+    });
+    expect(next.remoteIndex.itemsById[remoteA.driveId]?.kind).toBe("folder");
+    expect(Object.values(next.anchors.byAnchorId)[0].remoteId).toBeUndefined();
   });
 });

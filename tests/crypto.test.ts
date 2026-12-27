@@ -1,5 +1,10 @@
-import { describe, expect, it } from "vitest";
-import { quickXorHashBase64, sha256Hex } from "../src/crypto";
+import { describe, expect, it, vi } from "vitest";
+import { createHash } from "node:crypto";
+import {
+  quickXorHashBase64,
+  quickXorHashBase64Async,
+  sha256Hex,
+} from "../src/crypto";
 
 const UTF8_VECTORS = [
   ["", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"],
@@ -17,6 +22,41 @@ describe("shared SHA-256 primitive", () => {
     expect(await sha256Hex(new Uint8Array([0, 1, 2, 255]).buffer)).toBe(
       "3d1f57c984978ef98a18378c8166c1cb8ede02c03eeb6aee7e2f121dfeee3e56",
     );
+  });
+
+  it("chunked async SHA-256 matches WebCrypto and yields for large payloads", async () => {
+    const small = new Uint8Array([1, 2, 3, 4]).buffer;
+    let smallYields = 0;
+    expect(await sha256Hex(small, async () => {
+      smallYields += 1;
+    })).toBe(await sha256Hex(small));
+    expect(smallYields).toBe(0);
+
+    const size = 2 * 1024 * 1024 + 64 * 1024;
+    const large = new Uint8Array(size);
+    for (let index = 0; index < size; index += 1) {
+      large[index] = (index * 17 + 3) & 0xff;
+    }
+    let now = 0;
+    const spy = vi.spyOn(performance, "now").mockImplementation(() => {
+      now += 10;
+      return now;
+    });
+    try {
+      let largeYields = 0;
+      const chunked = await sha256Hex(large.buffer, async () => {
+        largeYields += 1;
+        await Promise.resolve();
+      });
+      expect(chunked).toBe(await sha256Hex(large.buffer));
+      // 独立预言机：Node 的 SHA-256 实现，而不是同一个生产函数。
+      expect(chunked).toBe(
+        createHash("sha256").update(new Uint8Array(large.buffer)).digest("hex"),
+      );
+      expect(largeYields).toBeGreaterThan(0);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
 
@@ -73,6 +113,7 @@ describe("OneDrive QuickXor primitive", () => {
       0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
       15, 16, 17, 19, 20, 21, 39, 40, 41, 63, 64, 65,
       159, 160, 161, 175, 176, 177, 255, 256, 257, 1000, 4096,
+      300_001,
     ];
     for (const size of sizes) {
       for (const seed of [1, 37, 255]) {
@@ -85,5 +126,46 @@ describe("OneDrive QuickXor primitive", () => {
         );
       }
     }
+  });
+
+  it("async chunked QuickXor matches the sync result and yields on large buffers", async () => {
+    const sizes = [
+      0,
+      1,
+      4096,
+      256 * 1024 - 8,
+      256 * 1024,
+      256 * 1024 + 8,
+      600 * 1024,
+    ];
+    for (const size of sizes) {
+      const bytes = new Uint8Array(size);
+      for (let index = 0; index < size; index += 1) {
+        bytes[index] = (index * 31 + size) & 0xff;
+      }
+      let now = 0;
+      const spy = vi.spyOn(performance, "now").mockImplementation(() => {
+        now += 10;
+        return now;
+      });
+      try {
+        let yieldCalls = 0;
+        const asyncHash = await quickXorHashBase64Async(
+          bytes.buffer,
+          async () => {
+            yieldCalls += 1;
+            await Promise.resolve();
+          },
+        );
+        expect(asyncHash).toBe(quickXorHashBase64(bytes.buffer));
+        if (size >= 512 * 1024) expect(yieldCalls).toBeGreaterThan(0);
+      } finally {
+        spy.mockRestore();
+      }
+    }
+    // 默认让出宿主：调用方不传第二个参数也能编译并得到同一结果。
+    expect(
+      await quickXorHashBase64Async(new Uint8Array([1, 2, 3]).buffer),
+    ).toBe(quickXorHashBase64(new Uint8Array([1, 2, 3]).buffer));
   });
 });

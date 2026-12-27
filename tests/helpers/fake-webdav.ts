@@ -151,7 +151,7 @@ export class FakeWebDavServer {
   private readonly locks = new Map<string, string>();
   private lockSequence = 0;
   /** Test-only forced MOVE failures keyed by decoded source path. */
-  private readonly moveFailures = new Map<string, number>();
+  private readonly moveFailures = new Map<string, { status: number; headers: Record<string, string> }>();
   private readonly sockets = new Set<Socket>();
   private profiles = new Set<FakeWebDavProfile>();
   private server: Server | null = null;
@@ -213,8 +213,8 @@ export class FakeWebDavServer {
   }
 
   /** Test-only: every MOVE from `path` answers `status` until cleared. */
-  failMoveFor(path: string, status = 409): void {
-    this.moveFailures.set(normalizePath(path), status);
+  failMoveFor(path: string, status = 409, headers: Record<string, string> = {}): void {
+    this.moveFailures.set(normalizePath(path), { status, headers });
   }
 
   clearMoveFailures(): void {
@@ -674,7 +674,7 @@ export class FakeWebDavServer {
     }
     const forcedFailure = this.moveFailures.get(record.decodedPath);
     if (forcedFailure !== undefined) {
-      this.respond(response, record, forcedFailure);
+      this.respond(response, record, forcedFailure.status, forcedFailure.headers);
       return;
     }
     const source = this.resources.get(record.decodedPath);

@@ -44,14 +44,19 @@ import {
   type XmlElement,
 } from "../xml";
 import { normalizeWebDavPathSyntax } from "./webdav-path-normalize";
+import { runWebDavProbeEncodingChecks } from "./webdav-probe-encoding";
 import {
+  normalizeWebDavETag,
   tryWebDavConditionalDelete,
   tryWebDavConditionalUpdate,
+  tryWebDavDateConditionalUpdate,
+  tryWebDavEtagTracksContent,
   tryWebDavLockDelete,
   tryWebDavLockMove,
   tryWebDavLockUpdate,
   type WebDavLockMoveProbeIo,
   type WebDavLockProbeIo,
+  type WebDavValidationState,
 } from "./webdav-lock";
 
 /** 探针配置／安全边界不满足；发出任何请求之前抛出。 */
@@ -357,7 +362,7 @@ export function parseWebDavMultiStatus(
       path: decodeWebDavHref(href, baseUrl),
       status,
       isCollection: resourceType !== null && findChild(resourceType, "collection") !== null,
-      eTag: props ? childText(props, "getetag") : null,
+      eTag: normalizeWebDavETag(props ? childText(props, "getetag") : null),
       contentLength: Number.isFinite(contentLength) ? contentLength : null,
       lastModified: props ? childText(props, "getlastmodified") : null,
       displayName: props ? childText(props, "displayname") : null,
@@ -401,8 +406,10 @@ function webdavMaxSinglePutBytes(
 
 /**
  * 14 位能力的 fail-closed 基线：静态事实写死，条件位全部 false，等探针在
- * 真实响应上逐项改为 true。`rangeDownload` 保持 false：真实坚果云 Range GET
- * 返回 206，但执行器目前没有消费 Range 的下载/续传路径，等 B2b 接上再打开。
+ * 真实响应上逐项改为 true。`rangeDownload` 保持 false 表示“通用探针未证明
+ * 服务端返回 206＋Content-Range”，不是断言服务器不支持：WebDAV 桌面大文件的
+ * 续传走 `resumableDownload` 组的 Range 路径，200 整包回落、206 头不符拒绝，
+ * 该路径不以这个能力位为门槛；诊断读到 false 只说明“未由探针证明”。
  */
 export function webdavCapabilities(
   platform: WebDavPlatform = "desktop",
@@ -455,6 +462,16 @@ export interface WebDavProtocolFacts {
   readonly head: boolean;
   readonly etagPresent: boolean;
   readonly weakETag: boolean;
+  /**
+   * 探针证明「强 ETag 随内容变化」：只有它为 true，ETag 相等才能当「内容
+   * 未变」的证据（版本令牌）。常量 ETag、改写不落盘或无法证明时恒为 false；
+   * 客户端因此不得在删除降级路径里用 ETag 比较代替原子条件。
+   */
+  readonly etagTracksContent: boolean;
+  /** 探针观察到 2xx PUT 真的替换了内容（落盘）；false＝未证明或服务器假成功。 */
+  readonly writesLand: boolean;
+  /** 探针证明 MOVE 真的搬迁了对象（源消失且目标出现）；仅「无 MOVE」或假成功时 false。 */
+  readonly moveWorks: boolean;
   /** 目标已存在时 `MOVE`＋`Overwrite: F` 返回 412 或 409，且目标字节未被改。 */
   readonly moveOverwriteReject: boolean;
   /** `MOVE` Destination 对六类字符的编码往返；MOVE 不可用时为 false。 */
@@ -534,7 +551,7 @@ export interface WebDavProbeResult {
 /**
  * 画像 schema 版本；结构变化时递增。旧版本文件一律按「没有缓存」处理。
  */
-export const WEBDAV_CAPABILITY_PROFILE_VERSION = 3;
+export const WEBDAV_CAPABILITY_PROFILE_VERSION = 5;
 
 /**
  * 一台服务器（身份＝origin＋根路径＋用户名）的能力画像。
@@ -746,6 +763,9 @@ function parseProfileProtocolFacts(
     "head",
     "etagPresent",
     "weakETag",
+    "etagTracksContent",
+    "writesLand",
+    "moveWorks",
     "moveOverwriteReject",
     "moveDestinationEncoding",
     "mkcolSingleLevel",
@@ -922,6 +942,12 @@ interface WebDavProbeConfig {
    * 时只跑安全子集复核（mini-probe）；否则跑完整探针。
    */
   readonly cachedProfile?: WebDavCapabilityProfile | null;
+  /**
+   * 轻量档（DECISIONS 2026-12-26.04 S3）：画像身份／版本／平台匹配且未过期时
+   * 直接复用画像，不再每次连接跑安全子集复核；仅首次、运行反证或手动测试
+   * 连接时重探。
+   */
+  readonly trustCachedProfile?: boolean;
   /** 插件版本；参与画像校验。缺省空串（只与同样缺省的调用方匹配）。 */
   readonly pluginVersion?: string;
   /**
@@ -931,7 +957,7 @@ interface WebDavProbeConfig {
   readonly onStage?: (stage: WebDavProbeStage) => void;
 }
 
-interface ProbeState {
+export interface ProbeState {
   anonymousRejected: boolean;
   rootReadable: boolean;
   depthZero: boolean;
@@ -946,6 +972,12 @@ interface ProbeState {
   lockMove: boolean;
   etagPresent: boolean;
   weakETag: boolean;
+  /** ETag 随内容变已被证明（更新后观察或改写直接观测）；否则 false。 */
+  etagTracksContent: boolean;
+  /** 无条件/条件 PUT 2xx 后字节真的变成新内容；未证明或假成功时 false。 */
+  writesLand: boolean;
+  /** MOVE 真的搬迁了对象（源消失且目标出现）。 */
+  moveWorks: boolean;
   serverSideMove: boolean;
   moveSupported: boolean;
   moveOverwriteReject: boolean;
@@ -954,7 +986,7 @@ interface ProbeState {
   pathEncodingRoundTrip: boolean;
 }
 
-interface ProbeContext {
+export interface ProbeContext {
   readonly baseUrl: string;
   readonly rootPath: string;
   readonly authorization: string;
@@ -976,7 +1008,7 @@ interface ProbeContext {
   readonly now: () => Date;
 }
 
-interface PropfindResult {
+export interface PropfindResult {
   readonly response: WebDavHttpResponse;
   readonly entries: WebDavMultiStatusEntry[];
   readonly error: string | null;
@@ -995,15 +1027,7 @@ const FIRST_BODY = "easysync-webdav-probe-v1";
 const COLLISION_BODY = "easysync-webdav-probe-collision";
 const MOVE_SOURCE_BODY = "easysync-webdav-probe-move-source";
 const MOVE_TARGET_BODY = "easysync-webdav-probe-move-target";
-const DATE_STALE_BODY = "easysync-webdav-probe-date-stale";
-const DATE_FRESH_BODY = "easysync-webdav-probe-date-fresh";
 const PROBE_REQUEST_DEADLINE_MS = 30_000;
-/**
- * If-Unmodified-Since 只有 HTTP-date 的秒级精度。使用旧 Last-Modified 当条件
- * 之前先等过它所在的那一秒，重新读到的 ETag/Last-Modified 仍与期望一致，之后
- * 任何新写入的时间戳才会严格晚于条件值。客户端写入与探针共用同一常数。
- */
-export const WEBDAV_DATE_PRECONDITION_SETTLE_MS = 1_100;
 
 /**
  * 逐会话探针。任何一步失败都只降级对应能力并留下 observation，不中断整组；
@@ -1062,6 +1086,20 @@ export async function probeWebDavCapabilities(
     ? config.cachedProfile ?? null
     : null;
   if (cached) {
+    if (config.trustCachedProfile === true) {
+      record(ctx, "profile:trusted-cache", "reuse the matched capability profile without re-verification", "trusted cache", true);
+      return {
+        capabilities: cached.capabilities,
+        protocolFacts: cached.protocolFacts,
+        security: cached.security,
+        observations: [...ctx.observations],
+        probedAt: cached.probedAt,
+        uncertainCapabilities: [],
+        inconclusive: false,
+        profile: cached,
+        profileMode: "cached",
+      };
+    }
     // 复用路径只跑安全子集（五项安全位，约 24 次请求）。它**不是**完整流程
     // 的子集编号：如果沿用 1/6→6/6，用户会看到「1/6」立刻跳到「6/6」，
     // 像是跳步或漏测。所以这里报独立的复用阶段，由界面翻成「正在复核上次
@@ -1128,6 +1166,9 @@ async function probeFullCapabilities(
     lockMove: false,
     etagPresent: false,
     weakETag: false,
+    etagTracksContent: false,
+    writesLand: false,
+    moveWorks: false,
     serverSideMove: false,
     moveSupported: false,
     moveOverwriteReject: false,
@@ -1181,6 +1222,9 @@ async function probeFullCapabilities(
     head: state.head,
     etagPresent: state.etagPresent,
     weakETag: state.weakETag,
+    etagTracksContent: state.etagTracksContent,
+    writesLand: state.writesLand,
+    moveWorks: state.moveWorks,
     moveOverwriteReject: state.moveOverwriteReject,
     moveDestinationEncoding: state.moveDestinationEncoding,
     mkcolSingleLevel: state.mkcolSingleLevel,
@@ -1239,6 +1283,10 @@ interface SafetyProbeState {
   weakETag: boolean;
   /** null＝没有强 ETag，无法观测内容变化是否换 ETag。 */
   etagChangesWithContent: boolean | null;
+  /** 2xx PUT 真的把内容换掉（条件更新回读或无条件改写观测）；否则 false。 */
+  writesLand: boolean;
+  /** MOVE 真的搬迁了对象；无 MOVE / 假成功时 false。 */
+  moveWorks: boolean;
   /**
    * 服务端移动 + 拒绝覆盖（2026-11-29 修正）。
    *
@@ -1289,6 +1337,8 @@ async function probeSafetySubset(
     etagPresent: false,
     weakETag: false,
     etagChangesWithContent: null,
+    writesLand: false,
+    moveWorks: false,
     movedOverwriteRejected: false,
     moveSupported: false,
     conditionalDelete: false,
@@ -1371,6 +1421,10 @@ async function probeSafetySubset(
     rootReadable: true,
     etagPresent: state.etagPresent,
     weakETag: state.weakETag,
+    // 安全事实：缓存路径同样来自本次实测，不取画像里的旧值。
+    etagTracksContent: state.etagChangesWithContent === true,
+    writesLand: state.writesLand,
+    moveWorks: state.moveWorks,
     // 移动拒绝覆盖本次也实测了（与 serverSideMove 同一次 MOVE）。
     moveOverwriteReject: state.movedOverwriteRejected,
     updateStrategy: state.updateStrategy,
@@ -1416,6 +1470,15 @@ function safetySubsetMismatch(
   }
   if (facts.weakETag !== state.weakETag) {
     return `weakETag ${facts.weakETag} -> ${state.weakETag}`;
+  }
+  if (facts.etagTracksContent !== (state.etagChangesWithContent === true)) {
+    return `etagTracksContent ${facts.etagTracksContent} -> ${state.etagChangesWithContent === true}`;
+  }
+  if (facts.writesLand !== state.writesLand) {
+    return `writesLand ${facts.writesLand} -> ${state.writesLand}`;
+  }
+  if (facts.moveWorks !== state.moveWorks) {
+    return `moveWorks ${facts.moveWorks} -> ${state.moveWorks}`;
   }
   if (capabilities.conditionalCreate !== state.conditionalCreate) {
     return `conditionalCreate ${capabilities.conditionalCreate} -> ${state.conditionalCreate}`;
@@ -1513,6 +1576,9 @@ async function runSafetyChecks(
       baseETag === null ? "missing" : `weak ETag ${baseETag}`,
       false,
     );
+    // 没有可用的强 ETag 也要观测 2xx PUT 是否真落盘：轻量档 best-effort
+    // 写不再靠 ETag 证明成功，服务器若假成功必须在写前就知道。
+    state.writesLand = await observeWriteLanding(ctx);
     // 「条件更新不可用」是确定结论，但**移动与删除还没测**。这两项与 ETag
     // 强度无关（移动靠 Overwrite: F），不能因为提前返回就当成不支持——
     // 那会让弱 ETag 服务器被误判成「无法安全新建文件」。
@@ -1535,6 +1601,7 @@ async function runSafetyChecks(
   }
   state.conditionalUpdate = ifMatchUpdate.applied;
   state.updateStrategy = ifMatchUpdate.applied ? "if-match" : "none";
+  if (ifMatchUpdate.applied) state.writesLand = true;
 
   // 只认 RFC 4918 If 头的服务器：与完整探针走同一条回退路径。
   if (!state.conditionalUpdate) {
@@ -1545,6 +1612,7 @@ async function runSafetyChecks(
       const ifUpdate = await tryConditionalUpdate(ctx, basePath, "If", fallbackETag);
       state.conditionalUpdate = ifUpdate.applied;
       if (ifUpdate.applied) state.updateStrategy = "webdav-if";
+      if (ifUpdate.applied) state.writesLand = true;
       record(
         ctx,
         "safety:update-rfc4918-if",
@@ -1559,6 +1627,7 @@ async function runSafetyChecks(
     const lockUpdate = await tryLockConditionalUpdate(ctx, basePath);
     state.conditionalUpdate = lockUpdate.applied;
     if (lockUpdate.applied) state.updateStrategy = "lock";
+    if (lockUpdate.applied) state.writesLand = true;
     record(
       ctx,
       "safety:update-lock",
@@ -1569,9 +1638,10 @@ async function runSafetyChecks(
   }
 
   if (!state.conditionalUpdate && !ctx.transientFailure) {
-    const dateUpdate = await tryDateConditionalUpdate(ctx, basePath);
+    const dateUpdate = await tryWebDavDateConditionalUpdate(webDavLockProbeIo(ctx, basePath));
     state.conditionalUpdate = dateUpdate.applied;
     if (dateUpdate.applied) state.updateStrategy = "if-unmodified-since";
+    if (dateUpdate.applied) state.writesLand = true;
     record(
       ctx,
       "safety:update-date",
@@ -1644,6 +1714,7 @@ async function runSafetyMoveCheck(
     // 探针文件都建不出来＝这一步没测成，不是「不支持」。不标 checked。
     state.moveSupported = false;
     state.movedOverwriteRejected = false;
+    state.moveWorks = false;
     record(ctx, "safety:move-setup", "2xx for the MOVE source PUT", `HTTP ${sourcePut.status}`, false);
     return;
   }
@@ -1656,6 +1727,7 @@ async function runSafetyMoveCheck(
   if (!isSuccess(targetPut.status)) {
     state.moveSupported = false;
     state.movedOverwriteRejected = false;
+    state.moveWorks = false;
     record(ctx, "safety:move-setup", "2xx for the MOVE target PUT", `HTTP ${targetPut.status}`, false);
     return;
   }
@@ -1679,10 +1751,17 @@ async function runSafetyMoveCheck(
     // 服务器忽略了 Overwrite: F——目标被改写。`serverSideMove` 在本仓的语义是
     // 「MOVE 可用**且**拒绝覆盖被证实」（完整探针同样把两者绑在一起，见
     // `runMoveChecks`），因为它是 `createFile` 的「安全新建」原语：只证明能
-    // 移动、不证明不覆盖，就不足以安全地新建文件。所以这里判不支持。
+    // 移动、不证明不覆盖，就不足以安全地新建文件。所以这里判不支持；但轻量档
+    // 仍要知道 MOVE 是否真的搬迁对象，用源消失＋目标字节确认。
     state.movedOverwriteRejected = false;
     state.moveSupported = false;
     state.moveChecked = true;
+    removeCreated(ctx, sourcePath);
+    const targetRead = await send(ctx, "GET", targetPath);
+    const targetMoved = targetRead.status === 200
+      && textBody(targetRead) === MOVE_SOURCE_BODY;
+    const sourceAbsent = await isResourceAbsent(ctx, sourcePath);
+    state.moveWorks = targetMoved && sourceAbsent;
     record(
       ctx,
       "safety:move-overwrite",
@@ -1690,11 +1769,20 @@ async function runSafetyMoveCheck(
       `HTTP ${blocked.status}; Overwrite: F was ignored`,
       false,
     );
-    removeCreated(ctx, sourcePath);
+    record(
+      ctx,
+      "safety:move-applied",
+      "2xx, source absent and destination present",
+      `HTTP ${blocked.status}; source ${sourceAbsent ? "absent" : "still present"}; destination ${
+        targetMoved ? "present" : "missing"
+      }`,
+      state.moveWorks,
+    );
     return;
   } else {
     state.movedOverwriteRejected = false;
     state.moveSupported = false;
+    state.moveWorks = false;
     state.moveChecked = true;
     record(
       ctx,
@@ -1705,13 +1793,10 @@ async function runSafetyMoveCheck(
     );
     return;
   }
-  if (!state.movedOverwriteRejected) {
-    // 目标被改写：移动不能作为安全新建原语。
-    state.moveSupported = false;
-    state.moveChecked = true;
-    return;
-  }
 
+  // 目标拒绝覆盖检查完成后，无论目标是否被改写过，都用新目标测一次 MOVE
+  // 是否真的搬迁（412-overwrites-target 这类服务器也能得到 moveWorks=true，
+  // 从而轻量档在目标不存在时可 best-effort 改名）。
   const applied = await send(ctx, "MOVE", sourcePath, {
     headers: { Destination: buildWebDavUrl(ctx.baseUrl, freshPath), Overwrite: "F" },
   });
@@ -1726,7 +1811,8 @@ async function runSafetyMoveCheck(
     && freshRead.response.status === 207
     && freshRead.error === null
     && findPresentEntry(freshRead, freshPath) !== undefined;
-  state.moveSupported = movedOk && oldGone && newThere;
+  state.moveWorks = movedOk && oldGone && newThere;
+  state.moveSupported = state.moveWorks && state.movedOverwriteRejected;
   state.moveChecked = true;
   record(
     ctx,
@@ -1735,8 +1821,47 @@ async function runSafetyMoveCheck(
     `HTTP ${applied.status}; source ${oldGone ? "absent" : "still present"}; destination ${
       newThere ? "present" : "missing"
     }`,
-    state.moveSupported,
+    state.moveWorks,
   );
+}
+
+/**
+ * 条件删除（含锁内删除）的前提是 ETag 能当版本号。`etagChangesWithContent`
+ * 为 true＝已观察到 ETag 随内容变；为 false＝已观察到它不变；为 null＝还没有
+ * 任何更新策略证明成功、没观察过，此时直接改写一个探针对象观测，不依赖更新
+ * 结论。返回不可用原因与观测结果：`reason` 为 null 才可继续做删除探针；
+ * `observed` 是本次证据（是否真正证明 ETag 随内容变），供协议事实记录。
+ */
+async function etagUnfitForConditionalDelete(
+  ctx: ProbeContext,
+  etagChangesWithContent: boolean | null,
+): Promise<{
+  readonly reason: string | null;
+  readonly observed: boolean | null;
+  readonly writeLanded: boolean | null;
+}> {
+  if (etagChangesWithContent === true) return { reason: null, observed: true, writeLanded: null };
+  if (etagChangesWithContent === false) {
+    return {
+      reason: "the ETag did not change with the content; a stale If-Match could still match newer bytes, so conditional delete is unsafe",
+      observed: false,
+      writeLanded: null,
+    };
+  }
+  const path = joinWebDavPath(ctx.rootPath, `${ctx.prefix}-etag-track.md`);
+  ctx.created.push(path);
+  const proof = await tryWebDavEtagTracksContent(webDavLockProbeIo(ctx, path));
+  return proof.tracks
+    ? { reason: null, observed: true, writeLanded: proof.writeLanded }
+    : { reason: `${proof.observed}; conditional delete is unproven`, observed: false, writeLanded: proof.writeLanded };
+}
+
+/** 用一次无条件改写观测「2xx PUT 是否真的落盘」；不依赖 ETag 是否可用。 */
+async function observeWriteLanding(ctx: ProbeContext): Promise<boolean> {
+  const path = joinWebDavPath(ctx.rootPath, `${ctx.prefix}-write-land.md`);
+  ctx.created.push(path);
+  const proof = await tryWebDavEtagTracksContent(webDavLockProbeIo(ctx, path));
+  return proof.writeLanded;
 }
 
 /**
@@ -1761,6 +1886,15 @@ async function runSafetyDeleteCheck(
       state.etagPresent ? "weak ETag only" : "no ETag",
       false,
     );
+    return;
+  }
+  const deleteEtag = await etagUnfitForConditionalDelete(ctx, state.etagChangesWithContent);
+  state.etagChangesWithContent = deleteEtag.observed;
+  if (deleteEtag.writeLanded !== null) state.writesLand = deleteEtag.writeLanded;
+  if (deleteEtag.reason !== null) {
+    state.conditionalDelete = false;
+    state.deleteChecked = true;
+    record(ctx, "safety:delete", "the strong ETag changes when the content changes", deleteEtag.reason, false);
     return;
   }
   const path = joinWebDavPath(ctx.rootPath, `${ctx.prefix}-s-del.md`);
@@ -2109,6 +2243,7 @@ async function runEtagChecks(ctx: ProbeContext, state: ProbeState): Promise<void
   state.etagPresent = baseETag !== null;
   if (baseETag === null) {
     record(ctx, "etag:present", "getetag present", "missing", false);
+    state.writesLand = await observeWriteLanding(ctx);
     return;
   }
   state.weakETag = isWeakETag(baseETag);
@@ -2129,6 +2264,7 @@ async function runEtagChecks(ctx: ProbeContext, state: ProbeState): Promise<void
       `ETag ${baseETag}`,
       true,
     );
+    state.writesLand = await observeWriteLanding(ctx);
     return;
   }
 
@@ -2151,6 +2287,7 @@ async function runEtagChecks(ctx: ProbeContext, state: ProbeState): Promise<void
   }
   state.conditionalUpdate = ifMatchUpdate.applied;
   state.updateStrategy = ifMatchUpdate.applied ? "if-match" : "none";
+  if (ifMatchUpdate.applied) state.writesLand = true;
 
   // 只认 RFC 4918 If 头的服务器（设计 §13.2、§15.1 的 Nextcloud 场景）：
   // If-Match 没证明成功时，再按 `If: (["etag"])` 构造一次。
@@ -2162,6 +2299,7 @@ async function runEtagChecks(ctx: ProbeContext, state: ProbeState): Promise<void
       const ifUpdate = await tryConditionalUpdate(ctx, basePath, "If", fallbackETag);
       state.conditionalUpdate = ifUpdate.applied;
       if (ifUpdate.applied) state.updateStrategy = "webdav-if";
+      if (ifUpdate.applied) state.writesLand = true;
       record(
         ctx,
         "conditionalUpdate:rfc4918-if",
@@ -2176,6 +2314,7 @@ async function runEtagChecks(ctx: ProbeContext, state: ProbeState): Promise<void
     const lockUpdate = await tryLockConditionalUpdate(ctx, basePath);
     state.conditionalUpdate = lockUpdate.applied;
     if (lockUpdate.applied) state.updateStrategy = "lock";
+    if (lockUpdate.applied) state.writesLand = true;
     record(
       ctx,
       "conditionalUpdate:lock",
@@ -2186,9 +2325,10 @@ async function runEtagChecks(ctx: ProbeContext, state: ProbeState): Promise<void
   }
 
   if (!state.conditionalUpdate && !ctx.transientFailure) {
-    const dateUpdate = await tryDateConditionalUpdate(ctx, basePath);
+    const dateUpdate = await tryWebDavDateConditionalUpdate(webDavLockProbeIo(ctx, basePath));
     state.conditionalUpdate = dateUpdate.applied;
     if (dateUpdate.applied) state.updateStrategy = "if-unmodified-since";
+    if (dateUpdate.applied) state.writesLand = true;
     record(
       ctx,
       "conditionalUpdate:date",
@@ -2229,13 +2369,24 @@ async function runEtagChecks(ctx: ProbeContext, state: ProbeState): Promise<void
     }
   }
 
-  if (constantStrongETag !== null) {
+  // 没有任何更新策略证明成功时，上面「更新后 ETag 是否变」其实没有被观察到；
+  // 常量 ETag 的服务器若恰好在这里证明不成（例如 PUT 回 2xx 却不落盘），删除
+  // 探针仍会给出「伪造的陈旧 ETag 被拒、当前 ETag 能删」。所以决定删除之前
+  // 直接观测一次，不依赖更新结论。
+  const deleteEtag = await etagUnfitForConditionalDelete(
+    ctx,
+    constantStrongETag !== null ? false : state.conditionalUpdate ? true : null,
+  );
+  // 协议事实：只有本次真正观测到 ETag 随内容变化才为 true；常量／未证明恒 false。
+  state.etagTracksContent = deleteEtag.observed === true;
+  if (deleteEtag.writeLanded !== null) state.writesLand = deleteEtag.writeLanded;
+  if (deleteEtag.reason !== null) {
     state.conditionalDelete = false;
     record(
       ctx,
       "conditionalDelete:etag-change",
       "the strong ETag changes when the content changes",
-      `ETag stayed ${constantStrongETag}; a stale If-Match could still match newer bytes, so conditional delete is unsafe`,
+      deleteEtag.reason,
       false,
     );
     return;
@@ -2345,67 +2496,11 @@ async function tryConditionalUpdate(
   );
 }
 
-/**
- * If-Unmodified-Since 实测。只有强 ETag 与可解析的 Last-Modified 才试：过期
- * 日期须 412；等该 Last-Modified 所在秒过去、复读同一版本后用旧日期写入新
- * 正文，要求 Last-Modified 与 ETag 随内容变化；写入成功后再用写入前的旧日期
- * 写一次并须 412。只按同一天内比较的服务器会接受这次旧日期写入，不能被授予
- * 按秒的日期条件。
- */
-async function tryDateConditionalUpdate(
-  ctx: ProbeContext,
-  path: string,
-): Promise<{ staleRejected: boolean; applied: boolean; observed: string }> {
-  const before = await readPathValidationState(ctx, path);
-  const beforeETag = before.eTag;
-  const lastModified = before.lastModified;
-  if (beforeETag === null || isWeakETag(beforeETag) || lastModified === null) {
-    return { staleRejected: false, applied: false, observed: `${beforeETag === null ? "no ETag" : isWeakETag(beforeETag) ? "weak ETag" : "no Last-Modified"}` };
-  }
-  const modifiedAt = Date.parse(lastModified);
-  if (!Number.isFinite(modifiedAt)) return { staleRejected: false, applied: false, observed: `invalid Last-Modified ${lastModified}` };
-  const staleDate = new Date(modifiedAt - 86_400_000).toUTCString();
-  const stale = await send(ctx, "PUT", path, {
-    headers: { "If-Unmodified-Since": staleDate, "Content-Type": "text/plain; charset=utf-8" },
-    body: toArrayBuffer(DATE_STALE_BODY),
-  });
-  if (stale.status !== 412) return { staleRejected: false, applied: false, observed: `HTTP ${stale.status}; stale If-Unmodified-Since was accepted` };
-  await new Promise<void>((resolve) => compatSetTimeout(() => resolve(), WEBDAV_DATE_PRECONDITION_SETTLE_MS));
-  const recheck = await readPathValidationState(ctx, path);
-  if (recheck.eTag !== beforeETag || recheck.lastModified !== lastModified) {
-    return { staleRejected: true, applied: false, observed: "resource changed while settling the Last-Modified second" };
-  }
-  const fresh = await send(ctx, "PUT", path, {
-    headers: { "If-Unmodified-Since": lastModified, "Content-Type": "text/plain; charset=utf-8" },
-    body: toArrayBuffer(DATE_FRESH_BODY),
-  });
-  const applied = isSuccess(fresh.status) && await readBodyEquals(ctx, path, DATE_FRESH_BODY);
-  const after = await readPathValidationState(ctx, path);
-  const lastModifiedChanged = after.lastModified !== null && after.lastModified !== lastModified;
-  const etagChanged = after.eTag !== null && after.eTag !== beforeETag && !isWeakETag(after.eTag);
-  let postWriteRejected = false;
-  let postWrite = "not attempted";
-  if (applied && lastModifiedChanged && etagChanged) {
-    // 写入后资源已有更新的 Last-Modified；用写入前的旧日期再写必须 412。只按
-    // 日粒度比较的服务器会接受同日旧日期，这种结论不能当作秒级版本锁。
-    const lateStale = await send(ctx, "PUT", path, {
-      headers: { "If-Unmodified-Since": lastModified, "Content-Type": "text/plain; charset=utf-8" },
-      body: toArrayBuffer(DATE_STALE_BODY),
-    });
-    postWriteRejected = lateStale.status === 412;
-    postWrite = `HTTP ${lateStale.status}`;
-  }
-  return {
-    staleRejected: true,
-    applied: applied && lastModifiedChanged && etagChanged && postWriteRejected,
-    observed: `HTTP 412/${fresh.status}; bytes ${applied ? "updated" : "not updated"}; Last-Modified ${lastModifiedChanged ? "changed" : "unchanged"}; ETag ${etagChanged ? "changed" : "unchanged"}; post-write stale date ${postWrite}`,
-  };
-}
-
 function webDavLockProbeIo(ctx: ProbeContext, path: string): WebDavLockProbeIo {
   return {
     send: (method, options) => send(ctx, method, path, options),
     readETag: async () => (await readPathValidationState(ctx, path)).eTag,
+    readValidationState: () => readPathValidationState(ctx, path),
     readBodyEquals: (expected) => readBodyEquals(ctx, path, expected),
     isAbsent: () => isResourceAbsent(ctx, path),
     isSuccess,
@@ -2479,15 +2574,10 @@ function isAbsentFromPropfind(result: PropfindResult, path: string): boolean {
   return result.entries.some((entry) => entry.path === path && entryIsAbsent(entry));
 }
 
-interface WebDavPathValidationState {
-  readonly eTag: string | null;
-  readonly lastModified: string | null;
-}
-
 async function readPathValidationState(
   ctx: ProbeContext,
   path: string,
-): Promise<WebDavPathValidationState> {
+): Promise<WebDavValidationState> {
   const read = await propfind(ctx, path, "0");
   if (read.response.status !== 207 || read.error !== null) {
     return { eTag: null, lastModified: null };
@@ -2571,11 +2661,8 @@ async function runMoveChecks(ctx: ProbeContext, state: ProbeState): Promise<void
       `HTTP ${firstMove.status}; destination ${targetUnchanged ? "unchanged" : "was modified"}`,
       targetUnchanged,
     );
-    if (!targetUnchanged) {
-      state.moveSupported = false;
-      state.serverSideMove = false;
-      return;
-    }
+    // 即使目标被改写过（412-overwrites-target），源通常仍在；继续测一次
+    // 新目标的 MOVE，单独确定「MOVE 是否能真的搬迁」，供轻量档 best-effort 用。
     const secondMove = await send(ctx, "MOVE", sourcePath, {
       headers: {
         Destination: buildWebDavUrl(ctx.baseUrl, freshPath),
@@ -2590,7 +2677,11 @@ async function runMoveChecks(ctx: ProbeContext, state: ProbeState): Promise<void
       `HTTP ${secondMove.status}`,
       state.moveSupported,
     );
-    if (!state.moveSupported) return;
+    if (!state.moveSupported) {
+      state.moveWorks = false;
+      state.serverSideMove = false;
+      return;
+    }
 
     ctx.created.push(freshPath);
     removeCreated(ctx, sourcePath);
@@ -2600,7 +2691,8 @@ async function runMoveChecks(ctx: ProbeContext, state: ProbeState): Promise<void
     const newThere = newRead.response.status === 207
       && newRead.error === null
       && findPresentEntry(newRead, freshPath) !== undefined;
-    state.serverSideMove = oldGone && newThere;
+    state.moveWorks = oldGone && newThere;
+    state.serverSideMove = state.moveWorks && targetUnchanged;
     record(
       ctx,
       "move:source-absent",
@@ -2625,6 +2717,9 @@ async function runMoveChecks(ctx: ProbeContext, state: ProbeState): Promise<void
     removeCreated(ctx, sourcePath);
     const targetRead = await send(ctx, "GET", targetPath);
     const overwritten = targetRead.status === 200 && textBody(targetRead) === MOVE_SOURCE_BODY;
+    const oldRead = await propfind(ctx, sourcePath, "0");
+    const oldGone = isAbsentFromPropfind(oldRead, sourcePath);
+    state.moveWorks = overwritten && oldGone;
     record(
       ctx,
       "move:overwrite-f",
@@ -2632,11 +2727,19 @@ async function runMoveChecks(ctx: ProbeContext, state: ProbeState): Promise<void
       `HTTP ${firstMove.status}; Overwrite: F was ignored${overwritten ? "; destination was overwritten" : ""}`,
       false,
     );
+    record(
+      ctx,
+      "move:source-absent",
+      "PROPFIND source is absent (404 or 207 with a 404 response)",
+      `HTTP ${oldRead.response.status}`,
+      oldGone,
+    );
     return;
   }
 
   state.moveSupported = false;
   state.moveOverwriteReject = false;
+  state.moveWorks = false;
   state.serverSideMove = false;
   record(
     ctx,
@@ -2685,115 +2788,11 @@ async function runMkcolChecks(ctx: ProbeContext, state: ProbeState): Promise<voi
 }
 
 async function runEncodingChecks(ctx: ProbeContext, state: ProbeState): Promise<void> {
-  const names: ReadonlyArray<{ readonly label: string; readonly name: string }> = [
-    { label: "space", name: "space name.md" },
-    { label: "hash", name: "hash#name.md" },
-    { label: "percent", name: "percent%name.md" },
-    { label: "plus", name: "plus+name.md" },
-    { label: "cjk", name: "中文 名.md" },
-    { label: "emoji", name: "emoji-😀.md" },
-  ];
-  const expectedPaths: string[] = [];
-  let filesOk = true;
-
-  for (const [index, item] of names.entries()) {
-    const path = joinWebDavPath(ctx.rootPath, `${ctx.prefix}-enc-${index}-${item.name}`);
-    expectedPaths.push(path);
-    const put = await send(ctx, "PUT", path, {
-      headers: { "If-None-Match": "*", "Content-Type": "text/plain; charset=utf-8" },
-      body: toArrayBuffer(`easysync-encoding-${item.label}`),
-    });
-    if (!isSuccess(put.status)) {
-      filesOk = false;
-      record(ctx, `encoding:${item.label}`, "create-only PUT with an encoded path", `HTTP ${put.status}`, false);
-      continue;
-    }
-    ctx.created.push(path);
-    const read = await propfind(ctx, path, "0");
-    const entry = read.response.status === 207
-      ? findPresentEntry(read, path)
-        ?? (read.entries.length === 1 && entryIsPresent(read.entries[0]) ? read.entries[0] : undefined)
-      : undefined;
-    const matched = read.response.status === 207 && read.error === null && entry?.path === path;
-    if (!matched) filesOk = false;
-    record(
-      ctx,
-      `encoding:${item.label}`,
-      "PUT and PROPFIND round-trip the same decoded name",
-      `HTTP ${put.status}; PROPFIND HTTP ${read.response.status}${entry ? `; path ${entry.path}` : ""}`,
-      matched,
-    );
-  }
-
-  const listing = await propfind(ctx, ctx.rootPath, "1");
-  const listed = new Set(
-    listing.response.status === 207 && listing.error === null
-      ? listing.entries.filter(entryIsPresent).map((entry) => entry.path)
-      : [],
-  );
-  const missing = expectedPaths.filter((path) => !listed.has(path));
-  if (missing.length > 0) filesOk = false;
-  record(
-    ctx,
-    "encoding:depth1-listing",
-    "every encoded name is listed back with the same decoded path",
-    missing.length === 0 ? "all listed" : `missing: ${missing.join(", ")}`,
-    missing.length === 0,
-  );
-
-  let moveOk = false;
-  if (state.moveSupported) {
-    const sourceName = "移动 源#%.md";
-    const targetName = "移动 目标 #%😀+中文.md";
-    const sourcePath = joinWebDavPath(ctx.rootPath, `${ctx.prefix}-enc-move-${sourceName}`);
-    const targetPath = joinWebDavPath(ctx.rootPath, `${ctx.prefix}-enc-move-${targetName}`);
-    const sourcePut = await send(ctx, "PUT", sourcePath, {
-      headers: { "If-None-Match": "*", "Content-Type": "text/plain; charset=utf-8" },
-      body: toArrayBuffer("easysync-encoding-move"),
-    });
-    if (!isSuccess(sourcePut.status)) {
-      record(ctx, "encoding:move-destination", "create-only PUT", `HTTP ${sourcePut.status}`, false);
-    } else {
-      ctx.created.push(sourcePath);
-      const move = await send(ctx, "MOVE", sourcePath, {
-        headers: {
-          Destination: buildWebDavUrl(ctx.baseUrl, targetPath),
-          Overwrite: "F",
-        },
-      });
-      const moved = isMoveSuccess(move.status);
-      const targetRead = moved ? await propfind(ctx, targetPath, "0") : null;
-      const targetListed = targetRead !== null
-        && targetRead.response.status === 207
-        && targetRead.error === null
-        && findPresentEntry(targetRead, targetPath) !== undefined;
-      const sourceRead = moved ? await propfind(ctx, sourcePath, "0") : null;
-      const sourceGone = sourceRead !== null && isAbsentFromPropfind(sourceRead, sourcePath);
-      moveOk = moved && targetListed && sourceGone;
-      if (moved) {
-        ctx.created.push(targetPath);
-        removeCreated(ctx, sourcePath);
-      }
-      record(
-        ctx,
-        "encoding:move-destination",
-        "MOVE Destination with encoded names; source gone and target present",
-        `HTTP ${move.status}; target ${targetListed ? "present" : "missing"}; source ${sourceGone ? "absent" : "still present"}`,
-        moveOk,
-      );
-    }
-  } else {
-    record(
-      ctx,
-      "encoding:move-destination",
-      "MOVE Destination must be verified",
-      "skipped because MOVE is not available; not counted as passed",
-      false,
-    );
-  }
-
-  state.pathEncodingRoundTrip = filesOk;
-  state.moveDestinationEncoding = moveOk;
+  await runWebDavProbeEncodingChecks({
+    rootPath: ctx.rootPath, prefix: ctx.prefix, baseUrl: ctx.baseUrl, created: ctx.created,
+    send, record, propfind, findPresentEntry, isAbsentFromPropfind, removeCreated,
+    buildWebDavUrl, joinWebDavPath, toArrayBuffer, isSuccess, isMoveSuccess,
+  }, ctx, state);
 }
 
 async function propfind(

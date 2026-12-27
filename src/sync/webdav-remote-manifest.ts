@@ -5,7 +5,7 @@
  * - 每次 EasySync 完成一次完整核对或有远端 mutation 的轮次后，按当时的
  *   committed V2 `remoteIndex` 重新生成；
  * - 下一轮只要 manifest 的强 ETag/内容未变，就可以复用上一轮已提交的远端
- *   快照，跳过 BFS；第三方客户端直接改远端不会更新它，由 5 分钟完整核对兜底；
+ *   快照，跳过 BFS；第三方客户端直接改远端不会更新它，由 30 分钟完整核对兜底；
  * - manifest 只证明“EasySync 写入路径报告的远端事实”，不是删除推断依据；
  *   任何写路径仍走 staged-MOVE / If-Match / ETag 回读。
  *
@@ -13,6 +13,7 @@
  * `webdav-scope`，也不持有控制目录名；`parseWebDavRemoteManifest` 的上限由
  * 调用方按参数传入。
  */
+import { isRecord } from "../obsidian-compat";
 import { sha256Hex } from "../crypto";
 import {
   projectRemoteIndexV2,
@@ -21,8 +22,8 @@ import {
 } from "./remote-index-v2";
 import type { SyncScope } from "./types";
 
-/** 用户拍板的第三方改动最大发现窗口：5 分钟一次完整核对。 */
-export const WEBDAV_REMOTE_SNAPSHOT_MAX_AGE_MS = 5 * 60 * 1000;
+/** 轻量档（DECISIONS 2026-12-26.04）的第三方改动最大发现窗口：30 分钟一次完整核对；手动同步仍可触发。 */
+export const WEBDAV_REMOTE_SNAPSHOT_MAX_AGE_MS = 30 * 60 * 1000;
 
 /** 控制面对象在生成 manifest 时的强 ETag；缺失/弱 ETag 时对应项为 null。 */
 interface WebDavRemoteManifestControl {
@@ -248,10 +249,6 @@ export function serializeWebDavRemoteManifest(
 
 function textBuffer(value: string): ArrayBuffer {
   return new TextEncoder().encode(value).buffer;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function isFiniteNonNegativeInteger(value: unknown): value is number {

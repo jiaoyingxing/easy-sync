@@ -2,10 +2,15 @@ import { identityPath } from "./recovery-anchor-v2";
 import { projectRemoteIndexV2, type RemoteNodeV2 } from "./remote-index-v2";
 import {
   validateEnvelope,
+  type FolderAnchorV2,
   type SyncAnchorV2,
   type SyncStateEnvelopeV2,
 } from "./state-envelope-v2";
-import type { LocalFileEntry, LocalFolderEntry } from "./types";
+import type {
+  LocalFileEntry,
+  LocalFolderEntry,
+  RemoteFileEntry,
+} from "./types";
 
 /** Facts the state-only convergence needs. The caller has already completed a
  *  local scan and a complete remote identity snapshot; this module never reads
@@ -183,6 +188,156 @@ export function convergePathOnlyFileAnchorsV2(
   return { status: "converged", rebound, retired, envelope };
 }
 
+/**
+ * Bind path-only file anchors from the previous committed remote snapshot
+ * before that snapshot's entries are replaced.
+ *
+ * A path-only anchor whose remote file is gone cannot be rebound by
+ * `convergePathOnlyFileAnchorsV2`: its proof branch needs the remote file at
+ * the anchor path, and after a remote deletion there is nothing left to read.
+ * The previous committed remote snapshot may still carry the path, version
+ * and identity that the anchor's equal-read baseline recorded. When the new
+ * snapshot no longer occupies the anchor path, that previous entry is the last
+ * safe identity source for a later followed delete's ledger row.
+ *
+ * This is state-only and uses the same equal-read proof as convergence:
+ * - stable-id providers match paths by the folded identity path;
+ * - the previous entry must carry the anchor's size and content hash, or its
+ *   recorded eTag when no strong hash exists;
+ * - the anchor path must be empty in the new snapshot (a replacement at the
+ *   path stays for the ordinary planner, never bound here) and the previous
+ *   remote identity must no longer be present anywhere in the new snapshot
+ *   (a moved live identity keeps the ordinary move rules, never bound here);
+ * - the previous path must resolve to exactly one entry and the remote id must
+ *   not already belong to another file or folder anchor;
+ * - the caller must prove each candidate old id absent by a live by-id read
+ *   outside this pure helper; unconfirmed ids fail closed. The incoming
+ *   snapshot's folder ids also count as live identities, so an old file id
+ *   reused by an unanchored folder cannot be bound;
+ * - path-identity providers (WebDAV) never enter this path because the caller
+ *   enables the replacement hook only when `providerKeepsStableIdentity()` is
+ *   true; the helper only handles stable ids.
+ */
+interface PathOnlyFileAnchorRemovalCandidateInputV2 {
+  anchors: Readonly<Record<string, SyncAnchorV2>>;
+  /** Previous committed remote entries, before this snapshot replacement. */
+  previousRemoteEntries: readonly RemoteFileEntry[];
+  /** Incoming complete remote snapshot entries. */
+  nextRemoteEntries: readonly RemoteFileEntry[];
+  /** Incoming remote folder paths; a folder at the anchor path is occupied. */
+  nextRemoteFolderPaths?: readonly string[];
+  /** Incoming remote folder identities; a folder reusing an old file id blocks binding. */
+  nextRemoteFolderIds?: readonly string[];
+  folderAnchors?: readonly Readonly<Pick<FolderAnchorV2, "remoteId">>[];
+}
+
+interface PathOnlyFileAnchorRemovalBindingInputV2
+  extends PathOnlyFileAnchorRemovalCandidateInputV2 {
+  committedAt: number;
+  /** Old remote ids independently proven absent by a live by-id read. Only
+   *  these ids may be bound; a missing entry fails closed. */
+  confirmedAbsentRemoteIds: ReadonlySet<string>;
+}
+
+interface PathOnlyFileAnchorRemovalBindingResultV2 {
+  status: "changed" | "unchanged";
+  anchors: Readonly<Record<string, SyncAnchorV2>>;
+  bound: number;
+}
+
+/** List the old identities that could be bound, so the caller can do the
+ *  provider-side live check for only those ids. This applies every pure guard
+ *  except the live proof; binding still fails closed until the caller passes
+ *  the proven-absent ids back. */
+export function collectPathOnlyFileAnchorRemovalCandidatesV2(
+  input: PathOnlyFileAnchorRemovalCandidateInputV2,
+): Array<{ anchorId: string; remoteId: string }> {
+  return findPathOnlyFileAnchorRemovalCandidatesV2(input).map(
+    ({ anchor, remote }) => ({
+      anchorId: anchor.anchorId,
+      remoteId: remote.driveId,
+    }),
+  );
+}
+
+export function bindPathOnlyFileAnchorsFromRemovedRemoteV2(
+  input: PathOnlyFileAnchorRemovalBindingInputV2,
+): PathOnlyFileAnchorRemovalBindingResultV2 {
+  const nextAnchors: Record<string, SyncAnchorV2> = { ...input.anchors };
+  let bound = 0;
+  for (const { anchor, remote } of findPathOnlyFileAnchorRemovalCandidatesV2(input)) {
+    if (!input.confirmedAbsentRemoteIds.has(remote.driveId)) continue;
+    nextAnchors[anchor.anchorId] = {
+      ...anchor,
+      remoteId: remote.driveId,
+      ...(remote.eTag ? { remoteETag: remote.eTag } : {}),
+      ...(remote.cTag ? { remoteCTag: remote.cTag } : {}),
+      confirmedAt: input.committedAt,
+      confirmedBy: "equal-read",
+    };
+    bound++;
+  }
+  return bound === 0
+    ? { status: "unchanged", anchors: input.anchors, bound: 0 }
+    : { status: "changed", anchors: nextAnchors, bound };
+}
+
+interface PathOnlyFileAnchorRemovalCandidateV2 {
+  anchor: SyncAnchorV2;
+  remote: RemoteFileEntry;
+}
+
+function findPathOnlyFileAnchorRemovalCandidatesV2(
+  input: PathOnlyFileAnchorRemovalCandidateInputV2,
+): PathOnlyFileAnchorRemovalCandidateV2[] {
+  const previousByIdentity = new Map<string, RemoteFileEntry[]>();
+  for (const entry of input.previousRemoteEntries) {
+    const key = identityPath(entry.path);
+    const entries = previousByIdentity.get(key) ?? [];
+    entries.push(entry);
+    previousByIdentity.set(key, entries);
+  }
+  const occupiedPathKeys = new Set<string>([
+    ...input.nextRemoteEntries.map((entry) => identityPath(entry.path)),
+    ...(input.nextRemoteFolderPaths ?? []).map((path) => identityPath(path)),
+  ]);
+  const nextRemoteIds = new Set(
+    [
+      ...input.nextRemoteEntries.map((entry) => entry.driveId),
+      ...(input.nextRemoteFolderIds ?? []),
+    ],
+  );
+  const claimedRemoteIds = new Set<string>();
+  for (const anchor of Object.values(input.anchors)) {
+    if (anchor.remoteId) claimedRemoteIds.add(anchor.remoteId);
+  }
+  for (const folder of input.folderAnchors ?? []) {
+    claimedRemoteIds.add(folder.remoteId);
+  }
+
+  const found: PathOnlyFileAnchorRemovalCandidateV2[] = [];
+  const candidates = Object.values(input.anchors)
+    .filter((anchor) => !anchor.remoteId)
+    .sort((left, right) => left.anchorId.localeCompare(right.anchorId));
+  for (const anchor of candidates) {
+    const pathKey = identityPath(anchor.lastPath);
+    if (occupiedPathKeys.has(pathKey)) continue;
+    const previous = previousByIdentity.get(pathKey) ?? [];
+    // Two old entries at one folded path cannot prove one identity; leave it.
+    if (previous.length !== 1) continue;
+    const remote = previous[0];
+    if (
+      !remote.driveId
+      || nextRemoteIds.has(remote.driveId)
+      || claimedRemoteIds.has(remote.driveId)
+      || !remoteSnapshotEntryMatchesAnchor(remote, anchor)
+    ) continue;
+    claimedRemoteIds.add(remote.driveId);
+    found.push({ anchor, remote });
+  }
+  return found;
+}
+
 /** Equal-read version proof for a base anchor: a content hash when the
  *  provider exposes one, otherwise the last recorded remote eTag. */
 function remoteFileMatchesAnchor(
@@ -196,6 +351,20 @@ function remoteFileMatchesAnchor(
   }
   return remote.eTag !== undefined
     && anchor.remoteETag !== undefined
+    && remote.eTag === anchor.remoteETag;
+}
+
+/** The previous committed snapshot has the same strong-version proof. */
+function remoteSnapshotEntryMatchesAnchor(
+  remote: RemoteFileEntry,
+  anchor: SyncAnchorV2,
+): boolean {
+  if (remote.size !== anchor.size) return false;
+  if (remote.sha256Hash !== undefined) {
+    return remote.sha256Hash.toLowerCase()
+      === anchor.contentHash.toLowerCase();
+  }
+  return anchor.remoteETag !== undefined
     && remote.eTag === anchor.remoteETag;
 }
 

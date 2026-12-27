@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  collectSyncHistoryDeferredFacts,
   isAnySyncActivityRunning,
   resolveRoundProgressCurrent,
   syncProgressPercent,
@@ -464,4 +465,187 @@ describe("SyncProgressStore retention", () => {
     });
   });
 
+});
+
+describe("visible sync continuation progress", () => {
+  it("keeps one live progress session and accumulates the settled attempt count across passes", () => {
+    const progress = new SyncProgressStore();
+    progress.markStarted("fullSync");
+    progress.holdVisibleContinuation();
+    progress.setPhase("executing");
+    progress.setProgress(1, 2, "a.md", SyncActionType.Upload);
+    progress.addCompletedFile({ path: "a.md", status: "upload" });
+    progress.requestCancel();
+
+    // Pass boundary: previews settle, but the visible session must not become
+    // done, lose rows, or clear the user's pending cancellation.
+    progress.finish("同步已取消");
+    expect(progress.state.phase).not.toBe("done");
+    expect(isAnySyncActivityRunning(progress.state, false, false)).toBe(true);
+    expect(progress.state.current).toBe(1);
+    expect(progress.state.total).toBe(2);
+    expect(progress.state.completedCount).toBe(1);
+    expect(progress.state.cancelRequested).toBe(true);
+
+    progress.beginVisibleContinuationPass();
+    progress.setPhase("scanning");
+    expect(progress.state.current).toBe(1);
+    // No denominator for the next pass exists yet: keep the settled count but
+    // do not paint a finished N/N bar while the next scan is still running.
+    expect(progress.state.total).toBe(0);
+    expect(syncProgressPercent(progress.state)).toBe(0);
+
+    progress.setPhase("executing");
+    // The next pass keeps the earlier successful row and starts from the
+    // settled attempt count; its fresh plan extends the denominator.
+    expect(progress.state.completedFiles.map((file) => file.path)).toEqual(["a.md"]);
+    progress.setProgress(0, 2, "", undefined);
+    expect(progress.state.current).toBe(1);
+    expect(progress.state.total).toBe(3);
+    progress.setProgress(1, 2, "b.md", SyncActionType.Download);
+    expect(progress.state.current).toBe(2);
+    expect(progress.state.total).toBe(3);
+
+    progress.finishVisibleContinuation();
+    expect(progress.state.phase).toBe("done");
+    expect(progress.state.cancelRequested).toBe(false);
+    progress.markStarted("fullSync");
+    progress.setPhase("scanning");
+    expect(progress.state.current).toBe(0);
+    expect(progress.state.total).toBe(0);
+    expect(progress.state.completedFiles).toEqual([]);
+  });
+
+  it("replaces earlier deferred rows instead of leaving retry noise in the one history row", () => {
+    const progress = new SyncProgressStore();
+    progress.markStarted("fullSync");
+    progress.holdVisibleContinuation();
+    progress.setPhase("executing");
+    progress.addCompletedFile({ path: "keep.md", status: "upload" });
+    progress.addCompletedFile({
+      path: "hot.md",
+      status: "error",
+      actionType: SyncActionType.Download,
+      reason: "远端版本变化",
+      deferred: true,
+    });
+
+    progress.discardCompletedFilesForPaths(["hot.md"]);
+    expect(progress.state.completedFiles.map((file) => file.path)).toEqual(["keep.md"]);
+    expect(progress.state.completedCount).toBe(1);
+
+    progress.beginVisibleContinuationPass();
+    progress.setPhase("executing");
+    progress.addCompletedFile({
+      path: "hot.md",
+      status: "download",
+      actionType: SyncActionType.Download,
+    });
+    expect(progress.state.completedFiles.map((file) => file.path)).toEqual([
+      "keep.md",
+      "hot.md",
+    ]);
+    expect(progress.state.completedCount).toBe(2);
+  });
+
+  it("keeps an earlier successful row when a later deferral retries the same path", () => {
+    const progress = new SyncProgressStore();
+    progress.markStarted("fullSync");
+    progress.holdVisibleContinuation();
+    progress.setPhase("executing");
+    progress.addCompletedFile({
+      path: "same.md",
+      status: "upload",
+      actionType: SyncActionType.Upload,
+    });
+    progress.addCompletedFile({
+      path: "same.md",
+      status: "skip",
+      actionType: SyncActionType.Upload,
+      deferred: true,
+    });
+    expect(progress.state.completedCount).toBe(2);
+
+    progress.discardCompletedFilesForPaths(["same.md"]);
+    // The older real upload still happened and must remain in the one history.
+    expect(progress.state.completedFiles).toHaveLength(1);
+    expect(progress.state.completedFiles[0]).toMatchObject({
+      path: "same.md",
+      status: "upload",
+    });
+    expect(progress.state.completedCount).toBe(1);
+  });
+
+  it("still flips a provisional row at an intermediate boundary without ending the session", () => {
+    const progress = new SyncProgressStore();
+    progress.markStarted("fullSync");
+    progress.holdVisibleContinuation();
+    progress.setPhase("executing");
+    progress.addProvisionalCompletedFile({
+      path: "leftover.md",
+      status: "download",
+      actionType: SyncActionType.Download,
+    });
+
+    progress.finish("同步已取消");
+    expect(progress.provisionalFilePaths()).toEqual([]);
+    expect(progress.state.phase).not.toBe("done");
+    expect(progress.state.completedFiles[0]).toMatchObject({
+      path: "leftover.md",
+      status: "error",
+      reason: "同步已取消",
+    });
+  });
+});
+
+describe("legacy history deferred rows", () => {
+  it("recovers old error-shaped race rows only when the entry has deferred work", () => {
+    const race = {
+      path: "hot.md",
+      status: "error" as const,
+      actionType: SyncActionType.Download,
+      reason: "版本变化",
+    };
+    const facts = collectSyncHistoryDeferredFacts({
+      deferred: 2,
+      errors: 0,
+      files: [race],
+    });
+    expect(facts.total).toBe(2);
+    expect(facts.rows).toEqual([race]);
+  });
+
+  it("does not turn a legacy breaker RetryLater row into a deferred row when deferred is zero", () => {
+    const breaker = {
+      path: "breaker.md",
+      status: "skip" as const,
+      actionType: SyncActionType.RetryLater,
+      reason: "稍后重试",
+    };
+    expect(collectSyncHistoryDeferredFacts({
+      deferred: 0,
+      errors: 1,
+      files: [breaker],
+    })).toEqual({ total: 0, rows: [] });
+  });
+
+  it("leaves an unmarked error row alone in a mixed old round with real errors", () => {
+    const realFailure = {
+      path: "failed.md",
+      status: "error" as const,
+      actionType: SyncActionType.Upload,
+      reason: "服务器拒绝",
+    };
+    const legacyFolder = {
+      path: "folder",
+      status: "skip" as const,
+      actionType: SyncActionType.FolderDeferred,
+    };
+    const facts = collectSyncHistoryDeferredFacts({
+      deferred: 1,
+      errors: 1,
+      files: [legacyFolder, realFailure],
+    });
+    expect(facts.rows).toEqual([legacyFolder]);
+  });
 });

@@ -102,16 +102,21 @@ describe("WebDAV status classification (design §13.2)", () => {
       new RemoteError(RemoteErrorType.RateLimited, "x", 429, 7),
       0,
     )).toBeNull();
-    // Retry-After is authoritative when present, capped so one file cannot
-    // hold a pool slot for a blocked-temporarily cooldown.
+    // Short Retry-After is honored inline like reads; a longer wait is handed
+    // to the engine's direction-wide Retry-After pause instead of holding one
+    // upload slot (2026-12-26.04).
     expect(webDavUploadRetryDelayMs(
       new RemoteError(RemoteErrorType.ServerError, "x", 503, 2),
       0,
     )).toBe(2_000);
     expect(webDavUploadRetryDelayMs(
-      new RemoteError(RemoteErrorType.ServerError, "x", 503, 10_000),
+      new RemoteError(RemoteErrorType.ServerError, "x", 503, 5),
       0,
-    )).toBe(30_000);
+    )).toBe(5_000);
+    expect(webDavUploadRetryDelayMs(
+      new RemoteError(RemoteErrorType.ServerError, "x", 503, 10),
+      0,
+    )).toBeNull();
     // Non-remote failures are never retried by this schedule.
     expect(webDavUploadRetryDelayMs(new Error("local"), 0)).toBeNull();
   });
@@ -171,33 +176,34 @@ describe("WebDAV status classification (design §13.2)", () => {
     expect(error.providerCode).toBe("http-429");
   });
 
-  it("503 BlockedTemporarily 归入限流，并给保守冷却", () => {
+  it("503 一律按通用 ServerError：不按服务器身份或响应体判限流、不编造 30 分钟", () => {
     const bodyText = `<?xml version="1.0" encoding="UTF-8"?>
       <d:error xmlns:d="DAV:" xmlns:s="http://ns.jianguoyun.com">
         <s:exception>BlockedTemporarily</s:exception>
         <s:message>Too many requests are received recently</s:message>
       </d:error>`;
     const classification = classifyWebDavResponse({ status: 503, bodyText });
-    expect(classification.type).toBe(RemoteErrorType.RateLimited);
-    expect(classification.code).toBe("webdav-blocked-temporarily");
-    expect(classification.retry).toBe("respect-retry-after");
-    expect(classification.retryAfterSeconds).toBe(30 * 60);
+    expect(classification.type).toBe(RemoteErrorType.ServerError);
+    expect(classification.code).toBe("http-503");
+    expect(classification.retry).toBe("backoff");
+    expect(classification.retryAfterSeconds).toBeNull();
+
+    const error = webDavRemoteError({ status: 503, bodyText });
+    expect(error.type).toBe(RemoteErrorType.ServerError);
+    expect(error.statusCode).toBe(503);
+    expect(error.retryAfterSeconds).toBeNull();
+    expect(error.graphCode).toBe("http-503");
 
     const withHeader = classifyWebDavResponse({
       status: 503,
       bodyText,
-      headers: { "retry-after": "11" },
+      headers: { "retry-after": "20" },
       now: new Date("2026-11-19T00:00:00Z"),
     });
-    expect(withHeader.retryAfterSeconds).toBe(11);
-
-    const error = webDavRemoteError({ status: 503, bodyText });
-    expect(error.type).toBe(RemoteErrorType.RateLimited);
-    expect(error.statusCode).toBe(503);
-    expect(error.retryAfterSeconds).toBe(30 * 60);
-    expect(error.graphCode).toBe("webdav-blocked-temporarily");
+    expect(withHeader.type).toBe(RemoteErrorType.ServerError);
+    expect(withHeader.retryAfterSeconds).toBe(20);
+    expect(withHeader.retry).toBe("respect-retry-after");
   });
-
   it("普通 503 不冒充限流", () => {
     const classification = classifyWebDavResponse({ status: 503, bodyText: "upstream unavailable" });
     expect(classification.type).toBe(RemoteErrorType.ServerError);

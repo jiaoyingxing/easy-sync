@@ -17,7 +17,6 @@ import {
   type FirstSyncVaultNameDecision,
   type VaultNameFollowingController,
 } from "../sync/vault-name-following";
-import { SyncPlanAlertModal } from "./confirm-modal";
 import { NOTICE_PRIORITY } from "./notice-center";
 
 type BoundTranslator = (
@@ -69,21 +68,6 @@ export async function copyVaultRenameName(
   }
 }
 
-/** One-button blocking note for a fresh vault name claimed in the cloud. */
-export function presentVaultNameUnavailableModal(
-  app: App,
-  t: BoundTranslator,
-  name: string,
-): void {
-  new SyncPlanAlertModal(
-    app,
-    t("vaultJoin.nameUnavailableTitle"),
-    [t("vaultJoin.nameUnavailable", { name })],
-    t("syncView.vaultRename.goRename"),
-    () => openHostVaultManager(app),
-  ).open();
-}
-
 interface FirstSyncVaultNameEntryDeps {
   controller: VaultNameFollowingController | null;
   app: App;
@@ -98,8 +82,9 @@ interface FirstSyncVaultNameEntryDeps {
   inspection?: Promise<FirstSyncVaultNameDecision>;
 }
 
-/** Presentation adapter for the unified first-sync name observation: it only
- *  shows the existing modal/notice for an unavailable or unknown result. */
+/** Presentation adapter for the unified first-sync name observation: an
+ *  unverifiable read keeps its retryable notice; a definitive unavailable
+ *  decision is returned to Main, which owns the reason-specific exit. */
 export async function resolveFirstSyncVaultNameForEntry(
   deps: FirstSyncVaultNameEntryDeps,
 ): Promise<FirstSyncVaultNameDecision> {
@@ -114,9 +99,7 @@ export async function resolveFirstSyncVaultNameForEntry(
     failure = error;
   }
   if (deps.isCancelled?.()) return { kind: "unverified" };
-  if (decision.kind === "unavailable") {
-    presentVaultNameUnavailableModal(deps.app, deps.t, deps.name);
-  } else if (decision.kind === "unverified") {
+  if (decision.kind === "unverified") {
     deps.diag.warn(
       "state",
       "EasySync repository name could not be verified; first sync deferred",

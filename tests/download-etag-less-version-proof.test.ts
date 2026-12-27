@@ -172,6 +172,7 @@ describe("C4: empty ETag is no version proof", () => {
     const result = await fixture.executor.run("manual");
 
     expect(result).toMatchObject({ success: true, errors: 0, deferred: 1, downloaded: 0 });
+    expect(result.resumableDeferredPaths).toEqual(["note.md"]);
     expect(fixture.localStore.files.has("note.md")).toBe(false);
     expect(fixture.state.baseSnapshot).toEqual([]);
     expect(fixture.warns.some((line) => line.includes("download deferred")))

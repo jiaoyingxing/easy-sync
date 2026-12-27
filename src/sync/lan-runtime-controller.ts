@@ -55,7 +55,6 @@ export class LanRuntimeController {
   private manager: LanAutoConnectManager | null = null;
   private managerLoad: Promise<void> | null = null;
   private carrierCloud: "onedrive" | "webdav" | null = null;
-  private pairingFallbackSecret: string | null = null;
   private readonly activity = new LanTransferActivity();
 
   constructor(private readonly ports: LanRuntimeControllerPorts) {}
@@ -309,11 +308,10 @@ export class LanRuntimeController {
   }
 
   private async savePairingSecret(raw: string): Promise<void> {
-    this.pairingFallbackSecret = raw;
     try {
       await this.ports.saveSecret(KEY_LAN_PAIRING_SECRET, raw);
     } catch {
-      // Session fallback keeps the in-memory copy for this run.
+      // The cloud copy is authoritative; a failed local cache write is non-fatal.
     }
   }
 

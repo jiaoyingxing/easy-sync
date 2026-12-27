@@ -15,6 +15,7 @@
  * release retained old names only after every registered device has followed.
  */
 
+import { isRecord } from "../obsidian-compat";
 import {
   RemoteError,
   RemoteErrorType,
@@ -33,6 +34,20 @@ const VAULT_NAME_REGISTRY_VERSION = 1 as const;
 const MAX_FOLLOWING_STEPS = 16;
 /** Unique row key for the durable vault-name notice row. Never a file path. */
 export const VAULT_NAME_PENDING_ISSUE_PATH = "__easy_sync_vault_name__";
+
+/** Read-only explanation for a refused first-sync repository name. */
+export type VaultNameUnavailableDetail =
+  | { reason: "retained-name"; oldName: string; currentName: string }
+  | { reason: "rename-in-progress"; name: string }
+  | { reason: "unregistered-folder"; name: string }
+  | { reason: "abnormal-folder" }
+  | { reason: "generic"; name: string };
+
+/** Execution-time reason a first remote scope could not be acquired. */
+export type FirstRemoteScopeNameUnavailableReason =
+  | "claimed"
+  | "name-taken"
+  | "not-joinable";
 
 /** Durable rows that mean a name gate result still owns the vault. */
 export function isVaultNameBlockingIssueCode(
@@ -232,10 +247,6 @@ export function serializeVaultNameRegistry(
   return JSON.stringify({ version: VAULT_NAME_REGISTRY_VERSION, vaults }, null, 2);
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 export function parseVaultNameRegistry(content: string): VaultNameRegistryV1 {
   const parsed: unknown = JSON.parse(content);
   if (
@@ -418,6 +429,45 @@ function registryClaimsVaultName(
   );
 }
 
+/**
+ * Explain which registry claim blocked a fresh first-sync name. A retained
+ * name is only advertised as joinable when its owner's current name is an
+ * observed active repository; stale registry entries keep the generic exit.
+ */
+function describeRegistryNameClaim(
+  registry: VaultNameRegistryV1,
+  key: string,
+  liveNames: readonly string[],
+  requestedName: string,
+): VaultNameUnavailableDetail {
+  const entries = Object.values(registry.vaults);
+  for (const entry of entries) {
+    if (entry.intent
+      && vaultNameKey(vaultDisplayName(entry.intent.toName)) === key) {
+      return {
+        reason: "rename-in-progress",
+        name: vaultDisplayName(entry.intent.toName),
+      };
+    }
+  }
+  for (const entry of entries) {
+    const retained = entry.retainedNames.find(
+      (candidate) => vaultNameKey(vaultDisplayName(candidate)) === key,
+    );
+    if (retained === undefined) continue;
+    const currentName = vaultDisplayName(entry.canonicalName);
+    if (liveNames.includes(currentName)) {
+      return {
+        reason: "retained-name",
+        oldName: vaultDisplayName(retained),
+        currentName,
+      };
+    }
+    return { reason: "generic", name: requestedName };
+  }
+  return { reason: "generic", name: requestedName };
+}
+
 /** The entry a first sync wrote before its protocol or any user file existed. */
 function isInitialFirstSyncEntry(entry: VaultNameEntryV1, key: string): boolean {
   return vaultNameKey(vaultDisplayName(entry.canonicalName)) === key
@@ -554,10 +604,17 @@ export type FirstSyncVaultNameDecision = (
   | {
       kind: "offer";
       repositories: string[];
-      canCreateFresh: boolean;
+      canCreateFresh: true;
+    }
+  | {
+      kind: "offer";
+      repositories: string[];
+      canCreateFresh: false;
+      /** Active cloud repository whose name differs only by letter case. */
+      caseConflictName: string;
     }
   | { kind: "create-fresh" }
-  | { kind: "unavailable" }
+  | { kind: "unavailable"; detail: VaultNameUnavailableDetail }
   | { kind: "unverified" }
 ) & { observationDegraded?: true };
 
@@ -567,12 +624,12 @@ type FirstRemoteScopeAdmission =
   | { kind: "ready"; scope: RemoteVaultScope }
   | {
       kind: "name-unavailable";
-      reason: "claimed" | "name-taken" | "not-joinable";
+      reason: FirstRemoteScopeNameUnavailableReason;
     };
 
 /** Run-level signal that a first-scope name was refused by admission. */
 export class FirstRemoteScopeNameUnavailableError extends Error {
-  constructor(readonly reason: string) {
+  constructor(readonly reason: FirstRemoteScopeNameUnavailableReason) {
     super("Cloud repository name is unavailable");
     this.name = "FirstRemoteScopeNameUnavailableError";
   }
@@ -952,13 +1009,27 @@ export class VaultNameFollowingController {
         .filter((directory) => directory.live)
         .map((directory) => directory.displayName);
       if (caseOnly.length > 0) {
-        return caseOnly.some((directory) => directory.live)
-          ? { kind: "offer", repositories: liveNames, canCreateFresh: false }
-          : { kind: "unavailable" };
+        const caseConflict = caseOnly.find((directory) => directory.live);
+        return caseConflict
+          ? {
+              kind: "offer",
+              repositories: liveNames,
+              canCreateFresh: false,
+              caseConflictName: caseConflict.displayName,
+            }
+          : { kind: "unavailable", detail: { reason: "abnormal-folder" } };
       }
       const snapshot = await this.readRegistrySnapshot(naming);
       if (snapshot && registryClaimsVaultName(snapshot.registry, key)) {
-        return { kind: "unavailable" };
+        return {
+          kind: "unavailable",
+          detail: describeRegistryNameClaim(
+            snapshot.registry,
+            key,
+            liveNames,
+            displayName,
+          ),
+        };
       }
       return liveNames.length > 0
         ? { kind: "offer", repositories: liveNames, canCreateFresh: true }
@@ -985,16 +1056,30 @@ export class VaultNameFollowingController {
       );
       return !snapshot || !registryClaimsVaultName(snapshot.registry, key)
         ? { kind: "create-fresh" }
-        : { kind: "unavailable" };
+        : {
+            kind: "unavailable",
+            detail: describeRegistryNameClaim(
+              snapshot.registry,
+              key,
+              directories
+                .filter((candidate) => candidate.live)
+                .map((candidate) => candidate.displayName),
+              displayName,
+            ),
+          };
     }
-    if (sameNameDirectories.length > 1) return { kind: "unavailable" };
+    if (sameNameDirectories.length > 1) {
+      return { kind: "unavailable", detail: { reason: "abnormal-folder" } };
+    }
     const directory = sameNameDirectories[0];
-    if (directory.displayName !== displayName) return { kind: "unavailable" };
+    if (directory.displayName !== displayName) {
+      return { kind: "unavailable", detail: { reason: "abnormal-folder" } };
+    }
     const naming = this.provider.vaultNaming!;
     const snapshot = await this.readRegistrySnapshot(naming);
     const ownEntry = snapshot?.registry.vaults[directory.id];
     if (ownEntry && !isInitialFirstSyncEntry(ownEntry, key)) {
-      return { kind: "unavailable" };
+      return { kind: "unavailable", detail: { reason: "abnormal-folder" } };
     }
     if (
       snapshot
@@ -1003,15 +1088,20 @@ export class VaultNameFollowingController {
           && vaultNameEntryClaimsKey(entry, key),
       )
     ) {
-      return { kind: "unavailable" };
+      return { kind: "unavailable", detail: { reason: "abnormal-folder" } };
     }
     const scaffold = await this.inspectFirstSyncScaffold(directory.id);
     if (scaffold === "unknown") return { kind: "unverified" };
-    if (scaffold === "blocked") return { kind: "unavailable" };
+    if (scaffold === "blocked") {
+      return { kind: "unavailable", detail: { reason: "abnormal-folder" } };
+    }
     if (scaffold === "empty" || ownEntry !== undefined) {
       return { kind: "resume-incomplete" };
     }
-    return { kind: "unavailable" };
+    return {
+      kind: "unavailable",
+      detail: { reason: "unregistered-folder", name: displayName },
+    };
   }
 
   /** Preserve the old best-effort path when detection itself failed (or the

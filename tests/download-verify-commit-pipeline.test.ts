@@ -346,8 +346,17 @@ describe("download group verify/commit pipeline (2026-11-08)", () => {
       pendingIssueSink.push(...issues);
     });
     state.reconcilePendingIssues = reconcileIssues;
+    const completed: Array<{
+      path: string;
+      success: boolean;
+      deferred?: boolean;
+    }> = [];
 
-    const result = await executor.run("manual", {});
+    const result = await executor.run("manual", {
+      onFileComplete: (path, _actionType, success, _reason, _size, _source, _error, deferred) => {
+        completed.push({ path, success, deferred });
+      },
+    });
 
     // The drifted item fails closed as the existing transient version race:
     // deferred, no local bytes, no mutation intent.
@@ -371,6 +380,13 @@ describe("download group verify/commit pipeline (2026-11-08)", () => {
         issueCode: "transfer-remote-moving",
         actionType: "download",
       });
+    // The version-race row is explicitly deferred, so history/report do not
+    // have to infer it from the old error-form row shape.
+    expect(completed.find((row) => row.path === failedPath)).toEqual({
+      path: failedPath,
+      success: false,
+      deferred: true,
+    });
 
     // Group 1 = 8 files, one of which failed verification; group 2 = 2 files.
     // The failed member is excluded from the intent/receipt/checkpoint writes

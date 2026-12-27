@@ -182,24 +182,26 @@ describe("i18n placeholder parity", () => {
       "EasySync 的云端目录里已有内容，无法自动搬入。你的内容没有任何改动。",
     );
     expect(zhCN["rsMigration.failureFreshSync"]).toBe("改为直接同步");
-    expect(zhCN["rsMigration.guideOk"]).toBe("知道了");
     expect(en["rsMigration.offerFreshTitle"]).toBe("Direct sync");
     expect(en["rsMigration.failureFreshSync"]).toBe(
       "Switch to a direct sync instead",
     );
-    expect(en["rsMigration.guideOk"]).toBe("Got it");
   });
 
-  it("locks the 2026-11-17 destination pre-check copy", () => {
+  it("locks the 2026-11-17 destination pre-check title and keeps manual guide copy removed", () => {
     expect(zhCN["rsMigration.unavailableTitle"]).toBe("无法自动迁移旧仓库");
     expect(en["rsMigration.unavailableTitle"]).toBe(
       "Automatic migration is unavailable",
     );
-    expect(zhCN["rsMigration.guideBodyDestination"]).toBe(
-      "EasySync 的云端目录里已有内容。\n手动移动时如果遇到同名文件，请先核对再决定保留哪一个，不要直接覆盖。\n1. 打开 onedrive.live.com，进入“应用”文件夹中的“remotely-save”。\n2. 进入与你笔记本同名的文件夹，全选内容。\n3. 移动到 OneDrive 里的以下位置：\n应用 → EasySync → vaults → 与你笔记本同名的文件夹 → files\n4. 回到 EasySync，点“立即同步”，确认迁移计划即可。",
-    );
-    expect(en["rsMigration.guideBodyDestination"]).toBe(
-      "EasySync’s cloud folder already has content.\nIf you see files with the same name while moving, compare them first and decide which to keep — do not overwrite blindly.\n1. Open onedrive.live.com and go to the “Apps” folder, then “remotely-save”.\n2. Open the folder named after your vault and select everything.\n3. Move it to this location in OneDrive:\nApps → EasySync → vaults → the matching folder → files\n4. Back in EasySync, click “Sync now” and confirm the migration plan.",
-    );
+    for (const key of [
+      "failureGuide",
+      "guideTitle",
+      "guideBody",
+      "guideBodyDestination",
+      "guideOk",
+    ]) {
+      expect(`rsMigration.${key}` in zhCN).toBe(false);
+      expect(`rsMigration.${key}` in en).toBe(false);
+    }
   });
 });
