@@ -1,4 +1,8 @@
 import { advanceAncestorHistoryV2 } from "./ancestor-history-v2";
+import {
+  normalizeVaultPathKey,
+  resetVaultPathKeyCache,
+} from "../obsidian-compat";
 import type {
   RemoteIndexProjectionV2,
   RemoteNodeV2,
@@ -78,9 +82,6 @@ export function exactNodeEquality(
     && remote.size === size;
 }
 
-const IDENTITY_PATH_CACHE_LIMIT = 200_000;
-const identityPathCache = new Map<string, string>();
-
 /**
  * Fold a path the way every identity comparison in planning expects
  * (NFC + `en-US` locale lower-case).
@@ -92,21 +93,21 @@ const identityPathCache = new Map<string, string>();
  * so results are cached per path; the executor clears the cache at the start of
  * each planning phase to keep the table bounded by one round's live paths
  * instead of growing with every rename in the session.
+ *
+ * 2026-12-26: the table is the shared one in `normalizeVaultPathKey`, so the
+ * two folds that answer the same question for vault paths cost one fold.
+ * A backslash is the only input they disagree on (the vault key maps it to
+ * "/"), so that case stays on the uncached formula.
  */
 export function identityPath(path: string): string {
-  const cached = identityPathCache.get(path);
-  if (cached !== undefined) return cached;
-  const folded = path.normalize("NFC").toLocaleLowerCase("en-US");
-  if (identityPathCache.size >= IDENTITY_PATH_CACHE_LIMIT) {
-    identityPathCache.clear();
-  }
-  identityPathCache.set(path, folded);
-  return folded;
+  return path.includes("\\")
+    ? path.normalize("NFC").toLocaleLowerCase("en-US")
+    : normalizeVaultPathKey(path);
 }
 
 /** Drop the per-round identity-path fold table (executor planning entry). */
 export function resetIdentityPathCache(): void {
-  identityPathCache.clear();
+  resetVaultPathKeyCache();
 }
 
 export function uniqueAnchorId<T>(

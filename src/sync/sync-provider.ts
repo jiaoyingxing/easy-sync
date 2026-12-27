@@ -219,6 +219,8 @@ export interface ProviderMutationsGroup {
     itemPath: string,
     matchTag?: string,
     driveItemId?: string,
+    /** WebDAV 轻量档：已知为文件时可跳过删除前后 stat（2026-12-26.04 S2）。 */
+    kind?: "file" | "collection",
   ): Promise<void>;
   renameItem(
     _vaultName: string,
@@ -231,7 +233,7 @@ export interface ProviderMutationsGroup {
     driveItemId: string,
     eTag: string,
     newName: string,
-    newParentId: string,
+    newParentId: string, kind?: "file" | "collection",
   ): Promise<DriveItem>;
 }
 
@@ -274,6 +276,12 @@ export interface ProviderProfile {
   readonly naming?: RemoteNamingPolicy;
   readonly byteSignal: "incremental" | "whole-body";
   readonly capabilities: ProviderCapabilities;
+  /**
+   * 轻量档自动冲突处理（DECISIONS 2026-12-26.04 S5）：`keep-both` 时普通
+   * 双边冲突自动保留两份继续、删除类冲突按留底后继续；未设置＝既有手动处理。
+   * 目前仅 WebDAV 默认档声明；OneDrive 不声明，行为零变化。
+   */
+  readonly automaticConflictHandling?: "keep-both";
 }
 
 /** bootstrap 可选组：cloud bootstrap V2 的 4 个方法。 */

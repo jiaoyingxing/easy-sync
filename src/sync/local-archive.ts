@@ -142,6 +142,21 @@ interface LocalArchiveWriteInputV1 {
   maxAttempts?: number;
 }
 
+/** 已经拿到字节（例如远端旧内容下载）时的留档写入输入。 */
+interface LocalArchiveBytesWriteInputV1 {
+  adapter: LocalArchiveAdapterV1;
+  path: string;
+  pluginDir: string;
+  tmpDir: string;
+  /** 要保下来的完整字节；与 expected 必须一致。 */
+  bytes: ArrayBuffer;
+  expected: { size: number; hash: string };
+  archivedAt: number;
+  writeTempFile?: (tempPath: string, content: ArrayBuffer) => Promise<void>;
+  isCurrent: () => boolean;
+  maxAttempts?: number;
+}
+
 /**
  * 把 `path` 上当前那份本机字节复制进留档夹，并逐字节复核两次（暂存回读一次、
  * 改名落位后回读一次）；成功返回留档路径。任何抛出都意味着「本次不得覆盖」，
@@ -155,6 +170,20 @@ export async function writeLocalArchiveCopyV1(
   if (!await matchesExpected(originalBytes, input.expected)) {
     throw new LocalArchiveSourceChangedError(input.path);
   }
+  return await writeLocalArchiveBytesV1({ ...input, bytes: originalBytes });
+}
+
+/**
+ * 把已拿到的字节写进留档夹（同 `writeLocalArchiveCopyV1` 的落位、撞名与回读
+ * 口径）；用于冲突前留档之外的新来源（WebDAV 危险动作前下载的远端旧内容）。
+ */
+export async function writeLocalArchiveBytesV1(
+  input: LocalArchiveBytesWriteInputV1,
+): Promise<{ archivePath: string } | null> {
+  if (!await matchesExpected(input.bytes, input.expected)) {
+    throw new LocalArchiveSourceChangedError(input.path);
+  }
+  const originalBytes = input.bytes;
   const writeTempFile = input.writeTempFile
     ?? ((tempPath: string, content: ArrayBuffer) =>
       input.adapter.writeBinary(tempPath, content));

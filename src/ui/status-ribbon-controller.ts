@@ -31,6 +31,11 @@ import {
   type StatusBarStatusGroup,
 } from "./ribbon-status";
 import { formatUserClockTime } from "./user-time-format";
+import {
+  hasUnresolvedVisibleDeferrals,
+  isDeferredBookkeepingPendingIssue,
+  latestVisibleSyncHistoryEntry,
+} from "./sync-result-presentation";
 
 const RIBBON_SUCCESS_DURATION_MS = 5_000;
 
@@ -113,6 +118,16 @@ export class StatusRibbonController {
 
   private get autoSyncPaused(): boolean {
     return this.ports.isAutoSyncPaused();
+  }
+
+  /**
+   * Pending issue rows that still represent work/decisions. Auto-retried
+   * download-race bookkeeping (`transfer-remote-moving`) is excluded: a residual
+   * deferral is reported by the deferral branch below, not as 需要处理.
+   */
+  private actionablePendingIssueCount(): number {
+    return (this.state?.pendingIssues ?? [])
+      .filter((issue) => !isDeferredBookkeepingPendingIssue(issue)).length;
   }
 
   private get opLock(): string | null {
@@ -366,7 +381,7 @@ export class StatusRibbonController {
     // way — the bar itself stays a reminder, not a second information surface.
     // 本机独有条目（片④）与待处理问题同属"需要注意"这一档：两者都用侧栏那句
     // 合计文案，两个载体的读法一致（不新增文案、不另立一档）。
-    const issues = (this.state?.pendingIssues?.length ?? 0)
+    const issues = this.actionablePendingIssueCount()
       + this.getLocalOnlyEntryCount();
     if (issues > 0) {
       this.renderStatusBarItem(
@@ -414,7 +429,10 @@ export class StatusRibbonController {
     }
 
     const lastSync = this.state?.lastSyncTime;
-    const latestRound = this.state?.syncHistory?.[0];
+    // Recovery-only ledger rows are prepended but are not a user-visible sync;
+    // a newer recovery entry must not hide the latest visible sync's state.
+    const latestRound = latestVisibleSyncHistoryEntry(this.state?.syncHistory)
+      ?? this.state?.syncHistory?.[0];
     if (latestRound?.status === "retry-pending") {
       // The latest round was a retry-pending observation (a remote read failed
       // before ordinary planning). A green "last sync" here would mislead the
@@ -454,6 +472,18 @@ export class StatusRibbonController {
         RIBBON_STATUS_ICONS.attention,
         "attention",
         t("settings.autoSync.desc.paused"),
+      );
+      return;
+    }
+    // Residual deferrals are unfinished visible work: the old healthy
+    // `lastSyncTime` must not repaint them green. Keep partial copy, and keep
+    // this ahead of pendingChanges so the bar agrees with the sidebar.
+    if (latestRound && hasUnresolvedVisibleDeferrals(latestRound)) {
+      this.renderStatusBarItem(
+        this.statusBarEl,
+        RIBBON_STATUS_ICONS.attention,
+        "attention",
+        t(`syncView.history.status.${latestRound.status}`),
       );
       return;
     }
@@ -505,7 +535,7 @@ export class StatusRibbonController {
     const recovery = this.getMutationRecoveryDisplayState();
     const hasHigherPriorityAttention =
       (this.state?.planReviewActive ?? false)
-      || (this.state?.pendingIssues.length ?? 0) > 0
+      || this.actionablePendingIssueCount() > 0
       || (this.state?.pendingConflicts.length ?? 0) > 0
       || (this.state?.pendingRemoteDeletes.length ?? 0) > 0
       || this.getLocalOnlyEntryCount() > 0;
@@ -544,7 +574,7 @@ export class StatusRibbonController {
         || this.isSyncEntryInProgress,
       needsAttention: this.autoSyncPaused
         || (this.state?.planReviewActive ?? false)
-        || (this.state?.pendingIssues.length ?? 0) > 0
+        || this.actionablePendingIssueCount() > 0
         || (this.state?.pendingConflicts.length ?? 0) > 0
         || (this.state?.pendingRemoteDeletes.length ?? 0) > 0
         // 片④ 本机独有条目与其它"需要处理"同档：三个载体（侧栏／状态栏／

@@ -1,14 +1,48 @@
+import { yieldToHost } from "./obsidian-compat";
+
 /** Platform-neutral content hashes: WebCrypto SHA-256 and QuickXorHash for
  *  exact in-memory bytes, plus the incremental `StreamingSha256` for byte
  *  streams that must be hashed while they flow instead of held whole. */
-export async function sha256Hex(content: ArrayBuffer): Promise<string> {
-  const hashBuffer = await crypto.subtle.digest("SHA-256", content);
-  const bytes = new Uint8Array(hashBuffer);
-  let hex = "";
-  for (let index = 0; index < bytes.length; index++) {
-    hex += bytes[index].toString(16).padStart(2, "0");
+const SHA256_WEB_CRYPTO_MAX_BYTES = 2 * 1024 * 1024;
+const SHA256_ASYNC_CHUNK_BYTES = 256 * 1024;
+const SHA256_ASYNC_YIELD_BUDGET_MS = 8;
+
+/**
+ * SHA-256 for exact in-memory bytes. Small payloads keep the WebCrypto fast
+ * path; payloads over 2 MiB are hashed with the incremental StreamingSha256 in
+ * 256 KiB chunks, yielding to the host every 8 ms. A 20 MiB WebCrypto digest
+ * measured ~175 ms inside the Obsidian renderer and produced a >50 ms long
+ * task; the chunked path keeps output byte-for-byte identical while letting
+ * the host paint and handle input.
+ */
+export async function sha256Hex(
+  content: ArrayBuffer,
+  yieldHost: () => Promise<void> = yieldToHost,
+): Promise<string> {
+  if (content.byteLength <= SHA256_WEB_CRYPTO_MAX_BYTES) {
+    const hashBuffer = await crypto.subtle.digest("SHA-256", content);
+    const bytes = new Uint8Array(hashBuffer);
+    let hex = "";
+    for (let index = 0; index < bytes.length; index++) {
+      hex += bytes[index].toString(16).padStart(2, "0");
+    }
+    return hex;
   }
-  return hex;
+  const hasher = new StreamingSha256();
+  const input = new Uint8Array(content);
+  let lastYieldAt = performance.now();
+  for (let offset = 0; offset < input.length; offset += SHA256_ASYNC_CHUNK_BYTES) {
+    hasher.update(input.subarray(
+      offset,
+      Math.min(offset + SHA256_ASYNC_CHUNK_BYTES, input.length),
+    ));
+    const now = performance.now();
+    if (now - lastYieldAt >= SHA256_ASYNC_YIELD_BUDGET_MS) {
+      await yieldHost();
+      lastYieldAt = performance.now();
+    }
+  }
+  return hasher.digestHex();
 }
 
 /**
@@ -30,6 +64,40 @@ export async function sha256Hex(content: ArrayBuffer): Promise<string> {
  * the single largest cost of a cold first scan on mobile.
  */
 export function quickXorHashBase64(content: ArrayBuffer): string {
+  const steps = quickXorHashSteps(content);
+  for (;;) {
+    const next = steps.next();
+    if (next.done) return next.value;
+  }
+}
+
+const QUICK_XOR_CHUNK_BYTES = 256 * 1024;
+const QUICK_XOR_YIELD_BUDGET_MS = 8;
+
+/**
+ * Host-yielding QuickXor for large buffers scanned or compared on the UI
+ * thread. Same byte-for-byte output as {@link quickXorHashBase64}; yields to
+ * the host every 8 ms across 256 KiB checkpoints so a 20+ MiB scan does not
+ * freeze Obsidian in one long task.
+ */
+export async function quickXorHashBase64Async(
+  content: ArrayBuffer,
+  yieldHost: () => Promise<void> = yieldToHost,
+): Promise<string> {
+  const steps = quickXorHashSteps(content);
+  let lastYieldAt = performance.now();
+  for (;;) {
+    const next = steps.next();
+    if (next.done) return next.value;
+    const now = performance.now();
+    if (now - lastYieldAt >= QUICK_XOR_YIELD_BUDGET_MS) {
+      await yieldHost();
+      lastYieldAt = performance.now();
+    }
+  }
+}
+
+function* quickXorHashSteps(content: ArrayBuffer): Generator<void, string, void> {
   const input = new Uint8Array(content);
   const output = new Uint8Array(20);
   const bitWidth = output.length * 8;
@@ -38,6 +106,7 @@ export function quickXorHashBase64(content: ArrayBuffer): string {
   const length = input.length;
   let shift = 0;
   let index = 0;
+  let nextCheckpoint = QUICK_XOR_CHUNK_BYTES;
 
   for (; index + 8 <= length; index += 8) {
     const byte0 = input[index];
@@ -68,6 +137,10 @@ export function quickXorHashBase64(content: ArrayBuffer): string {
     output[wrap(cursor + 10)] ^= byte7 >> 3;
     shift += 88;
     if (shift >= bitWidth) shift -= bitWidth;
+    if (index + 8 >= nextCheckpoint) {
+      yield;
+      nextCheckpoint += QUICK_XOR_CHUNK_BYTES;
+    }
   }
 
   for (; index < length; index += 1) {

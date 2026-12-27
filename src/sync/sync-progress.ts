@@ -87,13 +87,19 @@ export interface FileProgress {
   actionType?: SyncActionType;
   reason?: string;
   fileSize?: number;
-  /** Wall-clock moment the action failed, for error entries only; absent on
-   *  success rows and on history entries persisted before this field. */
+  /** Wall-clock moment the action failed or was deferred, for error and
+   *  deferred attempt rows; absent on success rows and on history entries
+   *  persisted before this field. */
   failedAt?: number;
   /** Evidence-only failure facts (A3, 2026-10-26). Absent on success rows and
    *  on history entries written before the field existed; never read by any
    *  decision (see `SyncFileErrorFactV1`). */
   error?: SyncFileErrorFactV1;
+  /** Explicit executor fact: this row is part of `SyncResult.deferred`, not
+   *  `errors`. New rows set it at the callback boundary; `false` distinguishes
+   *  a non-deferred RetryLater/breaker row from legacy rows that predate the
+   *  field. Absent on legacy rows and never a retry/pause input. */
+  deferred?: boolean;
   /** Presentation-only preview row (pipelined downloads): the payload bytes
    *  are complete but the group's verify/commit has not run yet. The durable
    *  completion replaces this row in place (same path, no second count); an
@@ -238,6 +244,61 @@ export function retainFileProgress(files: FileProgress[]): FileProgress[] {
   });
 }
 
+/**
+ * Whether one persisted history row is deferred work rather than a failure or
+ * a configuration skip. New rows carry the executor's explicit flag; legacy
+ * rows without it keep the only signal they had (the deferred action type).
+ * `false` is deliberate: plan-level RetryLater/breaker and retained-folder
+ * rows share those action types but are not part of `result.deferred`.
+ */
+export function isDeferredFileProgress(
+  file: Pick<FileProgress, "actionType" | "deferred">,
+): boolean {
+  if (file.deferred === true) return true;
+  if (file.deferred === false) return false;
+  return file.actionType === SyncActionType.RetryLater
+    || file.actionType === SyncActionType.FolderDeferred;
+}
+
+interface SyncHistoryDeferredFacts {
+  /** Executor-owned count for this user-visible sync (may exceed itemized rows). */
+  total: number;
+  /** Rows explicitly identified as deferred, in their persisted order. */
+  rows: FileProgress[];
+}
+
+/** Read one history entry's deferred count and itemized deferred rows. */
+export function collectSyncHistoryDeferredFacts(
+  entry: {
+    deferred?: number;
+    errors?: number;
+    files?: readonly FileProgress[];
+  },
+): SyncHistoryDeferredFacts {
+  const total = Math.max(0, entry.deferred ?? 0);
+  return {
+    total,
+    rows: (entry.files ?? []).filter((file) => {
+      if (file.deferred === true) return true;
+      if (file.deferred === false) return false;
+      // Legacy entries without the explicit marker: only attribute rows to
+      // deferred work when the executor's deferred count can own them. A
+      // legacy `RetryLater` row in a round with deferred 0 belongs to the
+      // breaker/plan family, not to this section (P2-2 review).
+      if (total <= 0) return false;
+      if (
+        file.actionType === SyncActionType.RetryLater
+        || file.actionType === SyncActionType.FolderDeferred
+      ) return true;
+      // Before the explicit marker, an in-flight download/upload version race
+      // was persisted as `status: "error"` with no error count (the race was
+      // counted only in `deferred`). Only infer those when errors is exactly
+      // zero, so a mixed old round never relabels a real failure as deferred.
+      return entry.errors === 0 && file.status === "error";
+    }),
+  };
+}
+
 export class SyncProgressStore {
   private _state: SyncProgressState;
 
@@ -246,6 +307,10 @@ export class SyncProgressStore {
    *  durable completion still replaces the count even if the preview row
    *  itself was pushed out of the retained list. */
   private provisionalPaths = new Set<string>();
+  /** Intermediate pass boundary of one visible sync; kept off the public state. */
+  private visibleContinuationHold = false;
+  private passBaseCurrent = 0;
+  private passBaseTotal = 0;
 
   constructor() {
     this._state = {
@@ -270,6 +335,9 @@ export class SyncProgressStore {
   /** Reset to idle */
   reset(): void {
     this.provisionalPaths.clear();
+    this.visibleContinuationHold = false;
+    this.passBaseCurrent = 0;
+    this.passBaseTotal = 0;
     this._state = {
       phase: "idle",
       current: 0,
@@ -309,8 +377,14 @@ export class SyncProgressStore {
       this._state.phaseStartedAt = Date.now();
     }
     if (options?.keepCounts !== true) {
-      this._state.current = 0;
-      this._state.total = 0;
+      this._state.current = this.passBaseCurrent;
+      // Pre-execution phases of a continuation have no new denominator yet.
+      // Keep the accumulated settled count as a history baseline, but do not
+      // present it as a finished N/N bar while the next scan/plan is still
+      // running. `setProgress` publishes base + new total once execution
+      // starts. A repeated phase with keepCounts (post-transfer commit) keeps
+      // the real total.
+      this._state.total = this.visibleContinuationHold ? 0 : this.passBaseTotal;
     }
     this._state.currentFile = "";
     this._state.currentItemBytes = 0;
@@ -319,7 +393,11 @@ export class SyncProgressStore {
     this._state.currentActionType = undefined;
     this._state.phaseMetric = undefined;
     this._state.processedCurrent = undefined;
-    if (phase === "executing" && options?.keepCompleted !== true) {
+    if (
+      phase === "executing"
+      && options?.keepCompleted !== true
+      && !this.visibleContinuationHold
+    ) {
       this._state.completedFiles = [];
       this._state.completedCount = 0;
       this.provisionalPaths.clear();
@@ -361,7 +439,9 @@ export class SyncProgressStore {
     // A phase that reports real plan-item progress owns the counter now;
     // drop any stage count left over from the preceding pre-execution phase.
     this._state.phaseMetric = undefined;
-    const itemChanged = this._state.current !== current
+    const displayCurrent = this.passBaseCurrent + current;
+    const displayTotal = this.passBaseTotal + total;
+    const itemChanged = this._state.current !== displayCurrent
       || this._state.currentFile !== currentFile
       || this._state.currentActionType !== currentActionType;
     if (itemChanged) {
@@ -374,8 +454,8 @@ export class SyncProgressStore {
           : 0;
       this._state.currentItemComplete = false;
     }
-    this._state.current = current;
-    this._state.total = total;
+    this._state.current = displayCurrent;
+    this._state.total = displayTotal;
     this._state.currentFile = currentFile;
     this._state.currentActionType = currentActionType;
   }
@@ -410,7 +490,6 @@ export class SyncProgressStore {
       }
     }
     this.provisionalPaths.clear();
-    this._state.phase = "done";
     this._state.phaseStartedAt = 0;
     this._state.currentFile = "";
     this._state.currentItemBytes = 0;
@@ -419,6 +498,15 @@ export class SyncProgressStore {
     this._state.currentActionType = undefined;
     this._state.phaseMetric = undefined;
     this._state.processedCurrent = undefined;
+    if (this.visibleContinuationHold) {
+      // Intermediate pass: stay live for the next scan; only the preview guard
+      // above belongs to this boundary, not the visible session's final state.
+      this._state.phaseStartedAt = 0;
+      return;
+    }
+    this._state.phase = "done";
+    this.passBaseCurrent = 0;
+    this.passBaseTotal = 0;
     this._state.cancelRequested = false;
   }
 
@@ -536,6 +624,9 @@ export class SyncProgressStore {
     activityKind: "fullSync" | "sideAction" | "mutationRecovery" = "fullSync",
   ): void {
     this.provisionalPaths.clear();
+    this.visibleContinuationHold = false;
+    this.passBaseCurrent = 0;
+    this.passBaseTotal = 0;
     this._state.activityKind = activityKind;
     this._state.startedAt = Date.now();
     this._state.phaseStartedAt = 0;
@@ -545,6 +636,76 @@ export class SyncProgressStore {
     this._state.recoveryVerification = undefined;
     this._state.phaseMetric = undefined;
     this._state.processedCurrent = undefined;
+  }
+
+  /** Keep one visible sync live across its internal scan→plan→execute passes. */
+  holdVisibleContinuation(): void {
+    this.visibleContinuationHold = true;
+    this.passBaseCurrent = 0;
+    this.passBaseTotal = 0;
+  }
+
+  /**
+   * Close one internal pass without ending the visible sync. The next pass's
+   * progress starts from the settled attempt count so the counter never
+   * returns to 0; a new plan may extend the denominator.
+   */
+  beginVisibleContinuationPass(): void {
+    if (!this.visibleContinuationHold) return;
+    this.passBaseCurrent = this._state.current;
+    this.passBaseTotal = this._state.current;
+    this._state.processedCurrent = undefined;
+  }
+
+  /** End the visible sync and publish its single terminal progress state. */
+  finishVisibleContinuation(unsettledPreviewReason?: string): void {
+    this.visibleContinuationHold = false;
+    this.finish(unsettledPreviewReason);
+  }
+
+  /**
+   * Drop earlier-pass deferred rows before the next re-observation replaces
+   * them. Successful rows stay; `completedCount` keeps matching the retained
+   * actions, so the final history has one outcome per path instead of retries.
+   */
+  discardCompletedFilesForPaths(paths: Iterable<string>): void {
+    const discarded = new Set(paths);
+    if (discarded.size === 0) return;
+    let removed = 0;
+    const kept: FileProgress[] = [];
+    for (const file of this._state.completedFiles) {
+      if (discarded.has(file.path) && isDeferredFileProgress(file)) {
+        removed += 1;
+        this.provisionalPaths.delete(file.path);
+        continue;
+      }
+      kept.push(file);
+    }
+    if (removed > 0) {
+      this._state.completedFiles = kept;
+      this._state.completedCount = Math.max(
+        0,
+        this._state.completedCount - removed,
+      );
+    }
+  }
+
+  /**
+   * Put back carried deferred rows when a continuation pass stopped before
+   * re-observing them (for example an alreadyRunning rejection or a
+   * pre-mutation exit). Paths already represented, or in `skip`, stay as-is.
+   */
+  restoreCarriedDeferredFiles(
+    paths: Iterable<string> | undefined,
+    carried: ReadonlyMap<string, FileProgress>,
+    skip?: ReadonlySet<string>,
+  ): void {
+    for (const path of paths ?? []) {
+      if (skip?.has(path)) continue;
+      if (this._state.completedFiles.some((file) => file.path === path)) continue;
+      const row = carried.get(path);
+      if (row) this.addCompletedFile(row);
+    }
   }
 
   /** Resume the visible side-action result batch without erasing earlier decisions. */

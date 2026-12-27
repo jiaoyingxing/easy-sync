@@ -2017,6 +2017,5 @@ function parentOf(path: string): string {
 /** The host's root folder spells its path `"/"`; top-level files' parent is
  *  `""`. Both mean "the vault root". */
 function normalizeFolderPath(path: string): string {
-  const trimmed = path.replace(/^\/+|\/+$/g, "");
-  return trimmed === "/" ? "" : trimmed;
+  return path.replace(/^\/+|\/+$/g, "");
 }

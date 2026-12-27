@@ -6,6 +6,7 @@ import {
   DEAD_FOLDER_ISSUE_CODES,
   PLANNER_DEAD_FOLDER_ISSUE_CODES,
 } from "../src/sync/dead-folder-convergence";
+import { convergeSamePathFolderReplacementsV2 } from "../src/sync/same-path-folder-replacement";
 import { buildRemoteIndexV2 } from "../src/sync/remote-index-v2";
 import { toRemoteScanFactsV1 } from "../src/sync/remote-facts-adapter";
 import type {
@@ -128,6 +129,27 @@ const input = (
 });
 
 describe("dead folder convergence", () => {
+  it("空锚点也先校验身份冲突：重复本地身份先被拒绝，不提前返回 unchanged", () => {
+    const state = envelope({ folderAnchors: [], fileAnchors: [] });
+    const localFiles = [localFile("Notes/a.md"), localFile("notes/a.md")];
+
+    expect(
+      convergeDeadFolderFactsV2(input(state, { issuePaths: [], localFiles })),
+    ).toMatchObject({ status: "rejected", reason: "local-identity-conflict" });
+
+    expect(
+      convergeSamePathFolderReplacementsV2({
+        envelope: state,
+        localFiles,
+        localFolders: [],
+        localFolderScanComplete: true,
+        includeFilePath: () => true,
+        includeFolderPath: () => true,
+        committedAt: 2,
+      }),
+    ).toMatchObject({ status: "rejected", reason: "local-identity-conflict" });
+  });
+
   it("retires the folder/file anchors and the row when the whole lineage is gone", () => {
     const state = envelope({ remoteItems: [] });
     const result = convergeDeadFolderFactsV2(input(state));

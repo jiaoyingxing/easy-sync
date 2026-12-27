@@ -234,7 +234,7 @@ describe.skipIf(config === null)("live WebDAV small engine (quota-limited server
 
           const waitMs = Math.max(
             0,
-            cache.lastFullScanAt + 5 * 60 * 1000 + 2_000 - Date.now(),
+            cache.lastFullScanAt + 30 * 60 * 1000 + 2_000 - Date.now(),
           );
           if (waitMs > 0) await liveSleep(waitMs);
 

@@ -617,6 +617,34 @@ describe("main sync entry guards", () => {
     plugin.stopAutoSync();
   });
 
+  it("同步入口的本地提示闸会等待文件夹删除提示落盘；之后才允许规划", async () => {
+    const plugin = makePlugin();
+    const gate = (plugin as never as {
+      localHintCaptureGate: { wait: () => Promise<void> };
+    }).localHintCaptureGate;
+    plugin.state = { isV2StateActive: false } as never;
+    let releaseCapture!: () => void;
+    const capture = vi.spyOn(plugin as never, "captureLocalFolderDeleteHint")
+      .mockImplementation(() => new Promise<void>((resolve) => {
+        releaseCapture = resolve;
+      }));
+    let gateSettled = false;
+    const handling = (plugin as never as {
+      handleLocalVaultDelete: (file: TFolder) => Promise<void>;
+    }).handleLocalVaultDelete(new TFolder("notes"));
+    await Promise.resolve();
+    expect(capture).toHaveBeenCalledOnce();
+    const wait = gate.wait().then(() => {
+      gateSettled = true;
+    });
+    await Promise.resolve();
+    expect(gateSettled).toBe(false);
+    releaseCapture();
+    await handling;
+    await wait;
+    expect(gateSettled).toBe(true);
+  });
+
   it("persists one TFile out-of-scope move hint before scheduling the file dirty run", async () => {
     vi.useFakeTimers();
     const plugin = makePlugin();

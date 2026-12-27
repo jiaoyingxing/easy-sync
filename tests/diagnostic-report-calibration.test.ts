@@ -275,7 +275,7 @@ describe("diagnostic report empty states", () => {
       reportState: plugin.state,
     });
     const text = lines.join("\n");
-    expect(text).toContain("*无待处理项、无未同步项、无冲突、无待确认删除。*");
+    expect(text).toContain("*无待处理项、无跳过项、无冲突、无待确认删除。*");
     expect(text).not.toContain("### 待处理冲突（0）");
   });
 
@@ -308,13 +308,18 @@ describe("diagnostic report section order", () => {
       "renderDiagnosticScopeRecoverySection",
       "renderDiagnosticRecoverySection",
       "renderDiagnosticSyncHistorySection",
+      "formatDiagnosticDeferredSection",
       "renderDiagnosticFailedFileDetailsSection",
       "renderDiagnosticConnectionSpeedSection",
       "renderDiagnosticLanSection",
       "renderDiagnosticRunSummarySection",
       "renderDiagnosticAnomaliesSection",
     ];
-    const positions = order.map((name) => body.indexOf(`this.${name}(`));
+    const positions = order.map((name) => body.indexOf(
+      name === "formatDiagnosticDeferredSection"
+        ? "formatDiagnosticDeferredSection("
+        : `this.${name}(`,
+    ));
     for (const [index, position] of positions.entries()) {
       expect(position, `${order[index]} call site`).toBeGreaterThan(-1);
     }

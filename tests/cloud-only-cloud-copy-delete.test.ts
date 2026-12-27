@@ -133,6 +133,7 @@ describe("delete the cloud copy behind a released row", () => {
       filePath,
       "etag-drawing",
       "drawing",
+      "file",
     );
     // Read-back proved absence, so the row and its explanation retire.
     expect(harness.state.cloudOnlyPaths).toEqual([]);
@@ -179,6 +180,7 @@ describe("delete the cloud copy behind a released row", () => {
       filePath,
       "etag-drawing",
       "drawing",
+      "file",
     );
   });
 

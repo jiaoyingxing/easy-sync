@@ -463,11 +463,7 @@ export class DiagnosticLogger {
 
   /** Force flush pending entries to disk. Call on plugin unload. */
   async dispose(): Promise<void> {
-    if (this.timer) {
-      compatClearTimeout(this.timer);
-      this.timer = null;
-    }
-    await this.flush();
+    await this.forceFlush();
   }
 
   /** Get recent entries from the in-memory buffer (for future debug UI). */

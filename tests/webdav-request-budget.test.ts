@@ -13,6 +13,7 @@ import {
   WEBDAV_TEST_PASSWORD,
   WEBDAV_TEST_USERNAME,
 } from "./helpers/webdav-probe-fixture";
+import { NUTSTORE_PROFILES } from "./helpers/webdav-sync-executor-harness";
 
 const fixture = installWebDavProbeFixture({ rootPath: "/vault" });
 const endpoint = `${WEBDAV_TEST_ENDPOINT}/vault`;
@@ -92,6 +93,12 @@ describe("WebDAV 请求计数与扫描重复度", () => {
       expect((await harness.runRound("manual")).message)
         .toBe("result.pausedForReview");
       await harness.confirmRound(harness.state.planReviewAuthorization!);
+      // Same as the fast-path suite: the round's manifest publication is a
+      // round-end background task, not part of the next round's scan. Settle
+      // it before taking the steady-round request window, otherwise that
+      // publication's control-directory listing can land inside the window
+      // whenever the event loop happens to turn during planning.
+      await harness.executor.settleBackgroundTasks();
 
       const before = harness.fake.requests.length;
       const steady = await harness.runRound("manual");
@@ -147,17 +154,105 @@ describe("WebDAV 轮诊断：重试与失败类别", () => {
     expect(stats.status.network).toBe(0);
   });
 
-  it("503 BlockedTemporarily：不重试，读数归入 rateLimited", async () => {
-    fixture.fake.setProfiles(["strict"]);
-    const client = makeClient();
-    await client.initialize();
-    fixture.fake.setProfiles(["blocked-temporarily"]);
-    client.beginRoundStats();
+  it("503 BlockedTemporarily 响应体：任何 host 都走通用 503 有界重试，不冒充限流", async () => {
+    const candidates: Array<{
+      endpoint: string;
+      transport: typeof fixture.transport;
+    }> = [
+      { endpoint, transport: fixture.transport },
+      {
+        endpoint: "https://dav.jianguoyun.com/vault",
+        transport: (request) => fixture.transport({
+          ...request,
+          url: request.url.replace("https://dav.jianguoyun.com", "https://webdav.test"),
+        }),
+      },
+    ];
+    for (const candidate of candidates) {
+      fixture.fake.setProfiles(["strict"]);
+      const client = new WebDavClient({
+        endpoint: candidate.endpoint,
+        credentials,
+        transport: candidate.transport,
+      });
+      await client.initialize();
+      fixture.fake.setProfiles(["blocked-temporarily"]);
+      client.beginRoundStats();
 
-    await expect(client.stat("note.md")).rejects.toBeInstanceOf(RemoteError);
+      await expect(client.stat("note.md")).rejects.toBeInstanceOf(RemoteError);
 
-    const stats = client.roundStats();
-    expect(stats.retries).toBe(0);
-    expect(stats.status.rateLimited).toBe(1);
+      const stats = client.roundStats();
+      // 503 是通用 ServerError：按有界退避重试（2 次），不算限流；host 不影响。
+      expect(stats.retries).toBe(2);
+      expect(stats.status.rateLimited).toBe(0);
+      expect(stats.status.server).toBe(1);
+    }
   });
+});
+describe("WebDAV B3a 32 文件改名请求预算", () => {
+  it("32 文件纯本机改名一轮：轻量档去掉逐文件源复核/消失回读，fake 请求 186", async () => {
+    const localFiles: Record<string, string> = {
+      [WEBDAV_COLD_START_USER_PATH]: WEBDAV_COLD_START_USER_TEXT,
+    };
+    for (let index = 0; index < 32; index++) {
+      localFiles[`docs/f${index}.md`] = `content-${index}`;
+    }
+    const harness = await createWebDavColdStartHarness({
+      profiles: [...NUTSTORE_PROFILES, "no-collection-etag"],
+      localFiles,
+      localFolders: ["docs"],
+    });
+    try {
+      expect((await harness.runRound("manual")).message)
+        .toBe("result.pausedForReview");
+      await harness.confirmRound(harness.state.planReviewAuthorization!);
+      const before = harness.fake.requests.length;
+      harness.renameLocalFolder("docs", "renamed");
+      const moved = await harness.runRound("manual");
+      expect(moved).toMatchObject({
+        success: true,
+        errors: 0,
+        filesMoved: 32,
+        foldersCreated: 1,
+        deferred: 0,
+      });
+      const roundRequests = harness.fake.requests.slice(before);
+      const requests = roundRequests.length;
+      console.log("WEBDAV_B3A_32_REQUESTS", requests);
+      // 32 文件原为固定 26＋32×7=250。轻量档 S2（DECISIONS 2026-12-26.04）去掉
+      // 逐文件移动前源复核与移动后源消失回读：固定 26＋32×5=186（PROPFIND 19
+      // 固定＋32×4=147、MOVE 2 控制＋32、MKCOL 2、PUT 2、GET 1）。Review 收口
+      // 保留该取舍：非锁 best-effort MOVE 不再预查源；源被换成集合时由已返回的
+      // 目标回读类型报可见冲突，不靠每文件再加一次 PROPFIND 预防。
+      // 固定 2 次账本读取仍在；逐文件 rebind 复用。
+      expect(requests).toBe(186);
+      const byMethod: Record<string, number> = {};
+      for (const request of roundRequests) {
+        byMethod[request.method] = (byMethod[request.method] ?? 0) + 1;
+      }
+      expect(byMethod).toMatchObject({
+        PROPFIND: 147,
+        MKCOL: 2,
+        PUT: 2,
+        MOVE: 34,
+        GET: 1,
+      });
+      // 每个目标仅两次目标 PROPFIND：client 回读一次＋executor 独立回读一次；
+      // provider 不再对同一目标补第三次（旧行为为三次）。
+      for (let index = 0; index < 32; index += 1) {
+        const target = `/vault/renamed/f${index}.md`;
+        const targetReads = roundRequests.filter((request) =>
+          request.method === "PROPFIND" && request.decodedPath === target);
+        expect(targetReads, target).toHaveLength(2);
+      }
+      // 固定开销中的两种账本观察（计划阶段 readVerified＋manifest 信任读取）
+      // 保持不变；逐文件 identity.json 重绑 PROPFIND 由 32 降为 0（固定仍 2）。
+      const ledgerReads = roundRequests.filter((request) =>
+        request.method === "PROPFIND"
+        && request.decodedPath === "/vault/.easy-sync/identity.json");
+      expect(ledgerReads).toHaveLength(2);
+    } finally {
+      await harness.dispose();
+    }
+  }, 180_000);
 });

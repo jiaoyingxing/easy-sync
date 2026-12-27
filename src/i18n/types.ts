@@ -757,6 +757,11 @@ export interface LocaleStrings {
   "reason.folder.local-subtree-changed": string;
   "reason.folder.remote-subtree-changed": string;
   "reason.folder.target-occupied": string;
+  "reason.folder.rename-target-occupied": string;
+  "reason.folder.renameTargetOccupied.localFolder": string;
+  "reason.folder.renameTargetOccupied.localFile": string;
+  "reason.folder.renameTargetOccupied.remoteFolder": string;
+  "reason.folder.renameTargetOccupied.remoteFile": string;
   "reason.folder.scope-crossing": string;
   "reason.file.scope-crossing": string;
   "reason.folder.parent-chain-incomplete": string;
@@ -1285,12 +1290,6 @@ export interface LocaleStrings {
   "rsMigration.failureBodyDestination": string;
   "rsMigration.failureRetry": string;
   "rsMigration.failureFreshSync": string;
-  "rsMigration.failureGuide": string;
-  "rsMigration.guideTitle": string;
-  "rsMigration.guideBody": string;
-  /** 目标非空时的手动指引：正文前加同名文件核对提醒。 */
-  "rsMigration.guideBodyDestination": string;
-  "rsMigration.guideOk": string;
   "vaultJoin.offerTitle": string;
   "vaultJoin.offerBody": string;
   "vaultJoin.offerJoinTitle": string;
@@ -1432,7 +1431,35 @@ export interface LocaleStrings {
   "notice.vaultRename.adoptOccupied": string;
   "notice.vaultRename.actionFailed": string;
   "vaultJoin.nameUnavailableTitle": string;
-  "vaultJoin.nameUnavailable": string;
+  "vaultJoin.nameUnavailable.caseConflict": string;
+  "vaultJoin.nameUnavailable.caseConflictNext": string;
+  "vaultJoin.nameUnavailable.caseConflictNew": string;
+  "vaultJoin.nameUnavailable.retainedName": string;
+  "vaultJoin.nameUnavailable.retainedNameJoin": string;
+  "vaultJoin.nameUnavailable.retainedNameOtherwise": string;
+  "vaultJoin.nameUnavailable.renameInProgress": string;
+  "vaultJoin.nameUnavailable.renameInProgressNext": string;
+  "vaultJoin.nameUnavailable.renameInProgressFallback": string;
+  "vaultJoin.nameUnavailable.nameTaken": string;
+  "vaultJoin.nameUnavailable.nameTakenEffect": string;
+  "vaultJoin.nameUnavailable.nameTakenNext": string;
+  "vaultJoin.nameUnavailable.stateChanged": string;
+  "vaultJoin.nameUnavailable.stateChangedEffect": string;
+  "vaultJoin.nameUnavailable.stateChangedNext": string;
+  "vaultJoin.nameUnavailable.stateChangedFallback": string;
+  "vaultJoin.nameUnavailable.unregisteredFolder": string;
+  "vaultJoin.nameUnavailable.unregisteredFolderEffect": string;
+  "vaultJoin.nameUnavailable.unregisteredFolderNext": string;
+  "vaultJoin.nameUnavailable.unregisteredFolderOldFolder": string;
+  "vaultJoin.nameUnavailable.abnormalFolder": string;
+  "vaultJoin.nameUnavailable.abnormalFolderEffect": string;
+  "vaultJoin.nameUnavailable.abnormalFolderNext": string;
+  "vaultJoin.nameUnavailable.abnormalFolderFallback": string;
+  "vaultJoin.nameUnavailable.generic": string;
+  "vaultJoin.nameUnavailable.genericEffect": string;
+  "vaultJoin.nameUnavailable.genericNext": string;
+  "vaultJoin.nameUnavailable.genericNextStep": string;
+  "vaultJoin.nameUnavailable.retrySync": string;
   "result.vaultRenamePending": string;
 }
 

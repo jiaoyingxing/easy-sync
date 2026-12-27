@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { ButtonComponent, DropdownComponent, Notice } from "obsidian";
+import { ButtonComponent, DropdownComponent, Notice, TFile, TFolder } from "obsidian";
 import { I18n } from "../src/i18n";
 import type EasySyncPlugin from "../src/main";
 import {
@@ -18,6 +18,7 @@ import { buildLoginPage } from "../src/ui/settings/pages/login";
 import { renderSyncModeRow } from "../src/ui/settings/sync-mode";
 import { applyLocalOnlyIgnoredRow } from "../src/ui/settings-page-rows";
 import type { SettingsPageRowHost } from "../src/ui/settings-page-rows";
+import { SyncActionType } from "../src/sync/types";
 
 /** Minimal DOM stand-in: only what the sidebar fold/row tests touch. */
 class FakeElement {
@@ -629,6 +630,106 @@ describe("local-only keep failures surface feedback without unhandled rejection"
       });
     } finally {
       Notice.created = [];
+    }
+  });
+});
+
+describe("pending-delete row read-only open-file action", () => {
+  function makeRowView(files: ReadonlyMap<string, TFile | TFolder>) {
+    const i18n = new I18n("zh-cn");
+    const openFile = vi.fn(async () => undefined);
+    const getLeaf = vi.fn(() => ({ openFile }));
+    const confirmRemoteDelete = vi.fn(async () => true);
+    const rejectRemoteDelete = vi.fn(async () => true);
+    const view = Object.create(EasySyncSyncView.prototype) as EasySyncSyncView;
+    Object.assign(view as object, {
+      plugin: {
+        i18n,
+        app: {
+          vault: {
+            getAbstractFileByPath: (path: string) => files.get(path) ?? null,
+          },
+          workspace: { getLeaf },
+        },
+        confirmRemoteDelete,
+        rejectRemoteDelete,
+      },
+    });
+    return {
+      view,
+      i18n,
+      openFile,
+      getLeaf,
+      confirmRemoteDelete,
+      rejectRemoteDelete,
+    };
+  }
+
+  function renderRow(
+    view: EasySyncSyncView,
+    path: string,
+  ): FakeElement {
+    const container = new FakeElement("div");
+    (view as unknown as {
+      renderDeleteItem(
+        container: unknown,
+        item: { type: SyncActionType; path: string },
+      ): void;
+    }).renderDeleteItem(container, {
+      type: SyncActionType.ConfirmLocalDelete,
+      path,
+    });
+    return container;
+  }
+
+  it("opens the existing local file from the last neutral chip without settling the row", () => {
+    const localFile = new TFile("notes/pending.md");
+    const {
+      view,
+      i18n,
+      openFile,
+      getLeaf,
+      confirmRemoteDelete,
+      rejectRemoteDelete,
+    } = makeRowView(new Map([["notes/pending.md", localFile]]));
+    const container = renderRow(view, "notes/pending.md");
+    const buttons = container.querySelectorAll("button");
+    expect(buttons.map((button) => button.textContent)).toEqual([
+      i18n.t("syncView.delete.confirm"),
+      i18n.t("syncView.delete.reject"),
+      i18n.t("syncView.issues.openFile"),
+    ]);
+    const open = buttons[2]!;
+    expect(open.className).toBe("easy-sync-action-chip");
+
+    open.listeners.click![0]!();
+
+    expect(getLeaf).toHaveBeenCalledWith(false);
+    expect(openFile).toHaveBeenCalledWith(localFile);
+    expect(confirmRemoteDelete).not.toHaveBeenCalled();
+    expect(rejectRemoteDelete).not.toHaveBeenCalled();
+    expect(buttons.every((button) => !button.disabled)).toBe(true);
+  });
+
+  it("omits the open-file action for folder rows and missing local files", () => {
+    const cases = [
+      {
+        path: "attachments",
+        files: new Map<string, TFile | TFolder>([
+          ["attachments", new TFolder("attachments")],
+        ]),
+      },
+      { path: "gone.md", files: new Map<string, TFile | TFolder>() },
+    ];
+    for (const { path, files } of cases) {
+      const { view, i18n, getLeaf } = makeRowView(files);
+      const container = renderRow(view, path);
+      expect(container.querySelectorAll("button").map((button) => button.textContent))
+        .toEqual([
+          i18n.t("syncView.delete.confirm"),
+          i18n.t("syncView.delete.reject"),
+        ]);
+      expect(getLeaf).not.toHaveBeenCalled();
     }
   });
 });

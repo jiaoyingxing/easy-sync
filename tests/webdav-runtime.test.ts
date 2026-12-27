@@ -305,22 +305,27 @@ describe("WebDavRuntime", () => {
     });
   });
 
-  it("surfaces 503 BlockedTemporarily as rate-limited", async () => {
+  it("503 的 BlockedTemporarily 响应体不按服务器身份判限流：任何 host 都走通用错误", async () => {
     await withFake(async ({ transport }) => {
-      const runtime = createWebDavRuntime({
-        coordinates: { ...COORDINATES },
-        readPassword: async () => "app-password",
-        transport,
-        vaultName: "TestVault",
-        localStatePresent: () => false,
-      });
-      await expect(runtime.connect()).rejects.toMatchObject({
-        name: "WebDavRuntimeError",
-        reason: "rate-limited",
-      });
+      for (const url of ["https://webdav.test/dav", "https://dav.jianguoyun.com/dav"]) {
+        const routed = (request: Parameters<typeof transport>[0]) =>
+          transport({
+            ...request,
+            url: request.url.replace(new URL(url).origin, "https://webdav.test"),
+          });
+        const runtime = createWebDavRuntime({
+          coordinates: { ...COORDINATES, url },
+          readPassword: async () => "app-password",
+          transport: routed,
+          vaultName: "TestVault",
+          localStatePresent: () => false,
+        });
+        const failure = await runtime.connect().catch((caught: unknown) => caught);
+        expect(failure).toMatchObject({ name: "WebDavRuntimeError" });
+        expect((failure as { reason?: string }).reason).not.toBe("rate-limited");
+      }
     }, { profiles: ["blocked-temporarily"] });
   });
-
   it("surfaces 507 Insufficient Storage as storage-full, not unknown", async () => {
     // 引导要写根探针与标记；远端满盘时这些写入返回 507。此前它落进
     // `unknown`，界面写「原因未知…导出诊断报告」——明明知道是满了。
@@ -551,6 +556,67 @@ describe("WebDavRuntime", () => {
 
       expect(profile?.learnedSinglePutLimitBytes).toBeUndefined();
       expect(second.provider.profile.singlePutLimitBytes).toBeGreaterThan(4);
+    });
+  });
+
+  it("轻量档信任画像的 writesLand 漂移时，首写回读反证、关闭快路径并把画像标 stale", async () => {
+    await withFake(async ({ transport, fake }) => {
+      let profile: WebDavCapabilityProfile | null = null;
+      const options = {
+        coordinates: { ...COORDINATES },
+        readPassword: async () => "app-password",
+        transport,
+        vaultName: "TestVault",
+        localStatePresent: () => false,
+        readCapabilityProfile: async () => profile,
+        writeCapabilityProfile: async (next: WebDavCapabilityProfile) => {
+          profile = next;
+        },
+        pluginVersion: "test-version",
+      };
+      const runtime = createWebDavRuntime(options);
+      const first = await runtime.connect();
+      expect(profile?.protocolFacts.writesLand).toBe(true);
+      const firstBytes = new TextEncoder().encode("version-one").buffer as ArrayBuffer;
+      const created = await first.provider.uploadFile(
+        "TestVault",
+        "notes/drift.md",
+        firstBytes,
+      );
+      expect(created.eTag).toBeTruthy();
+      const writtenETag = created.eTag;
+
+      // 服务器此后“返回 2xx 但不落盘”；缓存的信任画像仍说 writesLand=true。
+      fake.setProfiles(["put-2xx-without-write"]);
+      runtime.invalidate();
+      const second = await runtime.connect();
+      expect(second.client.protocol?.writesLand).toBe(true);
+
+      const secondBytes = new TextEncoder().encode("version-two").buffer as ArrayBuffer;
+      await expect(
+        second.provider.uploadFile(
+          "TestVault",
+          "notes/drift.md",
+          secondBytes,
+          undefined,
+          writtenETag,
+        ),
+      ).rejects.toBeInstanceOf(Error);
+
+      // 读取回到旧字节：本次失败可见，且当前连接不再把后续写入当成功。
+      expect(fake.readText("/dav/notes/drift.md")).toBe("version-one");
+      expect(second.client.protocol?.writesLand).toBe(false);
+      await vi.waitFor(() => {
+        expect(profile?.stale).toBe(true);
+        expect(profile?.staleReason).toBe("write-readback-mismatch");
+      });
+
+      // 下一次引导不再信任 stale 画像，走完整探针拿到 writesLand=false。
+      runtime.invalidate();
+      const third = await runtime.connect();
+      expect(third.client.protocol?.writesLand).toBe(false);
+      expect(profile?.stale).toBe(false);
+      expect(profile?.protocolFacts.writesLand).toBe(false);
     });
   });
 });

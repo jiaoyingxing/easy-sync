@@ -75,7 +75,7 @@ function withHostClose<T extends { close(): void; onClose(): void }>(modal: T): 
 describe("migrated modals keep their settled values", () => {
   it("ConfirmModal resolves confirm=true and ignores the close that follows", async () => {
     const modal = withHostClose(
-      new ConfirmModal({} as never, "title", "ok", "cancel", (key) => key),
+      new ConfirmModal({} as never, "title", "ok", "cancel"),
     );
     const pending = modal.awaitConfirm();
 

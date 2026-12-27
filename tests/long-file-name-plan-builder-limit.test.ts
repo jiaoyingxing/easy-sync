@@ -65,14 +65,17 @@ function builderCallArguments(source: string, builder: string): string[] {
 describe("long-name limit wiring across canonical plan builders", () => {
   it("passes the mobile local-name limit at every builder call site", () => {
     const source = readSourceFile(EXECUTOR_PATH);
-    const fromEnvelopeCalls = builderCallArguments(
-      source,
-      "buildCanonicalPlanCandidateV2",
-    );
-    const fromStateCalls = builderCallArguments(
-      source,
-      "buildCanonicalPlanCandidateFromStateV2",
-    );
+    const fromEnvelopeCalls = [
+      ...builderCallArguments(source, "buildCanonicalPlanCandidateV2"),
+      ...builderCallArguments(source, "buildCanonicalPlanCandidateAsyncV2"),
+    ];
+    const fromStateCalls = [
+      ...builderCallArguments(source, "buildCanonicalPlanCandidateFromStateV2"),
+      ...builderCallArguments(
+        source,
+        "buildCanonicalPlanCandidateFromStateAsyncV2",
+      ),
+    ];
 
     // Main plan + new-parent continuation + staged folder-move continuation +
     // corrupt-state recovery + remote-scope recovery call the envelope builder;

@@ -32,7 +32,7 @@ import {
   type WebDavIdentityLedgerPolicy,
   type WebDavIdentityLedgerRebuildResult,
 } from "./webdav-identity-ledger";
-import { WebDavProvider } from "./webdav-provider";
+import { WebDavProvider, type WebDavRemoteSafetyStash } from "./webdav-provider";
 import type {
   WebDavCapabilityProfile,
   WebDavProbeStage,
@@ -101,10 +101,16 @@ export interface WebDavSyncBootstrapOptions {
    * 缺省 null＝照旧完整探测（未接线的调用方与测试逐字不变）。
    */
   readonly cachedCapabilityProfile?: WebDavCapabilityProfile | null;
+  /** 轻量档：复用匹配画像时不再跑安全子集复核（2026-12-26.04 S3）。 */
+  readonly trustCachedProfile?: boolean;
+  /** 运行期反证信任画像时回调装配层标 stale。 */
+  readonly onCapabilityProfileInvalidated?: (reason: string) => void;
   /** 本机从 413 学到的最小失败大小减一；只影响上传跳过阈值，不冒充探针能力。 */
   readonly learnedSinglePutLimitBytes?: number;
   /** 运行期 413 压低上界时通知调用方持久化；不改变上传失败本身。 */
   readonly onSinglePutLimitLearned?: (limitBytes: number) => void;
+  /** 轻量档危险动作前的远端旧内容本机留底（DECISIONS 2026-12-26.04 S4）。 */
+  readonly remoteSafetyStash?: WebDavRemoteSafetyStash;
   /** 插件版本；参与画像校验。 */
   readonly pluginVersion?: string;
   /** 探针阶段回调（只用于展示）。 */
@@ -196,10 +202,16 @@ export async function bootstrapWebDavSync(
     requestDeadlineMs: options.requestDeadlineMs,
     now,
     ...(options.cachedCapabilityProfile
-      ? { cachedProfile: options.cachedCapabilityProfile }
+      ? {
+        cachedProfile: options.cachedCapabilityProfile,
+        ...(options.trustCachedProfile === true ? { trustCachedProfile: true } : {}),
+      }
       : {}),
     ...(options.pluginVersion ? { pluginVersion: options.pluginVersion } : {}),
     ...(options.onProbeStage ? { onProbeStage: options.onProbeStage } : {}),
+    ...(options.onCapabilityProfileInvalidated
+      ? { onCapabilityProfileInvalidated: options.onCapabilityProfileInvalidated }
+      : {}),
   });
   await client.initialize();
   const capabilities = client.capabilities;
@@ -254,6 +266,9 @@ export async function bootstrapWebDavSync(
       : {}),
     ...(options.onSinglePutLimitLearned
       ? { onSinglePutLimitLearned: options.onSinglePutLimitLearned }
+      : {}),
+    ...(options.remoteSafetyStash
+      ? { remoteSafetyStash: options.remoteSafetyStash }
       : {}),
   });
 

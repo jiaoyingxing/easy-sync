@@ -33,7 +33,6 @@ import {
   parseWebDavMultiStatus,
   probeWebDavCapabilities,
   assertWebDavProbeSecurity,
-  WEBDAV_DATE_PRECONDITION_SETTLE_MS,
   WEBDAV_MIN_TRANSFER_BYTES_PER_SECOND,
   WEBDAV_PROPFIND_BODY,
   WebDavProtocolError,
@@ -48,8 +47,10 @@ import {
   type WebDavTransport,
 } from "./webdav-probe";
 import {
+  WEBDAV_DATE_PRECONDITION_SETTLE_MS,
   WEBDAV_LOCK_INFO_BODY,
   WEBDAV_LOCK_TIMEOUT_SECONDS,
+  normalizeWebDavETag,
   webDavLockTokenFromResponse,
 } from "./webdav-lock";
 import {
@@ -177,6 +178,13 @@ interface WebDavClientOptions {
    * 安全子集复核，不再跑完整探针；缺省＝每次完整探测。
    */
   readonly cachedProfile?: WebDavCapabilityProfile | null;
+  /** 轻量档：复用匹配画像时不再跑安全子集复核（2026-12-26.04 S3）。 */
+  readonly trustCachedProfile?: boolean;
+  /**
+   * 轻量档信任画像被运行期反证（首写回读不一致）时通知装配层把画像标 stale。
+   * 下一次引导因 stale 走完整探针；本客户端同时关闭信任改做读回校验。
+   */
+  readonly onCapabilityProfileInvalidated?: (reason: string) => void;
   /** 插件版本；参与画像校验。 */
   readonly pluginVersion?: string;
   /** 探针阶段回调（只用于展示「现在在做哪一步」）。 */
@@ -199,8 +207,13 @@ export interface WebDavResourceStat {
 
 export interface WebDavWriteResult {
   readonly stat: WebDavResourceStat;
-  /** 实际使用的安全策略；诊断需要知道这次是否走了临时名+MOVE。 */
-  readonly strategy: "conditional-put" | "staged-move" | "conditional-update";
+  /** 实际使用的安全策略；诊断需要知道这次是否走了临时名+MOVE 或 best-effort。 */
+  readonly strategy:
+    | "conditional-put"
+    | "staged-move"
+    | "conditional-update"
+    | "best-effort-create"
+    | "best-effort-update";
 }
 
 /** 条件 GET 的结果；`not-modified` 只证明这个文件没变，不证明整棵树没变。 */
@@ -463,6 +476,11 @@ export class WebDavClient {
   /** 画像命中时只跑的安全子集结果之外，完整探针产出的新画像。 */
   private lastProbeProfile: WebDavCapabilityProfile | null = null;
   private readonly cachedProfile: WebDavCapabilityProfile | null;
+  /** 本次引导是否仍允许信任缓存；运行期反证或非信任探针后保持关闭。 */
+  private trustedCacheActive: boolean;
+  /** 本轮信任缓存还没有完成一次写入回读反证；首个用户写入做 GET 对字节。 */
+  private trustedWriteProofPending = false;
+  private readonly onCapabilityProfileInvalidated: ((reason: string) => void) | undefined;
   private readonly pluginVersion: string;
   private readonly onProbeStage: ((stage: WebDavProbeStage) => void) | undefined;
   /**
@@ -510,6 +528,8 @@ export class WebDavClient {
     this.now = options.now ?? (() => new Date());
     this.cachedCapabilities = options.capabilities ?? null;
     this.cachedProfile = options.cachedProfile ?? null;
+    this.trustedCacheActive = options.trustCachedProfile === true;
+    this.onCapabilityProfileInvalidated = options.onCapabilityProfileInvalidated;
     this.pluginVersion = options.pluginVersion ?? "";
     this.onProbeStage = options.onProbeStage;
   }
@@ -546,6 +566,8 @@ export class WebDavClient {
     this.roundRetries = 0;
     this.roundStatus = { network: 0, rateLimited: 0, server: 0, locked: 0 };
     this.writeReprobeUsed = false;
+    // 每轮第一个用户写入都验证一次“信任画像说的 writesLand=true 现在仍成立”。
+    this.trustedWriteProofPending = this.trustedCacheActive;
     // A round is the boundary at which the remote premise is re-observed:
     // a collection ensured last round must not be assumed to still exist.
     this.ensuredCollections.clear();
@@ -635,6 +657,7 @@ export class WebDavClient {
 
   /** 运行能力探针；结果同时写入 `capabilities` 与 `protocol`。 */
   async probe(): Promise<WebDavProbeResult> {
+    const trustRequested = this.trustedCacheActive && !this.writeReprobeUsed;
     const result = await probeWebDavCapabilities({
       endpoint: this.endpoint,
       rootPath: this.rootPath,
@@ -644,6 +667,7 @@ export class WebDavClient {
       platform: this.platform,
       now: this.now,
       cachedProfile: this.cachedProfile,
+      trustCachedProfile: trustRequested,
       pluginVersion: this.pluginVersion,
       ...(this.onProbeStage ? { onStage: this.onProbeStage } : {}),
     });
@@ -651,6 +675,15 @@ export class WebDavClient {
     this.cachedUncertainCapabilities = new Set(result.uncertainCapabilities);
     this.protocolFacts = result.protocolFacts;
     this.lastProbeProfile = result.profile;
+    const trustedReuse = trustRequested
+      && result.profileMode === "cached"
+      && result.profile === this.cachedProfile;
+    if (trustedReuse) {
+      this.trustedWriteProofPending = true;
+    } else {
+      this.trustedCacheActive = false;
+      this.trustedWriteProofPending = false;
+    }
     if (result.inconclusive) {
       // The root itself did not answer. A session started on an all-false
       // profile would only fail later with misleading capability errors.
@@ -968,7 +1001,7 @@ export class WebDavClient {
     if (listed.size !== null && bytes.byteLength !== listed.size) {
       throw new WebDavListingStaleError(absolute);
     }
-    const readETag = responseHeader(response, "etag");
+    const readETag = normalizeWebDavETag(responseHeader(response, "etag"));
     if (
       readETag !== null
       && listed.eTag !== null
@@ -1000,12 +1033,11 @@ export class WebDavClient {
       this.throwFor(response);
     }
     const bytes = new Uint8Array(response.body);
-    const eTag = responseHeader(response, "etag");
+    const eTag = normalizeWebDavETag(responseHeader(response, "etag"));
     const relative = this.relativeOf(absolute);
     if (
       relative !== null
       && eTag !== null
-      && eTag.trim().length > 0
       && !isWeakETag(eTag)
     ) {
       return {
@@ -1058,7 +1090,7 @@ export class WebDavClient {
     return {
       status: "ok",
       bytes: new Uint8Array(response.body),
-      eTag: responseHeader(response, "etag"),
+      eTag: normalizeWebDavETag(responseHeader(response, "etag")),
       lastModified: responseHeader(response, "last-modified"),
     };
   }
@@ -1132,7 +1164,7 @@ export class WebDavClient {
         headers: response.headers,
         bodyText: decodeBody(response.body),
         now: this.now(),
-      });
+        });
     }
     if (response.status !== 200 && response.status !== 206) {
       this.throwFor(response);
@@ -1209,6 +1241,8 @@ export class WebDavClient {
     options: {
       readonly contentType?: string;
       readonly payloadActivity?: (active: boolean) => void;
+      /** 轻量档：无安全原语时允许 best-effort PUT（用户数据路径显式开启）。 */
+      readonly allowBestEffort?: boolean;
     } = {},
   ): Promise<WebDavWriteResult> {
     const absolute = this.resolve(relativePath);
@@ -1252,7 +1286,13 @@ export class WebDavClient {
           this.throwFor(response);
         }
         return {
-          stat: await this.readback(relativePath, bytes, slot),
+          stat: await this.settleWriteStat(
+            relativePath,
+            bytes,
+            response,
+            slot,
+            options.allowBestEffort === true,
+          ),
           strategy: "conditional-put",
         };
       }
@@ -1262,9 +1302,40 @@ export class WebDavClient {
           strategy: "staged-move",
         };
       }
-      throw new WebDavUnsafeCreateError(
-        "WebDAV server supports neither conditional create nor a verified non-overwriting MOVE; refusing to create files",
-      );
+      if (options.allowBestEffort !== true) {
+        throw new WebDavUnsafeCreateError(
+          "WebDAV server supports neither conditional create nor a verified non-overwriting MOVE; refusing to create files",
+        );
+      }
+      // 轻量档（DECISIONS 2026-12-26.04）：条件创建与服务端 MOVE 都没有
+      // 证明时不再一票否决；目标不在计划里（新建场景），带 If-None-Match
+      // best-effort 下发，服务器忽略该头时仍按普通 PUT 建新文件；极窄竞态
+      // 下可能覆盖同时出现的目标，属拍板接受的代价。
+      const response = await this.send("PUT", absolute, {
+        headers: {
+          "If-None-Match": "*",
+          "Content-Type": options.contentType ?? "application/octet-stream",
+        },
+        body: toBuffer(bytes),
+        deadlineMs: this.transferDeadlineMs(bytes.byteLength),
+        payloadActivity: options.payloadActivity,
+      });
+      if (response.status === 412 || response.status === 409) {
+        throw new WebDavTargetExistsError(absolute);
+      }
+      if (!isWebDavSuccessStatus(response.status)) {
+        this.throwFor(response);
+      }
+      return {
+        stat: await this.settleWriteStat(
+          relativePath,
+          bytes,
+          response,
+          slot,
+          true,
+        ),
+        strategy: "best-effort-create",
+      };
     } finally {
       slot.finish();
     }
@@ -1281,6 +1352,8 @@ export class WebDavClient {
     options: {
       readonly contentType?: string;
       readonly payloadActivity?: (active: boolean) => void;
+      /** 轻量档：无条件更新原语时允许 best-effort PUT（用户数据路径显式开启）。 */
+      readonly allowBestEffort?: boolean;
     } = {},
   ): Promise<WebDavWriteResult> {
     let capabilities = await this.requireCapabilities();
@@ -1291,21 +1364,69 @@ export class WebDavClient {
         throw this.capabilityInconclusiveError("conditionalUpdate");
       }
     }
-    if (!capabilities.conditionalUpdate) {
+    // 请求侧同样规范化 ETag：旧版本持久化的无引号 base/anchor 或调用方直接
+    // 传入的无引号值都要与服务器读回的带引号形式一致，不能只在响应侧统一。
+    const normalizedIfMatch = normalizeWebDavETag(ifMatch) ?? "";
+    if (
+      normalizedIfMatch.length === 0
+      && (capabilities.conditionalUpdate || options.allowBestEffort !== true)
+    ) {
+      throw new WebDavUnsafeUpdateError("WebDAV update requires a non-empty If-Match ETag");
+    }
+    if (!capabilities.conditionalUpdate && options.allowBestEffort !== true) {
       throw new WebDavUnsafeUpdateError(
         "WebDAV server does not honor If-Match; refusing an unconditional overwrite",
       );
     }
-    if (ifMatch.trim().length === 0) {
-      throw new WebDavUnsafeUpdateError("WebDAV update requires a non-empty If-Match ETag");
-    }
     const absolute = this.resolve(relativePath);
+    if (!capabilities.conditionalUpdate) {
+      // 轻量档（DECISIONS 2026-12-26.04）：条件更新未被证明也照做。调用方
+      // （provider）已在写前把远端旧内容留底；这里发 best-effort 条件头或
+      // 无条件下发，服务器假成功由 `writesLand` 判据在收尾时用 GET 证伪。
+      const slot = this.beginWrite();
+      try {
+        const headers: Record<string, string> = {
+          "Content-Type": options.contentType ?? "application/octet-stream",
+        };
+        if (normalizedIfMatch.length > 0 && !isWeakETag(normalizedIfMatch)) {
+          if (this.protocolFacts?.updateStrategy === "webdav-if") {
+            headers["If"] = buildWebDavIfHeader(normalizedIfMatch);
+          } else {
+            headers["If-Match"] = normalizedIfMatch;
+          }
+        }
+        const response = await this.send("PUT", absolute, {
+          headers,
+          body: toBuffer(bytes),
+          deadlineMs: this.transferDeadlineMs(bytes.byteLength),
+          payloadActivity: options.payloadActivity,
+        });
+        if (response.status === 412 || response.status === 409) {
+          throw new WebDavPreconditionFailedError(absolute);
+        }
+        if (!isWebDavSuccessStatus(response.status)) {
+          this.throwFor(response);
+        }
+        return {
+          stat: await this.settleWriteStat(
+            relativePath,
+            bytes,
+            response,
+            slot,
+            true,
+          ),
+          strategy: "best-effort-update",
+        };
+      } finally {
+        slot.finish();
+      }
+    }
     if (this.protocolFacts?.updateStrategy === "lock") {
       return await this.updateFileWithLock(
         absolute,
         relativePath,
         bytes,
-        ifMatch,
+        normalizedIfMatch,
         options,
       );
     }
@@ -1314,7 +1435,7 @@ export class WebDavClient {
         absolute,
         relativePath,
         bytes,
-        ifMatch,
+        normalizedIfMatch,
         options,
       );
     }
@@ -1322,8 +1443,8 @@ export class WebDavClient {
     try {
       const preconditionHeader: Record<string, string> =
         this.protocolFacts?.updateStrategy === "webdav-if"
-          ? { "If": buildWebDavIfHeader(ifMatch) }
-          : { "If-Match": ifMatch };
+          ? { "If": buildWebDavIfHeader(normalizedIfMatch) }
+          : { "If-Match": normalizedIfMatch };
       const response = await this.send("PUT", absolute, {
         headers: {
           ...preconditionHeader,
@@ -1340,7 +1461,13 @@ export class WebDavClient {
         this.throwFor(response);
       }
       return {
-        stat: await this.readback(relativePath, bytes, slot),
+        stat: await this.settleWriteStat(
+          relativePath,
+          bytes,
+          response,
+          slot,
+          options.allowBestEffort === true,
+        ),
         strategy: "conditional-update",
       };
     } finally {
@@ -1362,6 +1489,7 @@ export class WebDavClient {
     options: {
       readonly contentType?: string;
       readonly payloadActivity?: (active: boolean) => void;
+      readonly allowBestEffort?: boolean;
     },
   ): Promise<WebDavWriteResult> {
     const lock = await this.send("LOCK", absolute, {
@@ -1424,7 +1552,13 @@ export class WebDavClient {
         if (!isWebDavSuccessStatus(response.status)) {
           this.throwFor(response);
         }
-        readback = await this.readback(relativePath, bytes, slot);
+        readback = await this.settleWriteStat(
+          relativePath,
+          bytes,
+          response,
+          slot,
+          options.allowBestEffort === true,
+        );
       } finally {
         slot.finish();
       }
@@ -1455,6 +1589,7 @@ export class WebDavClient {
     options: {
       readonly contentType?: string;
       readonly payloadActivity?: (active: boolean) => void;
+      readonly allowBestEffort?: boolean;
     },
   ): Promise<WebDavWriteResult> {
     const first = await this.stat(relativePath);
@@ -1499,7 +1634,13 @@ export class WebDavClient {
         this.throwFor(response);
       }
       return {
-        stat: await this.readback(relativePath, bytes, slot),
+        stat: await this.settleWriteStat(
+          relativePath,
+          bytes,
+          response,
+          slot,
+          options.allowBestEffort === true,
+        ),
         strategy: "conditional-update",
       };
     } finally {
@@ -1513,11 +1654,19 @@ export class WebDavClient {
    *
    * - 有条件删除能力：必须带 If-Match，412 立即失败；
    * - 无该能力：先 PROPFIND 复核 ETag，再发无条件 DELETE；这是设计允许的
-   *   降级路径，但仍是 check-then-delete，调用方必须已获得用户确认。
+   *   降级路径，但仍是 check-then-delete，调用方必须已获得用户确认。复核
+   *   比对 ETag 只有在协议事实 `etagTracksContent` 为 true（探针证明过 ETag
+   *   随内容变化）时才成立；常量或未证明的 ETag 上，别的设备刚改过的新版本
+   *   与陈旧引用同值，比对会放行删除——此时 fail-closed 拒绝，不发 DELETE。
    */
   async deleteFile(
     relativePath: string,
-    options: { readonly ifMatch?: string | null; readonly confirmed: boolean },
+    options: {
+      readonly ifMatch?: string | null;
+      readonly confirmed: boolean;
+      /** 轻量档：无原子删除能力时允许 best-effort DELETE（用户数据路径显式开启）。 */
+      readonly allowBestEffort?: boolean;
+    },
   ): Promise<void> {
     if (options.confirmed !== true) {
       throw new WebDavUnsafeDeleteError(
@@ -1526,36 +1675,54 @@ export class WebDavClient {
     }
     if (this.capabilityIsUncertain("conditionalDelete")) {
       // Prefer the atomic path when the only reason for `false` was a
-      // network gap. If it still cannot be proven, the documented
-      // check-then-delete fallback below stays available.
+      // network gap. If it still cannot be proven, fall through to the
+      // lightweight best-effort path below.
       await this.reprobeUncertainCapabilitiesOnce();
     }
     const capabilities = await this.requireCapabilities();
     const absolute = this.resolve(relativePath);
+    const ifMatch = normalizeWebDavETag(options.ifMatch) ?? "";
     if (capabilities.conditionalDelete && this.protocolFacts?.deleteStrategy === "lock") {
-      if (!options.ifMatch) {
+      if (!ifMatch) {
         throw new WebDavUnsafeDeleteError(
           "WebDAV server supports conditional delete; a reviewed If-Match ETag is required",
         );
       }
-      return await this.deleteFileWithLock(absolute, relativePath, options.ifMatch);
+      return await this.deleteFileWithLock(absolute, relativePath, ifMatch);
     }
     const headers: Record<string, string> = {};
     if (capabilities.conditionalDelete) {
-      if (!options.ifMatch) {
+      if (!ifMatch) {
         throw new WebDavUnsafeDeleteError(
           "WebDAV server supports conditional delete; a reviewed If-Match ETag is required",
         );
       }
       if (this.protocolFacts?.deleteStrategy === "webdav-if") {
-        headers["If"] = buildWebDavIfHeader(options.ifMatch);
+        headers["If"] = buildWebDavIfHeader(ifMatch);
       } else {
-        headers["If-Match"] = options.ifMatch;
+        headers["If-Match"] = ifMatch;
       }
-    } else if (options.ifMatch) {
+    } else if (options.allowBestEffort === true) {
+      // 轻量档（DECISIONS 2026-12-26.04）：未证明条件删除也照删。调用方
+      // （provider）已先下载远端旧内容留底；条件头 best-effort 下发，服务器
+      // 忽略时仍是普通 DELETE，极窄竞态由拍板接受。
+      if (ifMatch.length > 0 && !isWeakETag(ifMatch)) {
+        if (this.protocolFacts?.deleteStrategy === "webdav-if") {
+          headers["If"] = buildWebDavIfHeader(ifMatch);
+        } else {
+          headers["If-Match"] = ifMatch;
+        }
+      }
+    } else if (ifMatch.length > 0) {
+      // 控制面／严格路径保留原 check-then-delete 证据门：
+      if (this.protocolFacts?.etagTracksContent !== true) {
+        throw new WebDavUnsafeDeleteError(
+          "WebDAV server's strong ETag is not proven to change with the content; refusing a check-then-delete whose version check would always match",
+        );
+      }
       const current = await this.stat(relativePath);
       if (!current) return;
-      if (current.eTag !== options.ifMatch) {
+      if (current.eTag !== ifMatch) {
         throw new WebDavPreconditionFailedError(absolute, "WebDAV ETag changed before delete");
       }
     }
@@ -1666,8 +1833,10 @@ export class WebDavClient {
         throw this.capabilityInconclusiveError("serverSideMove");
       }
     }
-    if (!capabilities.serverSideMove) {
-      throw new Error("WebDAV server does not support verified server-side move");
+    if (this.protocolFacts?.moveWorks !== true) {
+      throw new Error(
+        "WebDAV server has no verified working MOVE; refusing a move that could lose the source",
+      );
     }
     const from = this.resolve(fromRelativePath);
     const to = this.resolve(toRelativePath);
@@ -1675,11 +1844,14 @@ export class WebDavClient {
       Destination: buildWebDavUrl(this.baseUrl, to),
       Overwrite: "F",
     };
-    const ifMatch = options.ifMatch?.trim() ?? "";
-    if (ifMatch.length > 0 && this.protocolFacts?.updateStrategy === "lock") {
-      if (this.protocolFacts.lockMove !== true) {
-        throw new Error("WebDAV server has no proven source precondition for MOVE");
-      }
+    const ifMatch = normalizeWebDavETag(options.ifMatch) ?? "";
+    const strongIfMatch = ifMatch.length > 0 && !isWeakETag(ifMatch);
+    const strategy = this.protocolFacts?.updateStrategy ?? "none";
+    if (
+      strongIfMatch
+      && strategy === "lock"
+      && this.protocolFacts?.lockMove === true
+    ) {
       const kind = options.kind ?? (await this.stat(fromRelativePath))?.kind;
       if (kind !== "file") {
         throw new Error(
@@ -1693,30 +1865,25 @@ export class WebDavClient {
         toRelativePath,
         ifMatch,
       );
-    } else if (
-      ifMatch.length > 0
-      && this.protocolFacts?.updateStrategy === "if-unmodified-since"
-    ) {
-      // 2026-12-22.03：日期条件只证明 PUT 的版本检查，不证明 MOVE 的源条件；
-      // 此时 `If-Match` 也没被证明（probe 之所以走到 IUS 就是因为 ETag 类失败）。
-      throw new Error(
-        "WebDAV If-Unmodified-Since does not prove a MOVE source precondition; refusing an unproven MOVE",
-      );
-    } else if (
-      ifMatch.length > 0
-      && this.protocolFacts?.updateStrategy === "none"
-    ) {
-      // 探针没有证明任何 PUT／MOVE 源条件：不能把未验证的 If-Match 当成
-      // 保护。与 IUS／lockMove=false 一样在发 MOVE 前 fail-closed。
-      throw new Error(
-        "WebDAV server has no proven source precondition for MOVE",
-      );
-    } else if (ifMatch.length > 0) {
-      if (this.protocolFacts?.updateStrategy === "webdav-if") {
+    }
+    // 轻量档（DECISIONS 2026-12-26.04）：源条件未证明（none／IUS／lockMove
+    // 不成立）不再一票否决，改 best-effort MOVE：源条件头能发则发、不证明
+    // 也发；目标先查（已存在即冲突，避免覆盖）；Overwrite: F 照发。
+    if (strongIfMatch) {
+      if (strategy === "webdav-if") {
         headers["If"] = buildWebDavIfHeader(ifMatch);
-      } else {
+      } else if (strategy === "if-match" || strategy === "none" || strategy === "if-unmodified-since") {
         headers["If-Match"] = ifMatch;
       }
+    }
+    const needsTargetCheck = !capabilities.serverSideMove
+      || strategy === "none"
+      || strategy === "if-unmodified-since"
+      || (strategy === "lock" && this.protocolFacts?.lockMove !== true)
+      || !strongIfMatch;
+    if (needsTargetCheck) {
+      const target = await this.stat(toRelativePath);
+      if (target) throw new WebDavTargetExistsError(to);
     }
     const response = await this.send("MOVE", from, { headers });
     await this.throwOnMoveFailure(response, from, to, toRelativePath);
@@ -1928,7 +2095,7 @@ export class WebDavClient {
     }
     const capabilities = await this.requireCapabilities();
     const headers: Record<string, string> = {};
-    const ifMatch = options.ifMatch?.trim() ?? "";
+    const ifMatch = normalizeWebDavETag(options.ifMatch) ?? "";
     if (capabilities.conditionalDelete) {
       if (ifMatch.length === 0) {
         throw new WebDavUnsafeDeleteError(
@@ -1946,6 +2113,11 @@ export class WebDavClient {
         headers["If-Match"] = ifMatch;
       }
     } else if (ifMatch.length > 0) {
+      if (this.protocolFacts?.etagTracksContent !== true) {
+        throw new WebDavUnsafeDeleteError(
+          "WebDAV server's strong ETag is not proven to change with the content; refusing a collection check-then-delete whose version check would always match",
+        );
+      }
       const current = await this.stat(relativePath);
       if (!current) return;
       if (current.eTag !== ifMatch) {
@@ -2133,6 +2305,136 @@ export class WebDavClient {
       enterReadback: () => leave(false),
       finish: () => leave(true),
     };
+  }
+
+  /**
+   * 轻量档写收尾：优先用 PUT 响应自带的 ETag／Last-Modified 构造返回 stat，
+   * 不再逐文件发 PROPFIND 回读；只有服务器不返回 ETag、或探针未证明
+   * `writesLand`（可能 2xx 假成功）时才补读。
+   */
+  private async settleWriteStat(
+    relativePath: string,
+    bytes: Uint8Array,
+    response: WebDavHttpResponse,
+    slot: WebDavWriteSlot,
+    useResponseFastPath: boolean,
+  ): Promise<WebDavResourceStat> {
+    const proofRequired = this.trustedWriteProofPending;
+    if (this.protocolFacts?.writesLand !== true || proofRequired) {
+      let verified: WebDavResourceStat | null;
+      try {
+        verified = await this.verifyWrittenBytes(relativePath, bytes);
+      } catch (error) {
+        if (proofRequired && error instanceof WebDavReadbackMismatchError) {
+          this.invalidateTrustedProfile("write-readback-mismatch");
+          await this.reprobeAfterTrustedInvalidation();
+        }
+        throw error;
+      }
+      if (proofRequired) this.trustedWriteProofPending = false;
+      if (verified !== null) return verified;
+      return await this.readback(relativePath, bytes, slot);
+    }
+    if (useResponseFastPath) {
+      const fromResponse = this.writeStatFromResponse(relativePath, bytes, response);
+      if (fromResponse !== null) return fromResponse;
+    }
+    return await this.readback(relativePath, bytes, slot);
+  }
+
+  /**
+   * 信任画像的“写落盘”在运行期被回读证伪：本实例立即退回逐写读回（不再
+   * 走响应快路径），并通知装配层把磁盘画像标 stale，下一次引导完整重探。
+   */
+  private invalidateTrustedProfile(reason: string): void {
+    if (!this.trustedCacheActive && !this.trustedWriteProofPending) return;
+    this.trustedCacheActive = false;
+    this.trustedWriteProofPending = false;
+    if (this.protocolFacts) {
+      this.protocolFacts = { ...this.protocolFacts, writesLand: false };
+    }
+    this.onCapabilityProfileInvalidated?.(reason);
+  }
+
+  /** 反证后只重探一次当前事实；失败保持 fail-closed，不改写原错误。 */
+  private async reprobeAfterTrustedInvalidation(): Promise<void> {
+    this.writeReprobeUsed = true;
+    try {
+      await this.probe();
+    } catch {
+      // 写入错误已经要交给上层；重探失败只让本轮剩余写继续走读回校验。
+    }
+  }
+
+  private writeStatFromResponse(
+    relativePath: string,
+    bytes: Uint8Array,
+    response: WebDavHttpResponse,
+  ): WebDavResourceStat | null {
+    const eTag = normalizeWebDavETag(webDavHeaderValue(response.headers, "etag"));
+    if (eTag === null) return null;
+    const lastModified = webDavHeaderValue(response.headers, "last-modified")?.trim();
+    return {
+      path: this.resolve(relativePath),
+      relativePath: relativePath.replace(/^\/+/, ""),
+      kind: "file",
+      size: bytes.byteLength,
+      eTag,
+      weakETag: isWeakETag(eTag),
+      lastModified: lastModified && lastModified.length > 0
+        ? lastModified
+        : this.now().toISOString(),
+    };
+  }
+
+  private async verifyWrittenBytes(
+    relativePath: string,
+    bytes: Uint8Array,
+  ): Promise<WebDavResourceStat | null> {
+    const absolute = this.resolve(relativePath);
+    const response = await this.send("GET", absolute, {
+      deadlineMs: this.transferDeadlineMs(bytes.byteLength),
+    });
+    if (!isWebDavSuccessStatus(response.status)) {
+      this.throwFor(response);
+    }
+    const got = new Uint8Array(response.body);
+    if (got.byteLength !== bytes.byteLength) {
+      throw new WebDavReadbackMismatchError(absolute, bytes.byteLength, got.byteLength);
+    }
+    for (let index = 0; index < got.byteLength; index++) {
+      if (got[index] !== bytes[index]) {
+        throw new WebDavReadbackMismatchError(absolute, bytes.byteLength, got.byteLength);
+      }
+    }
+    return this.writeStatFromResponse(relativePath, bytes, response);
+  }
+
+  /**
+   * 危险动作（覆盖／删除）前取远端旧内容用于本机留底（DECISIONS
+   * 2026-12-26.04）。只发一次 GET；响应带 ETag 且与调用方复核值不同则按
+   * 条件失败处理，避免在已知变更上继续。404 返回 null（远端已不在）。
+   */
+  async downloadForSafetyBackup(
+    relativePath: string,
+    expectedETag?: string | null,
+  ): Promise<{ bytes: Uint8Array; eTag: string | null; size: number | null } | null> {
+    const absolute = this.resolve(relativePath);
+    const response = await this.send("GET", absolute, {});
+    if (response.status === 404) return null;
+    if (!isWebDavSuccessStatus(response.status)) {
+      this.throwFor(response);
+    }
+    const eTag = normalizeWebDavETag(webDavHeaderValue(response.headers, "etag"));
+    const expected = normalizeWebDavETag(expectedETag) ?? "";
+    if (expected.length > 0 && eTag !== null && eTag !== expected) {
+      throw new WebDavPreconditionFailedError(
+        relativePath,
+        "WebDAV resource changed before the destructive operation",
+      );
+    }
+    const bytes = new Uint8Array(response.body);
+    return { bytes, eTag, size: bytes.byteLength };
   }
 
   /**
@@ -2426,7 +2728,7 @@ export class WebDavClient {
           status: response.status,
           headers: response.headers,
           bodyText: decodeBody(response.body),
-        },
+            },
         attempt,
         this.now(),
       );
@@ -2528,7 +2830,7 @@ export class WebDavClient {
       relativePath: this.relativeOf(entry.path) ?? "",
       kind: entry.isCollection ? "collection" : "file",
       size: entry.contentLength,
-      eTag: entry.eTag,
+      eTag: normalizeWebDavETag(entry.eTag),
       weakETag: entry.eTag !== null && isWeakETag(entry.eTag),
       lastModified: entry.lastModified,
     };

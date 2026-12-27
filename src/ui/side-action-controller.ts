@@ -35,6 +35,7 @@ import type {
 import { vaultNameSideActionBlockedNotice } from "../sync/vault-name-following";
 import type { MutationRecoveryDisplayState } from "./mutation-recovery-presentation";
 import { NOTICE_PRIORITY, type EasySyncNoticeCenter } from "./notice-center";
+import { latestVisibleSyncHistoryEntry } from "./sync-result-presentation";
 import type { EasySyncSyncView } from "./sync-view";
 
 /** 控制器与装配根之间的活读取口；构造时不快照任何值。 */
@@ -246,7 +247,7 @@ export class SideActionController {
       || this.getMutationRecoveryDisplayState() !== null
     ) return;
 
-    const latestHistory = state.syncHistory[0];
+    const latestHistory = latestVisibleSyncHistoryEntry(state.syncHistory);
     if (
       !latestHistory
       || latestHistory.status !== "partial"

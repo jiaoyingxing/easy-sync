@@ -10,7 +10,6 @@ import { Notice } from "obsidian";
 import { describe, expect, it } from "vitest";
 import { sha256Hex } from "../src/crypto";
 import { I18n } from "../src/i18n";
-import { localOnlyCopyPathV1 } from "../src/sync/local-only-copies";
 import {
   createWebDavColdStartHarness,
   WEBDAV_COLD_START_USER_PATH,
@@ -74,58 +73,43 @@ describe("WebDAV ordinary conflict keep both (real engine)", () => {
         CLOUD_TEXT,
       )).toBeLessThan(300);
 
-      const conflictRound = await harness.runRound("manual");
-      expect(conflictRound.conflicts).toBe(1);
-      const pending = harness.state.pendingConflicts.find(
-        (conflict) => conflict.path === PATH,
-      );
-      expect(pending?.local).toBeDefined();
-      expect(pending?.remote).toBeDefined();
-      // WebDAV 没有内容指纹：走的是 provider 通用 ETag＋size 校验分支。
-      expect(pending!.remote!.sha256Hash).toBeUndefined();
-      expect(pending!.remote!.eTag).toBeTruthy();
-      expect(pending!.remote!.size).toBe(
-        new TextEncoder().encode(CLOUD_TEXT).byteLength,
-      );
-
       const copyLabel = i18n.t("syncView.conflict.cloudCopyLabel");
       expect(copyLabel).toBe("冲突副本");
-      const copyPath = localOnlyCopyPathV1({
-        path: PATH,
-        label: copyLabel,
-        changedAt: pending!.remote!.mtime,
-      });
-      expect(copyPath).toMatch(/^note（冲突副本 .+）\.md$/);
-      expect(harness.files.has(copyPath)).toBe(false);
-      expect(harness.remoteText(remotePath(harness, copyPath))).toBeNull();
-
       // 夹具构造 executor 时不传 i18n，`t()` 会回退成 key；真实运行由 main
-      // 注入语言。这里在用户动作前补上当前中文 translator，让副本标签与
-      // 结果提示走现役文案。
+      // 注入语言。自动保留两份的副本标签与提示需要现役中文 translator。
       (harness.executor as unknown as {
         t: (key: string, params?: Record<string, string | number>) => string;
       }).t = (key, params) => i18n.t(key, params);
       harness.resetProviderCalls();
       Notice.created.length = 0;
-      await harness.executor.resolveConflictKeepBoth(PATH);
+
+      // 轻量档 S5：WebDAV 两边都改自动保留两份并继续，不再挂起等用户点选。
+      const conflictRound = await harness.runRound("manual");
+      expect(conflictRound).toMatchObject({
+        success: true,
+        errors: 0,
+        conflicts: 0,
+        uploaded: 1,
+      });
+      expect(harness.state.pendingConflicts.map((item) => item.path))
+        .not.toContain(PATH);
+
+      const copyPath = [...harness.files.keys()].find((path) =>
+        path.startsWith("note（冲突副本 "));
+      expect(copyPath).toBeDefined();
+      expect(copyPath).toMatch(/^note（冲突副本 .+）\.md$/);
 
       // 1) 原路径保留本机版；同目录副本保存云端版。
       expect(harness.files.get(PATH)).toBe(LOCAL_TEXT);
-      expect(harness.files.get(copyPath)).toBe(CLOUD_TEXT);
+      expect(harness.files.get(copyPath!)).toBe(CLOUD_TEXT);
       // 2) 云端原路径已经被本机版覆盖；副本尚未上传（下一轮才走普通新文件）。
       expect(harness.remoteText(remotePath(harness, PATH))).toBe(LOCAL_TEXT);
-      expect(harness.remoteText(remotePath(harness, copyPath))).toBeNull();
-      // 3) 冲突行已清；结果提示是成功而不是未解决/失败。
-      expect(harness.state.pendingConflicts.map((item) => item.path))
-        .not.toContain(PATH);
+      expect(harness.remoteText(remotePath(harness, copyPath!))).toBeNull();
       const noticeMessages = Notice.created.map((notice) =>
         String(notice.message));
       expect(noticeMessages.some((message) =>
         message.includes("已同时保留两份") && message.includes(copyPath)))
         .toBe(true);
-      expect(noticeMessages.some((message) =>
-        message.includes("未能同时保留两份") || message.includes("冲突尚未解决")))
-        .toBe(false);
       expect(harness.diagErrors).toEqual([]);
 
       // 4) 顺序证据：先下载云端原件，再上传本机版覆盖原路径。
@@ -141,10 +125,10 @@ describe("WebDAV ordinary conflict keep both (real engine)", () => {
       const nextRound = await harness.runRound("manual");
       expect(nextRound).toMatchObject({ success: true, errors: 0, conflicts: 0 });
       expect(nextRound.uploaded).toBeGreaterThanOrEqual(1);
-      expect(harness.remoteText(remotePath(harness, copyPath))).toBe(CLOUD_TEXT);
+      expect(harness.remoteText(remotePath(harness, copyPath!))).toBe(CLOUD_TEXT);
       expect(harness.remoteText(remotePath(harness, PATH))).toBe(LOCAL_TEXT);
       expect(harness.files.get(PATH)).toBe(LOCAL_TEXT);
-      expect(harness.files.get(copyPath)).toBe(CLOUD_TEXT);
+      expect(harness.files.get(copyPath!)).toBe(CLOUD_TEXT);
       expect(harness.state.pendingConflicts).toEqual([]);
 
       // 6) 再一轮为空闲轮：副本与覆盖结果都已收敛。

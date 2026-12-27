@@ -125,7 +125,7 @@ export class EasySyncSettingTab extends EasySyncSettingTabBase {
   refreshAuthState(): void {
     // 声明式页签的刷新一律走宿主 update()：重跑 getSettingDefinitions() 并
     // 重渲染每行回调（登录态、模式行、面板入口行都由可见谓词重估）。
-    if (requireApiVersion("1.13.0")) this.update();
+    this.refreshSyncState();
   }
 
   /**
@@ -472,7 +472,7 @@ class EasySyncLegacyHostSettingTab extends EasySyncSettingTab {
 
   // 旧宿主没有 1.13 的 SettingTab.update()：改走重画当前视图。
   override refreshAuthState(): void {
-    this.requestRefresh();
+    this.refreshSyncState();
   }
 
   override refreshSyncState(): void {

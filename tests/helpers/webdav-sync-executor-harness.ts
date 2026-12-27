@@ -14,7 +14,11 @@ import { vi } from "vitest";
 import { sha256Hex } from "../../src/crypto";
 import type { WebDavTransport } from "../../src/providers/webdav/webdav-probe";
 import { WebDavClient } from "../../src/providers/webdav/webdav-client";
-import { WebDavProvider } from "../../src/providers/webdav/webdav-provider";
+import {
+  WebDavProvider,
+  type WebDavRemoteStashRequest,
+  type WebDavRemoteSafetyStash,
+} from "../../src/providers/webdav/webdav-provider";
 import { SyncExecutor } from "../../src/sync/sync-executor";
 import { installTestRound } from "./round-context";
 import type { SyncCallbacks, SyncMode, SyncResult } from "../../src/sync/sync-executor";
@@ -54,6 +58,11 @@ export interface WebDavSyncExecutorHarnessOptions {
   readonly transport: WebDavTransport;
   /** 含根集合路径的 HTTPS endpoint，例如 `https://webdav.test/vault`。 */
   readonly endpoint: string;
+  /**
+   * 已初始化的客户端（引擎层矩阵同格多场景共用一次探针）。
+   * 传了就跳过创建与 `initialize()`；不传时行为与历史完全一致。
+   */
+  readonly client?: WebDavClient;
   readonly vaultName?: string;
   readonly profiles?: readonly FakeWebDavProfile[];
   /** vault 相对路径 → UTF-8 文本；在 provider 初始化前写入 fake 远端。 */
@@ -81,6 +90,8 @@ export interface WebDavSyncExecutorHarnessOptions {
   readonly diag?: DiagnosticLogger;
   /** 传 `false` 时不安装测试上下文（专门验证“无轮”行为）。 */
   readonly round?: false;
+  /** 可选：真实留底实现；缺省只把调用的字节记在 `stashCalls` 里供断言。 */
+  readonly remoteSafetyStash?: WebDavRemoteSafetyStash;
 }
 
 export interface ProviderCall {
@@ -120,6 +131,8 @@ export interface WebDavSyncExecutorHarness {
   readonly files: Map<string, ArrayBuffer>;
   readonly providerCalls: ProviderCall[];
   readonly setRemoteStateCalls: SetRemoteStateCall[];
+  /** 轻量档危险动作前留底的调用记录（按调用顺序，含字节副本）。 */
+  readonly stashCalls: readonly WebDavRemoteStashRequest[];
   readonly fileCompleteCalls: Array<{
     readonly path: string;
     readonly actionType: unknown;
@@ -174,7 +187,7 @@ export async function createWebDavSyncExecutorHarness(
     endpoint: options.endpoint,
     username: WEBDAV_SYNC_TEST_USERNAME,
   });
-  const client = new WebDavClient({
+  const client = options.client ?? new WebDavClient({
     endpoint: options.endpoint,
     credentials: {
       username: WEBDAV_SYNC_TEST_USERNAME,
@@ -182,10 +195,21 @@ export async function createWebDavSyncExecutorHarness(
     },
     transport: options.transport,
   });
-  await client.initialize();
+  if (!options.client) await client.initialize();
+  const stashCalls: WebDavRemoteStashRequest[] = [];
+  const recordStash: WebDavRemoteSafetyStash = async (request) => {
+    stashCalls.push({
+      path: request.path,
+      bytes: request.bytes.slice(),
+      eTag: request.eTag,
+      reason: request.reason,
+    });
+    await options.remoteSafetyStash?.(request);
+  };
   const provider = new WebDavProvider({
     client,
     driveId: scoped.fields.endpointId,
+    remoteSafetyStash: recordStash,
   });
 
   const local = makeDownloadLocalStore();
@@ -331,6 +355,7 @@ export async function createWebDavSyncExecutorHarness(
     files: local.files,
     providerCalls,
     setRemoteStateCalls,
+    stashCalls,
     fileCompleteCalls,
     get beforeGetDelta() {
       return harnessRef.beforeGetDelta;

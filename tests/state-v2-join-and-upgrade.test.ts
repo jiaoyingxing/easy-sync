@@ -761,6 +761,7 @@ describe("V1 to V2 controlled production activation", () => {
 
     expect(result.success).toBe(false);
     expect(result.firstRemoteScopeNameUnavailable).toBe(true);
+    expect(result.firstRemoteScopeNameUnavailableReason).toBe("claimed");
     expect(acquireFirstRemoteScope).toHaveBeenCalledWith("testVault", "existing");
     expect(
       vi.mocked(harness.client.initVaultScope).mock.calls.filter(

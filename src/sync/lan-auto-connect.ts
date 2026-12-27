@@ -33,6 +33,7 @@ import {
   verifyLanPairingRecord,
   writeLanSignalAnswer,
   writeLanSignalCandidates,
+  normalizeLanSignalSdp,
   type LanPairingRecord,
   type LanSignalSession,
   type LanSignalTransport,
@@ -56,7 +57,6 @@ import type { LanTransferPhase } from "./lan-transfer-activity";
 import {
   LanPeerSession,
   createLanContentSource,
-  normalizeSdp,
 } from "./lan-peer-session";
 import {
   compatClearTimeout,
@@ -655,7 +655,7 @@ export class LanAutoConnectManager {
       const candidates = collectCandidates(pc);
       await pc.setRemoteDescription({
         type: "offer",
-        sdp: normalizeSdp(offer.record.payload.sdp),
+        sdp: normalizeLanSignalSdp(offer.record.payload.sdp),
       });
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
@@ -1007,7 +1007,7 @@ export class LanAutoConnectManager {
       });
       await pc.setRemoteDescription({
         type: "answer",
-        sdp: normalizeSdp(answer.record.payload.sdp),
+        sdp: normalizeLanSignalSdp(answer.record.payload.sdp),
       });
       try {
         await waitForChannelOpen(dc, LAN_HOST_CHANNEL_WAIT_MS, this.timers);

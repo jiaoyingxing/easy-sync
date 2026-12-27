@@ -60,6 +60,7 @@ import {
 import {
   type FileProgress,
   isAnySyncActivityRunning,
+  isDeferredFileProgress,
   isPreExecutionSyncPhase,
   resolveRoundProgressCurrent,
   type RemoteScopeRecoveryVerificationProgress,
@@ -116,7 +117,13 @@ import {
   shouldAutoSettleIdenticalRecovery,
   type MutationRecoveryDisplayState,
 } from "./mutation-recovery-presentation";
-import { formatSyncHistoryMeta, resolveSyncHistoryDisplayTimeMs } from "./sync-result-presentation";
+import {
+  formatSyncHistoryMeta,
+  hasUnresolvedVisibleDeferrals,
+  isDeferredBookkeepingPendingIssue,
+  latestVisibleSyncHistoryEntry,
+  resolveSyncHistoryDisplayTimeMs,
+} from "./sync-result-presentation";
 import type { LocalOnlyEntryRowV1 } from "../sync/local-only-copies";
 import { parseCommunityPluginBundlePath } from "../sync/community-plugin-bundle";
 import { collectLocalDeleteDecisionCoveredPaths } from "../sync/local-delete-decision";
@@ -183,6 +190,9 @@ interface StatusPanelState {
   localChangesPending: boolean;
   mutationRecovery: MutationRecoveryDisplayState | null;
   latestHistory?: SyncHistoryEntry;
+  /** Newest→oldest history snapshot; lets the status line skip recovery-only
+   *  rows without depending on `syncHistory[0]` being a visible sync. */
+  history?: readonly SyncHistoryEntry[];
   progress: Readonly<SyncProgressState>;
 }
 
@@ -265,18 +275,21 @@ export function resolveSyncViewBodyMode(input: {
  * 什么。这一次先把同步历史打开并展开那一轮；历史已经打开时不干预——用户
  * 已经知道入口与展开方式，不再替他做决定。
  *
- * `autoSyncPaused` 是顶部出现「失败／部分完成」的前提：正文空闲时没有待处理、
- * 计划或恢复项，`resolveRibbonStatus` 的 attention 只能由自动同步暂停提供。
+ * 顶部 attention 的来源不止自动暂停：残余延后也会让最新可见轮显示「部分完成」
+ * 而不暂停自动同步（2026-12-25.08）。两者任一成立时，都按同一条历史揭示规则处理。
  */
 export function shouldRevealHistoryOnRetry(input: {
   historyExpanded: boolean;
   bodyMode: SyncViewBodyMode;
   autoSyncPaused: boolean;
   latestHistoryStatus?: SyncHistoryStatus;
+  /** Residual deferrals make a partial latest visible sync attention-worthy
+   *  even when no automatic pause is active. */
+  residualDeferrals?: boolean;
 }): boolean {
   if (input.historyExpanded) return false;
   if (input.bodyMode !== "idle") return false;
-  if (!input.autoSyncPaused) return false;
+  if (!input.autoSyncPaused && input.residualDeferrals !== true) return false;
   return input.latestHistoryStatus === "failed"
     || input.latestHistoryStatus === "partial";
 }
@@ -486,6 +499,25 @@ export function groupPendingIssuesForReview(
         )
         : [],
     }));
+}
+
+/**
+ * Pending issues that still belong in the sidebar's "需要处理" work set.
+ * Rows whose side action is already queued disappear immediately, and
+ * auto-retried download-race deferral bookkeeping (`transfer-remote-moving`)
+ * is not a user decision: it stays in history/诊断报告 as 延后/未同步, while a
+ * residual deferred visible sync reports 部分完成 instead of 需要处理 N.
+ */
+export function selectSidebarPendingIssues<
+  T extends Pick<PendingIssue, "path" | "issueCode">,
+>(
+  issues: readonly T[],
+  isSideActionQueued: (path: string) => boolean,
+): T[] {
+  return issues.filter(
+    (issue) => !isSideActionQueued(issue.path)
+      && !isDeferredBookkeepingPendingIssue(issue),
+  );
 }
 
 /** One mountable row of the pending section, in display order. */
@@ -1411,7 +1443,7 @@ export function buildSyncPlanDisplayGroups(
 }
 
 export function resolveFileProgressPresentation(
-  file: Pick<FileProgress, "path" | "sourcePath" | "status" | "actionType">,
+  file: Pick<FileProgress, "path" | "sourcePath" | "status" | "actionType" | "deferred">,
 ): { icon: string; labelKey: keyof LocaleStrings | null } {
   const action = file.actionType
     ? resolveSyncActionPresentation(file.actionType)
@@ -1420,13 +1452,36 @@ export function resolveFileProgressPresentation(
   return {
     icon: result === "syncView.fileStatus.error"
       ? FILE_STATUS_ICONS.error
-      : action?.icon ?? FILE_STATUS_ICONS[file.status],
+      : file.deferred === true && file.actionType === SyncActionType.Download
+        ? "rotate-cw"
+        : action?.icon ?? FILE_STATUS_ICONS[file.status],
     labelKey: result,
   };
 }
 
+/**
+ * History-only compatibility for entries written before `FileProgress.deferred`
+ * existed. Old download-race deferrals were persisted as `status:"error"` with
+ * no error count (the race was only counted in `entry.deferred`). The report
+ * helper treats those rows as deferred when the entry has a deferral count and
+ * zero errors; mirror that rule for the sidebar without changing the persisted
+ * entry or relabelling a mixed round's real failures.
+ */
+export function withLegacyDeferredHistoryMarkers(
+  entry: Pick<SyncHistoryEntry, "deferred" | "errors" | "files">,
+): FileProgress[] {
+  const deferredCount = Math.max(0, entry.deferred ?? 0);
+  if (deferredCount <= 0 || (entry.errors ?? 0) !== 0) {
+    return entry.files;
+  }
+  return entry.files.map((file) =>
+    file.deferred === undefined && file.status === "error"
+      ? { ...file, deferred: true }
+      : file);
+}
+
 function resolveFileProgressChipKey(
-  file: Pick<FileProgress, "path" | "sourcePath" | "status" | "actionType">,
+  file: Pick<FileProgress, "path" | "sourcePath" | "status" | "actionType" | "deferred">,
 ): keyof LocaleStrings | null {
   if (
     file.actionType === SyncActionType.AuthExpired
@@ -1434,6 +1489,7 @@ function resolveFileProgressChipKey(
   ) {
     return null;
   }
+  if (isDeferredFileProgress(file)) return "syncView.fileStatus.notSynced";
   if (
     file.actionType === SyncActionType.RetryLater
     || file.actionType === SyncActionType.FolderDeferred
@@ -1489,7 +1545,7 @@ function resolveFileProgressChipKey(
 }
 
 export function formatFileProgressLabel(
-  file: Pick<FileProgress, "path" | "sourcePath" | "status" | "actionType">,
+  file: Pick<FileProgress, "path" | "sourcePath" | "status" | "actionType" | "deferred">,
   t: (key: string) => string,
 ): string | null {
   const presentation = resolveFileProgressPresentation(file);
@@ -1536,7 +1592,7 @@ export function formatPendingIssueChipLabel(
 export function resolveLastRunStalled(
   history: readonly SyncHistoryEntry[],
 ): boolean {
-  const latest = history[0];
+  const latest = latestVisibleSyncHistoryEntry(history) ?? history[0];
   return latest?.runFacts?.ordinaryPlanning === "not-entered"
     && latest.runFacts.planReviewPaused !== true;
 }
@@ -1587,7 +1643,7 @@ export function sharedFolderIdentityConfirmLines(
     }),
     t("syncView.sharedFolderIdentity.confirmTransfer", {
       count: merge.transferFiles,
-      size: formatSize(merge.transferBytes),
+      size: formatFileSize(merge.transferBytes),
     }),
   ];
   if (merge.releasedRemoteOnlyFiles > 0) {
@@ -2091,6 +2147,7 @@ export class EasySyncSyncView extends ItemView {
     this.adaptivePathProbeFontKey = null;
     for (const id of this.transferRateSettleTimeoutIds) window.clearTimeout(id);
     this.transferRateSettleTimeoutIds = [];
+    this.removeTransferRateIndicator();
     this.contentEl.removeEventListener(
       "toggle",
       this.handlePathLayoutToggle,
@@ -2331,6 +2388,25 @@ export class EasySyncSyncView extends ItemView {
         isRunning,
         progressTotal: progress.total,
       });
+    // A visible continuation can enter its next pre-execution phase while the
+    // previous pass's determinate bar is still mounted. The store clears the
+    // round total for that window, so the stale bar (which still reads 100%
+    // from the last pass) must be removed once; completed rows stay because
+    // the panel is rebuilt from the retained completedFiles. Without this the
+    // light path below would keep patching the old bar in place.
+    const staleContinuationBar = isPreExecutionSyncPhase(progress.phase)
+      && progress.total <= 0
+      && this.progressPanelEl !== null
+      && this.progressFillEl !== null;
+    // Execution starting again after that rebuild has a retained panel but no
+    // fill element yet; the light path cannot create one, so treat a missing
+    // bar as a structural gap that needs one full rebuild (same as a missing
+    // panel above).
+    const progressBarMissing = isRunning
+      && progressBodyMounted
+      && this.progressFillEl === null
+      && progress.total > 0;
+    const progressStructureMissing = progressPanelMissing || progressBarMissing;
     // Pre-execution phases have no round total and no body panel, but their
     // stage phrase, count and elapsed still belong to the existing top line.
     // The branch is keyed by the phase, not by "a number exists": the reveal
@@ -2346,10 +2422,14 @@ export class EasySyncSyncView extends ItemView {
         && progress.currentActionType === undefined
         && progress.completedFiles.length === 0
       );
+    if (isRunning && (staleContinuationBar || progressStructureMissing)) {
+      this.doRender();
+      return;
+    }
     if (
       isRunning
       && lightStage
-      && !progressPanelMissing
+      && !progressStructureMissing
       && progress.activityKind !== "mutationRecovery"
       && this.lastContentKey !== null
     ) {
@@ -2369,7 +2449,7 @@ export class EasySyncSyncView extends ItemView {
     if (
       !isRunning
       || !progressBodyMounted
-      || progressPanelMissing
+      || progressStructureMissing
       || progressTotal <= 0
       || progress.activityKind === "mutationRecovery"
       || this.lastContentKey === null
@@ -2660,8 +2740,10 @@ export class EasySyncSyncView extends ItemView {
     // through the same side-action queue; hiding them as soon as their path
     // is queued gives them the same immediate-removal contract as ordinary
     // conflicts (continuous click-in).
-    const pendingIssues = (syncState?.pendingIssues ?? [])
-      .filter((item) => !this.plugin.syncExecutor?.isSideActionQueued(item.path));
+    const pendingIssues = selectSidebarPendingIssues(
+      syncState?.pendingIssues ?? [],
+      (path) => this.plugin.syncExecutor?.isSideActionQueued(path) ?? false,
+    );
     const pendingIssueGroups = groupPendingIssuesForReview(pendingIssues);
     const adoptionRows = this.plugin.getCommunityPluginAdoptionRows();
     const remoteScopeMissing =
@@ -2782,6 +2864,7 @@ export class EasySyncSyncView extends ItemView {
       localChangesPending: this.plugin.shouldShowPendingLocalChanges(),
       mutationRecovery,
       latestHistory: syncState?.syncHistory[0],
+      history: syncState?.syncHistory ?? [],
       progress,
     };
     const contentKey = buildSyncViewContentKey(this.historyExpanded, {
@@ -3369,11 +3452,6 @@ export class EasySyncSyncView extends ItemView {
       : row;
   }
 
-  /** 已挂载的完成行（按路径找）；只用于原位改写既有行。 */
-  private findCompletedActionRow(path: string): HTMLElement | null {
-    return this.completedMountedRows.get(path) ?? null;
-  }
-
   /**
    * 按设置跳过的行在运行中也收进一个折叠组（2026-10-25 拍板）：零动作条目
    * 不进计数、不逐行铺开；组标题承载规则与数量，组内只留图标＋路径。
@@ -3434,12 +3512,16 @@ export class EasySyncSyncView extends ItemView {
   /** 失败／部分完成且正文空白时点「立即同步」：先打开历史（最新失败轮自动展开），
    *  再照常发起同步；历史已打开不干预。 */
   private revealHistoryForRetry(): void {
-    const latest = this.plugin.state?.syncHistory[0];
+    const history = this.plugin.state?.syncHistory ?? [];
+    // A recovery-only ledger row is not the round the user is retrying; pin the
+    // latest ordinary visible sync even if a recovery entry was prepended.
+    const latest = latestVisibleSyncHistoryEntry(history) ?? history[0];
     if (!shouldRevealHistoryOnRetry({
       historyExpanded: this.historyExpanded,
       bodyMode: this.renderedBodyMode,
       autoSyncPaused: this.plugin.autoSyncPaused,
       latestHistoryStatus: latest?.status,
+      residualDeferrals: hasUnresolvedVisibleDeferrals(latest),
     }) || !latest) return;
     this.historyExpanded = true;
     this.historyRevealEntryId = latest.id;
@@ -3511,26 +3593,97 @@ export class EasySyncSyncView extends ItemView {
     this.render();
   }
 
+  /* The native-phone idle transition animates the whole view-content root,
+     so keep the speed chip a direct child of the leaf's content wrapper
+     instead of a descendant: the status area can slide/fade across idle ↔
+     running without moving or fading the independently pinned chip. */
+  private transferRateMount(container: HTMLElement): HTMLElement {
+    const body = container.ownerDocument?.body;
+    const nativePhone = this.platformFacts.isMobile
+      && !!body
+      && body.classList.contains("is-mobile")
+      && body.classList.contains("is-phone")
+      && body.classList.contains("has-native-chrome");
+    return nativePhone ? container.parentElement ?? container : container;
+  }
+
+  private findTransferRateIndicator(
+    container: HTMLElement = this.contentEl,
+  ): HTMLElement | null {
+    const inside = container.querySelector?.<HTMLElement>(
+      ".easy-sync-transfer-rate",
+    );
+    if (inside) return inside;
+    const parent = container.parentElement;
+    if (!parent) return null;
+    for (const child of Array.from(parent.children ?? [])) {
+      if (child.classList?.contains("easy-sync-transfer-rate")) {
+        return child as HTMLElement;
+      }
+    }
+    return null;
+  }
+
+  private removeTransferRateIndicator(): void {
+    this.findTransferRateIndicator()?.remove();
+    this.contentEl.querySelector?.(".easy-sync-transfer-rate-tail")?.remove();
+  }
+
+  private updateTransferRateIndicator(
+    indicator: HTMLElement,
+    chip: { icon: string; value: string | null; level: TransferSignalLevel | null },
+  ): void {
+    for (const level of ["high", "medium", "low", "zero"] as const) {
+      indicator.toggleClass(`is-${level}`, chip.level === level);
+    }
+    let iconEl = indicator.querySelector?.<HTMLElement>(
+      ".easy-sync-transfer-rate-icon",
+    );
+    if (!iconEl) iconEl = indicator.createSpan("easy-sync-transfer-rate-icon");
+    setIcon(iconEl, chip.icon);
+    const text = chip.value;
+    const valueEl = indicator.querySelector?.<HTMLElement>(
+      ".easy-sync-transfer-rate-value",
+    );
+    if (valueEl && text !== null) {
+      if (valueEl.textContent !== text) valueEl.setText(text);
+    } else if (valueEl) {
+      valueEl.remove();
+    } else if (text !== null) {
+      indicator.createSpan("easy-sync-transfer-rate-value").setText(text);
+    }
+  }
+
   /** Passive connection-speed reading. Mobile: a compact fixed chip pinned
    *  (via JS-measured viewport offset) just above the host bottom action
    *  bar; desktop: a panel-footer band at the bottom right. Both carriers
    *  share the same rendering, level classes and color treatment — only
    *  positioning differs. */
   private renderTransferRateFooter(container: HTMLElement): void {
-    const t = this.plugin.i18n.t.bind(this.plugin.i18n);
     const chip = this.resolveTransferChip();
     if (!chip) return;
-    const indicator = container.createDiv("easy-sync-transfer-rate");
-    if (this.platformFacts.isMobile) {
+    const mount = this.transferRateMount(container);
+    const existing = this.findTransferRateIndicator(container);
+    if (existing && existing.parentElement !== mount) existing.remove();
+    const indicator = existing && existing.parentElement === mount
+      ? existing
+      : mount.createDiv("easy-sync-transfer-rate");
+    const isMobile = this.platformFacts.isMobile;
+    if (isMobile) {
       indicator.addClass("is-mobile-footer");
-      container.createSpan({ cls: "easy-sync-transfer-rate-tail", attr: { "aria-hidden": "true" } });
+      if (!container.querySelector?.(".easy-sync-transfer-rate-tail")) {
+        container.createSpan({ cls: "easy-sync-transfer-rate-tail", attr: { "aria-hidden": "true" } });
+      }
     } else {
       indicator.addClass("is-panel-footer");
     }
-    if (chip.level !== null) indicator.addClass(`is-${chip.level}`);
-    this.fillTransferRateIndicator(indicator, chip);
+    // A full rebuild wipes the view root, not the externally mounted chip:
+    // update it in place so its anchor top and pending state survive.
+    this.updateTransferRateIndicator(indicator, chip);
+    if (indicator === existing) return;
+    const t = this.plugin.i18n.t.bind(this.plugin.i18n);
     setTooltip(indicator, t("syncView.transferRate.title"));
-    if (this.platformFacts.isMobile) {
+    if (isMobile) {
       // Invisible until the first valid anchor lands (visibility, not
       // display, so the chip's height stays measurable): without this the
       // chip flashes at its CSS fallback position — the "drift to the top
@@ -3550,20 +3703,23 @@ export class EasySyncSyncView extends ItemView {
     const anchor = this.findTransferRateAnchor();
     if (!anchor) return; // nothing to measure yet — stay anchor-pending
     const anchorRect = anchor.getBoundingClientRect();
-    const containerRect = this.contentEl.getBoundingClientRect();
+    // Measure against the chip's own parent, not the view-content root:
+    // idle transitions translate that root, which must not jitter the pin.
+    const frameRect = (indicator.parentElement ?? this.contentEl)
+      .getBoundingClientRect();
     // The first successful measurement clears the pending-invisible state;
     // from here on only a genuinely off-screen row hides the chip.
     indicator.removeClass("is-anchor-pending");
     const offScreen =
-      anchorRect.bottom < containerRect.top
-      || anchorRect.top > containerRect.bottom;
+      anchorRect.bottom < frameRect.top
+      || anchorRect.top > frameRect.bottom;
     indicator.toggleClass("is-hidden", offScreen);
     if (offScreen) return;
     indicator.style.setProperty(
       "--transfer-rate-top",
       `${Math.max(
         0,
-        Math.round(anchorRect.top - containerRect.top - indicator.offsetHeight - 4),
+        Math.round(anchorRect.top - frameRect.top - indicator.offsetHeight - 4),
       )}px`,
     );
   }
@@ -3583,9 +3739,7 @@ export class EasySyncSyncView extends ItemView {
     if (this.transferRatePositionFrameId !== null) return;
     this.transferRatePositionFrameId = compatRequestAnimationFrame(() => {
       this.transferRatePositionFrameId = null;
-      const indicator = this.contentEl.querySelector<HTMLElement>(
-        ".easy-sync-transfer-rate",
-      );
+      const indicator = this.findTransferRateIndicator();
       if (indicator) this.positionTransferRateFooter(indicator);
     });
   }
@@ -3652,17 +3806,6 @@ export class EasySyncSyncView extends ItemView {
     return null;
   }
 
-  private fillTransferRateIndicator(
-    indicator: HTMLElement,
-    chip: { icon: string; value: string | null },
-  ): void {
-    const iconEl = indicator.createSpan("easy-sync-transfer-rate-icon");
-    setIcon(iconEl, chip.icon);
-    if (chip.value !== null) {
-      indicator.createSpan("easy-sync-transfer-rate-value").setText(chip.value);
-    }
-  }
-
   /**
    * Once a second, re-evaluate the running stage phrase and its numeric slot:
    * reveal deadlines, phase counts and the elapsed fallback. This is a light
@@ -3724,35 +3867,16 @@ export class EasySyncSyncView extends ItemView {
    *  carrier, copy or layout. */
   private refreshTransferRateValue(): void {
     const chip = this.resolveTransferChip();
-    const indicator = this.contentEl.querySelector<HTMLElement>(
-      ".easy-sync-transfer-rate",
-    );
     if (!chip) {
-      indicator?.remove(); this.contentEl.querySelector(".easy-sync-transfer-rate-tail")?.remove();
+      this.removeTransferRateIndicator();
       return;
     }
+    const indicator = this.findTransferRateIndicator();
     if (!indicator) {
       this.renderTransferRateFooter(this.contentEl);
       return;
     }
-    for (const level of ["high", "medium", "low", "zero"] as const) {
-      indicator.toggleClass(`is-${level}`, chip.level === level);
-    }
-    const iconEl = indicator.querySelector<HTMLElement>(
-      ".easy-sync-transfer-rate-icon",
-    );
-    if (iconEl) setIcon(iconEl, chip.icon);
-    const text = chip.value;
-    const valueEl = indicator.querySelector<HTMLElement>(
-      ".easy-sync-transfer-rate-value",
-    );
-    if (valueEl && text !== null) {
-      if (valueEl.textContent !== text) valueEl.setText(text);
-    } else if (valueEl) {
-      valueEl.remove();
-    } else if (text !== null) {
-      indicator.createSpan("easy-sync-transfer-rate-value").setText(text);
-    }
+    this.updateTransferRateIndicator(indicator, chip);
   }
 
   private toggleAllDetailsFromToolbar(): void {
@@ -4395,9 +4519,17 @@ export class EasySyncSyncView extends ItemView {
     localChangesPending: boolean;
     mutationRecovery: MutationRecoveryDisplayState | null;
     latestHistory?: SyncHistoryEntry;
+    history?: readonly SyncHistoryEntry[];
     progress: Readonly<SyncProgressState>;
   }, now = Date.now()): { status: RibbonStatus; label: string } {
     const t = this.plugin.i18n.t.bind(this.plugin.i18n);
+    // `syncHistory[0]` may be a recovery-only ledger row, which is not a
+    // user-visible sync. Resolve the latest ordinary round for status truth;
+    // callers that only pass `latestHistory` (tests/older call sites) keep the
+    // same behavior.
+    const latestVisibleHistory = state.history
+      ? latestVisibleSyncHistoryEntry(state.history) ?? state.latestHistory
+      : state.latestHistory;
     // Cold start, and a restored session whose account is not verified yet,
     // share the same "connecting" presentation — never a ready/synced claim.
     if (state.isInitializing || state.sessionPending) {
@@ -4415,7 +4547,8 @@ export class EasySyncSyncView extends ItemView {
         || state.remoteScopeMissing
         || state.planReviewActive
         || state.autoSyncPaused
-        || state.mutationRecovery !== null,
+        || state.mutationRecovery !== null
+        || hasUnresolvedVisibleDeferrals(latestVisibleHistory),
       recentSuccess: state.lastSyncTime > 0,
     });
     // The latest round may be a retry-pending observation (a remote read
@@ -4428,7 +4561,7 @@ export class EasySyncSyncView extends ItemView {
     // healthy round returns to success.
     if (
       status === "success"
-      && state.latestHistory?.status === "retry-pending"
+      && latestVisibleHistory?.status === "retry-pending"
     ) {
       if (navigator.onLine === false) {
         return { status: "offline", label: t("syncView.status.offline") };
@@ -4479,10 +4612,10 @@ export class EasySyncSyncView extends ItemView {
             label: mutationRecoveryTopStatusLabel(state.mutationRecovery, t),
           };
         }
-        if (state.latestHistory && state.latestHistory.status !== "success") {
+        if (latestVisibleHistory && latestVisibleHistory.status !== "success") {
           return {
             status,
-            label: t(`syncView.history.status.${state.latestHistory.status}`),
+            label: t(`syncView.history.status.${latestVisibleHistory.status}`),
           };
         }
         return { status, label: t("syncView.history.status.partial") };
@@ -4996,20 +5129,7 @@ export class EasySyncSyncView extends ItemView {
         );
       },
     );
-    // 打开文件复用待处理问题行的既有动作名与打开方式（2026-10-29 用户要求）。
-    const localFile = this.plugin.app.vault.getAbstractFileByPath(
-      entry.targetPath,
-    );
-    if (localFile instanceof TFile) {
-      this.createActionChip(
-        actions,
-        t("syncView.issues.openFile"),
-        "",
-        () => {
-          void this.plugin.app.workspace.getLeaf(false).openFile(localFile);
-        },
-      );
-    }
+    this.renderOpenFileChip(actions, entry.targetPath);
 
   }
 
@@ -5049,7 +5169,6 @@ export class EasySyncSyncView extends ItemView {
             }),
             t("syncView.localOnly.batchConfirmUpload"),
             t("confirm.cancel"),
-            t,
             {
               steps: [
                 t("syncView.localOnly.batchConfirmStep.authoritative"),
@@ -5105,7 +5224,6 @@ export class EasySyncSyncView extends ItemView {
             t("syncView.delete.confirmAllTitle", { count: paths.length }),
             t("syncView.delete.confirmAction"),
             t("confirm.cancel"),
-            t,
             {
               message: t("syncView.delete.confirmAllMessage"),
               lines: [localDestination],
@@ -5387,12 +5505,7 @@ export class EasySyncSyncView extends ItemView {
       );
     }
     const actions = body.createDiv("easy-sync-item-actions");
-    const localFile = this.plugin.app.vault.getAbstractFileByPath(issue.path);
-    if (localFile instanceof TFile) {
-      this.createActionChip(actions, t("syncView.issues.openFile"), "", () => {
-        void this.plugin.app.workspace.getLeaf(false).openFile(localFile);
-      });
-    }
+    this.renderOpenFileChip(actions, issue.path);
     if (retryable) {
       this.renderPendingIssueRetryableActions({
         actions,
@@ -5615,7 +5728,6 @@ export class EasySyncSyncView extends ItemView {
           ? "syncView.staleIdentity.keepBothConfirm"
           : "syncView.staleIdentity.confirm"),
         t("confirm.cancel"),
-        t,
         {
           ...(keepBoth
             ? {
@@ -5670,7 +5782,6 @@ export class EasySyncSyncView extends ItemView {
         t("syncView.sharedFolderIdentity.confirmTitle"),
         t("syncView.sharedFolderIdentity.confirm"),
         t("confirm.cancel"),
-        t,
         {
           lines: sharedFolderIdentityConfirmLines(snapshot, t),
         },
@@ -5825,7 +5936,6 @@ export class EasySyncSyncView extends ItemView {
         t("syncView.scopeCrossing.restoreTitle"),
         t("syncView.scopeCrossing.restore"),
         t("confirm.cancel"),
-        t,
         {
           message: t("syncView.scopeCrossing.restoreMessage", {
             path: snapshot.fromPath,
@@ -5867,7 +5977,6 @@ export class EasySyncSyncView extends ItemView {
         t("syncView.scopeCrossing.confirmTitle"),
         t("syncView.scopeCrossing.confirm"),
         t("confirm.cancel"),
-        t,
         {
           message: t(
             snapshot.kind === "folder"
@@ -6036,7 +6145,6 @@ export class EasySyncSyncView extends ItemView {
         }),
         t("syncView.mutationResolution.deleteConfirm"),
         t("confirm.cancel"),
-        t,
         {
           message: keepLocal ? cloudDestination : localDestination,
           steps,
@@ -6078,7 +6186,6 @@ export class EasySyncSyncView extends ItemView {
       title,
       t("syncView.mutationResolution.deleteConfirm"),
       t("confirm.cancel"),
-      t,
       {
         message,
         // Deletes the only surviving copy on the other side.
@@ -6116,7 +6223,9 @@ export class EasySyncSyncView extends ItemView {
     }
 
     const list = section.createDiv("easy-sync-history-list");
-    const latest = history[0];
+    // Recovery-only ledger rows can be prepended; the default-open / retarget
+    // target is the latest ordinary visible sync, not necessarily index 0.
+    const latest = latestVisibleSyncHistoryEntry(history) ?? history[0];
     if (
       this.historyRevealEntryId !== null
       && latest
@@ -6137,14 +6246,14 @@ export class EasySyncSyncView extends ItemView {
     for (const id of this.historyRevealCollapsedIds) {
       if (!historyIds.has(id)) this.historyRevealCollapsedIds.delete(id);
     }
-    history.forEach((entry, index) => {
+    history.forEach((entry) => {
       const details = list.createEl("details", "easy-sync-history-run easy-sync-tree-item");
       details.dataset.easySyncHistoryId = entry.id;
       const revealed = entry.id === this.historyRevealEntryId;
       // 默认只展开最新一条非成功轮次；用户亲手收起过的轮次在本次侧栏会话内
       // 不再被这条默认规则弹开（收起的语义要能跨正文重建保持）。
       const initiallyOpen = !this.historyRevealCollapsedIds.has(entry.id)
-        && (revealed || (index === 0 && entry.status !== "success"));
+        && (revealed || (entry === latest && entry.status !== "success"));
       details.open = initiallyOpen;
       const summary = details.createEl("summary", "easy-sync-history-summary easy-sync-tree-row");
       this.addCollapseIcon(summary);
@@ -6223,7 +6332,11 @@ export class EasySyncSyncView extends ItemView {
       // 集合（2026-10-25 追加拍板：运行列表仍只报新面孔，历史不再丢清单）。
       // 其余行（含上传/下载/非法文件名）照旧逐行。
       if (entry.files.length > 0) {
-        const rows = partitionCompletedProgressRows(entry.files);
+        // Legacy download-race rows were stored as `status:"error"` without a
+        // marker; add the presentation marker for this render only.
+        const rows = partitionCompletedProgressRows(
+          withLegacyDeferredHistoryMarkers(entry),
+        );
         if (rows.action.length > 0) {
           // 2026-10-25 用户确认：历史普通文件行也接现役灰字目录（此前"历史
           // 不挂"只是实现现状被追认成约定，不是用户拍板）。高度不设限，行
@@ -7158,7 +7271,7 @@ export class EasySyncSyncView extends ItemView {
             time: item.local.mtime
               ? formatUserDateTimeFull(item.local.mtime, this.plugin.i18n.language)
               : "-",
-            size: item.local.size != null ? formatSize(item.local.size) : "-",
+            size: item.local.size != null ? formatFileSize(item.local.size) : "-",
           }),
         );
       }
@@ -7169,7 +7282,7 @@ export class EasySyncSyncView extends ItemView {
             time: item.remote.mtime
               ? formatUserDateTimeFull(item.remote.mtime, this.plugin.i18n.language)
               : "-",
-            size: item.remote.size != null ? formatSize(item.remote.size) : "-",
+            size: item.remote.size != null ? formatFileSize(item.remote.size) : "-",
           }),
         );
       }
@@ -7237,7 +7350,6 @@ export class EasySyncSyncView extends ItemView {
             }),
             t("syncView.conflict.batchKeepLocal"),
             t("confirm.cancel"),
-            t,
             {
               steps: [
                 t("syncView.conflict.batchKeepLocalStep.cloudOnly"),
@@ -7266,7 +7378,6 @@ export class EasySyncSyncView extends ItemView {
             }),
             t("syncView.conflict.batchKeepRemote"),
             t("confirm.cancel"),
-            t,
             {
               steps: [
                 t("syncView.conflict.batchKeepRemoteStep.localOnly"),
@@ -7457,6 +7568,7 @@ export class EasySyncSyncView extends ItemView {
     this.createActionChip(actions, t("syncView.delete.reject"), "", () => {
       void this.runItemAction(actions, () => this.plugin.rejectRemoteDelete(item.path));
     });
+    this.renderOpenFileChip(actions, item.path);
   }
 
   private createSection(container: HTMLElement, title: string): HTMLElement {
@@ -7498,6 +7610,20 @@ export class EasySyncSyncView extends ItemView {
     });
     chip.addEventListener("click", onClick);
     return chip;
+  }
+
+  /**
+   * 问题行、本机独有行与待确认删除行共用的只读打开动作：此路径当前是
+   * 本机的 TFile 才追加中性 chip；文件夹或文件已缺失时不渲染。点击只交
+   * 给宿主打开，不结算、不写决定也不入列。
+   */
+  private renderOpenFileChip(actions: HTMLElement, path: string): void {
+    const localFile = this.plugin.app.vault.getAbstractFileByPath(path);
+    if (!(localFile instanceof TFile)) return;
+    const t = this.plugin.i18n.t.bind(this.plugin.i18n);
+    this.createActionChip(actions, t("syncView.issues.openFile"), "", () => {
+      void this.plugin.app.workspace.getLeaf(false).openFile(localFile);
+    });
   }
 
   private disableActionButtons(actionsEl: HTMLElement): void {
@@ -7549,10 +7675,4 @@ export class EasySyncSyncView extends ItemView {
       this.render();
     }
   }
-}
-
-function formatSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes/1024).toFixed(1)} KB`;
-  return `${(bytes/(1024 * 1024)).toFixed(1)} MB`;
 }

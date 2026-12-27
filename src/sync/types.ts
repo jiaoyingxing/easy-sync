@@ -226,6 +226,25 @@ interface SyncPlanFolder {
  */
 export type LocalOnlyCopyKindV1 = "edited" | "new-file-both-sides";
 
+/**
+ * Structured facts behind an ordinary stable-id folder rename that cannot
+ * continue because the lagging side already has another object at the target.
+ * `movedBy` is the side whose committed rename is waiting to be followed.
+ */
+export interface FolderRenameTargetOccupiedV1 {
+  movedBy: "local" | "remote";
+  fromPath: string;
+  toPath: string;
+  occupantKind: "file" | "folder";
+}
+
+/** Stable pending-issue routes for the four ordinary rename collision shapes. */
+export type FolderRenameTargetOccupiedIssueCodeV1 =
+  | "local-rename-target-occupied-folder"
+  | "local-rename-target-occupied-file"
+  | "remote-rename-target-occupied-folder"
+  | "remote-rename-target-occupied-file";
+
 export interface SyncPlanItem {
   type: SyncActionType;
   /** Vault-relative file path */
@@ -276,6 +295,12 @@ export interface SyncPlanItem {
    * leaves it absent, so both sides of an ordinary row share one path.
    */
   identityMovedTo?: string;
+  /**
+   * Facts carried by a FolderDeferred whose ordinary folder rename is blocked
+   * by a same-named object at its destination. Part of the canonical plan
+   * facts; never an executable action or an active-forget authority.
+   */
+  folderRenameTargetOccupied?: FolderRenameTargetOccupiedV1;
 }
 
 export interface ContentComparisonReceiptV1 {
@@ -330,6 +355,21 @@ export interface SyncDecisionToken {
   ancestorHash: string | null;
 }
 
+/**
+ * One initial member of a path-identity folder move. The planner freezes these
+ * facts in the first round; later rounds use them only to bound which folder
+ * identity moves may still be emitted (ordinary file sync is not restricted).
+ */
+export interface PathIdentityFolderMoveMemberV1 {
+  /** Committed file anchor at snapshot time (source anchor). */
+  anchorId: string;
+  sourcePath: string;
+  targetPath: string;
+  remoteId: string;
+  size: number;
+  contentHash: string;
+}
+
 export interface SyncPlan {
   items: SyncPlanItem[];
   /** Total file count from last successful sync (for threshold check) */
@@ -372,6 +412,15 @@ export interface SyncPlan {
   folderMoveDecompositions?: ReadonlyArray<{
     sourcePath: string;
     targetPath: string;
+    /** Initial members; absent on records written before member snapshots. */
+    members?: readonly PathIdentityFolderMoveMemberV1[];
+    /**
+     * Plan-only count of valid member moves left for a later batch. Never
+     * persisted into the pending record; `> 0` blocks auto-finalization.
+     */
+    remainingMemberCount?: number;
+    /** Plan-only next wait; null explicitly clears a previous pending wait. */
+    notBefore?: number | null;
   }>;
 }
 

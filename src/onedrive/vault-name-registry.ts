@@ -14,7 +14,7 @@ import type {
   VaultRepositoryInventory,
 } from "../sync/sync-provider";
 import { rethrowUncancellableRequestTimeout } from "./download-stream-guards";
-import { assertDeclaredRemoteSize, assertResponseByteBudget } from "./response-capacity";
+import { assertDeclaredRemoteSize, responseToText } from "./response-capacity";
 import {
   APP_FOLDER_PATHS,
   OneDriveError,
@@ -39,18 +39,6 @@ function hasEasySyncControlSlot(children: readonly DriveItem[]): boolean {
 }
 
 export { resolveVaultDirectoryNaming } from "../sync/provider-naming-policy";
-
-function registryContentText(
-  response: RequestUrlResponse,
-  label: string,
-): string {
-  assertResponseByteBudget(response, VAULT_NAME_REGISTRY_MAX_BYTES, label);
-  if (typeof response.text === "string") return response.text;
-  if (response.arrayBuffer instanceof ArrayBuffer) {
-    return new TextDecoder().decode(response.arrayBuffer);
-  }
-  return JSON.stringify(response.json ?? null);
-}
 
 function withRegistryReadTimeout<T>(promise: Promise<T>): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -202,7 +190,7 @@ export class OneDriveVaultNameRegistry {
       const response = await withRegistryReadTimeout(
         requestUrl({ url: downloadUrl, method: "GET" }),
       );
-      return registryContentText(response, label);
+      return responseToText(response, VAULT_NAME_REGISTRY_MAX_BYTES, label);
     } catch (error) {
       if (isResponseByteBudgetError(error)) throw error;
       rethrowUncancellableRequestTimeout(error);
@@ -232,7 +220,7 @@ export class OneDriveVaultNameRegistry {
       return {
         id: item.id,
         eTag: item.eTag,
-        content: registryContentText(response, label),
+        content: responseToText(response, VAULT_NAME_REGISTRY_MAX_BYTES, label),
       };
     } catch (error) {
       if (

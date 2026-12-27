@@ -10,17 +10,25 @@
 import {
   applyLocalFileNameLimitToPlanItems,
   applySelfSyncBundleResolutionV2,
-  generateFileDecisionPlanV2,
+  generateFileDecisionPlanStepsV2,
   isObsidianManagedConfigPath,
   type SelfSyncBundleResolutionV2,
 } from "./file-decision-planner-v2";
 import { describeError, normalizeVaultPathKey } from "../obsidian-compat";
 import type { RemoteNamingPolicy } from "./provider-naming-policy";
 import {
+  planFolderStateFromViewStepsV2,
   planFolderStateFromViewV2,
-  type FolderPlanConflictReasonV2,
+  toDeferredFolderPlanItem,
+  withoutIdentityActionsInsideOccupiedRenameRoots,
   type FolderStatePlanV2,
 } from "./folder-state-v2";
+import {
+  runPlanningStepsAsync,
+  runPlanningStepsSync,
+  type PlanningYieldHost,
+  type PlanningYieldPoint,
+} from "./planning-yield-steps";
 import {
   applyAutomaticHandlingPolicy,
   type AutomaticHandlingPolicy,
@@ -65,6 +73,7 @@ import {
   type RemoteNodeV2,
 } from "./remote-index-v2";
 import {
+  canonicalPlannerStateFromEnvelopeAsyncV2,
   canonicalPlannerStateFromEnvelopeV2,
   type CanonicalPlannerStateV2,
 } from "./canonical-planner-state-v2";
@@ -85,10 +94,12 @@ import {
   type ContentComparisonReceiptV1,
   type ContentVersionToken,
   type ExternalItemId,
+  type FolderRenameTargetOccupiedV1,
   type LocalFileEntry,
   type LocalFolderEntry,
   type LocalFolderMoveHintV1,
   type LocalFolderDeleteHintV1,
+  type PathIdentityFolderMoveMemberV1,
   type RemoteFileEntry,
   type StrongContentFingerprint,
   type SyncPlanItem,
@@ -96,6 +107,13 @@ import {
   type VersionToken,
   type WeakContentFingerprint,
 } from "./types";
+import {
+  folderMovePacingBlockedRoots,
+  materializePathIdentityFolderMoveMembers,
+  resolveFolderMovePlanNotBefore,
+  selectFolderMoveSnapshotIdentityActions,
+  type PathIdentityFolderMoveSnapshotScope,
+} from "./pending-path-identity-folder-moves";
 
 const MAX_UNANCHORED_DESCENDANT_EVIDENCE = 10;
 
@@ -148,8 +166,8 @@ interface CanonicalPlanFactsV2 {
    * stable-identity caller and every legacy fixture byte-identical.
    */
   pathIdentityFolderMoveDecomposition?: {
-    maxFiles: number;
-    maxBytes: number;
+    maxBatchFiles: number;
+    now?: number;
     /** Folder renames this device started in an earlier round. */
     pending: readonly CanonicalFolderMoveDecompositionV2[];
   };
@@ -173,6 +191,13 @@ interface CanonicalPlanFactsV2 {
 interface CanonicalFolderMoveDecompositionV2 {
   sourcePath: string;
   targetPath: string;
+  /**
+   * Initial members frozen by the first accepted plan. Absent keeps legacy
+   * callers and pending records on their old continuation behaviour.
+   */
+  members?: readonly PathIdentityFolderMoveMemberV1[];
+  remainingMemberCount?: number;
+  notBefore?: number | null;
 }
 
 interface CanonicalPlanViewFactsV2
@@ -394,28 +419,93 @@ export function buildCanonicalPlanCandidateV2(
 export function buildCanonicalPlanCandidateFromStateV2(
   input: CanonicalPlanViewFactsV2,
 ): CanonicalPlanCandidateV2 {
+  return runPlanningStepsSync(
+    buildCanonicalPlanCandidateFromStateStepsV2(input),
+  );
+}
+
+export async function buildCanonicalPlanCandidateAsyncV2(
+  input: CanonicalPlanFactsV2,
+  yieldHost: PlanningYieldHost,
+): Promise<CanonicalPlanCandidateV2> {
+  const state = await canonicalPlannerStateFromEnvelopeAsyncV2(
+    input.envelope,
+    yieldHost,
+  );
+  return buildCanonicalPlanCandidateFromStateAsyncV2(
+    { ...input, state },
+    yieldHost,
+  );
+}
+
+export async function buildCanonicalPlanCandidateFromStateAsyncV2(
+  input: CanonicalPlanViewFactsV2,
+  yieldHost: PlanningYieldHost,
+): Promise<CanonicalPlanCandidateV2> {
+  return runPlanningStepsAsync(
+    buildCanonicalPlanCandidateFromStateStepsV2(input),
+    yieldHost,
+  );
+}
+
+const PLAN_INPUT_FILTER_CHUNK_SIZE = 512;
+
+function* buildCanonicalPlanCandidateFromStateStepsV2(
+  input: CanonicalPlanViewFactsV2,
+): Generator<PlanningYieldPoint, CanonicalPlanCandidateV2, void> {
   const includeFilePath = input.includeFilePath ?? (() => true);
   const releasedPlanning = resolveCloudOnlyPathsForPlanningV2(input);
-  const localFiles = input.localFiles.filter((entry) => includeFilePath(entry.path));
-  const fileFacts = projectCanonicalFileFactsFromStateV2(
+  const localFiles: LocalFileEntry[] = [];
+  let processed = 0;
+  for (const entry of input.localFiles) {
+    if (includeFilePath(entry.path)) localFiles.push(entry);
+    processed += 1;
+    if (processed % PLAN_INPUT_FILTER_CHUNK_SIZE === 0) yield "chunk";
+  }
+  yield "stage";
+  const skippedLarge: string[] = [];
+  processed = 0;
+  for (const path of input.skippedLarge) {
+    if (includeFilePath(path)) skippedLarge.push(path);
+    processed += 1;
+    if (processed % PLAN_INPUT_FILTER_CHUNK_SIZE === 0) yield "chunk";
+  }
+  let cloudOnlyPaths: string[] | undefined;
+  if (releasedPlanning.paths !== undefined) {
+    cloudOnlyPaths = [];
+    processed = 0;
+    for (const path of releasedPlanning.paths) {
+      if (includeFilePath(path)) cloudOnlyPaths.push(path);
+      processed += 1;
+      if (processed % PLAN_INPUT_FILTER_CHUNK_SIZE === 0) yield "chunk";
+    }
+  }
+  yield "stage";
+  const fileFacts = yield* projectCanonicalFileFactsFromStateStepsV2(
     input.state,
     includeFilePath,
   );
-  const filePlan = generateFileDecisionPlanV2({
+  yield "stage";
+  const filePlan = yield* generateFileDecisionPlanStepsV2({
     localEntries: localFiles,
     remoteEntries: fileFacts.remoteEntries,
-    baseEntries: withoutStaleAnchorBaseEntriesV2(fileFacts.baseEntries, releasedPlanning.staleAnchorPaths),
-    skippedLarge: input.skippedLarge.filter(includeFilePath),
-    cloudOnlyPaths: releasedPlanning.paths?.filter(includeFilePath),
+    baseEntries: withoutStaleAnchorBaseEntriesV2(
+      fileFacts.baseEntries,
+      releasedPlanning.staleAnchorPaths,
+    ),
+    skippedLarge,
+    cloudOnlyPaths,
     configDir: input.configDir,
     maxFileSizeBytes: input.maxFileSizeBytes,
     providerUploadLimitBytes: input.providerUploadLimitBytes,
     namingPolicy: input.namingPolicy,
     ownPluginDir: input.ownPluginDir,
   });
-
-  return composeCanonicalActionsV2({
-    ...input, cloudOnlyPaths: releasedPlanning.paths, cloudOnlyRemoteIds: releasedPlanning.remoteIds,
+  yield "stage";
+  return yield* composeCanonicalActionsStepsV2({
+    ...input,
+    cloudOnlyPaths: releasedPlanning.paths,
+    cloudOnlyRemoteIds: releasedPlanning.remoteIds,
     localFiles,
     fileItems: filePlan.items,
     lastTotalFiles: filePlan.lastTotalFiles,
@@ -436,7 +526,7 @@ interface CanonicalCarriedFolderMovesV2 {
 /**
  * Collect the folder moves this plan already carries (source→target) and, for
  * every `move-remote`, the projected folder identities that move implies.
- * Extracted verbatim from `composeCanonicalActionsV2`（2026-10-16 第二期类内分解，
+ * Extracted verbatim from `composeCanonicalActionsStepsV2`（2026-10-16 第二期类内分解，
  * 逐 token 等价）。
  */
 function collectCarriedFolderMovesV2({
@@ -485,9 +575,8 @@ interface PathIdentityFolderMoveDecompositionArgsV2 {
   includeFilePath: (path: string) => boolean;
   preserveFolderPath: (path: string) => boolean;
   configDir: string;
-  maxFiles: number;
-  maxBytes: number;
   pending: readonly CanonicalFolderMoveDecompositionV2[];
+  blockedRoots: ReadonlySet<string>;
 }
 
 interface PathIdentityFolderMoveDecompositionResultV2 {
@@ -500,6 +589,7 @@ interface AcceptedFolderMoveDecompositionV2 {
   sourcePath: string;
   targetPath: string;
   pending: boolean;
+  members?: readonly PathIdentityFolderMoveMemberV1[];
 }
 
 /**
@@ -517,9 +607,9 @@ interface AcceptedFolderMoveDecompositionV2 {
  * the rest still move; anything structural (content edit, local delete, extra
  * local file, remote change) keeps the whole folder on today's deferred path.
  *
- * Pending entries are continuations of earlier rounds. Their remaining subtree
- * may already be partial, so the purity gate does not apply; the cap does, and
- * the folder-layer interpretations of the in-progress state are hidden.
+ * Pending entries are continuations: their subtree may already be partial, so
+ * the purity gate does not apply; every accepted plan freezes the complete
+ * member snapshot (`[]` for an empty folder) and a later batch bounds moves.
  */
 function planPathIdentityFolderMoveDecompositionsV2({
   state,
@@ -529,9 +619,8 @@ function planPathIdentityFolderMoveDecompositionsV2({
   includeFilePath,
   preserveFolderPath,
   configDir,
-  maxFiles,
-  maxBytes,
   pending,
+  blockedRoots,
 }: PathIdentityFolderMoveDecompositionArgsV2): PathIdentityFolderMoveDecompositionResultV2 {
   const unchanged: PathIdentityFolderMoveDecompositionResultV2 = {
     folderPlan,
@@ -548,6 +637,7 @@ function planPathIdentityFolderMoveDecompositionsV2({
     localFiles.map((entry) => [normalizeRemotePathKey(entry.path), entry]),
   );
   const folderAnchorPaths = state.folderAnchors.map((anchor) => anchor.lastPath);
+  const folderAnchorKeys = new Set(folderAnchorPaths.map(normalizeRemotePathKey));
   const remoteFolderKeys = new Set<string>();
   const remoteFileKeys = new Set<string>();
   for (const node of state.remoteNodes) {
@@ -584,10 +674,6 @@ function planPathIdentityFolderMoveDecompositionsV2({
   ): boolean =>
     folderAnchorsBelow(sourcePath).some(pathOrAncestorProtected)
     || pathOrAncestorProtected(targetPath);
-  const withinBudget = (anchors: ReadonlyArray<{ size: number }>): boolean =>
-    anchors.length <= maxFiles
-    && anchors.reduce((sum, anchor) => sum + Math.max(0, anchor.size), 0)
-      <= maxBytes;
   /**
    * Every ancestor of the destination must already be a collection, or be a
    * local folder this same plan may create. A remote file on the chain is a
@@ -645,17 +731,19 @@ function planPathIdentityFolderMoveDecompositionsV2({
       targetPath: item.targetPath,
       pending: false,
     };
+    const targetKey = normalizeRemotePathKey(candidate.targetPath);
     if (
       isNfcAtOrBelowV2(candidate.targetPath, candidate.sourcePath)
       || isNfcAtOrBelowV2(candidate.sourcePath, candidate.targetPath)
-      || !localFolderKeys.has(normalizeRemotePathKey(candidate.targetPath))
-      || remoteFolderKeys.has(normalizeRemotePathKey(candidate.targetPath))
-      || remoteFileKeys.has(normalizeRemotePathKey(candidate.targetPath))
+      || !localFolderKeys.has(targetKey)
+      || !folderAnchorKeys.has(normalizeRemotePathKey(candidate.sourcePath))
+      || remoteFolderKeys.has(targetKey)
+      || [...remoteFileKeys].some((key) =>
+        key === targetKey || key.startsWith(`${targetKey}/`))
       || !ancestorChainUsable(candidate.targetPath)
       || folderSubtreeProtected(candidate.sourcePath, candidate.targetPath)
     ) continue;
     const anchors = fileAnchorsBelow(candidate.sourcePath);
-    if (anchors.length < 1 || !withinBudget(anchors)) continue;
     const translatedAnchorKeys = new Set(
       anchors.map((anchor) =>
         normalizeRemotePathKey(translate(candidate, anchor.lastPath))),
@@ -710,7 +798,12 @@ function planPathIdentityFolderMoveDecompositionsV2({
       }
     }
     if (!pure) continue;
-    accepted.set(candidate.sourcePath, candidate);
+    const members = materializePathIdentityFolderMoveMembers(
+      anchors,
+      candidate.sourcePath,
+      candidate.targetPath,
+    );
+    accepted.set(candidate.sourcePath, { ...candidate, members });
     consumedItemIndexes.add(index);
   }
 
@@ -725,12 +818,9 @@ function planPathIdentityFolderMoveDecompositionsV2({
       isNfcAtOrBelowV2(candidate.targetPath, candidate.sourcePath)
       || isNfcAtOrBelowV2(candidate.sourcePath, candidate.targetPath)
       || !localFolderKeys.has(normalizeRemotePathKey(candidate.targetPath))
-      || !folderAnchorPaths.some((path) =>
-        normalizeRemotePathKey(path)
-          === normalizeRemotePathKey(candidate.sourcePath))
+      || !folderAnchorKeys.has(normalizeRemotePathKey(candidate.sourcePath))
       || remoteFileKeys.has(normalizeRemotePathKey(candidate.targetPath))
       || !ancestorChainUsable(candidate.targetPath)
-      || !withinBudget(fileAnchorsBelow(candidate.sourcePath))
       || folderSubtreeProtected(candidate.sourcePath, candidate.targetPath)
     ) continue;
     const targetKey = normalizeRemotePathKey(candidate.targetPath);
@@ -743,7 +833,14 @@ function planPathIdentityFolderMoveDecompositionsV2({
       // established; the ordinary folder plan must report the collision.
       continue;
     }
-    accepted.set(candidate.sourcePath, candidate);
+    const members = entry.members !== undefined
+      ? entry.members
+      : materializePathIdentityFolderMoveMembers(
+          fileAnchorsBelow(candidate.sourcePath),
+          candidate.sourcePath,
+          candidate.targetPath,
+        );
+    accepted.set(candidate.sourcePath, { ...candidate, members });
   }
 
   if (accepted.size === 0) return unchanged;
@@ -757,6 +854,7 @@ function planPathIdentityFolderMoveDecompositionsV2({
     createPathByKey.set(key, path);
   };
   for (const candidate of accepted.values()) {
+    if (blockedRoots.has(candidate.sourcePath)) continue;
     for (const path of folderAnchorsBelow(candidate.sourcePath)) {
       addCreatePath(translate(candidate, path));
     }
@@ -797,6 +895,14 @@ function planPathIdentityFolderMoveDecompositionsV2({
           ) {
             drop = true;
           }
+          if (
+            blockedRoots.has(candidate.sourcePath)
+            && item.type === "create-remote"
+            && (isNfcAtOrBelowV2(item.path, candidate.targetPath)
+              || isNfcAtOrBelowV2(candidate.targetPath, item.path))
+          ) {
+            drop = true;
+          }
         }
         if (drop) break;
       }
@@ -820,7 +926,11 @@ function planPathIdentityFolderMoveDecompositionsV2({
     plannedFolderCreates.push({ path, remoteId: path });
   }
   const decompositions = [...accepted.values()].map(
-    ({ sourcePath, targetPath }) => ({ sourcePath, targetPath }),
+    ({ sourcePath, targetPath, members }) => ({
+      sourcePath,
+      targetPath,
+      ...(members ? { members } : {}),
+    }),
   );
   if (synthesizedCreates.length === 0
     && keptItems.length === planItems.length) {
@@ -939,7 +1049,7 @@ interface CanonicalPlanIndexFactsV2 {
  * canonical (byte-exact) spelling per folder identity, the planned spellings of
  * folders this same plan decided to create/move, the projected remote file facts
  * and the set of planned remote creates. Extracted verbatim from
- * `composeCanonicalActionsV2`（2026-10-16 第二期类内分解，逐 token 等价）。
+ * `composeCanonicalActionsStepsV2`（2026-10-16 第二期类内分解，逐 token 等价）。
  */
 function buildCanonicalPlanIndexesV2({
   state,
@@ -997,6 +1107,57 @@ function buildCanonicalPlanIndexesV2({
   };
 }
 
+function pathIdentityFolderMoveMemberKey(
+  member: PathIdentityFolderMoveMemberV1,
+): string {
+  return [
+    member.anchorId,
+    member.remoteId,
+    normalizeRemotePathKey(member.sourcePath),
+    normalizeRemotePathKey(member.targetPath),
+  ].join("\u0000");
+}
+
+/**
+ * Collect every snapshot-bearing folder-move root (accepted continuations and
+ * still-pending continuations alike) so identity moves inside those roots can
+ * be restricted to the frozen members. Only accepted decompositions may move
+ * members this round; rejected pending records still bound their roots.
+ */
+function buildFolderMoveSnapshotScopes(
+  decompositionInput: CanonicalActionCompositionFactsV2["pathIdentityFolderMoveDecomposition"],
+  decomposition: PathIdentityFolderMoveDecompositionResultV2 | null,
+): {
+  scopes: PathIdentityFolderMoveSnapshotScope[];
+  acceptedMemberKeys: Set<string>;
+} {
+  const acceptedMemberKeys = new Set<string>();
+  if (!decompositionInput) return { scopes: [], acceptedMemberKeys };
+  const scopesByRoot = new Map<string, CanonicalFolderMoveDecompositionV2>();
+  for (const entry of decomposition?.decompositions ?? []) {
+    if (entry.members === undefined) continue;
+    scopesByRoot.set(`${entry.sourcePath}\u0000${entry.targetPath}`, entry);
+    for (const member of entry.members) {
+      acceptedMemberKeys.add(pathIdentityFolderMoveMemberKey(member));
+    }
+  }
+  for (const entry of decompositionInput.pending) {
+    if (entry.members === undefined) continue;
+    const rootKey = `${entry.sourcePath}\u0000${entry.targetPath}`;
+    if (!scopesByRoot.has(rootKey)) scopesByRoot.set(rootKey, entry);
+  }
+  return {
+    scopes: [...scopesByRoot.values()].map(
+      ({ sourcePath, targetPath, members }) => ({
+        sourcePath,
+        targetPath,
+        members: members!,
+      }),
+    ),
+    acceptedMemberKeys,
+  };
+}
+
 /**
  * Compose already-prepared file actions with folder and identity actions.
  *
@@ -1004,10 +1165,10 @@ function buildCanonicalPlanIndexesV2({
  * folder subtrees, carrying file identities with folder moves, and ordering
  * file/folder actions into one candidate.
  */
-function composeCanonicalActionsV2(
+function* composeCanonicalActionsStepsV2(
   input: CanonicalActionCompositionFactsV2,
-): CanonicalPlanCandidateV2 {
-  const rawFolderPlan = planFolderStateFromViewV2({
+): Generator<PlanningYieldPoint, CanonicalPlanCandidateV2, void> {
+  const rawFolderPlan = yield* planFolderStateFromViewStepsV2({
     state: input.state,
     localFiles: input.localFiles,
     localFolders: input.localFolders,
@@ -1027,6 +1188,11 @@ function composeCanonicalActionsV2(
   // folder action is applied; the raw plan stays untouched when the shape is
   // not decomposable.
   const decompositionInput = input.pathIdentityFolderMoveDecomposition;
+  const decompositionNow = decompositionInput?.now ?? Date.now();
+  const blockedFolderMoveSources = folderMovePacingBlockedRoots(
+    decompositionInput?.pending ?? [],
+    decompositionNow,
+  );
   const decomposition = decompositionInput && rawFolderPlan.status === "planned"
     ? planPathIdentityFolderMoveDecompositionsV2({
         state: input.state,
@@ -1036,11 +1202,11 @@ function composeCanonicalActionsV2(
         includeFilePath: input.includeFilePath ?? (() => true),
         preserveFolderPath: input.preserveFolderPath ?? (() => false),
         configDir: input.configDir,
-        maxFiles: decompositionInput.maxFiles,
-        maxBytes: decompositionInput.maxBytes,
         pending: decompositionInput.pending,
+        blockedRoots: blockedFolderMoveSources,
       })
     : null;
+  yield "stage";
   const folderPlan = decomposition?.folderPlan ?? rawFolderPlan;
   const plannedFolderCreates = decomposition?.plannedFolderCreates ?? [];
   const folderMoveDecompositions = decomposition?.decompositions ?? [];
@@ -1071,6 +1237,7 @@ function composeCanonicalActionsV2(
     state,
   });
 
+  yield "stage";
   // 索引与"逐字节规范拼写"来源见 buildCanonicalPlanIndexesV2 的同名注释
   // （folder identity 的规范拼写＝回执必须逐字节复述的那种写法）。
   const {
@@ -1080,11 +1247,12 @@ function composeCanonicalActionsV2(
     remoteFilesById,
     plannedRemoteCreates,
   } = buildCanonicalPlanIndexesV2({ state, input, folderPlan });
+  yield "stage";
   // Knife 1d (2026-12-11): the move-target collector and the action applier
   // below used to run the same whole-vault identity-rename plan independently
   // (≈60k NFC+locale folds each). Plan it once for this candidate and share
   // the action list; both consumers only filter it.
-  const identityActions = planIdentityRenamesFromStateV2(
+  let identityActions = planIdentityRenamesFromStateV2(
     state,
     input.localFiles,
     {
@@ -1096,12 +1264,94 @@ function composeCanonicalActionsV2(
       cloudOnlyRemoteIds: input.cloudOnlyRemoteIds,
     },
   );
+  identityActions = withoutIdentityActionsInsideOccupiedRenameRoots(
+    identityActions,
+    folderPlan.items,
+  );
+  yield "stage";
+  let heldMemberPathKeys = new Set<string>();
+  let remainingMemberCounts: ReadonlyMap<string, number> = new Map();
+  {
+    const { scopes: snapshotScopes, acceptedMemberKeys } =
+      buildFolderMoveSnapshotScopes(decompositionInput, decomposition);
+    if (snapshotScopes.length > 0) {
+      const anchorById = new Map(
+        state.fileAnchors.map((anchor) => [anchor.anchorId, anchor]),
+      );
+      const localByPathKey = new Map(
+        input.localFiles.map((entry) => [
+          normalizeRemotePathKey(entry.path),
+          entry,
+        ]),
+      );
+      const remoteIdAtPathKey = new Map(
+        [...state.remotePathById].map(([id, path]) => [
+          normalizeRemotePathKey(path),
+          id,
+        ]),
+      );
+      const isMemberMovable = (member: PathIdentityFolderMoveMemberV1): boolean => {
+        if (!acceptedMemberKeys.has(pathIdentityFolderMoveMemberKey(member))) {
+          return false;
+        }
+        const anchor = anchorById.get(member.anchorId);
+        if (
+          !anchor
+          || !anchor.remoteId
+          || normalizeRemotePathKey(anchor.lastPath)
+            !== normalizeRemotePathKey(member.sourcePath)
+          || anchor.remoteId !== member.remoteId
+          || anchor.size !== member.size
+          || anchor.contentHash.toLowerCase()
+            !== member.contentHash.toLowerCase()
+        ) return false;
+        const remote = state.remoteNodeById.get(anchor.remoteId);
+        if (
+          !remote
+          || remote.kind !== "file"
+          || !remoteStillMatchesAnchorV2(remote, anchor)
+        ) return false;
+        const targetKey = normalizeRemotePathKey(member.targetPath);
+        if (remoteIdAtPathKey.has(targetKey)) return false;
+        const local = localByPathKey.get(targetKey);
+        if (
+          !local
+          || local.size !== member.size
+          || local.hash.toLowerCase() !== member.contentHash.toLowerCase()
+        ) return false;
+        if (localByPathKey.has(normalizeRemotePathKey(member.sourcePath))) {
+          return false;
+        }
+        return true;
+      };
+      const selection = selectFolderMoveSnapshotIdentityActions(
+        identityActions, snapshotScopes, isMemberMovable,
+        decompositionInput?.maxBatchFiles ?? 0,
+        blockedFolderMoveSources,
+      );
+      identityActions = selection.actions;
+      heldMemberPathKeys = new Set([...selection.heldMemberPaths].map(normalizeRemotePathKey));
+      remainingMemberCounts = selection.remainingMemberCounts;
+    }
+  }
+  const nextNotBefore = resolveFolderMovePlanNotBefore({
+    entries: folderMoveDecompositions,
+    pending: decompositionInput?.pending ?? [],
+    remainingMemberCounts,
+    blockedRoots: blockedFolderMoveSources,
+  });
+  const plannedFolderMoveDecompositions = folderMoveDecompositions.map((entry) => ({
+    ...entry,
+    remainingMemberCount: remainingMemberCounts.get(entry.sourcePath) ?? 0,
+    notBefore: nextNotBefore.get(entry.sourcePath) ?? null,
+  }));
   const plannedFileMoveByAnchorId = collectPlannedFileMoveTargetsV2({
     identityActions,
     carriedFolderMoves,
     includeFilePath,
     remoteFilesById,
   });
+  yield "stage";
   const createItems: SyncPlanItem[] = [];
   const moveItems: SyncPlanItem[] = [];
   const deleteItems: SyncPlanItem[] = [];
@@ -1131,6 +1381,7 @@ function composeCanonicalActionsV2(
       otherProtectedRoots,
     });
   }
+  yield "stage";
   // Folder moves that actually survived the folder-plan gates above. Their
   // receipts mechanically reproject the whole committed subtree in one state
   // commit, so a descendant file relocation emitted alongside them would
@@ -1212,7 +1463,8 @@ function composeCanonicalActionsV2(
     ![candidate.path, candidate.renameFrom]
       .filter((path): path is string => Boolean(path))
       .some((path) =>
-        [...protectedRoots].some((root) => isAtOrBelowPath(path, root))),
+        [...protectedRoots].some((root) => isAtOrBelowPath(path, root))
+        || heldMemberPathKeys.has(normalizeRemotePathKey(path))),
   );
 
   // Slice-2: a file whose recorded out-of-scope destination is positively
@@ -1246,6 +1498,7 @@ function composeCanonicalActionsV2(
     fileItems = heldFileItems;
   }
 
+  yield "stage";
   const identityResult = applyIdentityRenameActionsV2({
     state,
     localFiles: input.localFiles,
@@ -1277,6 +1530,7 @@ function composeCanonicalActionsV2(
     folderPathDepth(right.path) - folderPathDepth(left.path)
     || left.path.localeCompare(right.path));
   deferredItems.sort((left, right) => left.path.localeCompare(right.path));
+  yield "stage";
 
   return {
     ...base,
@@ -1284,6 +1538,7 @@ function composeCanonicalActionsV2(
     identityReplacements,
     identityMoveVerifications,
     unanchoredDescendantEvidence,
+    folderMoveDecompositions: plannedFolderMoveDecompositions,
     items: applyLocalFileNameLimitToPlanItems([
       ...createItems,
       ...moveItems.filter((item) => !isStagedChildItem(item)),
@@ -1802,7 +2057,11 @@ function applyFolderPlanItemV2(args: {
       otherProtectedRoots.add(root);
     }
   }
-  deferredItems.push(toDeferredFolderPlanItem(item.path, item.reason));
+  deferredItems.push(toDeferredFolderPlanItem(
+    item.path,
+    item.reason,
+    item.folderRenameTargetOccupied,
+  ));
 }
 
 /**
@@ -3178,11 +3437,6 @@ async function settleRemoteOnlyConflictVerificationV2(args: {
   }
 }
 
-function parentPath(path: string): string {
-  const index = path.lastIndexOf("/");
-  return index < 0 ? "" : path.slice(0, index);
-}
-
 /**
  * A planned folder create commits its own anchor in the same receipt
  * (`folder-state-reducer-v2`). When the file identity move is only waiting for
@@ -3203,7 +3457,7 @@ function suppressParentUnavailableWhenParentCreated(
   return items.filter((item) => {
     if (item.type !== SyncActionType.FolderDeferred
       || item.reason !== PLAN_REASON.identityMoveParentUnavailable) return true;
-    const parent = parentPath(item.path);
+    const parent = parentFolderPath(item.path);
     return parent === "" || !createdParents.has(normalizeRemotePathKey(parent));
   });
 }
@@ -3624,14 +3878,38 @@ function projectCanonicalFileFactsFromStateV2(
   remoteEntries: RemoteFileEntry[];
   baseEntries: BaseFileEntry[];
 } {
-  const remoteEntries = state.remoteFiles
-    .filter((entry) => includeFilePath(entry.path))
-    .map((entry) => ({ ...entry }))
-    .sort(comparePath);
-  const baseEntries = state.baseFiles
-    .filter((entry) => includeFilePath(entry.path))
-    .map((entry) => ({ ...entry }))
-    .sort(comparePath);
+  return runPlanningStepsSync(
+    projectCanonicalFileFactsFromStateStepsV2(state, includeFilePath),
+  );
+}
+
+const FILE_FACTS_PROJECTION_CHUNK_SIZE = 512;
+
+function* projectCanonicalFileFactsFromStateStepsV2(
+  state: CanonicalPlannerStateV2,
+  includeFilePath: (path: string) => boolean,
+): Generator<
+  PlanningYieldPoint,
+  { remoteEntries: RemoteFileEntry[]; baseEntries: BaseFileEntry[] },
+  void
+> {
+  const remoteEntries: RemoteFileEntry[] = [];
+  let processed = 0;
+  for (const entry of state.remoteFiles) {
+    if (includeFilePath(entry.path)) remoteEntries.push({ ...entry });
+    processed += 1;
+    if (processed % FILE_FACTS_PROJECTION_CHUNK_SIZE === 0) yield "chunk";
+  }
+  remoteEntries.sort(comparePath);
+  yield "stage";
+  const baseEntries: BaseFileEntry[] = [];
+  processed = 0;
+  for (const entry of state.baseFiles) {
+    if (includeFilePath(entry.path)) baseEntries.push({ ...entry });
+    processed += 1;
+    if (processed % FILE_FACTS_PROJECTION_CHUNK_SIZE === 0) yield "chunk";
+  }
+  baseEntries.sort(comparePath);
   return { remoteEntries, baseEntries };
 }
 
@@ -3711,6 +3989,9 @@ function clonePlanItem(item: SyncPlanItem): SyncPlanItem {
       : {}),
     ...(item.textMergeEvidence
       ? { textMergeEvidence: structuredClone(item.textMergeEvidence) }
+      : {}),
+    ...(item.folderRenameTargetOccupied
+      ? { folderRenameTargetOccupied: { ...item.folderRenameTargetOccupied } }
       : {}),
   };
 }
@@ -3814,6 +4095,7 @@ interface CanonicalPlanItemFactsV2 {
   localOnlyCopyKind: string | null;
   /** Cloud path of a cross-path identity conflict; null for every ordinary item. */
   identityMovedTo: string | null;
+  folderRenameTargetOccupied: FolderRenameTargetOccupiedV1 | null;
 }
 
 function canonicalPlanItemFactsV2(item: SyncPlanItem): CanonicalPlanItemFactsV2 {
@@ -3897,6 +4179,9 @@ function canonicalPlanItemFactsV2(item: SyncPlanItem): CanonicalPlanItemFactsV2 
     // Appended last on purpose: the key list below fixes this order.
     localOnlyCopyKind: item.localOnlyCopyKind ?? null,
     identityMovedTo: item.identityMovedTo ?? null,
+    folderRenameTargetOccupied: item.folderRenameTargetOccupied
+      ? { ...item.folderRenameTargetOccupied }
+      : null,
   };
 }
 
@@ -3917,6 +4202,7 @@ const CANONICAL_PLAN_ITEM_FACT_NAMES_V2 = [
   "contentComparison",
   "localOnlyCopyKind",
   "identityMovedTo",
+  "folderRenameTargetOccupied",
 ] as const;
 
 /**
@@ -3967,6 +4253,12 @@ const CANONICAL_PLAN_ITEM_FACT_NESTED_PATHS_V2: Readonly<
     ["remoteVersionToken"],
     ["remoteSize"],
     ["remoteHash"],
+  ],
+  folderRenameTargetOccupied: [
+    ["movedBy"],
+    ["fromPath"],
+    ["toPath"],
+    ["occupantKind"],
   ],
 };
 
@@ -4339,6 +4631,20 @@ function sameSealingEnvelope(
   left: SyncStateEnvelopeV2,
   right: SyncStateEnvelopeV2,
 ): boolean {
+  if (left === right) return true;
+  if (
+    left.meta.schemaVersion === right.meta.schemaVersion
+    && left.meta.lifecycleEpoch === right.meta.lifecycleEpoch
+    && left.meta.commitSeq === right.meta.commitSeq
+    && left.meta.committedAt === right.meta.committedAt
+    && left.scope.accountId === right.scope.accountId
+    && left.scope.driveId === right.scope.driveId
+    && left.scope.vaultFolderId === right.scope.vaultFolderId
+    && left.scope.filesRootId === right.scope.filesRootId
+    && left.remoteIndex === right.remoteIndex
+    && left.anchors === right.anchors
+    && left.folderAnchors === right.folderAnchors
+  ) return true;
   return JSON.stringify(sealingEnvelopeFacts(left))
     === JSON.stringify(sealingEnvelopeFacts(right));
 }
@@ -4465,38 +4771,6 @@ function collectFileScopeCrossingHolds(
     holds.add(normalizeRemotePathKey(hint.fromPath));
   }
   return holds;
-}
-
-/**
- * FolderPlanConflictReasonV2 → 计划词汇键式取值的一一映射（刀 1 收口）。
- * 新增内部冲突原因时必须同步补表，映射的完备性由 Record 类型强制。
- */
-const FOLDER_PLAN_CONFLICT_REASON: Record<FolderPlanConflictReasonV2, PlanReason> = {
-  "folder-anchors-uninitialized": PLAN_REASON.folderAnchorsUninitialized,
-  "anchored-folder-missing-local": PLAN_REASON.folderAnchoredFolderMissingLocal,
-  "anchored-folder-missing-remote": PLAN_REASON.folderAnchoredFolderMissingRemote,
-  "both-sides-moved": PLAN_REASON.folderBothSidesMoved,
-  "local-subtree-changed": PLAN_REASON.folderLocalSubtreeChanged,
-  "remote-subtree-changed": PLAN_REASON.folderRemoteSubtreeChanged,
-  "target-occupied": PLAN_REASON.folderTargetOccupied,
-  "scope-crossing": PLAN_REASON.folderScopeCrossing,
-  "parent-chain-incomplete": PLAN_REASON.folderParentChainIncomplete,
-  "type-conflict": PLAN_REASON.folderTypeConflict,
-  "unanchored-shared-folder": PLAN_REASON.folderUnanchoredSharedFolder,
-  "local-rename-evidence-conflict": PLAN_REASON.folderLocalRenameEvidenceConflict,
-};
-
-function toDeferredFolderPlanItem(
-  path: string,
-  reason?: FolderPlanConflictReasonV2,
-): SyncPlanItem {
-  return {
-    type: SyncActionType.FolderDeferred,
-    path,
-    reason: reason
-      ? FOLDER_PLAN_CONFLICT_REASON[reason]
-      : PLAN_REASON.folderDeferred,
-  };
 }
 
 function isFileMoveCarriedByFolderMove(

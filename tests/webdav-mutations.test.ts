@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { WebDavClient } from "../src/providers/webdav/webdav-client";
-import { WebDavProvider } from "../src/providers/webdav/webdav-provider";
+import {
+  WebDavProvider,
+  type WebDavRemoteSafetyStash,
+} from "../src/providers/webdav/webdav-provider";
 import {
   idForPath,
   loadIdentityLedger,
@@ -33,6 +36,7 @@ const NUTSTORE_PROFILES: readonly FakeWebDavProfile[] = [
 
 async function createProvider(
   profiles: readonly FakeWebDavProfile[] = ["strict"],
+  stash?: WebDavRemoteSafetyStash,
 ): Promise<{ provider: WebDavProvider; client: WebDavClient }> {
   fixture.fake.setProfiles(profiles);
   const client = new WebDavClient({
@@ -41,7 +45,13 @@ async function createProvider(
     transport: fixture.transport,
   });
   await client.initialize();
-  return { provider: new WebDavProvider({ client }), client };
+  return {
+    provider: new WebDavProvider({
+      client,
+      ...(stash ? { remoteSafetyStash: stash } : {}),
+    }),
+    client,
+  };
 }
 
 function textOf(buffer: ArrayBuffer): string {
@@ -109,19 +119,26 @@ describe("WebDAV provider 文件删除", () => {
     expect(await client.stat("notes/a.md")).not.toBeNull();
   });
 
-  it("弱 ETag：发请求前 fail-closed", async () => {
+  it("弱 ETag：轻量档先留底再 best-effort 删除（2026-12-26.04 S4）", async () => {
     fixture.fake.seedFile("/vault/notes/a.md", "alpha");
-    const { provider, client } = await createProvider(["weak-etag"]);
+    const stashed: Array<{ path: string; text: string; reason: string }> = [];
+    const { provider, client } = await createProvider(["weak-etag"], async (request) => {
+      stashed.push({
+        path: request.path,
+        text: textOf(request.bytes.buffer.slice(
+          request.bytes.byteOffset,
+          request.bytes.byteOffset + request.bytes.byteLength,
+        ) as ArrayBuffer),
+        reason: request.reason,
+      });
+    });
     const stat = await client.stat("notes/a.md");
     expect(stat?.eTag?.startsWith("W/")).toBe(true);
 
-    await expect(
-      provider.deleteItem("vault", "notes/a.md", stat?.eTag ?? ""),
-    ).rejects.toMatchObject({
-      type: RemoteErrorType.PreconditionFailed,
-      graphCode: "webdav-mutation-requires-etag",
-    });
-    expect(await client.stat("notes/a.md")).not.toBeNull();
+    await provider.deleteItem("vault", "notes/a.md", stat?.eTag ?? "");
+
+    expect(stashed).toEqual([{ path: "notes/a.md", text: "alpha", reason: "delete" }]);
+    expect(await client.stat("notes/a.md")).toBeNull();
   });
 
   it("目标已不存在：幂等成功", async () => {
@@ -129,6 +146,19 @@ describe("WebDAV provider 文件删除", () => {
     await expect(
       provider.deleteItem("vault", "missing.md", '"whatever"'),
     ).resolves.toBeUndefined();
+  });
+
+  it("已知文件类型：一次条件 DELETE 完成（不再查→删→再查）", async () => {
+    fixture.fake.seedFile("/vault/notes/a.md", "alpha");
+    const { provider, client } = await createProvider();
+    const { eTag } = await statOf(client, "notes/a.md");
+    const before = fixture.fake.requests.length;
+
+    await provider.deleteItem("vault", "notes/a.md", eTag, undefined, "file");
+
+    const requests = fixture.fake.requests.slice(before);
+    expect(requests.map((request) => request.method)).toEqual(["DELETE"]);
+    expect(await client.stat("notes/a.md")).toBeNull();
   });
 });
 
@@ -228,6 +258,34 @@ describe("WebDAV provider 改名与移动", () => {
     expect(textOf((await client.readFile("b.md")).bytes)).toBe("alpha");
   });
 
+  it("轻量档移动只发 MOVE＋目标回读（不再逐文件源复核/消失回读）", async () => {
+    fixture.fake.seedFile("/vault/a.md", "alpha");
+    const { provider, client } = await createProvider();
+    const { eTag } = await statOf(client, "a.md");
+    const before = fixture.fake.requests.length;
+
+    const moved = await provider.renameItem(
+      "vault",
+      "a.md",
+      "b.md",
+      "a.md",
+      eTag,
+    );
+
+    const sequence = fixture.fake.requests
+      .slice(before)
+      .map((request) => `${request.method} ${request.decodedPath}`);
+    expect(moved.id).toBe("b.md");
+    // 轻量档（DECISIONS 2026-12-26.04 S2）：不再有移动前源复核与移动后源
+    // 消失回读。Review 收口保留 186 预算：源被换成集合时不额外预查，由下方
+    // 已返回的目标回读类型报可见冲突（见 lightweight-s4 用例）。
+    expect(sequence).toEqual([
+      "MOVE /vault/a.md",
+      "PROPFIND /vault/b.md",
+      "PROPFIND /vault/.easy-sync/identity.json",
+    ]);
+  });
+
   it("目标已存在：Conflict，源与目标都不变", async () => {
     fixture.fake.seedFile("/vault/a.md", "alpha");
     fixture.fake.seedFile("/vault/b.md", "beta");
@@ -243,20 +301,17 @@ describe("WebDAV provider 改名与移动", () => {
     expect(textOf((await client.readFile("b.md")).bytes)).toBe("beta");
   });
 
-  it("源 ETag 已变化：PreconditionFailed，未移动", async () => {
+  it("源 ETag 已变化：轻量档不再逐文件预查，MOVE 照常结算（best-effort，不改写内容）", async () => {
     fixture.fake.seedFile("/vault/a.md", "alpha");
     const { provider, client } = await createProvider();
     const { eTag } = await statOf(client, "a.md");
     fixture.fake.seedFile("/vault/a.md", "changed");
 
-    await expect(
-      provider.renameItem("vault", "a.md", "b.md", "a.md", eTag),
-    ).rejects.toMatchObject({
-      type: RemoteErrorType.PreconditionFailed,
-      graphCode: "webdav-source-etag-changed",
-    });
-    expect(await client.stat("b.md")).toBeNull();
-    expect(textOf((await client.readFile("a.md")).bytes)).toBe("changed");
+    const moved = await provider.renameItem("vault", "a.md", "b.md", "a.md", eTag);
+
+    expect(moved.id).toBe("b.md");
+    expect(await client.stat("a.md")).toBeNull();
+    expect(textOf((await client.readFile("b.md")).bytes)).toBe("changed");
   });
 
   it("跨目录移动文件：新路径出现、父身份正确、源消失", async () => {
@@ -372,18 +427,16 @@ describe("WebDAV provider 身份账本重绑", () => {
     expect(await client.stat("b.md")).not.toBeNull();
   });
 
-  it("只读账本（无 If-Match）：服务器未证明 MOVE 源条件，改名被拒绝且账本保持旧路径", async () => {
+  it("只读账本（无 If-Match）：轻量档 best-effort MOVE 成功，账本不强行重绑", async () => {
     fixture.fake.seedFile("/vault/a.md", "alpha");
     seedLedger({ [LEDGER_UUID]: "a.md" });
     const { provider, client } = await createProvider(["no-if-match"]);
     const { eTag } = await statOf(client, "a.md");
 
-    await expect(
-      provider.renameItem("vault", "a.md", "b.md", "a.md", eTag),
-    ).rejects.toThrow("no proven source precondition for MOVE");
+    await provider.renameItem("vault", "a.md", "b.md", "a.md", eTag);
 
-    expect(await client.stat("b.md")).toBeNull();
-    expect(textOf((await client.readFile("a.md")).bytes)).toBe("alpha");
+    expect(textOf((await client.readFile("b.md")).bytes)).toBe("alpha");
+    expect(await client.stat("a.md")).toBeNull();
     const loaded = await loadIdentityLedger(client);
     expect(loaded.state).toBe("read-only");
     expect(loaded.policy.autoDeleteAllowed).toBe(false);

@@ -111,9 +111,7 @@ export function buildLoginPage(
                 // 不删 OneDrive 令牌；退出登录要先切回来再做。
                 btn.setButtonText(t("settings.account.switchTo"))
                   .onClick(() => {
-                    void (async () => {
-                      await plugin.deactivateCloudAndRestoreOneDrive();
-                    })();
+                    void plugin.deactivateCloudAndRestoreOneDrive();
                   });
                 return;
               }
@@ -122,9 +120,7 @@ export function buildLoginPage(
               applyDestructiveButton(btn)
                 .setButtonText(t("settings.account.logout"))
                 .onClick(() => {
-                  void (async () => {
-                    await plugin.logoutUser();
-                  })();
+                  void plugin.logoutUser();
                 });
             } else {
               btn.setButtonText(t(authEntry.labelKey));
@@ -243,9 +239,7 @@ function renderWebDavConnectionRow(
       applyDestructiveButton(btn)
         .setButtonText(t("settings.webdav.connection.button.disable"))
         .onClick(() => {
-          void (async () => {
-            await plugin.deactivateCloudAndRestoreOneDrive();
-          })();
+          void plugin.deactivateCloudAndRestoreOneDrive();
         });
       return;
     }

@@ -1,9 +1,8 @@
 /**
  * RsMigrationFailureModal — fail-closed exit of the Remotely Save adoption
  * (carrier plan §11.1 幕6): OneDrive refused the move/copy, nothing changed,
- * and the user gets three real exits — retry later (aborts this round, the
- * adoption choice survives), a plain fresh sync (closes the adoption
- * window), or the manual guide (opened on top; this modal stays).
+ * and the user gets real exits — retry later (aborts this round, the adoption
+ * choice survives) or a plain fresh sync (closes the adoption window).
  *
  * The destination-not-empty variant is persistent rather than transient (and
  * is normally refused by the pre-check before the offer), so it omits
@@ -28,51 +27,6 @@ interface RsMigrationFailureViews {
   /** Omitted by the persistent destination-not-empty variant. */
   retryLabel?: string;
   freshLabel: string;
-  guideLabel: string;
-  guideTitle: string;
-  guideBody: string;
-  guideOk: string;
-}
-
-export class RsMigrationGuideModal extends EasySyncModal {
-  constructor(
-    app: App,
-    private views: { title: string; body: string; okLabel: string },
-  ) {
-    super(app);
-  }
-
-  onOpen(): void {
-    const { contentEl } = this;
-    contentEl.empty();
-    // 纯提示框：正文即全部内容，正文放大走 styles.css 白名单。
-    this.modalEl.addClass("easy-sync-prompt-modal");
-    this.setTitle(this.views.title);
-    for (const line of this.views.body.split("\n")) {
-      contentEl.createEl("p", {
-        text: line,
-        cls: "setting-item-description",
-      });
-    }
-    const btnRow = createEasySyncModalFooter(contentEl);
-    addEasySyncFooterButton(btnRow, {
-      label: this.views.okLabel,
-      variant: "cta",
-      onClick: () => {
-        this.close();
-      },
-    });
-  }
-
-  override onClose(): void {
-    // Resolves when the guide has been read (or dismissed).
-    this.takePendingResolve()?.();
-  }
-
-  /** Resolves when the guide has been read (or dismissed). */
-  awaitRead(): Promise<void> {
-    return this.awaitResult();
-  }
 }
 
 export class RsMigrationFailureModal extends EasySyncModal<RsMigrationFailureResult> {
@@ -105,17 +59,6 @@ export class RsMigrationFailureModal extends EasySyncModal<RsMigrationFailureRes
     // primary action instead of the doomed retry.
     const retryLabel = this.views.retryLabel;
     const btnRow = createEasySyncModalFooter(contentEl);
-    addEasySyncFooterButton(btnRow, {
-      label: this.views.guideLabel,
-      variant: "link",
-      onClick: () => {
-        void new RsMigrationGuideModal(this.app, {
-          title: this.views.guideTitle,
-          body: this.views.guideBody,
-          okLabel: this.views.guideOk,
-        }).awaitRead();
-      },
-    });
     addEasySyncFooterButton(btnRow, {
       label: this.views.freshLabel,
       variant: retryLabel === undefined ? "cta" : "plain",

@@ -709,7 +709,6 @@ export class MutationRecoveryResolutionModal extends FileComparisonModal<ManualM
       this.t(titleKey),
       this.t("confirm.confirm"),
       this.t("confirm.cancel"),
-      this.t,
       {
         message: this.t(messageKey, {
           local: this.t("syncView.pluginBundleReview.version", { version: localVersion }),

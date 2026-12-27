@@ -1,5 +1,4 @@
 import type { Setting, SettingDefinitionPage } from "obsidian";
-import type EasySyncPlugin from "../../../main";
 import type { I18nFn } from "../../confirm-modal";
 import {
   applyNotificationPopupsRow,
@@ -12,7 +11,6 @@ import { STATUS_ICON_LEGEND_ROWS } from "../../status-icon-legend";
 /** 显示页（2026-10-11 拍板为入口页；后续新设置进本页）。 */
 export function buildDisplayPage(
   t: I18nFn,
-  plugin: EasySyncPlugin,
   host: SettingsPageRowHost,
 ): SettingDefinitionPage {
   return {

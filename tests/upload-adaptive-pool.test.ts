@@ -263,16 +263,12 @@ describe("adaptive upload pool", () => {
     expect(batches.at(-1)).toBe(8);
   });
 
-  it("does not step down for file-level 500 failures", async () => {
+  it("stable-ID providers keep the legacy 500 neutral rule (OneDrive zero-regression)", async () => {
     const uploadFile = vi.fn(async () => {
       await sleep(5);
-      throw new RemoteError(RemoteErrorType.ServerError, "object not found", 500);
+      throw new RemoteError(RemoteErrorType.ServerError, "gateway create race", 500);
     });
-    const scenario = await makePoolScenario({
-      fileCount: 8,
-      stableIdentity: false,
-      uploadFile,
-    });
+    const scenario = await makePoolScenario({ fileCount: 8, uploadFile });
 
     await scenario.executor.run("manual", {}).catch(() => null);
 
@@ -283,10 +279,10 @@ describe("adaptive upload pool", () => {
       .filter((line) => line.msg === "upload batch settled")
       .map((line) => line.data.concurrency);
     expect(batches.length).toBeGreaterThan(0);
-    expect(batches.every((value) => value === 3)).toBe(true);
+    expect(batches.every((value) => value === 2)).toBe(true);
   });
 
-  it("starts path-identity uploads at three and honors the five ceiling", async () => {
+  it("path-identity uploads start at platform default two and climb within the platform ceiling", async () => {
     const uploadFile = vi.fn(async (_vault: string, path: string) => {
       await sleep(30);
       return okUpload(path);
@@ -301,22 +297,36 @@ describe("adaptive upload pool", () => {
 
     expect(result.success).toBe(true);
     const pools = scenario.lines.filter((line) => line.msg.startsWith("pools —"));
-    expect(pools[0]?.msg).toContain("adaptive 3→5");
-    // The exact 3→4→5 ramp is deterministic in the policy unit test. Here the
-    // wall-clock windows decide whether one or two steps happen, so only the
-    // monotonic-within-range contract belongs to the integration test.
+    expect(pools[0]?.msg).toContain("adaptive 2→8");
     const steps = scenario.concurrencySteps();
     const ladder = steps.map((step) => step.to);
-    expect(ladder.every((value) => value >= 4 && value <= 5)).toBe(true);
+    expect(ladder.every((value) => value >= 3 && value <= 8)).toBe(true);
     expect(ladder).toEqual([...ladder].sort((left, right) => left - right));
     expect(new Set(ladder).size).toBe(ladder.length);
     const batches = scenario.lines
       .filter((line) => line.msg === "upload batch settled")
       .map((line) => line.data.concurrency);
     expect(batches.length).toBeGreaterThan(0);
-    expect(batches.every((value) => value >= 3 && value <= 5)).toBe(true);
+    expect(batches.every((value) => value >= 2 && value <= 8)).toBe(true);
     expect(result.metrics?.peakUploads).toBeGreaterThanOrEqual(1);
-    expect(result.metrics?.peakUploads).toBeLessThanOrEqual(5);
+    expect(result.metrics?.peakUploads).toBeLessThanOrEqual(8);
+  });
+  it("path-identity servers use platform defaults (2→8), no server-specific 3→5", async () => {
+    const uploadFile = vi.fn(async (_vault: string, path: string) => {
+      await sleep(5);
+      return okUpload(path);
+    });
+    const scenario = await makePoolScenario({
+      fileCount: 4,
+      stableIdentity: false,
+      uploadFile,
+    });
+
+    const result = await scenario.executor.run("manual", {});
+
+    expect(result.success).toBe(true);
+    const pools = scenario.lines.filter((line) => line.msg.startsWith("pools —"));
+    expect(pools[0]?.msg).toContain("adaptive 2→8");
   });
 
   it("starts the next round at the depth the previous round settled on", async () => {
@@ -437,6 +447,36 @@ describe("adaptive upload pool", () => {
     // The remaining files were still dispatched after the pause.
     expect(Math.max(...dispatchAt.values()))
       .toBeGreaterThanOrEqual(pauseWindowEnd);
+  });
+
+  it("honors a 503 ServerError Retry-After by pausing the whole direction and halving", async () => {
+    const noteThrottle = vi.spyOn(UploadConcurrencyPolicy.prototype, "noteThrottle");
+    const uploadFile = vi.fn(async (_vault: string, path: string) => {
+      if (path === "pool-00.md") {
+        throw new RemoteError(
+          RemoteErrorType.ServerError,
+          "HTTP 503",
+          503,
+          0.05,
+          "http-503",
+        );
+      }
+      await sleep(2);
+      return okUpload(path);
+    });
+    const scenario = await makePoolScenario({ fileCount: 4, uploadFile });
+
+    const result = await scenario.executor.run("manual", {});
+
+    expect(result.errors).toBe(1);
+    expect(result.uploaded).toBe(3);
+    expect(noteThrottle).toHaveBeenCalledWith(expect.any(Number), 0.05);
+    expect(scenario.concurrencySteps()).toMatchObject([
+      { from: 2, to: 1, reason: "throttle" },
+    ]);
+    expect(scenario.lines.some((line) =>
+      line.level === "warn" && line.msg.includes("upload throttled")))
+      .toBe(true);
   });
 
   it("does not lower concurrency for a single timed-out file", async () => {

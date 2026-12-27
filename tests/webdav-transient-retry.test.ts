@@ -247,7 +247,7 @@ describe("W1 请求级重试：读取/列表/删除/移动/建目录", () => {
     expect(injector.count("PROPFIND", abs("note.md"))).toBe(1);
   });
 
-  it("带长 Retry-After 的 503 不就地等待", async () => {
+  it("带长 Retry-After 的通用 503 不就地等待（尊重响应头，不冒充某个厂商的限流）", async () => {
     const injector = new FaultInjector(fixture.transport);
     const client = makeClient(injector.transport);
     await client.initialize();
@@ -261,7 +261,9 @@ describe("W1 请求级重试：读取/列表/删除/移动/建目录", () => {
     const error = await client.stat("note.md").catch((caught: unknown) => caught);
 
     expect(error).toBeInstanceOf(RemoteError);
-    expect((error as RemoteError).type).toBe(RemoteErrorType.RateLimited);
+    // 未知服务器：503 保持 ServerError（不凭响应体猜厂商），但 Retry-After 仍被尊重。
+    expect((error as RemoteError).type).toBe(RemoteErrorType.ServerError);
+    expect((error as RemoteError).retryAfterSeconds).toBe(1800);
     expect(injector.count("PROPFIND", abs("note.md"))).toBe(1);
   });
 
