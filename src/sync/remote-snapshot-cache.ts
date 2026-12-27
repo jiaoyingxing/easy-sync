@@ -1,5 +1,3 @@
-import { isRecord } from "../obsidian-compat";
-
 /**
  * WebDAV 快速路径的设备本地令牌。
  *
@@ -10,7 +8,6 @@ import { isRecord } from "../obsidian-compat";
  *
  * 文件位于 `runtime/cache/`，纯可再生缓存：读失败/损坏等同于没有令牌。
  */
-
 
 export interface CachedRemoteProtocolControlObject {
   readonly id: string;
@@ -179,6 +176,10 @@ function parseProtocolObject(
     return undefined;
   }
   return { id: value.id, eTag: value.eTag, content: value.content };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function isFiniteNonNegativeInteger(value: unknown): value is number {

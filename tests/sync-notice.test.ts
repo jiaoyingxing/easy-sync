@@ -632,19 +632,15 @@ describe("createSyncProgressNoticeMessage", () => {
   });
 
   it("builds the native progress notice as text plus one bare progress element", () => {
-    const createElement = vi.fn((tag: string) =>
-      Object.assign(new FakeNode(), { nodeName: tag.toUpperCase() }),
-    );
     const doc = {
       createDocumentFragment: () => new FakeNode(),
-      createElement,
+      createElement: (tag: string) =>
+        Object.assign(new FakeNode(), { nodeName: tag.toUpperCase() }),
       createTextNode: (text: string) =>
         Object.assign(new FakeNode(), { nodeType: 3, textContent: text }),
     };
-    const createEl = vi.fn((tag: string) => doc.createElement(tag));
     vi.stubGlobal("activeDocument", doc);
     vi.stubGlobal("createFragment", () => doc.createDocumentFragment());
-    vi.stubGlobal("createEl", createEl);
 
     const message = createNativeSyncProgressNoticeMessage(
       "Syncing 3/12",
@@ -652,9 +648,6 @@ describe("createSyncProgressNoticeMessage", () => {
       true,
     ) as unknown as FakeNode;
 
-    expect(createEl).toHaveBeenCalledTimes(1);
-    expect(createEl).toHaveBeenCalledWith("progress");
-    expect(createElement).toHaveBeenCalledTimes(1);
     expect(message.children).toHaveLength(2);
     expect(message.children[0].textContent).toBe("Syncing 3/12");
     expect(message.children[0].nodeType).toBe(3);

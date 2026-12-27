@@ -26,9 +26,7 @@ import EasySyncPlugin from "../src/main";
 import { I18n } from "../src/i18n";
 import { RIBBON_STATUS_ICONS } from "../src/ui/ribbon-status";
 import { EasySyncSyncView } from "../src/ui/sync-view";
-import { isDeferredBookkeepingPendingIssue } from "../src/ui/sync-result-presentation";
 import type { SyncProgressState } from "../src/sync/sync-progress";
-import { SyncActionType } from "../src/sync/types";
 
 interface FakeStatusBarElement {
   tag: string;
@@ -531,8 +529,7 @@ function sidebarStatusState(plugin: EasySyncPlugin): Record<string, unknown> {
     pendingCount:
       state.pendingConflicts.length
       + state.pendingRemoteDeletes.length
-      + state.pendingIssues.filter((issue) =>
-        !isDeferredBookkeepingPendingIssue(issue as never)).length
+      + state.pendingIssues.length
       // 片④ 本机独有条目与前三类同属"需要处理"，侧栏计数包含它们。
       + plugin.getLocalOnlyEntryCount(),
     planReviewActive: state.planReviewActive,
@@ -540,7 +537,6 @@ function sidebarStatusState(plugin: EasySyncPlugin): Record<string, unknown> {
     localChangesPending: plugin.shouldShowPendingLocalChanges(),
     mutationRecovery: plugin.getMutationRecoveryDisplayState(),
     latestHistory: state.syncHistory?.[0],
-    history: state.syncHistory,
     progress: plugin.progressStore.state,
   };
 }
@@ -762,22 +758,6 @@ describe("three-carrier parity — the same scenario must land on the same token
       apply: (p) => {
         p.autoSyncPaused = true;
         setState(p, { lastSyncTime: 1, syncHistory: [{ status: "cancelled" }] });
-      },
-    },
-    {
-      name: "最新可见轮仍有残余延后（旧健康时间不能把它染绿）",
-      token: "attention",
-      ribbon: false,
-      apply: (p) => {
-        setState(p, {
-          lastSyncTime: 1,
-          syncHistory: [{
-            status: "partial",
-            deferred: 2,
-            conflicts: 0,
-            errors: 0,
-          }],
-        });
       },
     },
     {
@@ -1279,190 +1259,5 @@ describe("status repaint guards", () => {
     // settings page again; the trailing timer owns the next repaint.
     refreshSoon();
     expect(refresh).toHaveBeenCalledOnce();
-  });
-});
-
-describe("residual deferred visible sync truth", () => {
-  const deferredDownloadIssue = {
-    path: "录音/热文件.m4a",
-    actionType: SyncActionType.Download,
-    issueCode: "transfer-remote-moving" as const,
-    reason: "下载期间云端文件已更新，将重新核对",
-    updatedAt: 10,
-    consecutiveFailures: 1,
-  };
-  const realPendingIssue = {
-    path: "真实失败.md",
-    actionType: SyncActionType.Upload,
-    issueCode: "transfer-network" as const,
-    reason: "网络中断",
-    updatedAt: 11,
-  };
-  const setResidualDeferralState = (plugin: EasySyncPlugin): void => {
-    Object.assign(
-      plugin.state as never as Record<string, unknown>,
-      {
-        planReviewActive: false,
-        pendingConflicts: [],
-        pendingRemoteDeletes: [],
-        pendingIssues: [],
-        lastSyncTime: 1,
-        syncHistory: [{
-          status: "partial",
-          deferred: 2,
-          conflicts: 0,
-          errors: 0,
-        }],
-      },
-    );
-  };
-  const sidebarPresentation = (plugin: EasySyncPlugin) => {
-    const view = Object.create(EasySyncSyncView.prototype) as never as {
-      plugin: { i18n: I18n };
-      getStatusPresentation: (state: unknown) => { status: string; label: string };
-    };
-    view.plugin = { i18n: plugin.i18n };
-    return view.getStatusPresentation(sidebarStatusState(plugin));
-  };
-
-  it("shows the honest partial label instead of green when old lastSyncTime is healthy", async () => {
-    const el = createFakeStatusBarElement();
-    const plugin = makePlugin(el);
-    setResidualDeferralState(plugin);
-    plugin.updateStatusBar();
-    await flushStatusBarFrame();
-
-    expect(el.classes.has("is-attention")).toBe(true);
-    expect(el.classes.has("is-ready")).toBe(false);
-    expect(el.attrs["aria-label"]).toBe("部分完成");
-  });
-
-  it("keeps residual deferrals ahead of pending-local-changes while pending changes wait for an idle state", async () => {
-    const el = createFakeStatusBarElement();
-    const plugin = makePlugin(el);
-    setResidualDeferralState(plugin);
-    vi.spyOn(plugin, "shouldShowPendingLocalChanges").mockReturnValue(true);
-    plugin.updateStatusBar();
-    await flushStatusBarFrame();
-
-    expect(el.classes.has("is-attention")).toBe(true);
-    expect(el.classes.has("is-pendingChanges")).toBe(false);
-  });
-
-  it("does not let transfer-remote-moving bookkeeping become 需要处理 N or hide 部分完成", async () => {
-    const el = createFakeStatusBarElement();
-    const plugin = makePlugin(el);
-    setResidualDeferralState(plugin);
-    (plugin.state as never as { pendingIssues: unknown[] }).pendingIssues = [
-      deferredDownloadIssue,
-    ];
-    plugin.updateStatusBar();
-    await flushStatusBarFrame();
-
-    expect(el.classes.has("is-attention")).toBe(true);
-    expect(el.attrs["aria-label"]).toBe("部分完成");
-    expect(sidebarPresentation(plugin)).toEqual({
-      status: "attention",
-      label: "部分完成",
-    });
-  });
-
-  it("keeps real pending issues ahead of residual deferrals", async () => {
-    const el = createFakeStatusBarElement();
-    const plugin = makePlugin(el);
-    setResidualDeferralState(plugin);
-    (plugin.state as never as { pendingIssues: unknown[] }).pendingIssues = [
-      deferredDownloadIssue,
-      realPendingIssue,
-    ];
-    plugin.updateStatusBar();
-    await flushStatusBarFrame();
-
-    expect(el.classes.has("is-attention")).toBe(true);
-    expect(el.attrs["aria-label"]).toBe("需要处理 1");
-    expect(sidebarPresentation(plugin)).toEqual({
-      status: "attention",
-      label: "需要处理 1",
-    });
-  });
-
-  it("keeps a breaker back-off row on transfer-remote-moving as real pending work", async () => {
-    const el = createFakeStatusBarElement();
-    const plugin = makePlugin(el);
-    setResidualDeferralState(plugin);
-    (plugin.state as never as { syncHistory: unknown[] }).syncHistory = [{
-      id: "run-breaker",
-      mode: "auto",
-      status: "partial",
-      deferred: 0,
-      conflicts: 0,
-      errors: 1,
-      breakerDeferredErrors: 1,
-    }];
-    (plugin.state as never as { pendingIssues: unknown[] }).pendingIssues = [{
-      ...deferredDownloadIssue,
-      actionType: SyncActionType.RetryLater,
-      breakerDeferral: true,
-      consecutiveFailures: 3,
-    }];
-    plugin.updateStatusBar();
-    await flushStatusBarFrame();
-
-    expect(el.classes.has("is-attention")).toBe(true);
-    expect(el.attrs["aria-label"]).toBe("需要处理 1");
-    expect(sidebarPresentation(plugin)).toEqual({
-      status: "attention",
-      label: "需要处理 1",
-    });
-  });
-
-  it("does not let a newer recovery-only history row hide residual deferrals", async () => {
-    const el = createFakeStatusBarElement();
-    const plugin = makePlugin(el);
-    setResidualDeferralState(plugin);
-    (plugin.state as never as { syncHistory: unknown[] }).syncHistory = [
-      {
-        id: "mutation-recovery-1",
-        mode: "auto",
-        status: "success",
-        deferred: 0,
-        conflicts: 0,
-        errors: 0,
-        recovery: {
-          state: "recovered",
-          total: 1,
-          settled: 1,
-          remaining: 0,
-          updatedAt: 99,
-        },
-      },
-      {
-        id: "run-partial",
-        mode: "manual",
-        status: "partial",
-        deferred: 2,
-        conflicts: 0,
-        errors: 0,
-      },
-    ];
-    (plugin.state as never as { pendingIssues: unknown[] }).pendingIssues = [
-      deferredDownloadIssue,
-    ];
-    plugin.updateStatusBar();
-    await flushStatusBarFrame();
-
-    expect(el.classes.has("is-attention")).toBe(true);
-    expect(el.attrs["aria-label"]).toBe("部分完成");
-    expect(sidebarPresentation(plugin)).toEqual({
-      status: "attention",
-      label: "部分完成",
-    });
-  });
-
-  it("never paints Ribbon success for a residual-deferral partial", () => {
-    const el = createFakeStatusBarElement();
-    const plugin = makePlugin(el);
-    setResidualDeferralState(plugin);
-    expect(plugin.getRibbonStatus()).toBe("ready");
   });
 });

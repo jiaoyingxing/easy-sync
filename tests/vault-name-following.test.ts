@@ -25,7 +25,6 @@ const SCOPE_A: SyncScope = {
 class FakeNaming {
   registry: { id: string; eTag: string; content: string } | null = null;
   readonly folders = new Map<string, { name: string; eTag: string }>();
-  readonly liveFolderIds = new Set<string>();
   readonly children = new Map<string, DriveItem[]>();
   readonly childReadFailures = new Set<string>();
   revisions = 0;
@@ -123,7 +122,7 @@ class FakeNaming {
     const directories = (await this.listVaultDirectories()).map((item) => ({
       id: item.id,
       displayName: item.name,
-      live: this.liveFolderIds.has(item.id),
+      live: false,
     }));
     if (status === "live") return { kind: "exact-live" };
     return {
@@ -758,86 +757,6 @@ describe("vault name following", () => {
     }
   });
 
-  it("reports an active case-only repository with the real name and forbids fresh creation", async () => {
-    const naming = new FakeNaming();
-    naming.seedFolder("notes-id", "Notes");
-    naming.seedFolder("archive-id", "Archive");
-    naming.liveFolderIds.add("notes-id");
-    naming.liveFolderIds.add("archive-id");
-    const controller = new VaultNameFollowingController(
-      fakeProvider(naming),
-      () => "notes",
-      makeStore(null).store,
-    );
-
-    await expect(controller.inspectFirstSyncVaultName("notes")).resolves.toEqual({
-      kind: "offer",
-      repositories: ["Notes", "Archive"],
-      canCreateFresh: false,
-      caseConflictName: "Notes",
-    });
-  });
-
-  it("names a retained old name only while the owner's current name is active", async () => {
-    const naming = new FakeNaming();
-    const registry = createVaultNameRegistry();
-    registry.vaults["vault-b"] = entry("Current", { "device-b": 1 }, {
-      revision: 2,
-      previousName: "Old Name",
-      retainedNames: ["Old Name"],
-    });
-    naming.seedRegistry(registry);
-    naming.seedFolder("vault-b", "Current");
-    naming.liveFolderIds.add("vault-b");
-    const controller = new VaultNameFollowingController(
-      fakeProvider(naming),
-      () => "Old Name",
-      makeStore(null).store,
-    );
-
-    await expect(controller.inspectFirstSyncVaultName("Old Name")).resolves.toMatchObject({
-      kind: "unavailable",
-      detail: {
-        reason: "retained-name",
-        oldName: "Old Name",
-        currentName: "Current",
-      },
-    });
-
-    naming.liveFolderIds.delete("vault-b");
-    await expect(controller.inspectFirstSyncVaultName("Old Name")).resolves.toMatchObject({
-      kind: "unavailable",
-      detail: { reason: "generic", name: "Old Name" },
-    });
-  });
-
-  it("reports an in-flight rename target separately from an ordinary claim", async () => {
-    const naming = new FakeNaming();
-    const registry = createVaultNameRegistry();
-    registry.vaults["vault-a"] = entry("Alpha", { d: 1 }, {
-      retainedNames: ["Old Beta"],
-      intent: {
-        revision: 2,
-        fromName: "Alpha",
-        toName: "Adopting",
-        undo: false,
-        initiatedBy: "d",
-        confirmInitiator: false,
-      },
-    });
-    naming.seedRegistry(registry);
-    const controller = new VaultNameFollowingController(
-      fakeProvider(naming),
-      () => "Adopting",
-      makeStore(null).store,
-    );
-
-    await expect(controller.inspectFirstSyncVaultName("Adopting")).resolves.toMatchObject({
-      kind: "unavailable",
-      detail: { reason: "rename-in-progress", name: "Adopting" },
-    });
-  });
-
   it("classifies first-sync names by live repository, empty scaffold, then fresh-name claims", async () => {
     const naming = new FakeNaming();
     const controller = new VaultNameFollowingController(
@@ -899,10 +818,7 @@ describe("vault name following", () => {
     );
 
     await expect(controller.inspectFirstSyncVaultName("Fresh"))
-      .resolves.toMatchObject({
-        kind: "unavailable",
-        detail: { reason: "unregistered-folder", name: "Fresh" },
-      });
+      .resolves.toMatchObject({ kind: "unavailable" });
   });
 
   it("does not resume a case-variant unfinished directory as the exact name", async () => {
@@ -917,10 +833,7 @@ describe("vault name following", () => {
     );
 
     await expect(controller.inspectFirstSyncVaultName("Fresh"))
-      .resolves.toMatchObject({
-        kind: "unavailable",
-        detail: { reason: "abnormal-folder" },
-      });
+      .resolves.toMatchObject({ kind: "unavailable" });
   });
 
   it("resumes a pristine same-name scaffold even when only its files folder exists", async () => {
@@ -955,10 +868,7 @@ describe("vault name following", () => {
     );
 
     await expect(controller.inspectFirstSyncVaultName("Fresh"))
-      .resolves.toMatchObject({
-        kind: "unavailable",
-        detail: { reason: "abnormal-folder" },
-      });
+      .resolves.toMatchObject({ kind: "unavailable" });
   });
 
   it("refuses to resume a registered unfinished repository carrying old control state", async () => {
@@ -980,10 +890,7 @@ describe("vault name following", () => {
     );
 
     await expect(controller.inspectFirstSyncVaultName("Fresh"))
-      .resolves.toMatchObject({
-        kind: "unavailable",
-        detail: { reason: "abnormal-folder" },
-      });
+      .resolves.toMatchObject({ kind: "unavailable" });
   });
 
   it("refuses to resume a registered directory whose name record is no longer initial", async () => {
@@ -1008,10 +915,7 @@ describe("vault name following", () => {
     );
 
     await expect(controller.inspectFirstSyncVaultName("Fresh"))
-      .resolves.toMatchObject({
-        kind: "unavailable",
-        detail: { reason: "abnormal-folder" },
-      });
+      .resolves.toMatchObject({ kind: "unavailable" });
   });
 
   it("treats a failed same-name scaffold read as unverified, not empty", async () => {
@@ -1056,10 +960,7 @@ describe("vault name following", () => {
       makeStore(null).store,
     );
 
-    await expect(controller.inspectFirstSyncVaultName("Fresh")).resolves.toMatchObject({
-      kind: "unavailable",
-      detail: { reason: "generic", name: "Fresh" },
-    });
+    await expect(controller.inspectFirstSyncVaultName("Fresh")).resolves.toMatchObject({ kind: "unavailable" });
   });
 
   it("refuses fresh scope creation for a case-variant directory or a claimed name without calling create", async () => {

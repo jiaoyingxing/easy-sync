@@ -600,6 +600,7 @@ export class CloudOnlyController {
         this.i18n.t("cloudOnly.confirm.removeRecord.title"),
         this.i18n.t("cloudOnly.confirm.removeRecord.confirm"),
         this.i18n.t("cloudOnly.detail.cancel"),
+        (key, params) => this.i18n.t(key, params),
         {
           message: this.i18n.t("cloudOnly.confirm.removeRecord.message", {
             name: path,
@@ -921,6 +922,7 @@ export class CloudOnlyController {
       this.i18n.t("cloudOnly.confirm.delete.title", { name }),
       this.i18n.t("cloudOnly.confirm.delete.confirm"),
       this.i18n.t("cloudOnly.detail.cancel"),
+      t,
       {
         message: this.i18n.t("cloudOnly.confirm.delete.message"),
         lines: [
@@ -1675,6 +1677,7 @@ export class CloudOnlyController {
       this.i18n.t("cloudOnly.confirm.releaseFolder.title"),
       this.i18n.t("cloudOnly.confirm.release.confirm"),
       this.i18n.t("cloudOnly.detail.cancel"),
+      (key, params) => this.i18n.t(key, params),
       {
         message: this.i18n.t("cloudOnly.confirm.releaseFolder.message", {
           name: folderDisplayName(folder.path),
@@ -2141,6 +2144,7 @@ export class CloudOnlyController {
       this.i18n.t("cloudOnly.confirm.release.title"),
       this.i18n.t("cloudOnly.confirm.release.confirm"),
       this.i18n.t("cloudOnly.detail.cancel"),
+      (key, params) => this.i18n.t(key, params),
       {
         message: this.i18n.t("cloudOnly.confirm.release.message", {
           name: file.name,

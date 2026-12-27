@@ -788,6 +788,7 @@ export class ConflictDetailModal extends FileComparisonModal {
                 t("conflictDetail.keepBothConfirmTitle"),
                 t("conflictDetail.keepBothConfirmAction"),
                 t("confirm.cancel"),
+                t,
                 {
                   message: t("conflictDetail.keepBothConfirmMessage", {
                     size: formatFileSize(remoteSize),

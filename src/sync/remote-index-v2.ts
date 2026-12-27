@@ -1,4 +1,3 @@
-import { runPlanningStepsSync, type PlanningYieldPoint } from "./planning-yield-steps";
 import type { RemoteScanFactV1 } from "./remote-facts-adapter";
 import type {
   ContentVersionToken,
@@ -60,30 +59,17 @@ interface RemoteNodeProjectionV2 {
  * RemoteIndexV2. IndexedDB planner views use this entry directly from rows;
  * the committed-envelope adapter below preserves the existing public API.
  */
-const PROJECT_NODES_CHUNK_SIZE = 512;
-
 export function projectRemoteNodesV2(
   nodes: readonly RemoteNodeV2[],
   filesRootId: string,
 ): RemoteNodeProjectionV2 {
-  return runPlanningStepsSync(projectRemoteNodesStepsV2(nodes, filesRootId));
-}
-
-export function* projectRemoteNodesStepsV2(
-  nodes: readonly RemoteNodeV2[],
-  filesRootId: string,
-): Generator<PlanningYieldPoint, RemoteNodeProjectionV2, void> {
   const nodeById = new Map<string, RemoteNodeV2>();
-  let processed = 0;
   for (const node of nodes) {
     if (nodeById.has(node.id)) {
       throw new Error(`Remote hierarchy duplicate identity: ${node.id}`);
     }
     nodeById.set(node.id, node);
-    processed += 1;
-    if (processed % PROJECT_NODES_CHUNK_SIZE === 0) yield "chunk";
   }
-  yield "stage";
 
   const pathById = new Map<string, string>();
   const visiting = new Set<string>();
@@ -108,7 +94,6 @@ export function* projectRemoteNodesStepsV2(
     return path;
   };
   const seen = new Map<string, string>();
-  processed = 0;
   for (const id of nodeById.keys()) {
     const path = resolvePath(id);
     const normalized = path.normalize("NFC").toLocaleLowerCase("en-US");
@@ -117,8 +102,6 @@ export function* projectRemoteNodesStepsV2(
       throw new Error(`Remote hierarchy duplicate path: ${path}`);
     }
     seen.set(normalized, id);
-    processed += 1;
-    if (processed % PROJECT_NODES_CHUNK_SIZE === 0) yield "chunk";
   }
   return { nodeById, pathById };
 }

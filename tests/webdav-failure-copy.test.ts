@@ -24,13 +24,6 @@ describe("WebDAV failure copy (2026-11-29)", () => {
     expect(en["settings.cloudTest.failed.unknown"]).toBe("Unknown reason");
   });
 
-  it("不再把路径身份文件夹的暂时延后说成“暂不支持整体移动”", () => {
-    expect(zhCN["reason.folder.path-identity-move-deferred"]).not.toContain("不支持");
-    expect(zhCN["reason.folder.path-identity-move-deferred"]).toContain("暂时无法自动完成");
-    expect(en["reason.folder.path-identity-move-deferred"]).not.toContain("not supported");
-    expect(en["reason.folder.path-identity-move-deferred"]).toContain("cannot be completed automatically");
-  });
-
   it("pins the short sync reasons and brand-neutral replacements", () => {
     expect(zhCN["syncView.failure.webdavListingIncomplete"])
       .toBe("云端目录太大，列表未完整返回");

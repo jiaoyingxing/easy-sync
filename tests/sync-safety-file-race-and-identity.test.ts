@@ -147,7 +147,6 @@ describe("Execute-time file race safety", () => {
     expect(uploadFile).not.toHaveBeenCalled();
     expect(result.errors).toBe(0);
     expect(result.deferred).toBe(1);
-    expect(result.resumableDeferredPaths).toEqual([local.path]);
     expect(result.success).toBe(true);
     expect(result.message).toBe("result.deferred");
     expect(reconcilePendingIssues).toHaveBeenCalledWith([], expect.any(Set));
@@ -216,7 +215,6 @@ describe("Execute-time file race safety", () => {
 
     expect(uploadFile).not.toHaveBeenCalled();
     expect(result.deferred).toBe(0);
-    expect(result.resumableDeferredPaths).toBeUndefined();
     expect(result.errors).toBe(1);
     expect(result.success).toBe(false);
     expect(result.message).toBe("result.syncFailed");
@@ -225,62 +223,6 @@ describe("Execute-time file race safety", () => {
     expect(state.mutationLedger).toHaveLength(1);
     expect(diag.warn.mock.calls.some(([, message]) =>
       String(message).includes("disappeared since scan"))).toBe(false);
-  });
-
-  it("marks an upload whose source bytes changed after the scan as resumable", async () => {
-    const scannedContent = new TextEncoder().encode("draft").buffer;
-    const changedContent = new TextEncoder().encode("draft v2").buffer;
-    const local: LocalFileEntry = {
-      path: "note.md",
-      size: scannedContent.byteLength,
-      mtime: 1,
-      hash: await sha256Hex(scannedContent),
-      binary: false,
-    };
-    const uploadFile = vi.fn();
-    const state = makeActiveV2State([], [], {
-      setLastSyncTime: vi.fn().mockResolvedValue(undefined),
-      setLastSyncTimeAndIncrementGeneration: vi.fn().mockResolvedValue(undefined),
-      lastSyncTime: 0,
-    });
-    const executor = new SyncExecutor(
-      makeMockOneDrive({ uploadFile }),
-      {
-        vault: {
-          adapter: makeMockAdapter({
-            readBinary: vi.fn().mockResolvedValue(changedContent),
-          }),
-          getFiles: vi.fn().mockReturnValue([]),
-          getName: vi.fn().mockReturnValue("testVault"),
-        },
-        scanAll: vi.fn().mockResolvedValue({
-          entries: [local],
-          folders: [],
-          folderScanComplete: true,
-          folderScanFailures: [],
-          skippedLarge: [],
-          failedPaths: [],
-          skippedCount: 0,
-          complete: true,
-        }),
-        scanFile: vi.fn().mockResolvedValue(null),
-        inspectFile: vi.fn().mockResolvedValue({ status: "present" }),
-      } as unknown as LocalScanner,
-      state,
-      "testVault",
-    );
-
-    const result = await executor.run("auto", {});
-
-    expect(uploadFile).not.toHaveBeenCalled();
-    expect(result).toMatchObject({
-      success: true,
-      errors: 0,
-      deferred: 1,
-      resumableDeferredPaths: [local.path],
-    });
-    expect(state.mutationLedger).toEqual([]);
-    expect(state.baseSnapshot).toEqual([]);
   });
 
   it("absorbs an If-Match upload race when remote already has the same content", async () => {
@@ -1272,7 +1214,6 @@ describe("Execute-time file race safety", () => {
       "deleted.md",
       "etag-old",
       "remote-id",
-      "file",
     );
   });
 
@@ -1346,7 +1287,6 @@ describe("Execute-time file race safety", () => {
       "deleted.md",
       "etag-old",
       "remote-id",
-      "file",
     );
     expect(deleteItem).toHaveBeenNthCalledWith(
       2,
@@ -1354,7 +1294,6 @@ describe("Execute-time file race safety", () => {
       "deleted.md",
       "etag-new",
       "remote-id",
-      "file",
     );
   });
 });

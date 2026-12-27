@@ -289,7 +289,7 @@ describe("W3c 引擎删除：本地文件", () => {
       console.log("W3C_REMOTE_DELETE_RESULT", JSON.stringify(result));
       console.log("W3C_REMOTE_DELETE_DIAG", JSON.stringify(harness.diagErrors));
 
-      // 普通云端删除确认仍保留（不被冲突简化绕过）：本机文件必须还在。
+      // 自动删除关闭：本机文件必须还在，且出现待确认，不得静默删除。
       expect(harness.files.has(WEBDAV_COLD_START_USER_PATH)).toBe(true);
       expect(result.deleted).toBe(0);
       expect(result.errors).toBe(0);

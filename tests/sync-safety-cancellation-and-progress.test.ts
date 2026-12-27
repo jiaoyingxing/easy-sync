@@ -218,64 +218,6 @@ describe("Cancellation checkpoint semantics", () => {
     expect(scanAll.mock.calls[0]?.[1]).toBeInstanceOf(AbortSignal);
   });
 
-  it("取消落在规划阶段：在生成计划让出处就停下，不把规划跑完再报成功", async () => {
-    let executor: SyncExecutor;
-    const state = makeActiveV2State([], [], {
-      upsertPendingConflicts: vi.fn().mockResolvedValue(undefined),
-      prunePendingConflicts: vi.fn().mockResolvedValue(undefined),
-      upsertPendingDeletes: vi.fn().mockResolvedValue(undefined),
-      prunePendingDeletes: vi.fn().mockResolvedValue(undefined),
-      lastSyncTime: 0,
-    });
-    const getDelta = vi.fn().mockResolvedValue({ value: [], "@odata.deltaLink": "tok" });
-    executor = new SyncExecutor(
-      makeMockOneDrive({ getDelta }),
-      {
-        vault: {
-          adapter: makeMockAdapter(),
-          getFiles: vi.fn().mockReturnValue([]),
-          getName: vi.fn().mockReturnValue("testVault"),
-        },
-        scanAll: vi.fn().mockResolvedValue({
-          entries: [],
-          folders: [],
-          folderScanComplete: true,
-          skippedLarge: [],
-          failedPaths: [],
-          skippedCount: 0,
-          complete: true,
-        }),
-        scanFile: vi.fn().mockResolvedValue(null),
-      } as unknown as LocalScanner,
-      state,
-      "testVault",
-    );
-
-    let cancelledAtPlan = false;
-    const progressMessages: string[] = [];
-    const result = await executor.run("manual", {
-      onProgress: (_current, _total, message) => {
-        progressMessages.push(message);
-        if (
-          !cancelledAtPlan
-          && (
-            message.includes("progress.generatingPlan")
-            || message.includes("生成同步计划")
-            || message.includes("Generating sync plan")
-          )
-        ) {
-          cancelledAtPlan = true;
-          executor.cancel();
-        }
-      },
-    });
-
-    expect(cancelledAtPlan, progressMessages.join(" | ")).toBe(true);
-    expect(result.success).toBe(false);
-    expect(result.message).toBe("result.cancelled");
-    expect(result.errors).toBe(0);
-  });
-
   it("records a durable receipt but commits no shared state after cancellation", async () => {
     let executor: SyncExecutor;
     const setLastSyncTime = vi.fn().mockResolvedValue(undefined);

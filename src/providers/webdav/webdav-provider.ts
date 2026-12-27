@@ -87,15 +87,6 @@ import {
   type WebDavResourceStat,
 } from "./webdav-client";
 import {
-  assertWebDavUserMutationPath,
-  deleteWebDavFileItem,
-  moveWebDavItem,
-  normalizeWebDavUploadTarget,
-  prepareWebDavUploadSafety,
-  requireWebDavMutationEtag,
-  stashWebDavRemoteBeforeMutation,
-} from "./webdav-mutation-support";
-import {
   WebDavSharedProtocolStore,
   type WebDavSharedSyncProtocolControlObject,
   type WebDavSharedSyncProtocolObjectsObservation,
@@ -369,19 +360,6 @@ export class WebDavCapabilityMissingError extends RemoteError {
   }
 }
 
-/** 轻量档危险动作前留给本机的远端旧版本内容（DECISIONS 2026-12-26.04）。 */
-export interface WebDavRemoteStashRequest {
-  /** 库内相对路径。 */
-  readonly path: string;
-  readonly bytes: Uint8Array;
-  readonly eTag: string | null;
-  readonly reason: "overwrite" | "delete" | "move-target";
-}
-
-export type WebDavRemoteSafetyStash = (
-  input: WebDavRemoteStashRequest,
-) => Promise<void>;
-
 interface WebDavProviderOptions {
   /** 已 `initialize()` 的安全客户端；capabilities 必须非 null。 */
   readonly client: WebDavClient;
@@ -394,11 +372,6 @@ interface WebDavProviderOptions {
   readonly learnedSinglePutLimitBytes?: number;
   /** 本次 413 把上界压得更低时通知调用方持久化；回调失败不改变上传结果。 */
   readonly onSinglePutLimitLearned?: (limitBytes: number) => void;
-  /**
-   * 轻量档危险动作（覆盖／删除）前的远端旧内容本机留底；未配置时这类
-   * best-effort 危险动作拒绝执行（条件能力已证明的路径不需要它）。
-   */
-  readonly remoteSafetyStash?: WebDavRemoteSafetyStash;
 }
 
 /** WebDAV 409 on a write means the parent collection is missing; only that
@@ -430,7 +403,6 @@ export class WebDavProvider
   private readonly onSinglePutLimitLearned:
     | ((limitBytes: number) => void)
     | null;
-  private readonly remoteSafetyStash: WebDavRemoteSafetyStash | null;
   private abortSignal: AbortSignal | null = null;
   /** 本机是否已确认当前账本内容；构造期 fail-closed 为 false（W2b-2）。 */
   private identityLedgerTrusted = false;
@@ -439,14 +411,15 @@ export class WebDavProvider
   /** Last real identity observation, used by the off-path manifest publication. */
   private lastIdentityObservation: CachedIdentityLedgerObservation | null = null;
   /**
-   * 本轮已确认不可更新的账本观察（missing／read-only／corrupt）；只用于跳过
-   * 同轮后续移动的重复读取。verified 与瞬态失败不缓存，每轮 reset 清空。
+   * Successful local file mutations not yet written to the identity ledger.
+   *
+   * Binding every file eagerly would add a GET+PUT ledger round trip per
+   * upload, and two concurrent uploads would race each other's If-Match.
+   * These path sets are therefore flushed as one conditional update the next
+   * time the ledger is read (planning or manifest publication). Failures are
+   * best-effort and never fail the sync that produced them: the ledger is a
+   * sidecar, not data authority.
    */
-  private identityLedgerUnusableThisRound = false;
-  /** Successful local file mutations not yet written to the identity ledger.
-   *  Binding eagerly would add a GET+PUT per upload and race If-Match; these
-   *  are flushed as one conditional update on the next ledger read. Failures
-   *  are best-effort and never fail the sync: the ledger is a sidecar. */
   private pendingIdentityBinds = new Set<string>();
   /**
    * path → 记录移除时已观察到的 uuid。刷新时只移除仍指向该 uuid 的路径；
@@ -456,9 +429,16 @@ export class WebDavProvider
   private identityFlushInFlight:
     | Promise<CachedIdentityLedgerObservation | null>
     | null = null;
-  /** Collections this provider already ensured during the current run (a
-   *  first sync repeats MKCOL per file otherwise). Cleared per run and on
-   *  upload failure or collection delete so out-of-band deletions re-probe. */
+  /**
+   * Collections this provider already ensured during the current run.
+   *
+   * A first sync uploads many files into the same folder; without this cache
+   * every upload repeats the parent-chain MKCOL (the server answers 405, but
+   * it still costs a request). Nutstore's 600-request window makes that
+   * overhead a real join failure mode. Cleared per run and on any upload
+   * failure or collection delete, so an out-of-band deletion is re-probed by
+   * the next run instead of being trusted forever.
+   */
   private ensuredCollectionIds = new Set<string>();
   /**
    * `.easy-sync/tmp` cleanup is a once-per-session best effort: staged-MOVE
@@ -477,6 +457,7 @@ export class WebDavProvider
   private lanDiagnostics: LanDiagnostics | null = null;
   private lanAccelerationEnabled = false;
   private lanAccelerationThresholdBytes = lanAccelerationThresholdBytes(8);
+
   constructor(options: WebDavProviderOptions) {
     this.client = options.client;
     this.driveId = options.driveId ?? new URL(options.client.endpoint).origin;
@@ -489,7 +470,6 @@ export class WebDavProvider
       ? learned
       : null;
     this.onSinglePutLimitLearned = options.onSinglePutLimitLearned ?? null;
-    this.remoteSafetyStash = options.remoteSafetyStash ?? null;
     // 构造期 fail-closed：未 initialize() 的 client 不允许进入合同面。
     void this.capabilities;
   }
@@ -521,7 +501,6 @@ export class WebDavProvider
       fileMove: "by-path",
       byteSignal: "whole-body",
       capabilities,
-      automaticConflictHandling: "keep-both",
     };
   }
 
@@ -923,7 +902,6 @@ export class WebDavProvider
     // 会调 `resetDownloadStrategy`，用它作为「新一轮远端前提重新观察」的边界；
     // 上一轮确保过的集合不能跨轮当作仍然存在。
     this.ensuredCollectionIds.clear();
-    this.identityLedgerUnusableThisRound = false;
     this.client.beginRoundStats();
   }
 
@@ -976,8 +954,6 @@ export class WebDavProvider
     );
     const parentId = parentIdOf(targetId);
     const bytes = new Uint8Array(content);
-    const uploadTarget = normalizeWebDavUploadTarget(eTag, driveItemId);
-    const { isUpdate } = uploadTarget;
     // Bounded in-round retry (2026-11-28 field evidence). A WebDAV upload is
     // a conditional write (`If-None-Match: *` for a new file, `If-Match` for
     // an update), so re-sending the same bytes cannot silently overwrite a
@@ -991,8 +967,7 @@ export class WebDavProvider
           parentId,
           bytes,
           totalBytes,
-          uploadTarget.eTag,
-          isUpdate,
+          eTag,
           onProgress,
         );
         this.queueIdentityBind(targetId);
@@ -1004,7 +979,7 @@ export class WebDavProvider
         // it here avoids two more full five-call uploads. Updates keep their
         // conditional path (a 500 there is not proof our bytes landed).
         if (
-          !isUpdate
+          eTag === undefined
           && error instanceof RemoteError
           && error.statusCode === 500
         ) {
@@ -1063,7 +1038,6 @@ export class WebDavProvider
     bytes: Uint8Array,
     totalBytes: number,
     eTag: string | undefined,
-    isUpdate: boolean,
     onProgress: TransferProgressCallback | undefined,
   ): Promise<UploadResult> {
     // Each attempt re-sends the whole file, so the progress bar restarts from
@@ -1084,26 +1058,9 @@ export class WebDavProvider
     }
     let result: Awaited<ReturnType<WebDavClient["createFile"]>>;
     try {
-      await prepareWebDavUploadSafety(
-        {
-          client: this.client,
-          stash: this.remoteSafetyStash,
-          pathOf: (id) => this.clientPath(id),
-          mapError: (id, error) => this.mutationError(id, error),
-        },
-        targetId,
-        eTag,
-        isUpdate,
-      );
-      result = isUpdate
-        ? await this.client.updateFile(this.clientPath(targetId), bytes, eTag ?? "", {
-          payloadActivity,
-          allowBestEffort: true,
-        })
-        : await this.client.createFile(this.clientPath(targetId), bytes, {
-          payloadActivity,
-          allowBestEffort: true,
-        });
+      result = eTag
+        ? await this.client.updateFile(this.clientPath(targetId), bytes, eTag, { payloadActivity })
+        : await this.client.createFile(this.clientPath(targetId), bytes, { payloadActivity });
     } catch (error) {
       // Only a missing parent proves the ensured-chain cache stale. Clearing
       // it on every failed write (2026-11-28 retry fix) made the retry re-run
@@ -1812,30 +1769,9 @@ export class WebDavProvider
     itemPath: string,
     matchTag?: string,
     driveItemId?: string,
-    kind?: "file" | "collection",
   ): Promise<void> {
     const id = relativeId(driveItemId ?? itemPath);
     this.assertUserPath(id, "delete");
-
-    if (kind === "file") {
-      try {
-        await deleteWebDavFileItem(
-          {
-            client: this.client,
-            stash: this.remoteSafetyStash,
-            pathOf: (pathId) => this.clientPath(pathId),
-            mapError: (pathId, error) => this.mutationError(pathId, error),
-            queueIdentityRemoval: (pathId) => this.queueIdentityRemoval(pathId),
-          },
-          id,
-          matchTag,
-        );
-      } catch (error) {
-        throw this.mutationError(id, error);
-      }
-      this.queueIdentityRemoval(id);
-      return;
-    }
 
     let stat: WebDavResourceStat | null;
     try {
@@ -1876,20 +1812,9 @@ export class WebDavProvider
         }
       } else {
         const eTag = this.requireMutationEtag(id, matchTag);
-        if (
-          this.client.capabilities?.conditionalDelete !== true
-          || this.remoteSafetyStash !== null
-        ) {
-          const backup = await this.stashRemoteBeforeMutation(id, eTag, "delete");
-          if (backup === "absent") {
-            this.queueIdentityRemoval(id);
-            return;
-          }
-        }
         await this.client.deleteFile(this.clientPath(id), {
           confirmed: true,
           ifMatch: eTag,
-          allowBestEffort: true,
         });
       }
     } catch (error) {
@@ -1930,7 +1855,7 @@ export class WebDavProvider
   ): Promise<DriveItem> {
     const sourceId = relativeId(driveItemId || oldPath);
     const targetId = relativeId(newPath);
-    return await this.moveAt(sourceId, targetId, eTag, "rename", "file");
+    return await this.moveAt(sourceId, targetId, eTag, "rename");
   }
 
   /**
@@ -1942,7 +1867,6 @@ export class WebDavProvider
     eTag: string,
     newName: string,
     newParentId: string,
-    kind?: "file" | "collection",
   ): Promise<DriveItem> {
     const sourceId = relativeId(driveItemId);
     const parentId = relativeId(newParentId);
@@ -1965,7 +1889,7 @@ export class WebDavProvider
     const targetId = relativeId(
       parentId === WEBDAV_ROOT_ID ? name : `${parentId}/${name}`,
     );
-    return await this.moveAt(sourceId, targetId, eTag, "move", kind);
+    return await this.moveAt(sourceId, targetId, eTag, "move");
   }
 
   /**
@@ -1987,7 +1911,6 @@ export class WebDavProvider
     if (flushed !== null) {
       // 本轮已把待办合并写进账本（或确认过无需写）：直接用这次读到的观察，
       // 不再额外 load 一次，避免稳态轮多列一遍控制目录。
-      this.recordIdentityObservation(flushed);
       return flushed.state === "verified" && flushed.entries !== null
         ? { ...flushed.entries }
         : null;
@@ -1999,9 +1922,7 @@ export class WebDavProvider
         : null;
     }
     const loaded = await loadIdentityLedger(this.client);
-    const observation = identityObservationOf(loaded);
-    this.lastIdentityObservation = observation;
-    this.recordIdentityObservation(observation);
+    this.lastIdentityObservation = identityObservationOf(loaded);
     return loaded.state === "verified" && loaded.ledger
       ? { ...loaded.ledger.entries }
       : null;
@@ -2051,27 +1972,14 @@ export class WebDavProvider
     readonly eTag: string | null;
   }> {
     const flushed = await this.flushPendingIdentityLedger();
-    if (flushed !== null) {
-      this.recordIdentityObservation(flushed);
-      return { ...flushed };
-    }
+    if (flushed !== null) return { ...flushed };
     if (this.fastPathIdentityObservation !== null) {
       return { ...this.fastPathIdentityObservation };
     }
     const loaded = await loadIdentityLedger(this.client);
     const observation = identityObservationOf(loaded);
     this.lastIdentityObservation = observation;
-    this.recordIdentityObservation(observation);
     return observation;
-  }
-
-  /** 记录真实账本观察：只缓存确定不可更新；verified 清除旧缓存，瞬态不缓存。 */
-  private recordIdentityObservation(observation: CachedIdentityLedgerObservation): void {
-    if (identityObservationUpdatable(observation)) {
-      this.identityLedgerUnusableThisRound = false;
-    } else if (observation.state !== "unavailable" && observation.state !== "unverified") {
-      this.identityLedgerUnusableThisRound = true;
-    }
   }
 
   /**
@@ -2569,26 +2477,99 @@ export class WebDavProvider
     targetId: string,
     eTag: string,
     operation: "rename" | "move",
-    expectedKind?: "file" | "collection",
   ): Promise<DriveItem> {
-    return await moveWebDavItem(
-      {
-        client: this.client,
-        clientPath: (id) => this.clientPath(id),
-        assertUserPath: (id, op) => this.assertUserPath(id, op),
-        mapError: (id, error) => this.mutationError(id, error),
-        requireEtag: (id, value) => this.requireMutationEtag(id, value),
-        metadataAt: (id) => this.metadataAt(id),
-        rebindIdentityOnMove: (from, to) => this.rebindIdentityOnMove(from, to),
-        queueIdentityMove: (from, to) => this.queueIdentityMove(from, to),
-        toDriveItem: (stat, id) => this.toDriveItem(stat, id),
-      },
-      sourceId,
-      targetId,
-      eTag,
-      operation,
-      expectedKind,
-    );
+    this.assertUserPath(sourceId, operation);
+    this.assertUserPath(targetId, operation);
+    const reviewedETag = this.requireMutationEtag(sourceId, eTag);
+    if (sourceId === targetId) {
+      const current = await this.metadataAt(sourceId);
+      if (!current) {
+        throw new RemoteError(
+          RemoteErrorType.NotFound,
+          `WebDAV ${operation} source not found: ${sourceId}`,
+          404,
+          null,
+          "http-404",
+        );
+      }
+      return current;
+    }
+
+    let source: WebDavResourceStat | null;
+    try {
+      source = await this.client.stat(this.clientPath(sourceId));
+    } catch (error) {
+      throw this.mutationError(sourceId, error);
+    }
+    if (!source) {
+      throw new RemoteError(
+        RemoteErrorType.NotFound,
+        `WebDAV ${operation} source not found: ${sourceId}`,
+        404,
+        null,
+        "http-404",
+      );
+    }
+    if (source.eTag !== reviewedETag) {
+      throw new RemoteError(
+        RemoteErrorType.PreconditionFailed,
+        `WebDAV ${operation} source ETag changed: ${sourceId}`,
+        412,
+        null,
+        "webdav-source-etag-changed",
+      );
+    }
+
+    try {
+      await this.client.moveFile(
+        this.clientPath(sourceId),
+        this.clientPath(targetId),
+        { ifMatch: reviewedETag, kind: source.kind },
+      );
+    } catch (error) {
+      throw this.mutationError(targetId, error);
+    }
+
+    let target: WebDavResourceStat | null;
+    let sourceAfter: WebDavResourceStat | null;
+    try {
+      [target, sourceAfter] = await Promise.all([
+        this.client.stat(this.clientPath(targetId)),
+        this.client.stat(this.clientPath(sourceId)),
+      ]);
+    } catch (error) {
+      throw this.mutationError(targetId, error);
+    }
+    if (!target) {
+      throw new RemoteError(
+        RemoteErrorType.Conflict,
+        `WebDAV ${operation} readback target missing: ${targetId}`,
+        409,
+        null,
+        "webdav-move-readback",
+      );
+    }
+    if (target.kind !== source.kind) {
+      throw new RemoteError(
+        RemoteErrorType.Conflict,
+        `WebDAV ${operation} readback kind changed: ${targetId}`,
+        409,
+        null,
+        "webdav-move-readback",
+      );
+    }
+    if (sourceAfter) {
+      throw new RemoteError(
+        RemoteErrorType.Conflict,
+        `WebDAV ${operation} readback source still present: ${sourceId}`,
+        409,
+        null,
+        "webdav-move-readback",
+      );
+    }
+    await this.rebindIdentityOnMove(sourceId, targetId);
+    this.queueIdentityMove(sourceId, targetId);
+    return this.toDriveItem(target, targetId);
   }
 
   /**
@@ -2604,15 +2585,12 @@ export class WebDavProvider
     toId: string,
   ): Promise<void> {
     try {
-      if (this.identityLedgerUnusableThisRound) return;
       const loaded = await loadIdentityLedger(this.client);
-      const observation = identityObservationOf(loaded);
-      this.recordIdentityObservation(observation);
       if (
         loaded.state !== "verified"
         || !loaded.ledger
         || !loaded.eTag
-        || !identityObservationUpdatable(observation)
+        || !loaded.canUpdate
       ) return;
       const id = idForPath(loaded.ledger, fromId);
       if (id === null) return;
@@ -2630,33 +2608,45 @@ export class WebDavProvider
     }
   }
 
-  private async stashRemoteBeforeMutation(
-    id: string,
-    eTag: string | null | undefined,
-    reason: "overwrite" | "delete" | "move-target",
-  ): Promise<"absent" | "stashed"> {
-    return await stashWebDavRemoteBeforeMutation(
-      {
-        client: this.client,
-        stash: this.remoteSafetyStash,
-        pathOf: (path) => this.clientPath(path),
-        mapError: (path, error) => this.mutationError(path, error),
-      },
-      id,
-      eTag,
-      reason,
-    );
-  }
-
+  /** 用户数据 mutation 必须持有复核过的强 ETag；弱／缺失在发请求前拒绝。 */
   private requireMutationEtag(
     id: string,
     eTag: string | null | undefined,
   ): string {
-    return requireWebDavMutationEtag(id, eTag);
+    const normalized = eTag?.trim() ?? "";
+    if (normalized.length === 0 || isWeakETag(normalized)) {
+      throw new RemoteError(
+        RemoteErrorType.PreconditionFailed,
+        `WebDAV mutation requires a reviewed strong ETag: ${id}`,
+        412,
+        null,
+        "webdav-mutation-requires-etag",
+      );
+    }
+    return normalized;
   }
 
+  /** 控制面（`.easy-sync/**`、scope 回退标记）与根集合不参与用户 mutation。 */
   private assertUserPath(id: string, operation: string): void {
-    assertWebDavUserMutationPath(this.client.rootPath, id, operation);
+    if (id === WEBDAV_ROOT_ID) {
+      throw new RemoteError(
+        RemoteErrorType.Conflict,
+        `WebDAV ${operation} cannot target the root collection`,
+        409,
+        null,
+        "webdav-root-immutable",
+      );
+    }
+    const absolute = joinWebDavPath(this.client.rootPath, id);
+    if (isWebDavControlPlanePath(this.client.rootPath, absolute)) {
+      throw new RemoteError(
+        RemoteErrorType.Conflict,
+        `WebDAV ${operation} cannot touch the control plane: ${id}`,
+        409,
+        null,
+        "webdav-control-plane-immutable",
+      );
+    }
   }
 
   /** 把安全客户端的条件错误折成引擎可识别的中性冲突。 */
@@ -2911,12 +2901,6 @@ function identityObservationOf(
       : null,
     eTag: loaded.eTag,
   };
-}
-
-/** verified＋强 ETag＋条件写可用才允许账本增量重绑。 */
-function identityObservationUpdatable(observation: CachedIdentityLedgerObservation): boolean {
-  return observation.state === "verified" && observation.canUpdate
-    && observation.entries !== null && observation.eTag !== null;
 }
 
 /** Entry-map equality for skipping a no-op ledger write after a move rebind. */

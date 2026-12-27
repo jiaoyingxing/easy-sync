@@ -367,7 +367,6 @@ describe("restore fast path for keeping a large remote-deleted file", () => {
       filePath,
       "etag-big-restored",
       fileId,
-      "file",
     );
     expect(harness.mutations.uploadFile).toHaveBeenCalledTimes(1);
     expect(harness.mutations.uploadFile.mock.calls[0][5]).toBeUndefined();

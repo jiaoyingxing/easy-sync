@@ -42,7 +42,6 @@ const IDENTITY = buildWebDavCapabilityIdentity({
 
 function probe(options: {
   cachedProfile?: WebDavCapabilityProfile | null;
-  trustCachedProfile?: boolean;
   pluginVersion?: string;
   platform?: "desktop" | "mobile";
   now?: () => Date;
@@ -78,22 +77,6 @@ function usable(
 }
 
 describe("画像命中把探测请求数降下来", () => {
-  it("信任画像时不再发任何请求（轻量档，2026-12-26.04 S3）", async () => {
-    fixture.fake.setProfiles(["strict"]);
-    const full = await probe({});
-    fixture.fake.requests.length = 0;
-
-    const reused = await probe({
-      cachedProfile: full.profile,
-      trustCachedProfile: true,
-    });
-
-    expect(reused.profileMode).toBe("cached");
-    expect(fixture.fake.requests).toHaveLength(0);
-    expect(reused.capabilities).toEqual(full.capabilities);
-    expect(reused.protocolFacts).toEqual(full.protocolFacts);
-  });
-
   it("同一份配置第二次探测只跑安全子集复核", async () => {
     const before = fixture.fake.requests.length;
     const full = await probe({});

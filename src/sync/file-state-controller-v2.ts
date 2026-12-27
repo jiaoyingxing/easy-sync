@@ -1,9 +1,6 @@
 import { advanceAncestorHistoryV2 } from "./ancestor-history-v2";
 import { projectFileStatePathViewV2 } from "./file-state-reducer-v2";
 import {
-  bindPathOnlyFileAnchorsFromRemovedRemoteV2,
-} from "./path-only-anchor-convergence";
-import {
   projectRemoteIndexV2,
   type RemoteIndexV2,
   type RemoteNodeV2,
@@ -62,12 +59,6 @@ export function replaceRemoteStateEnvelopeV2(
     deltaLink: string | null;
     scope: SyncScope;
     committedAt?: number;
-    /** Stable-id providers only: bind path-only file anchors from the previous
-     *  committed remote entries before this snapshot replaces the index. */
-    bindPathOnlyAnchorsFromRemovedRemote?: boolean;
-    /** Old remote ids independently proven absent by a live by-id read.
-     *  Binding fails closed unless the candidate id is in this set. */
-    confirmedAbsentRemoteIds?: ReadonlySet<string>;
   },
 ): SyncStateEnvelopeV2 {
   validateEnvelope(envelope);
@@ -124,38 +115,11 @@ export function replaceRemoteStateEnvelopeV2(
     itemsById: sortRecordByKey(itemsById),
   };
   assertRemoteProjectionMatches(nextRemoteIndex, input.entries, input.folders);
-  let nextAnchors: Record<string, SyncAnchorV2> | undefined;
-  if (input.bindPathOnlyAnchorsFromRemovedRemote === true) {
-    const binding = bindPathOnlyFileAnchorsFromRemovedRemoteV2({
-      anchors: envelope.anchors.byAnchorId,
-      previousRemoteEntries: projectFileStatePathViewV2(envelope).remoteEntries,
-      nextRemoteEntries: input.entries,
-      nextRemoteFolderPaths: input.folders.map((folder) => folder.path),
-      nextRemoteFolderIds: input.folders.map((folder) => folder.driveId),
-      folderAnchors: Object.values(envelope.folderAnchors?.byAnchorId ?? {}),
-      committedAt: input.committedAt ?? Date.now(),
-      confirmedAbsentRemoteIds: input.confirmedAbsentRemoteIds ?? new Set<string>(),
-    });
-    if (binding.status === "changed") {
-      nextAnchors = sortRecordByKey({ ...binding.anchors });
-    }
-  }
-  if (
-    sameRemoteState(envelope.remoteIndex, nextRemoteIndex)
-    && nextAnchors === undefined
-  ) return envelope;
+  if (sameRemoteState(envelope.remoteIndex, nextRemoteIndex)) return envelope;
 
   return withNextCommit(envelope, {
     ...envelope,
     remoteIndex: nextRemoteIndex,
-    ...(nextAnchors === undefined
-      ? {}
-      : {
-          anchors: {
-            schemaVersion: 2,
-            byAnchorId: nextAnchors,
-          },
-        }),
   }, input.committedAt);
 }
 
@@ -483,11 +447,11 @@ function assertRemoteProjectionMatches(
   }
 }
 
-export function remoteIndexNodesEqualV2(
-  left: RemoteIndexV2,
-  right: RemoteIndexV2,
-): boolean {
-  if (left.filesRootId !== right.filesRootId) return false;
+function sameRemoteState(left: RemoteIndexV2, right: RemoteIndexV2): boolean {
+  if (
+    left.filesRootId !== right.filesRootId
+    || left.deltaLink !== right.deltaLink
+  ) return false;
   const leftIds = Object.keys(left.itemsById);
   const rightIds = Object.keys(right.itemsById);
   return leftIds.length === rightIds.length
@@ -498,11 +462,6 @@ export function remoteIndexNodesEqualV2(
         && rightNode !== undefined
         && sameRemoteNode(leftNode, rightNode);
     });
-}
-
-function sameRemoteState(left: RemoteIndexV2, right: RemoteIndexV2): boolean {
-  return left.deltaLink === right.deltaLink
-    && remoteIndexNodesEqualV2(left, right);
 }
 
 function sameRemoteNode(

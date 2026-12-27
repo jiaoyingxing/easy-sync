@@ -23,10 +23,6 @@ import {
   parseEasySyncBuildStamp,
 } from "../build-version";
 import { compareCommunityPluginVersions } from "./community-plugin-bundle";
-import {
-  runPlanningStepsSync,
-  type PlanningYieldPoint,
-} from "./planning-yield-steps";
 
 import {
   type BaseFileEntry,
@@ -158,6 +154,15 @@ export interface FileDecisionFactsV2 {
   providerUploadLimitBytes?: number;
   /** 远端命名策略；缺省为 OneDrive 历史口径。 */
   namingPolicy?: RemoteNamingPolicy;
+}
+
+/** Build a lookup map from path to the immutable input entry. */
+function toMap<T extends { path: string }>(entries: readonly T[]): Map<string, T> {
+  const map = new Map<string, T>();
+  for (const entry of entries) {
+    map.set(entry.path, entry);
+  }
+  return map;
 }
 
 export function remoteContentMatchesBase(
@@ -395,14 +400,6 @@ export function applySelfSyncBundleResolutionV2(
 export function generateFileDecisionPlanV2(
   facts: FileDecisionFactsV2,
 ): SyncPlan {
-  return runPlanningStepsSync(generateFileDecisionPlanStepsV2(facts));
-}
-
-const FILE_DECISION_CHUNK_SIZE = 512;
-
-export function* generateFileDecisionPlanStepsV2(
-  facts: FileDecisionFactsV2,
-): Generator<PlanningYieldPoint, SyncPlan, void> {
   const {
     localEntries,
     remoteEntries,
@@ -415,28 +412,9 @@ export function* generateFileDecisionPlanStepsV2(
     providerUploadLimitBytes,
     namingPolicy = DEFAULT_REMOTE_NAMING_POLICY,
   } = facts;
-  const localMap = new Map<string, LocalFileEntry>();
-  const remoteMap = new Map<string, RemoteFileEntry>();
-  const baseMap = new Map<string, BaseFileEntry>();
-  let processed = 0;
-  for (const entry of localEntries) {
-    localMap.set(entry.path, entry);
-    processed += 1;
-    if (processed % FILE_DECISION_CHUNK_SIZE === 0) yield "chunk";
-  }
-  processed = 0;
-  for (const entry of remoteEntries) {
-    remoteMap.set(entry.path, entry);
-    processed += 1;
-    if (processed % FILE_DECISION_CHUNK_SIZE === 0) yield "chunk";
-  }
-  processed = 0;
-  for (const entry of baseEntries) {
-    baseMap.set(entry.path, entry);
-    processed += 1;
-    if (processed % FILE_DECISION_CHUNK_SIZE === 0) yield "chunk";
-  }
-  yield "stage";
+  const localMap = toMap(localEntries);
+  const remoteMap = toMap(remoteEntries);
+  const baseMap = toMap(baseEntries);
   const cloudOnlySet = new Set(cloudOnlyPaths ?? []);
   // Both sides feed one size gate: the scan reports local files it refused to
   // read, and the remote index reports cloud files this device refuses to
@@ -444,7 +422,6 @@ export function* generateFileDecisionPlanStepsV2(
   // reaches a delete/conflict/rename decision; the final loop still emits the
   // zero-action summary row the sync view folds.
   const sizeGated = new Set(skippedLarge);
-  processed = 0;
   for (const entry of remoteEntries) {
     if (isPathOverSizeLimit(
       entry.path,
@@ -455,10 +432,7 @@ export function* generateFileDecisionPlanStepsV2(
     )) {
       sizeGated.add(entry.path);
     }
-    processed += 1;
-    if (processed % FILE_DECISION_CHUNK_SIZE === 0) yield "chunk";
   }
-  yield "stage";
 
   const plan: SyncPlanItem[] = [];
 
@@ -483,7 +457,6 @@ export function* generateFileDecisionPlanStepsV2(
     cloudOnlySet,
     renamedOldPaths,
   );
-  yield "stage";
 
   for (const [oldPath, { newPath, localEntry, remoteEntry }] of renames) {
     if (hasOneDriveInvalidNamePath(newPath, namingPolicy)) {
@@ -512,30 +485,11 @@ export function* generateFileDecisionPlanStepsV2(
   }
 
   const allPaths = new Set<string>();
-  processed = 0;
-  for (const entry of localEntries) {
-    allPaths.add(entry.path);
-    processed += 1;
-    if (processed % FILE_DECISION_CHUNK_SIZE === 0) yield "chunk";
-  }
-  processed = 0;
-  for (const entry of remoteEntries) {
-    allPaths.add(entry.path);
-    processed += 1;
-    if (processed % FILE_DECISION_CHUNK_SIZE === 0) yield "chunk";
-  }
-  processed = 0;
-  for (const entry of baseEntries) {
-    allPaths.add(entry.path);
-    processed += 1;
-    if (processed % FILE_DECISION_CHUNK_SIZE === 0) yield "chunk";
-  }
-  yield "stage";
+  for (const entry of localEntries) allPaths.add(entry.path);
+  for (const entry of remoteEntries) allPaths.add(entry.path);
+  for (const entry of baseEntries) allPaths.add(entry.path);
 
-  processed = 0;
   for (const path of allPaths) {
-    processed += 1;
-    if (processed % FILE_DECISION_CHUNK_SIZE === 0) yield "chunk";
     // A deliberately-absent local file (released to free space) is neither a
     // deletion nor a conflict: the cloud copy is the only copy this device
     // intends to keep. Checked before every other skip so it always wins.
@@ -610,7 +564,6 @@ export function* generateFileDecisionPlanStepsV2(
     }
   }
 
-  yield "stage";
   for (const path of sizeGated) {
     // A path can be both oversized and cloud-only. Emitting the large-file row
     // here would surface a "skipped" entry for a file the user deliberately

@@ -16,8 +16,8 @@ const rsOfferAwaitAction = vi.hoisted(() => vi.fn());
 const rsOfferArgs = vi.hoisted(() => [] as unknown[][]);
 const rsFailureAwaitAction = vi.hoisted(() => vi.fn());
 const rsFailureArgs = vi.hoisted(() => [] as unknown[][]);
-const vaultNameUnavailableAwaitAction = vi.hoisted(() => vi.fn());
-const vaultNameUnavailableArgs = vi.hoisted(() => [] as unknown[][]);
+const syncPlanAlertArgs = vi.hoisted(() => [] as unknown[][]);
+const syncPlanAlertOpen = vi.hoisted(() => vi.fn());
 
 vi.mock("../src/auth/auth-module", () => ({
   AuthModule: class {},
@@ -81,7 +81,12 @@ vi.mock("../src/ui/ribbon-status", () => ({
 
 vi.mock("../src/ui/confirm-modal", () => ({
   ConfirmModal: class {},
-  SyncPlanAlertModal: class {},
+  SyncPlanAlertModal: class {
+    open = syncPlanAlertOpen;
+    constructor(...args: unknown[]) {
+      syncPlanAlertArgs.push(args);
+    }
+  },
 }));
 
 vi.mock("../src/ui/scope-crossing-prompt-modal", () => ({
@@ -115,15 +120,6 @@ vi.mock("../src/ui/vault-join-repository-list-modal", () => ({
   },
 }));
 
-vi.mock("../src/ui/vault-name-unavailable-modal", () => ({
-  VaultNameUnavailableModal: class {
-    awaitAction = vaultNameUnavailableAwaitAction;
-    constructor(...args: unknown[]) {
-      vaultNameUnavailableArgs.push(args);
-    }
-  },
-}));
-
 vi.mock("../src/ui/rs-migration-offer-modal", () => ({
   RsMigrationOfferModal: class {
     awaitAction = rsOfferAwaitAction;
@@ -140,6 +136,7 @@ vi.mock("../src/ui/rs-migration-failure-modal", () => ({
       rsFailureArgs.push(args);
     }
   },
+  RsMigrationGuideModal: class {},
 }));
 
 import EasySyncPlugin from "../src/main";
@@ -199,9 +196,6 @@ function attachInspection(
         kind: "offer",
         repositories: input,
         canCreateFresh: false,
-        caseConflictName: input.find(
-          (name) => name.toLocaleLowerCase() === localKey,
-        ),
       });
     } else if (input.length === 0) {
       inspect.mockResolvedValue({ kind: "create-fresh" });
@@ -258,8 +252,8 @@ describe("maybeOfferExistingVaultJoin", () => {
     createGateAwaitDecision.mockReset();
     vaultJoinListAwaitAction.mockReset();
     vaultJoinListArgs.length = 0;
-    vaultNameUnavailableAwaitAction.mockReset();
-    vaultNameUnavailableArgs.length = 0;
+    syncPlanAlertArgs.length = 0;
+    syncPlanAlertOpen.mockReset();
     vi.restoreAllMocks();
   });
 
@@ -280,21 +274,17 @@ describe("maybeOfferExistingVaultJoin", () => {
     expect(vaultJoinArgs).toHaveLength(0);
   });
 
-  it("uses the compact case-conflict alert and opens the existing list on join", async () => {
+  it("shows the rename-to-join offer when the only live repository differs by letter case", async () => {
     const { plugin } = makePlugin();
     vi.spyOn(plugin.app.vault, "getName").mockReturnValue("Notes");
     attachDetection(plugin, ["notes"]);
-    vaultNameUnavailableAwaitAction.mockResolvedValueOnce("primary");
-    vaultJoinListAwaitAction.mockResolvedValueOnce(undefined);
+    vaultJoinAwaitAction
+      .mockResolvedValueOnce({ action: "join" })
+      .mockResolvedValueOnce({ action: "dismiss" });
+    vaultJoinListAwaitAction.mockResolvedValue(undefined);
 
     await expect(callOffer(plugin)).resolves.toBe("abort");
-    expect(vaultJoinArgs).toHaveLength(0);
-    expect(vaultNameUnavailableArgs).toHaveLength(1);
-    expect(vaultNameUnavailableArgs[0]?.[2]).toEqual({
-      reason: "case-conflict",
-      conflictName: "notes",
-    });
-    expect(createGateAwaitDecision).not.toHaveBeenCalled();
+    expect(vaultJoinArgs).toHaveLength(2);
     expect(vaultJoinListAwaitAction).toHaveBeenCalledOnce();
     const listViews = vaultJoinListArgs[0]?.[1] as Record<string, unknown>;
     expect(listViews.rows).toEqual(["notes"]);
@@ -302,37 +292,6 @@ describe("maybeOfferExistingVaultJoin", () => {
       "vaultJoin.listGuideStepRename",
       "vaultJoin.listGuideStepSync",
     ]);
-  });
-
-  it("opens the host vault manager from the case-conflict secondary without joining or creating", async () => {
-    const { plugin } = makePlugin();
-    vi.spyOn(plugin.app.vault, "getName").mockReturnValue("Notes");
-    attachDetection(plugin, ["notes"]);
-    const executeCommandById = vi.fn();
-    (plugin.app as never as { commands: unknown }).commands = {
-      executeCommandById,
-    };
-    vaultNameUnavailableAwaitAction.mockResolvedValueOnce("secondary");
-
-    await expect(callOffer(plugin)).resolves.toBe("abort");
-
-    expect(vaultJoinArgs).toHaveLength(0);
-    expect(vaultJoinListAwaitAction).not.toHaveBeenCalled();
-    expect(createGateAwaitDecision).not.toHaveBeenCalled();
-    expect(executeCommandById).toHaveBeenCalledWith("app:open-vault");
-  });
-
-  it("stops this round when the case-conflict alert is dismissed", async () => {
-    const { plugin } = makePlugin();
-    vi.spyOn(plugin.app.vault, "getName").mockReturnValue("Notes");
-    attachDetection(plugin, ["notes"]);
-    vaultNameUnavailableAwaitAction.mockResolvedValueOnce("dismiss");
-
-    await expect(callOffer(plugin)).resolves.toBe("abort");
-    expect(vaultNameUnavailableAwaitAction).toHaveBeenCalledOnce();
-    expect(vaultJoinArgs).toHaveLength(0);
-    expect(vaultJoinListAwaitAction).not.toHaveBeenCalled();
-    expect(createGateAwaitDecision).not.toHaveBeenCalled();
   });
 
   it("names this vault in the title and asks for the typed gate before a fresh sync", async () => {
@@ -399,43 +358,39 @@ describe("maybeOfferExistingVaultJoin", () => {
   });
 
   it("blocks first sync and names the vault when the decision is unavailable", async () => {
-    const { plugin } = makePlugin();
-    const detail = {
-      reason: "unregistered-folder" as const,
-      name: "奇奇怪怪",
-    };
-    const { inspect } = attachInspection(plugin, { kind: "unavailable", detail });
-    const executeCommandById = vi.fn();
-    (plugin.app as never as { commands: unknown }).commands = {
-      executeCommandById,
-    };
-    vaultNameUnavailableAwaitAction.mockResolvedValueOnce("primary");
+    const { plugin, t } = makePlugin();
+    const { inspect } = attachInspection(plugin, { kind: "unavailable" });
 
     await expect(callOffer(plugin)).resolves.toBe("abort");
 
     expect(inspect).toHaveBeenCalledWith("奇奇怪怪");
     expect(vaultJoinArgs).toHaveLength(0);
-    expect(createGateAwaitDecision).not.toHaveBeenCalled();
-    expect(vaultNameUnavailableArgs).toHaveLength(1);
-    expect(vaultNameUnavailableArgs[0]?.[2]).toEqual(detail);
-    expect(executeCommandById).toHaveBeenCalledWith("app:open-vault");
+    expect(syncPlanAlertOpen).toHaveBeenCalledOnce();
+    expect(t).toHaveBeenCalledWith("vaultJoin.nameUnavailableTitle");
+    expect(t).toHaveBeenCalledWith(
+      "vaultJoin.nameUnavailable",
+      { name: "奇奇怪怪" },
+    );
+    const args = syncPlanAlertArgs[0] ?? [];
+    expect(args[1]).toBe("vaultJoin.nameUnavailableTitle");
+    expect(args[2]).toEqual(["vaultJoin.nameUnavailable"]);
+    expect(args[3]).toBe("syncView.vaultRename.goRename");
   });
 
-  it("retries entry-time rename progress after the current attempt releases its turn", async () => {
+  it("does not enter the typed fresh-creation gate when the same observation says fresh is unavailable", async () => {
     const { plugin } = makePlugin();
-    const detail = { reason: "rename-in-progress" as const, name: "工作库" };
-    attachInspection(plugin, { kind: "unavailable", detail });
-    const retry = vi.spyOn(plugin, "startManualSync").mockResolvedValue(undefined);
-    vaultNameUnavailableAwaitAction.mockResolvedValueOnce("primary");
+    attachInspection(plugin, {
+      kind: "offer",
+      repositories: ["工作库"],
+      canCreateFresh: false,
+    });
+    vaultJoinAwaitAction.mockResolvedValueOnce({ action: "fresh-sync" });
 
     await expect(callOffer(plugin)).resolves.toBe("abort");
 
-    expect(vaultNameUnavailableArgs[0]?.[2]).toEqual(detail);
     expect(createGateAwaitDecision).not.toHaveBeenCalled();
-    expect(vaultJoinArgs).toHaveLength(0);
-    await vi.waitFor(() => {
-      expect(retry).toHaveBeenCalledOnce();
-    });
+    expect(syncPlanAlertOpen).toHaveBeenCalledOnce();
+    expect(vaultJoinArgs).toHaveLength(1);
   });
 
   it("continues join after a degraded observation when the decision is join-existing", async () => {
@@ -448,7 +403,7 @@ describe("maybeOfferExistingVaultJoin", () => {
     await expect(callOffer(plugin)).resolves.toBe("continue");
 
     expect(inspect).toHaveBeenCalledOnce();
-    expect(vaultNameUnavailableArgs).toHaveLength(0);
+    expect(syncPlanAlertOpen).not.toHaveBeenCalled();
     expect(vaultJoinArgs).toHaveLength(0);
   });
 
@@ -463,18 +418,11 @@ describe("maybeOfferExistingVaultJoin", () => {
 
   it("never offers fresh creation when the same-name directory is unavailable", async () => {
     const { plugin } = makePlugin();
-    attachInspection(plugin, {
-      kind: "unavailable",
-      detail: { reason: "abnormal-folder" },
-    });
-    vaultNameUnavailableAwaitAction.mockResolvedValueOnce("dismiss");
+    attachInspection(plugin, { kind: "unavailable" });
 
     await expect(callOffer(plugin)).resolves.toBe("abort");
     expect(vaultJoinArgs).toHaveLength(0);
-    expect(vaultNameUnavailableArgs).toHaveLength(1);
-    expect(vaultNameUnavailableArgs[0]?.[2]).toEqual({
-      reason: "abnormal-folder",
-    });
+    expect(syncPlanAlertOpen).toHaveBeenCalledOnce();
   });
 
   it("stops without the occupied-name dialog when the decision is unverified", async () => {
@@ -486,7 +434,7 @@ describe("maybeOfferExistingVaultJoin", () => {
 
     await expect(callOffer(plugin)).resolves.toBe("abort");
 
-    expect(vaultNameUnavailableArgs).toHaveLength(0);
+    expect(syncPlanAlertOpen).not.toHaveBeenCalled();
     expect(vaultJoinArgs).toHaveLength(0);
     expect(noticeShow).toHaveBeenCalledWith(expect.objectContaining({
       key: "first-sync-vault-name-unverified",
@@ -505,7 +453,7 @@ describe("maybeOfferExistingVaultJoin", () => {
     await expect(callOffer(plugin)).resolves.toBe("abort");
     expect(vaultJoinArgs).toHaveLength(1);
     expect(vaultJoinListArgs).toHaveLength(0);
-    expect(vaultNameUnavailableArgs).toHaveLength(0);
+    expect(syncPlanAlertOpen).not.toHaveBeenCalled();
   });
 
   it("resumes an unfinished repository without an offer or dialog", async () => {
@@ -514,7 +462,7 @@ describe("maybeOfferExistingVaultJoin", () => {
 
     await expect(callOffer(plugin)).resolves.toBe("continue");
     expect(vaultJoinArgs).toHaveLength(0);
-    expect(vaultNameUnavailableArgs).toHaveLength(0);
+    expect(syncPlanAlertOpen).not.toHaveBeenCalled();
     expect(createGateAwaitDecision).not.toHaveBeenCalled();
   });
 
@@ -609,15 +557,13 @@ describe("offerVaultJoinNoticeAfterFreshLogin", () => {
 
 describe("first-scope name-unavailable result presentation", () => {
   afterEach(() => {
-    vaultNameUnavailableAwaitAction.mockReset();
-    vaultNameUnavailableArgs.length = 0;
+    syncPlanAlertArgs.length = 0;
+    syncPlanAlertOpen.mockReset();
     vi.restoreAllMocks();
   });
 
-  it("maps a create race to the retry notice and clears the answered entry", async () => {
-    const { plugin } = makePlugin();
-    const retry = vi.spyOn(plugin, "startManualSync").mockResolvedValue(undefined);
-    vaultNameUnavailableAwaitAction.mockResolvedValueOnce("primary");
+  it("clears an answered entry and opens the existing rename prompt for the run-result flag", () => {
+    const { plugin, t } = makePlugin();
     (plugin as unknown as { firstSyncEntryAnswered: unknown }).firstSyncEntryAnswered = {
       vaultName: "奇奇怪怪",
       accountId: "account",
@@ -626,70 +572,23 @@ describe("first-scope name-unavailable result presentation", () => {
 
     (plugin as unknown as {
       reflectFirstRemoteScopeNameUnavailable(
-        result: {
-          firstRemoteScopeNameUnavailable?: boolean;
-          firstRemoteScopeNameUnavailableReason?: "name-taken";
-        },
+        result: { firstRemoteScopeNameUnavailable?: boolean },
       ): void;
     }).reflectFirstRemoteScopeNameUnavailable({
       firstRemoteScopeNameUnavailable: true,
-      firstRemoteScopeNameUnavailableReason: "name-taken",
     });
 
     expect((plugin as unknown as { firstSyncEntryAnswered: unknown })
       .firstSyncEntryAnswered).toBeNull();
-    await vi.waitFor(() => {
-      expect(vaultNameUnavailableArgs).toHaveLength(1);
-    });
-    expect(vaultNameUnavailableArgs[0]?.[2]).toEqual({ reason: "name-taken" });
-    await vi.waitFor(() => {
-      expect(retry).toHaveBeenCalledOnce();
-    });
+    expect(syncPlanAlertOpen).toHaveBeenCalledOnce();
+    expect(t).toHaveBeenCalledWith("vaultJoin.nameUnavailableTitle");
+    expect(t).toHaveBeenCalledWith(
+      "vaultJoin.nameUnavailable",
+      { name: "奇奇怪怪" },
+    );
   });
 
-  it("maps execution-time claimed and not-joinable refusals to the state-changed notice", async () => {
-    for (const reason of ["claimed", "not-joinable"] as const) {
-      const { plugin } = makePlugin();
-      vaultNameUnavailableAwaitAction.mockResolvedValueOnce("dismiss");
-      const before = vaultNameUnavailableArgs.length;
-      (plugin as unknown as {
-        reflectFirstRemoteScopeNameUnavailable(result: {
-          firstRemoteScopeNameUnavailable?: boolean;
-          firstRemoteScopeNameUnavailableReason?: "claimed" | "not-joinable";
-        }): void;
-      }).reflectFirstRemoteScopeNameUnavailable({
-        firstRemoteScopeNameUnavailable: true,
-        firstRemoteScopeNameUnavailableReason: reason,
-      });
-      await vi.waitFor(() => {
-        expect(vaultNameUnavailableArgs).toHaveLength(before + 1);
-      });
-      expect(vaultNameUnavailableArgs[before]?.[2]).toEqual({
-        reason: "state-changed",
-      });
-    }
-  });
-
-  it("uses the generic notice when a flag has no classified reason", async () => {
-    const { plugin } = makePlugin();
-    vaultNameUnavailableAwaitAction.mockResolvedValueOnce("dismiss");
-    (plugin as unknown as {
-      reflectFirstRemoteScopeNameUnavailable(result: {
-        firstRemoteScopeNameUnavailable?: boolean;
-      }): void;
-    }).reflectFirstRemoteScopeNameUnavailable({
-      firstRemoteScopeNameUnavailable: true,
-    });
-    await vi.waitFor(() => {
-      expect(vaultNameUnavailableArgs).toHaveLength(1);
-    });
-    expect(vaultNameUnavailableArgs[0]?.[2]).toEqual({
-      reason: "generic",
-      name: "奇奇怪怪",
-    });
-  });
-
-  it("does not clear or prompt when the run-result flag is absent", async () => {
+  it("does not clear or prompt when the run-result flag is absent", () => {
     const { plugin } = makePlugin();
     const answered = {
       vaultName: "奇奇怪怪",
@@ -707,8 +606,7 @@ describe("first-scope name-unavailable result presentation", () => {
 
     expect((plugin as unknown as { firstSyncEntryAnswered: unknown })
       .firstSyncEntryAnswered).toBe(answered);
-    await Promise.resolve();
-    expect(vaultNameUnavailableArgs).toHaveLength(0);
+    expect(syncPlanAlertOpen).not.toHaveBeenCalled();
   });
 });
 
@@ -810,7 +708,7 @@ describe("startFirstSync join-offer wiring", () => {
     await plugin.startFirstSync();
 
     expect(dispatch).toHaveBeenCalledOnce();
-    expect(vaultNameUnavailableArgs).toHaveLength(0);
+    expect(syncPlanAlertOpen).not.toHaveBeenCalled();
     expect(vaultJoinArgs).toHaveLength(0);
   });
 
@@ -1189,6 +1087,7 @@ describe("Remotely Save destination pre-check (2026-11-17 P2)", () => {
     const views = rsFailureArgs[0][1] as Record<string, unknown>;
     expect(views.title).toBe("rsMigration.unavailableTitle");
     expect(views.body).toBe("rsMigration.failureBodyDestination");
+    expect(views.guideBody).toBe("rsMigration.guideBodyDestination");
     expect(views.retryLabel).toBeUndefined();
     expect(views.freshLabel).toBe("rsMigration.failureFreshSync");
   });

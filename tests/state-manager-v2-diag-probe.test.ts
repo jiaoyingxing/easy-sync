@@ -3,12 +3,8 @@ import { describe, expect, it, vi } from "vitest";
 import { StateManager } from "../src/sync/state-manager";
 import {
   envelope,
-  folder,
   hashA,
-  hashB,
   makeHarness,
-  remoteA,
-  scope,
 } from "./helpers/state-manager-v2-harness";
 
 describe("StateManager diagnostics wiring (W4 probe)", () => {
@@ -92,46 +88,5 @@ describe("StateManager diagnostics wiring (W4 probe)", () => {
       eTag: "etag-a",
     });
     expect(log).not.toHaveBeenCalled();
-  });
-
-  it("skips the whole-envelope canonical comparison for remote-state commits", async () => {
-    const log = vi.fn();
-    const harness = makeHarness({
-      committed: envelope(),
-      diag: { warn: vi.fn(), log, isEnabled: () => true },
-    });
-    const state = new StateManager(harness.plugin);
-    await state.load();
-    const initialFactSeq =
-      state.activeV2StorageAuthorityEvidence.contentFactCommitSeq;
-    log.mockClear();
-
-    // Cursor-only rotation keeps the same remote nodes and anchors.
-    await state.setRemoteState([remoteA], "delta-2", scope, [folder]);
-    let detail = log.mock.calls.at(-1)?.[2] as {
-      elapsedMs: number;
-      wholeEnvelopeComparisonSkipped: boolean;
-    };
-    expect(log.mock.calls.at(-1)?.[1]).toBe(
-      "V2 content-facts canonicalization",
-    );
-    expect(detail.wholeEnvelopeComparisonSkipped).toBe(true);
-    expect(state.activeV2StorageAuthorityEvidence.contentFactCommitSeq)
-      .toBe(initialFactSeq);
-
-    // A new remote node changes content facts without the canonical compare.
-    await state.setRemoteState([
-      remoteA,
-      {
-        ...remoteA,
-        path: "Notes/b.md",
-        driveId: "file-b",
-        sha256Hash: hashB,
-      },
-    ], "delta-3", scope, [folder]);
-    detail = log.mock.calls.at(-1)?.[2] as typeof detail;
-    expect(detail.wholeEnvelopeComparisonSkipped).toBe(true);
-    expect(state.activeV2StorageAuthorityEvidence.contentFactCommitSeq)
-      .toBeGreaterThan(initialFactSeq);
   });
 });

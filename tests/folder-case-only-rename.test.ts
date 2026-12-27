@@ -10,7 +10,6 @@ import type {
 } from "../src/sync/state-envelope-v2";
 import type { LocalFileEntry, LocalFolderEntry } from "../src/sync/types";
 import { makeHarness } from "./helpers/state-v2-activation-harness";
-import { sha256Hex } from "../src/crypto";
 
 const scope = {
   accountId: "account",
@@ -158,32 +157,6 @@ describe("one-sided case-only folder rename (stable-id providers)", () => {
     })]);
   });
 
-  it("keeps the conflict when the cloud spelling-only rename carries a locally edited child", () => {
-    expect(plan({
-      envelope: envelope({ remoteFolderName: "NOTES", anchorPath: "Notes" }),
-      localFiles: [localFile("Notes/a.md", "c".repeat(64))],
-      localFolders: localFolders("Notes"),
-      allowCaseOnlyFolderRename: true,
-    }).items).toEqual([expect.objectContaining({
-      type: "conflict",
-      path: "Notes",
-      reason: "local-subtree-changed",
-    })]);
-  });
-
-  it("keeps the conflict for a Unicode case-only cloud rename with local child edits", () => {
-    expect(plan({
-      envelope: envelope({ remoteFolderName: "CAFÉ", anchorPath: "Café" }),
-      localFiles: [localFile("Café/a.md", "c".repeat(64))],
-      localFolders: localFolders("Café"),
-      allowCaseOnlyFolderRename: true,
-    }).items).toEqual([expect.objectContaining({
-      type: "conflict",
-      path: "Café",
-      reason: "local-subtree-changed",
-    })]);
-  });
-
   it("keeps the conflict when a local file occupies the old identity", () => {
     expect(plan({
       envelope: envelope({ remoteFolderName: "Notes", anchorPath: "Notes" }),
@@ -303,44 +276,6 @@ describe("one-sided case-only folder rename round (OneDrive)", () => {
     expect(harness.state.pendingIssues).toEqual([expect.objectContaining({
       path: "Notes",
       issueCode: "local-rename-evidence-conflict",
-    })]);
-  }, 120_000);
-
-  it("keeps the conflict when a cloud case-only rename carries a locally edited child", async () => {
-    const harness = makeHarness();
-    const editedContent = "local edit during a cloud case-only rename";
-    const editedBytes = new TextEncoder().encode(editedContent);
-    const editedHash = await sha256Hex(editedBytes);
-    await harness.state.load();
-    await harness.executor.run("manual", {}, false, undefined, {
-      activateV2State: true,
-    });
-    harness.remoteItemState.find((item) => item.id === "folder-notes")!.name =
-      "NOTES";
-    harness.files.set("Notes/a.md", editedContent);
-    Object.assign(harness.localEntryState[0], {
-      hash: editedHash,
-      size: editedBytes.byteLength,
-      mtime: 2,
-    });
-
-    const round = await harness.executor.run("manual");
-
-    expect(round).toMatchObject({
-      success: true,
-      uploaded: 0,
-      downloaded: 0,
-      foldersMoved: 0,
-      deferred: 1,
-      errors: 0,
-    });
-    expect(harness.mutations.uploadFile).not.toHaveBeenCalled();
-    expect(harness.localFolderPaths.has("Notes")).toBe(true);
-    expect(harness.localFolderPaths.has("NOTES")).toBe(false);
-    expect(harness.state.mutationLedger).toEqual([]);
-    expect(harness.state.pendingIssues).toEqual([expect.objectContaining({
-      path: "Notes",
-      issueCode: "local-subtree-changed",
     })]);
   }, 120_000);
 });

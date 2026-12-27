@@ -9,6 +9,8 @@ import { RemoteError, RemoteErrorType } from "../src/remote/errors";
 import {
   DESKTOP_UPLOAD_MAX_CONCURRENCY,
   MOBILE_UPLOAD_MAX_CONCURRENCY,
+  PATH_IDENTITY_UPLOAD_INITIAL_CONCURRENCY,
+  PATH_IDENTITY_UPLOAD_MAX_CONCURRENCY,
   buildUploadConcurrencyOptions,
   isConcurrencyNeutralUploadFailure,
   largeUploadConcurrency,
@@ -214,46 +216,63 @@ describe("UploadConcurrencyPolicy (AIMD)", () => {
   });
 });
 
-describe("通用上传并发默认（不按服务器身份分叉）", () => {
-  it("桌面从平台默认起步，可爬到平台上限；不看服务器是谁", () => {
-    expect(buildUploadConcurrencyOptions(undefined)).toEqual({});
-    expect(buildUploadConcurrencyOptions(2)).toEqual({ initialConcurrency: 2 });
-    const policy = new UploadConcurrencyPolicy(false, buildUploadConcurrencyOptions(undefined));
-    expect(policy.limit).toBe(2);
-    expect(policy.maxLimit).toBe(DESKTOP_UPLOAD_MAX_CONCURRENCY);
-    expect(feedWindow(policy).map((change) => change.to)).toEqual([3]);
+describe("path-identity upload depth (2026-11-29, ceiling 5 on 2026-12-02)", () => {
+  it("starts path-identity at three and can climb to five on desktop", () => {
+    expect(buildUploadConcurrencyOptions(false, undefined)).toEqual({
+      initialConcurrency: PATH_IDENTITY_UPLOAD_INITIAL_CONCURRENCY,
+      maxConcurrency: PATH_IDENTITY_UPLOAD_MAX_CONCURRENCY,
+    });
+    expect(buildUploadConcurrencyOptions(false, 2)).toEqual({
+      initialConcurrency: 2,
+      maxConcurrency: PATH_IDENTITY_UPLOAD_MAX_CONCURRENCY,
+    });
+
+    const policy = new UploadConcurrencyPolicy(
+      false,
+      buildUploadConcurrencyOptions(false, undefined),
+    );
+    expect(policy.limit).toBe(3);
+    expect(policy.maxLimit).toBe(5);
+    expect(feedWindow(policy).map((change) => change.to)).toEqual([4]);
+    expect(feedWindow(policy).map((change) => change.to)).toEqual([5]);
+    expect(feedWindow(policy)).toEqual([]);
+    expect(policy.limit).toBe(5);
   });
 
-  it("手机用平台上限夹取", () => {
-    const policy = new UploadConcurrencyPolicy(true, buildUploadConcurrencyOptions(undefined));
-    expect(policy.limit).toBe(1);
+  it("clamps the path-identity ceiling to the mobile platform maximum", () => {
+    const policy = new UploadConcurrencyPolicy(
+      true,
+      buildUploadConcurrencyOptions(false, undefined),
+    );
+    expect(policy.limit).toBe(3);
     expect(policy.maxLimit).toBe(MOBILE_UPLOAD_MAX_CONCURRENCY);
-    expect(feedWindows(policy, 3).map((change) => change.to)).toEqual([2, 3]);
+    expect(feedWindows(policy, 3)).toEqual([]);
   });
 
-  it("warm start 把上一轮落定值交给下一轮", () => {
-    expect(buildUploadConcurrencyOptions(5)).toEqual({ initialConcurrency: 5 });
-    expect(new UploadConcurrencyPolicy(false, { initialConcurrency: 5 }).limit).toBe(5);
+  it("leaves stable-ID providers on the platform defaults", () => {
+    expect(buildUploadConcurrencyOptions(true, undefined)).toEqual({});
+    expect(buildUploadConcurrencyOptions(true, 5)).toEqual({ initialConcurrency: 5 });
     expect(new UploadConcurrencyPolicy(false).maxLimit)
       .toBe(DESKTOP_UPLOAD_MAX_CONCURRENCY);
   });
 
-  it("409/412 恒为文件级冲突；500 只对路径身份算拥堵（稳定 ID 保留旧 500 中性）", () => {
+  it("does not treat file-level 409/412/500 as congestion", () => {
     expect(isConcurrencyNeutralUploadFailure(
       new RemoteError(RemoteErrorType.Conflict, "conflict", 409),
     )).toBe(true);
     expect(isConcurrencyNeutralUploadFailure(
       new RemoteError(RemoteErrorType.PreconditionFailed, "stale", 412),
     )).toBe(true);
-    const err500 = new RemoteError(RemoteErrorType.ServerError, "object not found", 500);
-    expect(isConcurrencyNeutralUploadFailure(err500)).toBe(false);
-    expect(isConcurrencyNeutralUploadFailure(err500, true)).toBe(true);
+    expect(isConcurrencyNeutralUploadFailure(
+      new RemoteError(RemoteErrorType.ServerError, "object not found", 500),
+    )).toBe(true);
     expect(isConcurrencyNeutralUploadFailure(
       new RemoteError(RemoteErrorType.NetworkError, "offline"),
     )).toBe(false);
     expect(isConcurrencyNeutralUploadFailure(new Error("offline"))).toBe(false);
   });
 });
+
 describe("largeUploadConcurrency (B② cross-file parallelism)", () => {
   it("keeps two desktop sessions in flight", () => {
     expect(largeUploadConcurrency(false)).toBe(2);

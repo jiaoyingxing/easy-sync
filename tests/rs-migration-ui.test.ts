@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { I18n } from "../src/i18n";
 import { RsMigrationOfferModal } from "../src/ui/rs-migration-offer-modal";
 import { RsMigrationFailureModal } from "../src/ui/rs-migration-failure-modal";
+import { RsMigrationGuideModal } from "../src/ui/rs-migration-failure-modal";
 import type EasySyncPlugin from "../src/main";
 
 // The mock element's createEl/createDiv record nothing and append nowhere;
@@ -121,7 +122,7 @@ describe("RsMigrationOfferModal", () => {
 });
 
 describe("RsMigrationFailureModal", () => {
-  it("renders both exits in the shared footer, secondary first and CTA last", () => {
+  it("renders three exits in the shared footer, secondary first and CTA last", () => {
     const plugin = createMockPlugin();
     const t = plugin.i18n.t.bind(plugin.i18n);
     const modal = new RsMigrationFailureModal(plugin, {
@@ -129,6 +130,10 @@ describe("RsMigrationFailureModal", () => {
       body: t("rsMigration.failureBody"),
       retryLabel: t("rsMigration.failureRetry"),
       freshLabel: t("rsMigration.failureFreshSync"),
+      guideLabel: t("rsMigration.failureGuide"),
+      guideTitle: t("rsMigration.guideTitle"),
+      guideBody: t("rsMigration.guideBody"),
+      guideOk: t("rsMigration.guideOk"),
     });
     captureDom(modal.contentEl);
     modal.onOpen();
@@ -141,21 +146,27 @@ describe("RsMigrationFailureModal", () => {
     const buttons = btnRow.children as unknown as RecordedEl[];
     // DOM contract: secondary first, CTA last (phones show the CTA on top
     // via the host's column-reverse).
-    expect(buttons).toHaveLength(2);
-    expect(buttons[0].textContent).toBe(t("rsMigration.failureFreshSync"));
-    expect(buttons[0].classList.contains("mod-cta")).toBe(false);
-    expect(buttons[0].classList.contains("mod-cancel")).toBe(true);
-    expect(buttons[1].textContent).toBe(t("rsMigration.failureRetry"));
-    expect(buttons[1].classList.contains("mod-cta")).toBe(true);
+    expect(buttons).toHaveLength(3);
+    expect(buttons[0].textContent).toBe(t("rsMigration.failureGuide"));
+    expect(buttons[0].classList.contains("mod-link")).toBe(true);
+    expect(buttons[1].textContent).toBe(t("rsMigration.failureFreshSync"));
+    expect(buttons[1].classList.contains("mod-cta")).toBe(false);
+    expect(buttons[1].classList.contains("mod-cancel")).toBe(true);
+    expect(buttons[2].textContent).toBe(t("rsMigration.failureRetry"));
+    expect(buttons[2].classList.contains("mod-cta")).toBe(true);
   });
 
-  it("renders the persistent destination variant with only the direct-sync exit and no retry", () => {
+  it("renders the persistent destination variant with two exits and no retry", () => {
     const plugin = createMockPlugin();
     const t = plugin.i18n.t.bind(plugin.i18n);
     const modal = new RsMigrationFailureModal(plugin, {
       title: t("rsMigration.unavailableTitle"),
       body: t("rsMigration.failureBodyDestination"),
       freshLabel: t("rsMigration.failureFreshSync"),
+      guideLabel: t("rsMigration.failureGuide"),
+      guideTitle: t("rsMigration.guideTitle"),
+      guideBody: t("rsMigration.guideBodyDestination"),
+      guideOk: t("rsMigration.guideOk"),
     });
     captureDom(modal.contentEl);
     modal.onOpen();
@@ -164,12 +175,36 @@ describe("RsMigrationFailureModal", () => {
     expect(children).toHaveLength(2);
     const btnRow = children[1];
     const buttons = btnRow.children as unknown as RecordedEl[];
-    expect(buttons).toHaveLength(1);
-    expect(buttons[0].textContent).toBe(t("rsMigration.failureFreshSync"));
-    expect(buttons[0].classList.contains("mod-cta")).toBe(true);
+    expect(buttons).toHaveLength(2);
+    expect(buttons[0].textContent).toBe(t("rsMigration.failureGuide"));
+    expect(buttons[0].classList.contains("mod-link")).toBe(true);
+    expect(buttons[1].textContent).toBe(t("rsMigration.failureFreshSync"));
+    expect(buttons[1].classList.contains("mod-cta")).toBe(true);
     expect(buttons.map((button) => button.textContent)).not.toContain(
       t("rsMigration.failureRetry"),
     );
+  });
+});
+
+describe("RsMigrationGuideModal", () => {
+  it("renders the localized OK label in the host button container", () => {
+    const plugin = createMockPlugin();
+    const t = plugin.i18n.t.bind(plugin.i18n);
+    const modal = new RsMigrationGuideModal(plugin, {
+      title: t("rsMigration.guideTitle"),
+      body: t("rsMigration.guideBody"),
+      okLabel: t("rsMigration.guideOk"),
+    });
+    captureDom(modal.contentEl);
+    modal.onOpen();
+
+    const children = modal.contentEl.children as unknown as RecordedEl[];
+    const btnRow = children[children.length - 1];
+    expect(btnRow.classList.contains("modal-button-container")).toBe(true);
+    const buttons = btnRow.children as unknown as RecordedEl[];
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0].textContent).toBe(t("rsMigration.guideOk"));
+    expect(buttons[0].classList.contains("mod-cta")).toBe(true);
   });
 });
 

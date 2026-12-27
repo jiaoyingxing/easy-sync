@@ -1,11 +1,5 @@
 import { identityPath } from "./recovery-anchor-v2";
 import {
-  runPlanningStepsAsync,
-  runPlanningStepsSync,
-  type PlanningYieldHost,
-  type PlanningYieldPoint,
-} from "./planning-yield-steps";
-import {
   isAnchoredDescendantV2,
   projectRemoteIndexV2,
 } from "./remote-index-v2";
@@ -129,21 +123,6 @@ interface DeadFolderConvergenceInputV2 {
 export function convergeDeadFolderFactsV2(
   input: DeadFolderConvergenceInputV2,
 ): DeadFolderConvergenceResultV2 {
-  return runPlanningStepsSync(convergeDeadFolderFactsStepsV2(input));
-}
-
-export async function convergeDeadFolderFactsAsyncV2(
-  input: DeadFolderConvergenceInputV2,
-  yieldHost: PlanningYieldHost,
-): Promise<DeadFolderConvergenceResultV2> {
-  return runPlanningStepsAsync(convergeDeadFolderFactsStepsV2(input), yieldHost);
-}
-
-const DEAD_FOLDER_CHUNK_SIZE = 512;
-
-function* convergeDeadFolderFactsStepsV2(
-  input: DeadFolderConvergenceInputV2,
-): Generator<PlanningYieldPoint, DeadFolderConvergenceResultV2, void> {
   if (!input.localFolderScanComplete) {
     return { status: "rejected", reason: "local-folder-scan-incomplete" };
   }
@@ -154,15 +133,9 @@ function* convergeDeadFolderFactsStepsV2(
   if (!input.envelope.folderAnchors) {
     return { status: "unchanged", envelope: input.envelope };
   }
-  const folderAnchorRecords = Object.values(
-    input.envelope.folderAnchors.byAnchorId,
-  );
-  // 空锚点且无 issue 也不能在身份冲突校验前提前返回；没有任何可退休项时
-  // 函数底部仍会返回 unchanged。
 
   const pathById = projectRemoteIndexV2(input.envelope.remoteIndex);
   const remotePaths = new Map<string, string>();
-  let processed = 0;
   for (const path of pathById.values()) {
     const key = identityPath(path);
     const previous = remotePaths.get(key);
@@ -170,34 +143,23 @@ function* convergeDeadFolderFactsStepsV2(
       return { status: "rejected", reason: "remote-identity-conflict" };
     }
     remotePaths.set(key, path);
-    processed += 1;
-    if (processed % DEAD_FOLDER_CHUNK_SIZE === 0) yield "chunk";
   }
-  yield "stage";
   const localFilesByName = new Map<string, LocalFileEntry>();
   const localFoldersByName = new Map<string, LocalFolderEntry>();
-  processed = 0;
   for (const file of input.localFiles) {
     const key = identityPath(file.path);
     if (localFilesByName.has(key) || localFoldersByName.has(key)) {
       return { status: "rejected", reason: "local-identity-conflict" };
     }
     localFilesByName.set(key, file);
-    processed += 1;
-    if (processed % DEAD_FOLDER_CHUNK_SIZE === 0) yield "chunk";
   }
-  yield "stage";
-  processed = 0;
   for (const folder of input.localFolders) {
     const key = identityPath(folder.path);
     if (localFoldersByName.has(key) || localFilesByName.has(key)) {
       return { status: "rejected", reason: "local-identity-conflict" };
     }
     localFoldersByName.set(key, folder);
-    processed += 1;
-    if (processed % DEAD_FOLDER_CHUNK_SIZE === 0) yield "chunk";
   }
-  yield "stage";
   const preserve = input.preserveFolderPath ?? (() => false);
   const localPathExists = (path: string): boolean =>
     localFilesByName.has(identityPath(path))
@@ -205,7 +167,7 @@ function* convergeDeadFolderFactsStepsV2(
   const remotePathExists = (path: string): boolean =>
     remotePaths.has(identityPath(path));
 
-  const folderAnchors = folderAnchorRecords;
+  const folderAnchors = Object.values(input.envelope.folderAnchors.byAnchorId);
   const fileAnchors = Object.values(input.envelope.anchors.byAnchorId);
   const deadFolder = new Map<string, boolean>();
   const deadFile = new Map<string, boolean>();
@@ -279,7 +241,6 @@ function* convergeDeadFolderFactsStepsV2(
       .filter((anchor) => !retiredFolderIds.has(anchor.anchorId))
       .map((anchor) => identityPath(anchor.lastPath)),
   );
-  yield "stage";
   // A row is dead only when nothing tracked is still alive at or below it.
   // The folder-root proof already covers anchored descendants; this keeps the
   // row layer from retiring an ancestor while a live anchor sits underneath

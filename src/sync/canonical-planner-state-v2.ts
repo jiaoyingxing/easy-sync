@@ -1,16 +1,9 @@
 import { compareText } from "./compare-text";
-import { normalizeWebDavETag } from "./webdav-etag";
 import {
-  projectRemoteNodesStepsV2,
+  projectRemoteNodesV2,
   type RemoteIndexV2,
   type RemoteNodeV2,
 } from "./remote-index-v2";
-import {
-  runPlanningStepsAsync,
-  runPlanningStepsSync,
-  type PlanningYieldHost,
-  type PlanningYieldPoint,
-} from "./planning-yield-steps";
 import {
   validateEnvelope,
   type CommitMetaV2,
@@ -72,54 +65,25 @@ const plannerStateCache: Array<{
 }> = [];
 const PLANNER_STATE_CACHE_LIMIT = 2;
 
-function cachedPlannerState(
+export function canonicalPlannerStateFromEnvelopeV2(
   envelope: SyncStateEnvelopeV2,
-): CanonicalPlannerStateV2 | undefined {
-  return plannerStateCache.find((entry) => entry.envelope === envelope)?.state;
-}
-
-function rememberPlannerState(
-  envelope: SyncStateEnvelopeV2,
-  state: CanonicalPlannerStateV2,
-): void {
+): CanonicalPlannerStateV2 {
+  const cached = plannerStateCache.find((entry) => entry.envelope === envelope);
+  if (cached) return cached.state;
+  const state = canonicalPlannerStateFromEnvelopeImplV2(envelope);
   plannerStateCache.unshift({ envelope, state });
   if (plannerStateCache.length > PLANNER_STATE_CACHE_LIMIT) {
     plannerStateCache.length = PLANNER_STATE_CACHE_LIMIT;
   }
+  return state;
 }
 
-export function canonicalPlannerStateFromEnvelopeV2(
+function canonicalPlannerStateFromEnvelopeImplV2(
   envelope: SyncStateEnvelopeV2,
 ): CanonicalPlannerStateV2 {
-  const cached = cachedPlannerState(envelope);
-  if (cached) return cached;
-  const state = runPlanningStepsSync(
-    canonicalPlannerStateFromEnvelopeStepsV2(envelope),
-  );
-  rememberPlannerState(envelope, state);
-  return state;
-}
-
-export async function canonicalPlannerStateFromEnvelopeAsyncV2(
-  envelope: SyncStateEnvelopeV2,
-  yieldHost: PlanningYieldHost,
-): Promise<CanonicalPlannerStateV2> {
-  const cached = cachedPlannerState(envelope);
-  if (cached) return cached;
-  const state = await runPlanningStepsAsync(
-    canonicalPlannerStateFromEnvelopeStepsV2(envelope),
-    yieldHost,
-  );
-  rememberPlannerState(envelope, state);
-  return state;
-}
-
-function* canonicalPlannerStateFromEnvelopeStepsV2(
-  envelope: SyncStateEnvelopeV2,
-): Generator<PlanningYieldPoint, CanonicalPlannerStateV2, void> {
   validateEnvelope(envelope);
   const { itemsById: _itemsById, ...remoteIndex } = envelope.remoteIndex;
-  return yield* createCanonicalPlannerStateStepsV2({
+  return createCanonicalPlannerStateV2({
     meta: envelope.meta,
     scope: envelope.scope,
     remoteIndex,
@@ -134,41 +98,15 @@ function* canonicalPlannerStateFromEnvelopeStepsV2(
 export function createCanonicalPlannerStateV2(
   records: CanonicalPlannerStateRecordsV2,
 ): CanonicalPlannerStateV2 {
-  return runPlanningStepsSync(createCanonicalPlannerStateStepsV2(records));
-}
-
-function* createCanonicalPlannerStateStepsV2(
-  records: CanonicalPlannerStateRecordsV2,
-): Generator<PlanningYieldPoint, CanonicalPlannerStateV2, void> {
   assertPlannerHeader(records);
-  // WebDAV 旧版本持久化的 ETag 可能省略了双引号（而新扫描/响应统一带引号）。
-  // 规划投影时两套比较值按同一形式看；这是只读投影的语义归一，不改写磁盘
-  // 状态，下一轮正常提交自然写出规范值。OneDrive/S3 的 ETag 语义不变。
-  const webDavScope = (records.scope.providerKind ?? "onedrive") === "webdav";
   const remoteNodes = [...records.remoteNodes]
-    .sort((left, right) => compareText(left.id, right.id))
-    .map((node) => {
-      if (!webDavScope) return node;
-      const normalized = normalizeWebDavETag(node.eTag);
-      return normalized !== null && normalized !== node.eTag
-        ? { ...node, eTag: normalized }
-        : node;
-    });
-  yield "stage";
-  const { nodeById, pathById } = yield* projectRemoteNodesStepsV2(
+    .sort((left, right) => compareText(left.id, right.id));
+  const { nodeById, pathById } = projectRemoteNodesV2(
     remoteNodes,
     records.remoteIndex.filesRootId,
   );
-  yield "stage";
   const fileAnchors = [...records.fileAnchors]
-    .sort((left, right) => compareText(left.anchorId, right.anchorId))
-    .map((anchor) => {
-      if (!webDavScope) return anchor;
-      const normalized = normalizeWebDavETag(anchor.remoteETag);
-      return normalized !== null && normalized !== anchor.remoteETag
-        ? { ...anchor, remoteETag: normalized }
-        : anchor;
-    });
+    .sort((left, right) => compareText(left.anchorId, right.anchorId));
   const fileAnchorById = uniqueMap(
     fileAnchors,
     (anchor) => anchor.anchorId,
@@ -177,14 +115,7 @@ function* createCanonicalPlannerStateStepsV2(
   const folderAnchors = records.folderAnchors === null
     ? null
     : [...records.folderAnchors]
-      .sort((left, right) => compareText(left.anchorId, right.anchorId))
-      .map((anchor) => {
-        if (!webDavScope) return anchor;
-        const normalized = normalizeWebDavETag(anchor.remoteETag);
-        return normalized !== null && normalized !== anchor.remoteETag
-          ? { ...anchor, remoteETag: normalized }
-          : anchor;
-      });
+      .sort((left, right) => compareText(left.anchorId, right.anchorId));
   const folderAnchorById = uniqueMap(
     folderAnchors ?? [],
     (anchor) => anchor.anchorId,
@@ -195,7 +126,6 @@ function* createCanonicalPlannerStateStepsV2(
     (anchor) => anchor.remoteId,
     "folder remote identity",
   );
-  yield "stage";
   const remoteFiles = remoteNodes
     .filter((node) => node.kind === "file")
     .map((node): RemoteFileEntry => ({
@@ -218,7 +148,6 @@ function* createCanonicalPlannerStateStepsV2(
       eTag: anchor.remoteETag ?? "",
     }))
     .sort(comparePath);
-  yield "stage";
 
   return {
     version: 1,

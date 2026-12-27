@@ -493,7 +493,7 @@ describe("V2 folder anchors and pure planner", () => {
     expect(report.counts).toMatchObject({ moveLocal: 1, conflicts: 0 });
   });
 
-  it("plans the cloud folder move when an unreleased local child is missing", () => {
+  it("still treats an unreleased missing local file as a changed folder subtree", () => {
     const report = planFolderStateV2({
       envelope: envelope({
         folders: [{ id: "notes", name: "Archive" }],
@@ -507,12 +507,11 @@ describe("V2 folder anchors and pure planner", () => {
     });
 
     expect(report.items).toEqual([expect.objectContaining({
-      type: "move-local",
-      sourcePath: "Notes",
-      targetPath: "Archive",
+      type: "conflict",
+      path: "Notes",
+      reason: "local-subtree-changed",
       remoteId: "notes",
     })]);
-    expect(report.counts).toMatchObject({ moveLocal: 1, conflicts: 0 });
   });
 
   it("moves the outer folder once when nested released folders follow a cloud rename", () => {
@@ -695,7 +694,7 @@ describe("V2 folder anchors and pure planner", () => {
     });
   });
 
-  it("plans the cloud folder move before reconciling a concurrent local child edit", () => {
+  it("does not let a remote folder move overwrite a concurrent local child edit", () => {
     const report = planFolderStateV2({
       envelope: envelope({
         folders: [{ id: "notes", name: "Archive" }],
@@ -714,291 +713,9 @@ describe("V2 folder anchors and pure planner", () => {
     });
 
     expect(report.items).toEqual([expect.objectContaining({
-      type: "move-local",
-      sourcePath: "Notes",
-      targetPath: "Archive",
-      remoteId: "notes",
-    })]);
-    expect(report.counts).toMatchObject({ moveLocal: 1, conflicts: 0 });
-  });
-
-  it("plans the cloud folder move when a local child was added", () => {
-    const report = planFolderStateV2({
-      envelope: envelope({
-        folders: [{ id: "notes", name: "Archive" }],
-        files: [{ id: "file-a", name: "a.md", parentId: "notes" }],
-        folderAnchors: [folderAnchor("notes", "Notes")],
-        fileAnchors: [fileAnchor("file-a", "Notes/a.md")],
-      }),
-      localFiles: [
-        localFile("Notes/a.md"),
-        localFile("Notes/new.md", hashB),
-      ],
-      localFolders: localFolders("Notes"),
-      localFolderScanComplete: true,
-    });
-
-    expect(report.items).toEqual([expect.objectContaining({
-      type: "move-local",
-      sourcePath: "Notes",
-      targetPath: "Archive",
-      remoteId: "notes",
-    })]);
-    expect(report.counts).toMatchObject({ moveLocal: 1, conflicts: 0 });
-  });
-
-  it("plans the cloud folder move when both sides edited the same child", () => {
-    const report = planFolderStateV2({
-      envelope: envelope({
-        folders: [{ id: "notes", name: "Archive" }],
-        files: [{
-          id: "file-a",
-          name: "a.md",
-          parentId: "notes",
-          hash: hashB,
-        }],
-        folderAnchors: [folderAnchor("notes", "Notes")],
-        fileAnchors: [fileAnchor("file-a", "Notes/a.md")],
-      }),
-      localFiles: [localFile("Notes/a.md", "c".repeat(64))],
-      localFolders: localFolders("Notes"),
-      localFolderScanComplete: true,
-    });
-
-    expect(report.items).toEqual([expect.objectContaining({
-      type: "move-local",
-      sourcePath: "Notes",
-      targetPath: "Archive",
-      remoteId: "notes",
-    })]);
-    expect(report.counts).toMatchObject({ moveLocal: 1, conflicts: 0 });
-  });
-
-  it("keeps both-sides-moved ahead of a cloud folder move with local child edits", () => {
-    const report = planFolderStateV2({
-      envelope: envelope({
-        folders: [{ id: "notes", name: "Cloud" }],
-        files: [{ id: "file-a", name: "a.md", parentId: "notes" }],
-        folderAnchors: [folderAnchor("notes", "Notes")],
-        fileAnchors: [fileAnchor("file-a", "Notes/a.md")],
-      }),
-      localFiles: [localFile("Archive/a.md", "c".repeat(64))],
-      localFolders: localFolders("Archive"),
-      localFolderScanComplete: true,
-      localMoveHints: [{
-        version: 1,
-        scope,
-        remoteId: "notes",
-        fromPath: "Notes",
-        toPath: "Archive",
-        observedAt: 10,
-      }],
-    });
-
-    expect(report.items).toEqual([expect.objectContaining({
       type: "conflict",
       path: "Notes",
-      reason: "both-sides-moved",
-      remoteId: "notes",
-    })]);
-    expect(report.counts.moveLocal).toBe(0);
-  });
-
-  it("keeps target occupancy ahead of a cloud folder move with local child edits", () => {
-    const report = planFolderStateV2({
-      envelope: envelope({
-        folders: [{ id: "notes", name: "Archive" }],
-        files: [{ id: "file-a", name: "a.md", parentId: "notes" }],
-        folderAnchors: [folderAnchor("notes", "Notes")],
-        fileAnchors: [fileAnchor("file-a", "Notes/a.md")],
-      }),
-      localFiles: [localFile("Notes/a.md", "c".repeat(64))],
-      localFolders: localFolders("Notes", "Archive"),
-      localFolderScanComplete: true,
-    });
-
-    expect(report.items).toEqual([expect.objectContaining({
-      type: "conflict",
-      path: "Notes",
-      reason: "target-occupied",
-      remoteId: "notes",
-    })]);
-    expect(report.counts.moveLocal).toBe(0);
-  });
-
-  it("classifies stable-id folder renames blocked by a same-named object on the lagging side", () => {
-    const allowCaseOnlyFolderRename = true;
-    const remoteFolderOccupant = planFolderStateV2({
-      envelope: envelope({
-        folders: [{ id: "notes", name: "Published" }],
-        folderAnchors: [folderAnchor("notes", "Draft")],
-      }),
-      localFiles: [],
-      localFolders: localFolders("Draft", "Published"),
-      localFolderScanComplete: true,
-      allowCaseOnlyFolderRename,
-    });
-    expect(remoteFolderOccupant.items).toEqual([expect.objectContaining({
-      type: "conflict",
-      path: "Draft",
-      reason: "rename-target-occupied",
-      remoteId: "notes",
-      folderRenameTargetOccupied: {
-        movedBy: "remote",
-        fromPath: "Draft",
-        toPath: "Published",
-        occupantKind: "folder",
-      },
-    })]);
-
-    const remoteFileOccupant = planFolderStateV2({
-      envelope: envelope({
-        folders: [{ id: "notes", name: "Published" }],
-        folderAnchors: [folderAnchor("notes", "Draft")],
-      }),
-      localFiles: [localFile("Published")],
-      localFolders: localFolders("Draft"),
-      localFolderScanComplete: true,
-      allowCaseOnlyFolderRename,
-    });
-    expect(remoteFileOccupant.items).toEqual([expect.objectContaining({
-      type: "conflict",
-      path: "Draft",
-      reason: "rename-target-occupied",
-      folderRenameTargetOccupied: {
-        movedBy: "remote",
-        fromPath: "Draft",
-        toPath: "Published",
-        occupantKind: "file",
-      },
-    })]);
-
-    const localMoveHint = {
-      version: 1 as const,
-      scope,
-      remoteId: "notes",
-      fromPath: "Draft",
-      toPath: "Published",
-      observedAt: 10,
-    };
-    const localFolderOccupant = planFolderStateV2({
-      envelope: envelope({
-        folders: [
-          { id: "notes", name: "Draft" },
-          { id: "blocker", name: "Published" },
-        ],
-        files: [{ id: "file-a", name: "a.md", parentId: "notes" }],
-        folderAnchors: [folderAnchor("notes", "Draft")],
-        fileAnchors: [fileAnchor("file-a", "Draft/a.md")],
-      }),
-      localFiles: [localFile("Published/a.md")],
-      localFolders: localFolders("Published"),
-      localFolderScanComplete: true,
-      allowCaseOnlyFolderRename,
-      localMoveHints: [localMoveHint],
-    });
-    expect(localFolderOccupant.items).toEqual([expect.objectContaining({
-      type: "conflict",
-      path: "Published",
-      reason: "rename-target-occupied",
-      remoteId: "notes",
-      folderRenameTargetOccupied: {
-        movedBy: "local",
-        fromPath: "Draft",
-        toPath: "Published",
-        occupantKind: "folder",
-      },
-    })]);
-
-    const localFileOccupant = planFolderStateV2({
-      envelope: envelope({
-        folders: [{ id: "notes", name: "Draft" }],
-        files: [
-          { id: "file-a", name: "a.md", parentId: "notes" },
-          { id: "blocker", name: "Published", parentId: scope.filesRootId },
-        ],
-        folderAnchors: [folderAnchor("notes", "Draft")],
-        fileAnchors: [fileAnchor("file-a", "Draft/a.md")],
-      }),
-      localFiles: [localFile("Published/a.md")],
-      localFolders: localFolders("Published"),
-      localFolderScanComplete: true,
-      allowCaseOnlyFolderRename,
-      localMoveHints: [localMoveHint],
-    });
-    expect(localFileOccupant.items).toEqual([expect.objectContaining({
-      type: "conflict",
-      path: "Published",
-      reason: "rename-target-occupied",
-      folderRenameTargetOccupied: {
-        movedBy: "local",
-        fromPath: "Draft",
-        toPath: "Published",
-        occupantKind: "file",
-      },
-    })]);
-  });
-
-  it("keeps path-identity target occupancy and the released-only active-forget target untouched", () => {
-    const pathIdentity = planFolderStateV2({
-      envelope: envelope({
-        folders: [{ id: "notes", name: "Published" }],
-        folderAnchors: [folderAnchor("notes", "Draft")],
-      }),
-      localFiles: [],
-      localFolders: localFolders("Draft", "Published"),
-      localFolderScanComplete: true,
-    });
-    expect(pathIdentity.items).toEqual([expect.objectContaining({
-      type: "conflict",
-      path: "Draft",
-      reason: "target-occupied",
-    })]);
-    expect(pathIdentity.items[0]).not.toHaveProperty("folderRenameTargetOccupied");
-
-    const releasedOnly = planFolderStateV2({
-      envelope: envelope({
-        folders: [{ id: "notes", name: "Published" }],
-        files: [{ id: "file-big", name: "big.pdf", parentId: "notes" }],
-        folderAnchors: [folderAnchor("notes", "Draft")],
-        fileAnchors: [fileAnchor("file-big", "Draft/big.pdf")],
-      }),
-      localFiles: [],
-      localFolders: localFolders("Published"),
-      localFolderScanComplete: true,
-      allowCaseOnlyFolderRename: true,
-      cloudOnlyPaths: ["Draft/big.pdf"],
-      cloudOnlyRemoteIds: ["file-big"],
-    });
-    expect(releasedOnly.items).toEqual([expect.objectContaining({
-      type: "conflict",
-      path: "Draft",
-      reason: "target-occupied",
-    })]);
-    expect(releasedOnly.items[0]).not.toHaveProperty("folderRenameTargetOccupied");
-  });
-
-  it("keeps an incomplete destination parent ahead of a cloud folder move with local child edits", () => {
-    const report = planFolderStateV2({
-      envelope: envelope({
-        folders: [
-          { id: "folder-parent", name: "Parent" },
-          { id: "notes", name: "Archive", parentId: "folder-parent" },
-        ],
-        files: [{ id: "file-a", name: "a.md", parentId: "notes" }],
-        folderAnchors: [folderAnchor("notes", "Notes")],
-        fileAnchors: [fileAnchor("file-a", "Notes/a.md")],
-      }),
-      localFiles: [localFile("Notes/a.md", "c".repeat(64))],
-      localFolders: localFolders("Notes"),
-      localFolderScanComplete: true,
-      includeFolderPath: (path) => path !== "Parent",
-    });
-
-    expect(report.items).toEqual([expect.objectContaining({
-      type: "conflict",
-      path: "Notes",
-      reason: "parent-chain-incomplete",
+      reason: "local-subtree-changed",
       remoteId: "notes",
     })]);
     expect(report.counts.moveLocal).toBe(0);

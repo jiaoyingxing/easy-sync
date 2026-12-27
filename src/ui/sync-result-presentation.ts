@@ -3,11 +3,7 @@ import {
   type SyncResult,
 } from "../sync/sync-executor";
 import type { FileProgress } from "../sync/sync-progress";
-import type {
-  PendingIssue,
-  SyncHistoryEntry,
-  SyncHistoryStatus,
-} from "../sync/state-manager";
+import type { SyncHistoryEntry, SyncHistoryStatus } from "../sync/state-manager";
 import { SyncActionType, type SyncRunFacts } from "../sync/types";
 import type { LocaleStrings } from "../i18n/types";
 import en from "../i18n/en";
@@ -167,77 +163,6 @@ export function isSyncResultFullyComplete(result: SyncResult): boolean {
     && result.errors === 0
     && result.conflicts === 0
     && result.deferred === 0;
-}
-
-/**
- * A finished visible sync with residual deferrals is not healthy even when the
- * latest pending decisions were later resolved. `lastSyncTime` only names the
- * last healthy sync, so it cannot make these rows green. A conflicts-only
- * partial row without residual deferrals still releases its old pause through
- * the ordinary settled-decision path.
- */
-export function hasUnresolvedVisibleDeferrals(
-  entry: Pick<SyncHistoryEntry, "status" | "deferred"> | null | undefined,
-): boolean {
-  return entry !== null
-    && entry !== undefined
-    && entry.status !== "success"
-    && entry.status !== "retry-pending"
-    && (entry.deferred ?? 0) > 0;
-}
-
-/**
- * Whether a pending-issue row is only bookkeeping for an auto-retried deferral
- * rather than a user decision or an unrecoverable failure.
- *
- * Deliberately narrow: the download-version-race row
- * (`transfer-remote-moving`, download action) that has not been converted into
- * a breaker back-off. It has no user exit (`pendingIssueExitKind` returns null)
- * and is classified as `retryable-external` by
- * `resolvePendingIssueDisposition`; the executor keeps the row so its breaker
- * bookkeeping can accumulate across rounds. Counting it as "需要处理" makes a
- * residual deferred visible sync look like actionable failures and hides the
- * honest 部分完成 state. Breaker rows (`RetryLater` / `breakerDeferral`) and
- * other retryable rows (`transfer-network`) keep their existing pending
- * treatment: a breaker round must not fall through to a green "已同步".
- */
-export function isDeferredBookkeepingPendingIssue(
-  issue: Pick<PendingIssue, "issueCode">
-    & Partial<Pick<PendingIssue, "actionType" | "breakerDeferral">>
-    | null
-    | undefined,
-): boolean {
-  return issue?.issueCode === "transfer-remote-moving"
-    && issue.actionType === SyncActionType.Download
-    && issue.breakerDeferral !== true;
-}
-
-/**
- * Recovery-only history rows are written when the mutation ledger settles;
- * they are not a user-visible sync round. `createMutationRecoveryHistoryEntry`
- * gives them the `mutation-recovery-` id and `addSyncHistory` prepends them
- * like any other row, so `syncHistory[0]` can be newer than the latest
- * ordinary visible sync.
- */
-export function isRecoveryOnlySyncHistoryEntry(
-  entry: Pick<SyncHistoryEntry, "id"> | null | undefined,
-): boolean {
-  return typeof entry?.id === "string"
-    && entry.id.startsWith("mutation-recovery-");
-}
-
-/** Latest ordinary (user-visible) sync entry, skipping recovery-only rows. */
-export function latestVisibleSyncHistoryEntry(
-  history: readonly SyncHistoryEntry[] | null | undefined,
-): SyncHistoryEntry | undefined {
-  return history?.find((entry) => !isRecoveryOnlySyncHistoryEntry(entry));
-}
-
-/** `hasUnresolvedVisibleDeferrals` against the latest ordinary visible sync. */
-export function hasUnresolvedVisibleDeferralsInHistory(
-  history: readonly SyncHistoryEntry[] | null | undefined,
-): boolean {
-  return hasUnresolvedVisibleDeferrals(latestVisibleSyncHistoryEntry(history));
 }
 
 export function resolveSyncHistoryStatus(

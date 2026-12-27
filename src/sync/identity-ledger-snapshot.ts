@@ -9,7 +9,6 @@
  * itself; the executor cross-checks the current local/remote observations
  * before turning a change into a remote-identity relocation for the planner.
  */
-import { isRecord } from "../obsidian-compat";
 import type { SyncScope } from "./types";
 
 export interface IdentityLedgerSnapshotV1 {
@@ -71,4 +70,8 @@ function isVaultPath(path: string): boolean {
       && segment !== "."
       && segment !== ".."
       && ![...segment].some((char) => char.charCodeAt(0) < 0x20));
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

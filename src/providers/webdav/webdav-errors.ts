@@ -49,22 +49,43 @@ export function isWebDavCollectionExistsStatus(status: number): boolean {
   return status === 201 || status === 204 || status === 405;
 }
 
+/** 坚果云等 WebDAV 服务的临时封禁体：状态仍是 503，但语义是限流。 */
+const BLOCKED_TEMPORARILY_BODY_PATTERN =
+  /BlockedTemporarily|Too many requests are received recently/i;
+
+/**
+ * 503 限流体通常不带 `Retry-After`。坚果云免费版是 600 次/30 分钟，
+ * 这里用 30 分钟作为保守冷却；有 `Retry-After` 时仍以响应头为准。
+ */
+const BLOCKED_TEMPORARILY_DEFAULT_RETRY_AFTER_SECONDS = 30 * 60;
+
+function isBlockedTemporarilyResponse(
+  status: number,
+  bodyText: string | undefined,
+): boolean {
+  return status === 503
+    && typeof bodyText === "string"
+    && BLOCKED_TEMPORARILY_BODY_PATTERN.test(bodyText);
+}
+
 /** 分类一个 HTTP 状态；0 表示传输层失败／超时。 */
 export function classifyWebDavResponse(
   input: WebDavErrorResponseInput,
 ): WebDavErrorClassification {
   const status = Number.isFinite(input.status) ? input.status : 0;
-  const code = webDavErrorCode(status);
+  const blockedTemporarily = isBlockedTemporarilyResponse(status, input.bodyText);
+  const code = blockedTemporarily
+    ? "webdav-blocked-temporarily"
+    : webDavErrorCode(status);
   const parsedRetryAfter = parseWebDavRetryAfter(
     headerValue(input.headers, "retry-after"),
     input.now ?? new Date(),
   );
-  const retryAfterSeconds = parsedRetryAfter;
-  const mapped = statusType(status);
-  // 503 带 Retry-After 是服务器给出的等待指令，应尊重（短等待内联，长等待
-  // 交给引擎）。分类只按 HTTP 状态与标准响应头，不按服务器身份或响应体指纹。
+  const retryAfterSeconds = blockedTemporarily && parsedRetryAfter === null
+    ? BLOCKED_TEMPORARILY_DEFAULT_RETRY_AFTER_SECONDS
+    : parsedRetryAfter;
+  const mapped = blockedTemporarily ? RemoteErrorType.RateLimited : statusType(status);
   const retry = mapped === RemoteErrorType.RateLimited
-    || (status === 503 && parsedRetryAfter !== null)
     ? "respect-retry-after"
     : status === 0 || status === 408 || status === 423 || status >= 500
       ? "backoff"
@@ -118,9 +139,18 @@ export function parseWebDavRetryAfter(value: string | null | undefined, now: Dat
  */
 const WEBDAV_UPLOAD_RETRY_DELAYS_MS = [400, 1_200] as const;
 
+/**
+ * A server-supplied `Retry-After` is authoritative, but an upload must not
+ * hold one file's slot for minutes: the engine's upload pool already pauses
+ * the whole direction for rate limits, so this cap only guards a stray
+ * `Retry-After` attached to a plain 5xx.
+ */
+const WEBDAV_UPLOAD_RETRY_AFTER_CAP_MS = 30_000;
+
 /** 507 (quota) and 501 (unsupported method) are permanent for this write. */
 function isRetryableWebDavUploadStatus(status: number): boolean {
-  return status !== 429 && isWebDavTransientStatus(status);
+  if (status === 0 || status === 408 || status === 423) return true;
+  return status >= 500 && status !== 501 && status !== 507;
 }
 
 /**
@@ -201,12 +231,9 @@ export function webDavRequestRetryDelayMs(
  * Retried: transport failure/timeout (0/408), the transient operation lock
  * (423), and plain 5xx (500/502/503/530/…). Never retried: 401/403/404/405/
  * 409/412/416 (permission, path, precondition and method faults), 501/507,
- * and rate limits (429/509) — they must reach the engine's upload pool, which
- * pauses the whole direction for `Retry-After` and halves concurrency instead
- * of burning one file's slot. 503 is plain server pressure: classified as
- * ServerError and retried by schedule. A short `Retry-After` is honored
- * inline like reads; a long one (>5s) is handed to the engine instead of
- * holding one upload slot (2026-12-26.04 轻量档访问节奏).
+ * and rate limits — 429/509 and Nutstore's BlockedTemporarily response must
+ * reach the engine's upload pool, which pauses the whole direction for
+ * `Retry-After` and halves concurrency instead of burning one file's slot.
  */
 export function webDavUploadRetryDelayMs(
   error: unknown,
@@ -221,18 +248,15 @@ export function webDavUploadRetryDelayMs(
   ) return null;
   const scheduleDelayMs = WEBDAV_UPLOAD_RETRY_DELAYS_MS[attempt];
   if (scheduleDelayMs === undefined) return null;
-  const retryAfterSeconds = error.retryAfterSeconds;
-  if (
-    retryAfterSeconds !== null
-    && Number.isFinite(retryAfterSeconds)
-    && retryAfterSeconds > 0
-  ) {
-    // 与读方向同一口径：短 Retry-After 就地等；超过 5 秒交引擎按该头
-    // 暂停整个方向，不占住一个上传槽。
-    if (retryAfterSeconds > WEBDAV_REQUEST_RETRY_AFTER_CAP_SECONDS) return null;
-    return Math.max(scheduleDelayMs, retryAfterSeconds * 1_000);
-  }
-  return scheduleDelayMs;
+  const retryAfterMs = error.retryAfterSeconds !== null
+    && Number.isFinite(error.retryAfterSeconds)
+    && error.retryAfterSeconds > 0
+    ? error.retryAfterSeconds * 1_000
+    : 0;
+  return Math.min(
+    Math.max(scheduleDelayMs, retryAfterMs),
+    WEBDAV_UPLOAD_RETRY_AFTER_CAP_MS,
+  );
 }
 
 /**

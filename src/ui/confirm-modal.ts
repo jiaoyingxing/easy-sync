@@ -75,6 +75,7 @@ export class ConfirmModal extends EasySyncModal<boolean> {
     private title: string,
     private confirmLabel: string,
     private cancelLabel: string,
+    private t: I18nFn,
     private options?: {
       message?: string;
       /** Additional plain paragraphs after `message` (one per line). Used when

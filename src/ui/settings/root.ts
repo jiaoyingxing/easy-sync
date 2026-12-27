@@ -127,8 +127,8 @@ export function buildSettingDefinitions(
   const rows: SettingDefinitionPage[] = [
     buildScopePage(t, plugin, host),
     buildAutoSyncPage(t, plugin, host),
-    buildDisplayPage(t, host),
-    buildAboutPage(t, plugin),
+    buildDisplayPage(t, plugin, host),
+    buildAboutPage(t, plugin, onStateChanged),
     buildMaintenancePage(t, plugin, host),
   ];
   const excludedCount = plugin.excludedFolders.length;

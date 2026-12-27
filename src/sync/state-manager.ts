@@ -24,7 +24,6 @@ import {
   getConfigDir, hostPlatformFacts, isEasySyncSelfSyncFilePath,
   isRecord,
   isStringRecord,
-  yieldToHost,
   type TimeoutHandle,
 } from "../obsidian-compat";
 import {
@@ -43,8 +42,6 @@ import {
   type RuntimeCleanupRoot,
 } from "./local-storage-cleanup";
 import { PLAN_REASON } from "./plan-reason";
-import { AnchorPathLookup } from "./anchor-path-lookup";
-import { insertHintSortedByRemoteId, LocalHintWriteBatcher } from "./local-hint-batch";
 import { queueWaitObservation } from "./queue-wait-observation";
 import type { TransferRateFactsV1 } from "./transfer-rate";
 import {
@@ -72,7 +69,6 @@ import {
 import {
   attachBaseAncestorHashesV2,
   projectStatePathViewV2,
-  remoteIndexNodesEqualV2,
   removeBaseStateEnvelopeV2,
   replaceBaseStateEnvelopeV2,
   replaceRemoteStateEnvelopeV2,
@@ -120,7 +116,6 @@ import {
   type ConvergedFolderAnchorSpellingV2,
 } from "./folder-anchor-spelling-convergence";
 import {
-  collectPathOnlyFileAnchorRemovalCandidatesV2,
   convergePathOnlyFileAnchorsV2,
 } from "./path-only-anchor-convergence";
 import {
@@ -128,14 +123,12 @@ import {
 } from "./dead-file-anchor-collision";
 import { convergeReleasedFileAnchorPathsV2 } from "./identity-rename-v2";
 import {
-  convergeDeadFolderFactsAsyncV2,
   convergeDeadFolderFactsV2,
 } from "./dead-folder-convergence";
 import {
   convergeSamePathFolderFusionsV2,
 } from "./same-path-folder-fusion";
 import {
-  convergeSamePathFolderReplacementsAsyncV2,
   convergeSamePathFolderReplacementsV2,
 } from "./same-path-folder-replacement";
 import {
@@ -211,12 +204,9 @@ import {
 } from "./retained-empty-collections";
 import {
   createEmptyPendingPathIdentityFolderMoves,
-  normalizePathIdentityFolderMoveNotBefore,
-  normalizePathIdentityFolderMoveMembers,
   normalizePendingPathIdentityFolderMoves,
   pendingPathIdentityFolderMoveKey,
   readPendingPathIdentityFolderMoves,
-  type PathIdentityFolderMoveMemberV1,
   type PendingPathIdentityFolderMoveV1,
   type PendingPathIdentityFolderMovesV1,
 } from "./pending-path-identity-folder-moves";
@@ -594,7 +584,7 @@ import {
   SyncActionType,
   planDigest,
   sameCanonicalPlanIdentityV2,
-  sameSyncScope, type FolderRenameTargetOccupiedIssueCodeV1,
+  sameSyncScope,
 } from "./types";
 import { BaseContentCache, isTextFile } from "./base-content-cache";
 import {
@@ -1092,7 +1082,7 @@ export interface PendingIssue {
     | "local-rename-evidence-conflict"
     | "local-subtree-changed"
     | "remote-subtree-changed"
-    | "target-occupied" | FolderRenameTargetOccupiedIssueCodeV1
+    | "target-occupied"
     | "parent-chain-incomplete"
     | "scope-crossing"
     | "transfer-network"
@@ -1425,19 +1415,9 @@ interface V2CommitOptions {
   /** The returned envelope provably changed content facts, not only
    *  bookkeeping fields. Builders set this while they run. */
   contentFactsChanged?: boolean;
-  /** Cheap builder-specific classifier for content-fact equality; when it
-   *  answers true/false the whole-envelope canonical comparison is skipped.
-   *  Returning undefined keeps the canonical fallback. */
-  classifyContentFacts?: (
-    previous: SyncStateEnvelopeV2,
-    candidate: SyncStateEnvelopeV2,
-  ) => boolean;
 }
 
 export class StateManager {
-  private hintCommitBatcher = new LocalHintWriteBatcher<PluginData, boolean>(
-    (build) => this.commitPluginData(build),
-  );
   private data: PluginData;
   private pluginDataCommitQueue: Promise<void> = Promise.resolve();
   /** True when the last `prepareSyncScopeExpansion` observed a device-local
@@ -1486,14 +1466,15 @@ export class StateManager {
    *  later pages append one line instead of rewriting the whole list. */
   private remoteEnumJournalReady = new Set<string>();
   private v2Envelope: SyncStateEnvelopeV2 | null = null;
-  /** Lazily built `NFC(lastPath) -> first committed anchor` lookups; the
-   *  committed envelope is replaced as a whole and is the generation marker. */
-  private readonly fileAnchorLookup = new AnchorPathLookup<SyncAnchorV2>(
-    (envelope) => (envelope as SyncStateEnvelopeV2).anchors.byAnchorId,
-  );
-  private readonly folderAnchorLookup = new AnchorPathLookup<FolderAnchorV2>(
-    (envelope) => (envelope as SyncStateEnvelopeV2).folderAnchors?.byAnchorId,
-  );
+  /** Lazily built `NFC(lastPath) -> first committed anchor` lookup for the
+   *  current envelope. The four read-only path-fact accessors below used to
+   *  scan and NFC-normalize every anchor per call; a reviewed delete wave calls
+   *  them once per file, which made a large wave O(files × anchors). The
+   *  envelope is replaced as a whole, so identity is the generation marker. */
+  private anchorPathLookup: {
+    envelope: SyncStateEnvelopeV2;
+    byPath: Map<string, SyncAnchorV2>;
+  } | null = null;
   private v2PathView: StatePathViewV2 | null = null;
   /** Exact-path lookup for the cached path view's base entries. `getBaseEntry`
    *  is called per decision/evidence row and per changed base entry; scanning
@@ -2183,7 +2164,7 @@ export class StateManager {
     await this.v2IndexedDbStore?.close();
     await this.remoteScopeRecoveryEvidenceStore?.close();
     this.v2Envelope = null;
-    this.fileAnchorLookup.reset(); this.folderAnchorLookup.reset();
+    this.anchorPathLookup = null;
     this.v2PathView = null;
     this.baseEntryLookup = null;
     this.v2Store = null;
@@ -4120,7 +4101,7 @@ export class StateManager {
     contentFactChanged = true,
   ): void {
     this.v2Envelope = envelope;
-    this.fileAnchorLookup.reset(); this.folderAnchorLookup.reset();
+    this.anchorPathLookup = null;
     this.v2PathView = null;
     this.baseEntryLookup = null;
     if (contentFactChanged || this.lastContentFactCommitSeq === null) {
@@ -4509,7 +4490,7 @@ export class StateManager {
       } else {
         await active.close().catch(() => undefined);
         this.v2Envelope = null;
-        this.fileAnchorLookup.reset(); this.folderAnchorLookup.reset();
+        this.anchorPathLookup = null;
         this.v2PathView = null;
         this.baseEntryLookup = null;
         throw error;
@@ -4523,7 +4504,7 @@ export class StateManager {
     ) {
       await active.close();
       this.v2Envelope = null;
-      this.fileAnchorLookup.reset(); this.folderAnchorLookup.reset();
+      this.anchorPathLookup = null;
       this.v2PathView = null;
       this.baseEntryLookup = null;
       throw new Error(
@@ -4554,7 +4535,7 @@ export class StateManager {
       return reread;
     }
     this.v2Envelope = null;
-    this.fileAnchorLookup.reset(); this.folderAnchorLookup.reset();
+    this.anchorPathLookup = null;
     this.v2PathView = null;
     this.baseEntryLookup = null;
     throw new Error(changedMessage);
@@ -4760,14 +4741,10 @@ export class StateManager {
       // bookkeeping fields); in that case the canonical whole-envelope
       // comparison would always answer "changed" and can be skipped.
       const contentFactsProven = options.contentFactsChanged === true;
-      const classifiedContentFacts = contentFactsProven
-        ? undefined
-        : options.classifyContentFacts?.(this.v2Envelope, candidate);
       const contentFactChanged =
         contentFactsProven
-          || (classifiedContentFacts
-            ?? (contentFactsCanonicalJson(this.v2Envelope)
-              !== contentFactsCanonicalJson(candidate)));
+          || contentFactsCanonicalJson(this.v2Envelope)
+            !== contentFactsCanonicalJson(candidate);
       const canonicalizeFinishedAt = probeOn ? performance.now() : 0;
       if (breakdown) {
         breakdown.canonicalMs += performance.now() - breakdownCanonicalStartedAt;
@@ -4795,8 +4772,7 @@ export class StateManager {
           // True when the builder proved the change, i.e. this commit paid zero
           // whole-envelope canonicalizations instead of two. The probe must
           // stay measurement-only: nothing reads this back.
-          wholeEnvelopeComparisonSkipped:
-            contentFactsProven || classifiedContentFacts !== undefined,
+          wholeEnvelopeComparisonSkipped: contentFactsProven,
         });
       }
       changed = true;
@@ -5958,9 +5934,7 @@ export class StateManager {
   async recordPendingPathIdentityFolderMove(input: {
     sourcePath: string;
     targetPath: string;
-    members?: readonly PathIdentityFolderMoveMemberV1[];
     observedAt?: number;
-    notBefore?: number | null;
   }): Promise<boolean> {
     if (
       this.v2StateLoadBlock
@@ -5969,48 +5943,23 @@ export class StateManager {
       || !input.targetPath
       || input.sourcePath === input.targetPath
     ) return false;
-    const providedMembers = normalizePathIdentityFolderMoveMembers(
-      input.members,
-      input.sourcePath,
-      input.targetPath,
-    );
-    if (providedMembers === null) return false;
-    // `null` is the explicit "clear the wait" instruction; only a present,
-    // non-null but invalid value refuses the write.
-    const clearNotBefore = input.notBefore === null;
-    const providedNotBefore = clearNotBefore
-      ? null
-      : normalizePathIdentityFolderMoveNotBefore(input.notBefore);
-    if (providedNotBefore === null && !clearNotBefore) return false;
     const sourceKey = input.sourcePath.normalize("NFC");
     const anchored = Object.values(
       this.v2Envelope.folderAnchors.byAnchorId,
     ).some((anchor) => anchor.lastPath.normalize("NFC") === sourceKey);
     if (!anchored) return false;
     const scope = { ...this.v2Envelope.scope };
-    const key = pendingPathIdentityFolderMoveKey(scope, input.sourcePath);
+    const entry: PendingPathIdentityFolderMoveV1 = {
+      version: 1,
+      scope,
+      sourcePath: input.sourcePath,
+      targetPath: input.targetPath,
+      observedAt: input.observedAt ?? Date.now(),
+    };
+    const key = pendingPathIdentityFolderMoveKey(scope, entry.sourcePath);
     await this.commitPluginData((current) => {
       const family = current[KEY_PENDING_PATH_IDENTITY_FOLDER_MOVES]
         ?? createEmptyPendingPathIdentityFolderMoves();
-      // A continuation re-record without a snapshot must not erase the
-      // original members; only the first accepted plan supplies them.
-      const existing = family.entries.find((candidate) =>
-        pendingPathIdentityFolderMoveKey(candidate.scope, candidate.sourcePath)
-          === key);
-      const members = providedMembers ?? existing?.members;
-      // undefined keeps the existing wait; null explicitly clears it.
-      const notBefore = providedNotBefore === undefined
-        ? existing?.notBefore
-        : providedNotBefore ?? undefined;
-      const entry: PendingPathIdentityFolderMoveV1 = {
-        version: 1,
-        scope,
-        sourcePath: input.sourcePath,
-        targetPath: input.targetPath,
-        observedAt: input.observedAt ?? Date.now(),
-        ...(members ? { members } : {}),
-        ...(notBefore !== undefined ? { notBefore } : {}),
-      };
       const next = normalizePendingPathIdentityFolderMoves([
         ...family.entries.filter((candidate) =>
           pendingPathIdentityFolderMoveKey(candidate.scope, candidate.sourcePath)
@@ -6211,50 +6160,49 @@ export class StateManager {
     toPath: string,
     observedAt = Date.now(),
   ): Promise<boolean> {
-    const envelope = this.v2Envelope;
     if (
       this.v2StateLoadBlock
-      || !envelope?.folderAnchors
+      || !this.v2Envelope?.folderAnchors
       || !isVaultRelativeMutationPath(fromPath)
       || !isVaultRelativeMutationPath(toPath)
       || normalizeFolderIdentityPath(fromPath) === normalizeFolderIdentityPath(toPath)
     ) return false;
 
-    return this.hintCommitBatcher.queue((current) => {
-      const directAnchor = this.folderAnchorLookup.at(envelope, fromPath);
-      const chained = directAnchor
-        ? undefined
-        : current[KEY_LOCAL_FOLDER_MOVE_HINTS].find(
-          (hint) => sameSyncScope(hint.scope, envelope.scope)
-            && hint.toPath.normalize("NFC") === fromPath.normalize("NFC"),
-        );
-      const remoteId = directAnchor?.remoteId ?? chained?.remoteId;
-      if (!remoteId) return { next: current, result: false };
-      const originalFrom = chained?.fromPath ?? fromPath;
+    const directAnchor = Object.values(this.v2Envelope.folderAnchors.byAnchorId).find(
+      (anchor) => anchor.lastPath.normalize("NFC") === fromPath.normalize("NFC"),
+    );
+    const chained = this.data[KEY_LOCAL_FOLDER_MOVE_HINTS].find(
+      (hint) => sameSyncScope(hint.scope, this.v2Envelope!.scope)
+        && hint.toPath.normalize("NFC") === fromPath.normalize("NFC"),
+    );
+    const remoteId = directAnchor?.remoteId ?? chained?.remoteId;
+    if (!remoteId) return false;
+    const originalFrom = chained?.fromPath ?? fromPath;
+
+    await this.commitPluginData((current) => {
       const retained = current[KEY_LOCAL_FOLDER_MOVE_HINTS].filter(
         (hint) => hint.remoteId !== remoteId,
       );
       if (normalizeFolderIdentityPath(originalFrom) === normalizeFolderIdentityPath(toPath)) {
         return retained.length === current[KEY_LOCAL_FOLDER_MOVE_HINTS].length
-          ? { next: current, result: true }
-          : { next: { ...current, [KEY_LOCAL_FOLDER_MOVE_HINTS]: retained }, result: true };
+          ? current
+          : { ...current, [KEY_LOCAL_FOLDER_MOVE_HINTS]: retained };
       }
       const next: LocalFolderMoveHintV1 = {
         version: 1,
-        scope: { ...envelope.scope },
+        scope: { ...this.v2Envelope!.scope },
         remoteId,
         fromPath: originalFrom,
         toPath,
         observedAt,
       };
       return {
-        next: {
-          ...current,
-          [KEY_LOCAL_FOLDER_MOVE_HINTS]: insertHintSortedByRemoteId(retained, next),
-        },
-        result: true,
+        ...current,
+        [KEY_LOCAL_FOLDER_MOVE_HINTS]: [...retained, next]
+          .sort((left, right) => left.remoteId.localeCompare(right.remoteId)),
       };
     });
+    return true;
   }
 
   /**
@@ -6270,34 +6218,35 @@ export class StateManager {
     path: string,
     observedAt = Date.now(),
   ): Promise<boolean> {
-    const envelope = this.v2Envelope;
     if (
       this.v2StateLoadBlock
-      || !envelope?.folderAnchors
+      || !this.v2Envelope?.folderAnchors
       || !isVaultRelativeMutationPath(path)
     ) return false;
 
-    return this.hintCommitBatcher.queue((current) => {
-      const anchor = this.folderAnchorLookup.at(envelope, path);
-      if (!anchor?.remoteId) return { next: current, result: false };
+    const anchor = Object.values(this.v2Envelope.folderAnchors.byAnchorId).find(
+      (candidate) => candidate.lastPath.normalize("NFC") === path.normalize("NFC"),
+    );
+    if (!anchor?.remoteId) return false;
+
+    await this.commitPluginData((current) => {
       const retained = current[KEY_LOCAL_FOLDER_DELETE_HINTS].filter(
         (hint) => hint.remoteId !== anchor.remoteId,
       );
       const next: LocalFolderDeleteHintV1 = {
         version: 1,
-        scope: { ...envelope.scope },
+        scope: { ...this.v2Envelope!.scope },
         remoteId: anchor.remoteId,
         path,
         observedAt,
       };
       return {
-        next: {
-          ...current,
-          [KEY_LOCAL_FOLDER_DELETE_HINTS]: insertHintSortedByRemoteId(retained, next),
-        },
-        result: true,
+        ...current,
+        [KEY_LOCAL_FOLDER_DELETE_HINTS]: [...retained, next]
+          .sort((left, right) => left.remoteId.localeCompare(right.remoteId)),
       };
     });
+    return true;
   }
 
   /**
@@ -6314,52 +6263,50 @@ export class StateManager {
     toPath: string,
     observedAt = Date.now(),
   ): Promise<boolean> {
-    const envelope = this.v2Envelope;
     if (
       this.v2StateLoadBlock
-      || !envelope?.anchors
+      || !this.v2Envelope?.anchors
       || !isVaultRelativeMutationPath(fromPath)
       || !isVaultRelativeMutationPath(toPath)
       || normalizeFolderIdentityPath(fromPath)
         === normalizeFolderIdentityPath(toPath)
     ) return false;
 
-    return this.hintCommitBatcher.queue((current) => {
-      const directAnchor = this.fileAnchorLookup.at(envelope, fromPath);
-      const chained = directAnchor
-        ? undefined
-        : current[KEY_LOCAL_FILE_MOVE_HINTS].find(
-          (hint) => sameSyncScope(hint.scope, envelope.scope)
-            && hint.toPath.normalize("NFC") === fromPath.normalize("NFC"),
-        );
-      const remoteId = directAnchor?.remoteId ?? chained?.remoteId;
-      if (!remoteId) return { next: current, result: false };
-      const originalFrom = chained?.fromPath ?? fromPath;
+    const directAnchor = Object.values(this.v2Envelope.anchors.byAnchorId).find(
+      (anchor) => anchor.lastPath.normalize("NFC") === fromPath.normalize("NFC"),
+    );
+    const chained = this.data[KEY_LOCAL_FILE_MOVE_HINTS].find(
+      (hint) => sameSyncScope(hint.scope, this.v2Envelope!.scope)
+        && hint.toPath.normalize("NFC") === fromPath.normalize("NFC"),
+    );
+    const remoteId = directAnchor?.remoteId ?? chained?.remoteId;
+    if (!remoteId) return false;
+    const originalFrom = chained?.fromPath ?? fromPath;
 
+    await this.commitPluginData((current) => {
       const retained = current[KEY_LOCAL_FILE_MOVE_HINTS].filter(
         (hint) => hint.remoteId !== remoteId,
       );
       if (normalizeFolderIdentityPath(originalFrom) === normalizeFolderIdentityPath(toPath)) {
         return retained.length === current[KEY_LOCAL_FILE_MOVE_HINTS].length
-          ? { next: current, result: true }
-          : { next: { ...current, [KEY_LOCAL_FILE_MOVE_HINTS]: retained }, result: true };
+          ? current
+          : { ...current, [KEY_LOCAL_FILE_MOVE_HINTS]: retained };
       }
       const next: LocalFolderMoveHintV1 = {
         version: 1,
-        scope: { ...envelope.scope },
+        scope: { ...this.v2Envelope!.scope },
         remoteId,
         fromPath: originalFrom,
         toPath,
         observedAt,
       };
       return {
-        next: {
-          ...current,
-          [KEY_LOCAL_FILE_MOVE_HINTS]: insertHintSortedByRemoteId(retained, next),
-        },
-        result: true,
+        ...current,
+        [KEY_LOCAL_FILE_MOVE_HINTS]: [...retained, next]
+          .sort((left, right) => left.remoteId.localeCompare(right.remoteId)),
       };
     });
+    return true;
   }
 
   /**
@@ -8991,76 +8938,18 @@ export class StateManager {
     deltaLink: string | null,
     scope: SyncScope | null = null,
     folders: RemoteFolderEntry[] = [],
-    options: {
-      bindPathOnlyAnchorsFromRemovedRemote?: boolean;
-      /** Provider-side live check for only the candidate old ids. Any id not
-       *  returned as absent stays unbound. */
-      confirmAbsentRemoteIds?: (
-        remoteIds: readonly string[],
-      ) => Promise<ReadonlySet<string>>;
-    } = {},
   ): Promise<void> {
-    const current = this.v2Envelope;
-    if (!current) {
+    if (!this.v2Envelope) {
       throw new Error("Remote state replacement requires an active V2 state controller");
     }
     if (!scope) throw new Error("V2 remote state requires a complete sync scope");
-    let confirmedAbsentRemoteIds: ReadonlySet<string> | undefined;
-    if (options.bindPathOnlyAnchorsFromRemovedRemote === true) {
-      const projection = projectStatePathViewV2(current);
-      const candidates = collectPathOnlyFileAnchorRemovalCandidatesV2({
-        anchors: current.anchors.byAnchorId,
-        previousRemoteEntries: projection.remoteEntries,
-        nextRemoteEntries: entries,
-        nextRemoteFolderPaths: folders.map((folder) => folder.path),
-        nextRemoteFolderIds: folders.map((folder) => folder.driveId),
-        folderAnchors: Object.values(current.folderAnchors?.byAnchorId ?? {}),
-      });
-      const remoteIds = [
-        ...new Set(candidates.map((candidate) => candidate.remoteId)),
-      ];
-      confirmedAbsentRemoteIds = new Set<string>();
-      if (remoteIds.length > 0 && options.confirmAbsentRemoteIds) {
-        try {
-          const confirmed = await options.confirmAbsentRemoteIds(remoteIds);
-          // Only the candidate ids requested above may be accepted as proven
-          // absent; an unexpected extra id cannot widen the binding set.
-          confirmedAbsentRemoteIds = new Set(
-            remoteIds.filter((remoteId) => confirmed.has(remoteId)),
-          );
-        } catch (error) {
-          this.plugin.diag?.warn(
-            "state",
-            "path-only anchor removal live check failed — leaving candidate remote ids unbound",
-            { candidates: remoteIds.length, error: describeError(error), mutations: 0 },
-          );
-        }
-      }
-    }
-    await this.commitV2State((latest) =>
-      replaceRemoteStateEnvelopeV2(latest, {
+    await this.commitV2State((current) =>
+      replaceRemoteStateEnvelopeV2(current, {
         entries,
         folders,
         deltaLink,
         scope,
-        ...(options.bindPathOnlyAnchorsFromRemovedRemote === true
-          ? {
-              bindPathOnlyAnchorsFromRemovedRemote: true,
-              confirmedAbsentRemoteIds: confirmedAbsentRemoteIds ?? new Set<string>(),
-            }
-          : {}),
       }),
-      {
-        classifyContentFacts: (previous, candidate) =>
-          previous.remoteIndex.schemaVersion
-            !== candidate.remoteIndex.schemaVersion
-          || candidate.anchors !== previous.anchors
-          || candidate.folderAnchors !== previous.folderAnchors
-          || !remoteIndexNodesEqualV2(
-            previous.remoteIndex,
-            candidate.remoteIndex,
-          ),
-      },
     );
   }
 
@@ -10350,18 +10239,7 @@ export class StateManager {
           : {}),
         committedAt,
       });
-    const preview = await convergeSamePathFolderReplacementsAsyncV2({
-      envelope,
-      localFiles: input.localFiles,
-      localFolders: input.localFolders,
-      localFolderScanComplete: input.localFolderScanComplete,
-      includeFilePath: input.includeFilePath,
-      includeFolderPath: input.includeFolderPath,
-      ...(input.preserveFolderPath
-        ? { preserveFolderPath: input.preserveFolderPath }
-        : {}),
-      committedAt,
-    }, yieldToHost);
+    const preview = converge(envelope);
     if (preview.status === "rejected") {
       return {
         status: "blocked",
@@ -10595,17 +10473,7 @@ export class StateManager {
         preserveFolderPath: preserveReleasedOrCaller,
         committedAt,
       });
-    const preview = await convergeDeadFolderFactsAsyncV2({
-      envelope,
-      issuePaths: input.issuePaths,
-      localFiles: input.localFiles,
-      localFolders: input.localFolders,
-      localFolderScanComplete: input.localFolderScanComplete,
-      includeFilePath: input.includeFilePath,
-      includeFolderPath: input.includeFolderPath,
-      preserveFolderPath: preserveReleasedOrCaller,
-      committedAt,
-    }, yieldToHost);
+    const preview = converge(envelope);
     if (preview.status === "rejected") {
       return { status: "blocked", ...empty, reason: preview.reason };
     }
@@ -13414,11 +13282,22 @@ export class StateManager {
 
   /** First committed anchor whose NFC path equals the requested path, with
    *  the same first-match semantics as the old per-call `Object.values(...)
-   *  .find(...)`. */
+   *  .find(...)`. The lookup is built once per envelope generation: a
+   *  reviewed delete wave asks per file, and rescanning every anchor each time
+   *  made a large wave O(files × anchors) host CPU. */
   private committedAnchorAtPath(path: string): SyncAnchorV2 | undefined {
     const envelope = this.v2Envelope;
     if (!envelope) return undefined;
-    return this.fileAnchorLookup.at(envelope, path);
+    if (this.anchorPathLookup?.envelope !== envelope) {
+      const byPath = new Map<string, SyncAnchorV2>();
+      for (const anchor of Object.values(envelope.anchors.byAnchorId)) {
+        const key = anchor.lastPath.normalize("NFC");
+        // First match wins, exactly like `Object.values(...).find(...)`.
+        if (!byPath.has(key)) byPath.set(key, anchor);
+      }
+      this.anchorPathLookup = { envelope, byPath };
+    }
+    return this.anchorPathLookup.byPath.get(path.normalize("NFC"));
   }
 
   /**

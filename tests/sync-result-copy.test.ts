@@ -14,10 +14,10 @@ describe("deferred round result copy", () => {
     const en = new I18n("en");
 
     expect(zh.t("result.deferred", { deferred: 2 })).toBe(
-      "本轮有 2 项未同步，稍后继续处理",
+      "本轮有 2 项未同步，将在下一轮自动处理",
     );
     expect(en.t("result.deferred", { deferred: 2 })).toBe(
-      "2 item(s) were not synced and will continue later.",
+      "2 item(s) were not synced and will be handled in the next run.",
     );
   });
 

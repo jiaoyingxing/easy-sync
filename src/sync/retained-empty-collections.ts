@@ -1,5 +1,3 @@
-import { isRecord } from "../obsidian-compat";
-
 /**
  * Device-local memory for remote empty collections deliberately retained after a
  * local folder delete on servers without conditional collection DELETE.
@@ -10,7 +8,6 @@ import { isRecord } from "../obsidian-compat";
  * cleared when the remote folder disappears, gains children, changes its eTag,
  * or the user recreates the folder locally.
  */
-
 const RETAINED_EMPTY_COLLECTIONS_SCHEMA_VERSION = 1;
 const RETAINED_EMPTY_COLLECTIONS_KIND = "retained-empty-collections";
 /** Bound so a long-lived vault cannot grow plugin data without limit. */
@@ -118,4 +115,8 @@ function isVaultFolderPath(path: string): boolean {
       && segment !== "."
       && segment !== ".."
       && ![...segment].some((char) => char.charCodeAt(0) < 0x20));
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

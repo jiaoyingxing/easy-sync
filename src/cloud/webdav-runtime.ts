@@ -34,7 +34,6 @@ import {
   type WebDavTransport,
 } from "../providers/webdav/webdav-probe";
 import type { SyncScope } from "../sync/types";
-import type { WebDavRemoteSafetyStash } from "../providers/webdav/webdav-provider";
 import { RemoteError, RemoteErrorType } from "../remote/errors";
 import type { WebDavCloudCoordinatesV1 } from "./cloud-settings";
 import { resolveRootPath } from "./cloud-connection-test";
@@ -103,8 +102,6 @@ interface WebDavRuntimeOptions {
   readonly writeCapabilityProfile?: (profile: WebDavCapabilityProfile) => Promise<void>;
   /** 插件版本；参与画像校验（升级后能力结论可能变）。 */
   readonly pluginVersion?: string;
-  /** 轻量档危险动作前的远端旧内容本机留底（DECISIONS 2026-12-26.04 S4）。 */
-  readonly remoteSafetyStash?: WebDavRemoteSafetyStash;
 }
 
 /**
@@ -236,19 +233,6 @@ export function createWebDavRuntime(options: WebDavRuntimeOptions): WebDavRuntim
         learnedSinglePutLimitBytes: next,
       });
     };
-    /**
-     * 信任画像被运行期写入回读证伪：把当前画像标 stale 落盘，下一次引导
-     * （重启／重连／连接配置刷新）因 stale 不再信任缓存，改跑完整探针。
-     * 当前连接已由客户端关闭写响应快路径并做了非信任复核。
-     */
-    const invalidateCapabilityProfile = (reason: string): void => {
-      if (!isCurrent() || !activeCapabilityProfile || activeCapabilityProfile.stale) return;
-      void persistCapabilityProfile({
-        ...activeCapabilityProfile,
-        stale: true,
-        staleReason: reason,
-      });
-    };
     try {
       // 画像读不出来不影响引导：null 就是「没有缓存」，照旧完整探测。
       cachedCapabilityProfile = options.readCapabilityProfile
@@ -280,18 +264,12 @@ export function createWebDavRuntime(options: WebDavRuntimeOptions): WebDavRuntim
         ledgerTrust: async (context) =>
           (await resolveTrust(context)) ? "trusted" : "unverified",
         ...(options.now ? { now: options.now } : {}),
-        ...(cachedCapabilityProfile
-          ? { cachedCapabilityProfile, trustCachedProfile: true }
-          : {}),
+        ...(cachedCapabilityProfile ? { cachedCapabilityProfile } : {}),
         ...(initialLearnedSinglePutLimitBytes !== undefined
           ? { learnedSinglePutLimitBytes: initialLearnedSinglePutLimitBytes }
           : {}),
         onSinglePutLimitLearned: recordLearnedSinglePutLimit,
-        onCapabilityProfileInvalidated: invalidateCapabilityProfile,
         ...(options.pluginVersion ? { pluginVersion: options.pluginVersion } : {}),
-        ...(options.remoteSafetyStash
-          ? { remoteSafetyStash: options.remoteSafetyStash }
-          : {}),
       });
       ledgerTrusted = bootstrapped.identityPolicy.autoDeleteAllowed;
     } catch (error) {

@@ -184,7 +184,7 @@ describe("If-Unmodified-Since fallback", () => {
     expect(fixture.fake.readText("/vault/note.md")).toBe("v2");
   }, 20_000);
 
-  it("轻量档：只有 If-Unmodified-Since 证明时 best-effort MOVE 仍完成（目标先查）", async () => {
+  it("refuses MOVE when only If-Unmodified-Since is proven: If-Match is untrusted and no MOVE date precondition exists", async () => {
     const client = makeClient(["if-unmodified-since-only", "ignore-if-none-match"]);
     const probe = await client.initialize();
     expect(probe.protocolFacts.updateStrategy).toBe("if-unmodified-since");
@@ -192,18 +192,20 @@ describe("If-Unmodified-Since fallback", () => {
     const source = await client.stat("ius-move-src.md");
     const before = fixture.fake.requests.length;
 
-    await client.moveFile("ius-move-src.md", "ius-move-dst.md", {
-      ifMatch: source!.eTag!,
-      kind: "file",
-    });
+    await expect(
+      client.moveFile("ius-move-src.md", "ius-move-dst.md", {
+        ifMatch: source!.eTag!,
+        kind: "file",
+      }),
+    ).rejects.toThrow(/If-Unmodified-Since does not prove a MOVE source precondition/);
 
     const requests = fixture.fake.requests.slice(before);
-    expect(requests.some((request) => request.method === "MOVE")).toBe(true);
-    expect(fixture.fake.readText("/vault/ius-move-src.md")).toBeNull();
-    expect(fixture.fake.readText("/vault/ius-move-dst.md")).toBe("v1");
+    expect(requests.some((request) => request.method === "MOVE")).toBe(false);
+    expect(fixture.fake.readText("/vault/ius-move-src.md")).toBe("v1");
+    expect(fixture.fake.readText("/vault/ius-move-dst.md")).toBeNull();
   }, 20_000);
 
-  it("轻量档：探针证明无源条件时 best-effort MOVE 仍完成，目标已存在则先拒绝", async () => {
+  it("refuses MOVE when the probe proved no source precondition at all", async () => {
     const client = makeClient([
       "if-unmodified-since-only",
       "if-unmodified-since-day-granularity",
@@ -211,24 +213,20 @@ describe("If-Unmodified-Since fallback", () => {
     const probe = await client.initialize();
     expect(probe.protocolFacts.updateStrategy).toBe("none");
     fixture.fake.seedFile("/vault/none-move-src.md", "v1");
-    fixture.fake.seedFile("/vault/none-move-dst.md", "target");
     const source = await client.stat("none-move-src.md");
+    const before = fixture.fake.requests.length;
 
     await expect(
       client.moveFile("none-move-src.md", "none-move-dst.md", {
         ifMatch: source!.eTag!,
         kind: "file",
       }),
-    ).rejects.toBeInstanceOf(WebDavTargetExistsError);
-    expect(fixture.fake.readText("/vault/none-move-src.md")).toBe("v1");
-    expect(fixture.fake.readText("/vault/none-move-dst.md")).toBe("target");
+    ).rejects.toThrow("no proven source precondition for MOVE");
 
-    await client.moveFile("none-move-src.md", "none-move-fresh.md", {
-      ifMatch: source!.eTag!,
-      kind: "file",
-    });
-    expect(fixture.fake.readText("/vault/none-move-src.md")).toBeNull();
-    expect(fixture.fake.readText("/vault/none-move-fresh.md")).toBe("v1");
+    const requests = fixture.fake.requests.slice(before);
+    expect(requests.some((request) => request.method === "MOVE")).toBe(false);
+    expect(fixture.fake.readText("/vault/none-move-src.md")).toBe("v1");
+    expect(fixture.fake.readText("/vault/none-move-dst.md")).toBeNull();
   }, 20_000);
 });
 
@@ -327,7 +325,7 @@ describe("LOCK-protected update", () => {
     expect(requests.some((request) => request.method === "UNLOCK")).toBe(true);
   }, 20_000);
 
-  it("lockMove 不成立时轻量档退回 best-effort MOVE（不再一票否决，目标先查）", async () => {
+  it("does not grant lockMove when the server enforces the lock on PUT but ignores it on MOVE", async () => {
     const client = makeClient(["no-if-match", "lock-enforced", "ignore-lock-on-move"]);
     const probe = await client.initialize();
     expect(probe.protocolFacts.updateStrategy).toBe("lock");
@@ -338,13 +336,10 @@ describe("LOCK-protected update", () => {
     ).toBe(false);
     await client.createFile("lock-move-src.md", bytesOf("v1"));
     const source = await client.stat("lock-move-src.md");
-    const before = fixture.fake.requests.length;
-    await client.moveFile("lock-move-src.md", "lock-move-dst.md", { ifMatch: source!.eTag! });
-    const requests = fixture.fake.requests.slice(before);
-    expect(requests.some((request) => request.method === "MOVE")).toBe(true);
-    expect(requests.some((request) => request.method === "LOCK")).toBe(false);
-    expect(fixture.fake.readText("/vault/lock-move-src.md")).toBeNull();
-    expect(fixture.fake.readText("/vault/lock-move-dst.md")).toBe("v1");
+    await expect(
+      client.moveFile("lock-move-src.md", "lock-move-dst.md", { ifMatch: source!.eTag! }),
+    ).rejects.toThrow("no proven source precondition");
+    expect(fixture.fake.readText("/vault/lock-move-src.md")).toBe("v1");
   }, 20_000);
 
   it("releases the destination lock when MOVE landed but target readback fails", async () => {
@@ -693,7 +688,7 @@ describe("Nutstore profile (real-server facts, 2026-11-19)", () => {
     expect(await client.list(".easy-sync/tmp")).toHaveLength(0);
   });
 
-  it("updates with If-Match; 无条件删除能力时 DELETE 按 best-effort 下发（版本保护交给调用方留底前复核）", async () => {
+  it("updates with If-Match but refuses a stale conditional delete before the request", async () => {
     const client = makeClient(NUTSTORE_PROFILE);
     await client.initialize();
     await client.createFile("note.md", bytesOf("v1"));
@@ -703,17 +698,13 @@ describe("Nutstore profile (real-server facts, 2026-11-19)", () => {
       client.updateFile("note.md", bytesOf("v3"), '"stale-etag"'),
     ).rejects.toBeInstanceOf(WebDavPreconditionFailedError);
 
-    const before = fixture.fake.requests.length;
-    await client.deleteFile("note.md", {
-      confirmed: true,
-      ifMatch: '"stale-etag"',
-      allowBestEffort: true,
-    });
-    const deletes = fixture.fake.requests
-      .slice(before)
-      .filter((request) => request.method === "DELETE");
-    expect(deletes).toHaveLength(1);
-    expect(deletes[0].ifMatch).toBe('"stale-etag"');
+    await expect(
+      client.deleteFile("note.md", { confirmed: true, ifMatch: '"stale-etag"' }),
+    ).rejects.toBeInstanceOf(WebDavPreconditionFailedError);
+    expect(await client.stat("note.md")).not.toBeNull();
+
+    const current = await client.stat("note.md");
+    await client.deleteFile("note.md", { confirmed: true, ifMatch: current!.eTag });
     expect(await client.stat("note.md")).toBeNull();
   });
 
@@ -724,7 +715,7 @@ describe("Nutstore profile (real-server facts, 2026-11-19)", () => {
 });
 
 describe("fail-closed policy", () => {
-  it("strict 默认（控制面）：无安全原语时拒绝 create/update", async () => {
+  it("refuses create and update when no safe primitive exists", async () => {
     const capabilities = webdavCapabilities();
     const client = makeClient(["strict"], { capabilities });
     await expect(client.createFile("note.md", bytesOf("v1"))).rejects.toBeInstanceOf(
@@ -733,21 +724,6 @@ describe("fail-closed policy", () => {
     await expect(
       client.updateFile("note.md", bytesOf("v2"), '"etag"'),
     ).rejects.toBeInstanceOf(WebDavUnsafeUpdateError);
-  });
-
-  it("轻量档（用户数据显式 allowBestEffort）：注入能力全 false 时 create/update 仍完成", async () => {
-    const capabilities = webdavCapabilities();
-    const client = makeClient(["strict"], { capabilities });
-    const created = await client.createFile("note.md", bytesOf("v1"), {
-      allowBestEffort: true,
-    });
-    expect(created.strategy).toBe("best-effort-create");
-    expect(fixture.fake.readText("/vault/note.md")).toBe("v1");
-    const updated = await client.updateFile("note.md", bytesOf("v2"), created.stat.eTag!, {
-      allowBestEffort: true,
-    });
-    expect(updated.strategy).toBe("best-effort-update");
-    expect(fixture.fake.readText("/vault/note.md")).toBe("v2");
   });
 
   it("turns a 2xx-without-write update into a readback mismatch", async () => {

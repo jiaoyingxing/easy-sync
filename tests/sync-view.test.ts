@@ -43,7 +43,6 @@ import {
   resolveSyncViewProgressPanelVisibility,
   resolveSyncViewStatusDetailMode,
   resolveSyncViewStatusDetailText,
-  selectSidebarPendingIssues,
   shouldExpandAllVisibleDetails,
   shouldRevealHistoryOnRetry,
   shouldAutoRebuildPlanReview,
@@ -52,7 +51,6 @@ import {
   SYNC_PLAN_VIRTUAL_OVERSCAN,
   syncViewProgressPercent,
   trimFilePathPrefix,
-  withLegacyDeferredHistoryMarkers,
 } from "../src/ui/sync-view";
 import {
   updateNativeHistoryButtonPresentation,
@@ -1228,9 +1226,6 @@ describe("sync view status copy and scrolling layout", () => {
             removeClass() {
               return child;
             },
-            toggleClass() {
-              return child;
-            },
             setText(value: string) {
               child.textContent = value;
               return child;
@@ -1291,258 +1286,6 @@ describe("sync view status copy and scrolling layout", () => {
     expect(removed).toEqual(["chip"]);
   });
 
-  it("keeps the native-phone speed chip outside the animated view root", () => {
-    // 原生手机的空闲态入场动画作用于整个 view-content 根；速度胶囊必须挂在
-    // 根之外，否则会随状态区一起淡入位移，且整屏重建会把它删掉重建。
-    type FakeNode = {
-      textContent: string;
-      readonly className: string;
-      parentElement: FakeNode | null;
-      readonly children: FakeNode[];
-      readonly classList: { contains(token: string): boolean };
-      readonly style: Record<string, unknown>;
-      offsetHeight: number;
-      createDiv(className?: string): FakeNode;
-      createSpan(fields?: string | { cls?: string }): FakeNode;
-      addClass(token: string): FakeNode;
-      removeClass(token: string): FakeNode;
-      toggleClass(token: string, on?: boolean): FakeNode;
-      setText(value: string): FakeNode;
-      remove(): void;
-      querySelector(selector: string): FakeNode | null;
-      empty(): FakeNode;
-    };
-    const makeNode = (initial = ""): FakeNode => {
-      const classes = new Set(initial.split(/\s+/).filter(Boolean));
-      const childNodes: FakeNode[] = [];
-      const node = {
-        textContent: "",
-        get className() {
-          return [...classes].join(" ");
-        },
-        parentElement: null as FakeNode | null,
-        get children() {
-          return childNodes;
-        },
-        classList: { contains: (token: string) => classes.has(token) },
-        style: {} as Record<string, unknown>,
-        offsetHeight: 21,
-        createDiv(className = "") {
-          const child = makeNode(className);
-          child.parentElement = node as unknown as FakeNode;
-          childNodes.push(child);
-          return child;
-        },
-        createSpan(fields?: string | { cls?: string }) {
-          const className = typeof fields === "string"
-            ? fields
-            : fields?.cls ?? "";
-          const child = makeNode(className);
-          child.parentElement = node as unknown as FakeNode;
-          childNodes.push(child);
-          return child;
-        },
-        addClass(token: string) {
-          classes.add(token);
-          return node as unknown as FakeNode;
-        },
-        removeClass(token: string) {
-          classes.delete(token);
-          return node as unknown as FakeNode;
-        },
-        toggleClass(token: string, on?: boolean) {
-          if (on === undefined ? !classes.has(token) : on) classes.add(token);
-          else classes.delete(token);
-          return node as unknown as FakeNode;
-        },
-        setText(value: string) {
-          node.textContent = value;
-          return node as unknown as FakeNode;
-        },
-        remove() {
-          const parent = node.parentElement;
-          if (parent) {
-            const index = parent.children.indexOf(node as unknown as FakeNode);
-            if (index >= 0) parent.children.splice(index, 1);
-          }
-          node.parentElement = null;
-        },
-        querySelector(selector: string) {
-          if (!selector.startsWith(".")) return null;
-          const wanted = selector.slice(1);
-          const queue = [...childNodes];
-          while (queue.length > 0) {
-            const current = queue.shift()!;
-            if (current.classList.contains(wanted)) return current;
-            queue.push(...current.children);
-          }
-          return null;
-        },
-        empty() {
-          childNodes.length = 0;
-          return node as unknown as FakeNode;
-        },
-      };
-      node.style.setProperty = (name: string, value: string) => {
-        node.style[name] = value;
-      };
-      return node as unknown as FakeNode;
-    };
-    const bodyClasses = new Set([
-      "is-mobile",
-      "is-phone",
-      "has-native-chrome",
-    ]);
-    const ownerDocument = {
-      body: {
-        classList: { contains: (token: string) => bodyClasses.has(token) },
-      },
-    };
-    const parent = makeNode();
-    const container = makeNode();
-    parent.children.push(container);
-    container.parentElement = parent;
-    Object.assign(container as object, { ownerDocument });
-    let reading: { level: string; kbps: number | null } | null = {
-      level: "medium",
-      kbps: 512,
-    };
-    const view = Object.create(EasySyncSyncView.prototype) as EasySyncSyncView;
-    Object.assign(view as object, {
-      platformFacts: { isMobile: true },
-      contentEl: container,
-      plugin: {
-        i18n: new I18n("zh-cn"),
-        getTransferRateReading: () => reading,
-      },
-      positionTransferRateFooter: vi.fn(),
-      scheduleTransferRateAnchorSettle: vi.fn(),
-    });
-    const renderTransfer = () =>
-      (view as unknown as {
-        renderTransferRateFooter(target: HTMLElement): void;
-      }).renderTransferRateFooter(container as unknown as HTMLElement);
-    const mountFor = (target: FakeNode) =>
-      (view as unknown as {
-        transferRateMount(el: HTMLElement): FakeNode;
-      }).transferRateMount(target as unknown as HTMLElement);
-
-    expect(mountFor(container)).toBe(parent);
-    renderTransfer();
-    const chipOf = (node: FakeNode) => node.children.find(
-      (child) => child.classList.contains("easy-sync-transfer-rate"),
-    );
-    expect(chipOf(parent)).toBeDefined();
-    expect(chipOf(container)).toBeUndefined();
-    expect(container.children.some(
-      (child) => child.classList.contains("easy-sync-transfer-rate-tail"),
-    )).toBe(true);
-    const chip = chipOf(parent)!;
-    expect(chip.querySelector(".easy-sync-transfer-rate-value")?.textContent)
-      .toBe("512 KB/s");
-
-    // Full rebuild empties the animated root; the external chip is reused,
-    // not recreated, and its tail returns after the new content.
-    container.empty();
-    renderTransfer();
-    expect(parent.children.filter(
-      (child) => child.classList.contains("easy-sync-transfer-rate"),
-    )).toHaveLength(1);
-    expect(chipOf(parent)).toBe(chip);
-    expect(container.children.some(
-      (child) => child.classList.contains("easy-sync-transfer-rate-tail"),
-    )).toBe(true);
-
-    // Expired reading still removes both nodes completely.
-    reading = null;
-    Object.assign(view as object, {
-      plugin: {
-        i18n: new I18n("zh-cn"),
-        getTransferRateReading: () => reading,
-      },
-    });
-    (view as unknown as { refreshTransferRateValue(): void })
-      .refreshTransferRateValue();
-    expect(chipOf(parent)).toBeUndefined();
-    expect(container.children.some(
-      (child) => child.classList.contains("easy-sync-transfer-rate-tail"),
-    )).toBe(false);
-
-    // Legacy mobile, tablet, and desktop keep the original in-root carrier.
-    bodyClasses.delete("has-native-chrome");
-    expect(mountFor(container)).toBe(container);
-    bodyClasses.add("has-native-chrome");
-    bodyClasses.delete("is-phone");
-    expect(mountFor(container)).toBe(container);
-    bodyClasses.add("is-phone");
-    bodyClasses.delete("is-mobile");
-    expect(mountFor(container)).toBe(container);
-    bodyClasses.add("is-mobile");
-    Object.assign(view as object, { platformFacts: { isMobile: false } });
-    expect(mountFor(container)).toBe(container);
-
-    const source = readSourceFile("src/ui/sync-view.ts");
-    expect(functionBody(source, "async onClose("))
-      .toContain("this.removeTransferRateIndicator();");
-  });
-
-  it("measures the mobile chip pin against its own parent frame", () => {
-    // 动画位移的是 view-content 根；胶囊以自己所在父容器的矩形定位，
-    // 根被 translateY(12px) 推动时不会带着胶囊一起抖。
-    const styles: Record<string, string> = {};
-    const classes = new Set<string>();
-    const indicator = {
-      parentElement: {
-        getBoundingClientRect: () => ({ top: 24, bottom: 844 }),
-      },
-      offsetHeight: 21,
-      style: {
-        setProperty: (name: string, value: string) => {
-          styles[name] = value;
-        },
-      },
-      removeClass: (token: string) => {
-        classes.delete(token);
-        return indicator;
-      },
-      toggleClass: (token: string, on?: boolean) => {
-        if (on === undefined ? !classes.has(token) : on) classes.add(token);
-        else classes.delete(token);
-        return indicator;
-      },
-    };
-    const view = Object.create(EasySyncSyncView.prototype) as never as {
-      platformFacts: { isMobile: boolean };
-      contentEl: { getBoundingClientRect(): { top: number; bottom: number } };
-      findTransferRateAnchor(): {
-        getBoundingClientRect(): { top: number; bottom: number };
-      };
-      positionTransferRateFooter(target: unknown): void;
-    };
-    Object.assign(view as object, {
-      platformFacts: { isMobile: true },
-      // Deliberately different from the fixed frame: a root mid-transition.
-      contentEl: {
-        getBoundingClientRect: () => ({ top: 100, bottom: 900 }),
-      },
-      findTransferRateAnchor: () => ({
-        getBoundingClientRect: () => ({ top: 700, bottom: 744 }),
-      }),
-    });
-    view.positionTransferRateFooter(indicator);
-    expect(styles["--transfer-rate-top"]).toBe("651px");
-    expect(classes.has("is-hidden")).toBe(false);
-
-    // Off-screen is also judged against the same stable frame.
-    Object.assign(view as object, {
-      findTransferRateAnchor: () => ({
-        getBoundingClientRect: () => ({ top: 900, bottom: 944 }),
-      }),
-    });
-    view.positionTransferRateFooter(indicator);
-    expect(classes.has("is-hidden")).toBe(true);
-  });
-
   it("reserves no space for the speed chip when it is absent", () => {
     // 隐藏不得留下空位：载体本身没有预留高度，也没有为隐藏态保留盒子的规则
     // （移动端 is-hidden 用 display:none；is-anchor-pending 的 visibility 只
@@ -1571,7 +1314,6 @@ describe("sync view status copy and scrolling layout", () => {
         createSpan(spanClass?: string): Span;
         addClass(cls: string): Child;
         removeClass(cls: string): Child;
-        toggleClass(cls: string, on?: boolean): Child;
         setText(value: string): Child;
       };
       const children: Child[] = [];
@@ -1597,9 +1339,6 @@ describe("sync view status copy and scrolling layout", () => {
               return child;
             },
             removeClass() {
-              return child;
-            },
-            toggleClass() {
               return child;
             },
             setText() {
@@ -2918,78 +2657,6 @@ describe("buildSyncViewContentKey", () => {
     expect(label(SyncActionType.AuthExpired)).toBeNull();
   });
 
-  it("renders an explicit deferred download row as 未同步, not 失败 or 跳过", () => {
-    const zh = new I18n("zh-cn");
-    const deferredRace = {
-      path: "00-必读规则/进展日志.md",
-      status: "skip" as const,
-      actionType: SyncActionType.Download,
-      deferred: true,
-    };
-    expect(formatFileProgressLabel(deferredRace, zh.t.bind(zh))).toBe("未同步");
-    expect(resolveFileProgressPresentation(deferredRace).icon).toBe("rotate-cw");
-
-    // A true failure and a setting skip keep their distinct chips.
-    expect(formatFileProgressLabel({
-      path: "真实失败.md",
-      status: "error",
-      actionType: SyncActionType.Upload,
-    }, zh.t.bind(zh))).toBe("失败");
-    expect(formatFileProgressLabel({
-      path: "大文件.bin",
-      status: "skip",
-      actionType: SyncActionType.SkipLargeFile,
-    }, zh.t.bind(zh))).toBe("跳过");
-
-    // A breaker/plan RetryLater row explicitly not counted in `deferred` keeps
-    // its existing 未同步 presentation; it is not reported as deferred work.
-    expect(formatFileProgressLabel({
-      path: "breaker.md",
-      status: "skip",
-      actionType: SyncActionType.RetryLater,
-      deferred: false,
-    }, zh.t.bind(zh))).toBe("未同步");
-  });
-
-  it("marks legacy error rows as deferred only for a clean deferred history round", () => {
-    const zh = new I18n("zh-cn");
-    const legacyDownload = {
-      path: "旧记录/热文件.m4a",
-      status: "error" as const,
-      actionType: SyncActionType.Download,
-      reason: "下载期间云端文件已更新，将重新核对",
-    };
-    const marked = withLegacyDeferredHistoryMarkers({
-      deferred: 2,
-      errors: 0,
-      files: [legacyDownload],
-    });
-    expect(marked[0].deferred).toBe(true);
-    // Presentation-only copy; the persisted row object is not mutated.
-    expect(legacyDownload.deferred).toBeUndefined();
-    expect(formatFileProgressLabel(marked[0], zh.t.bind(zh))).toBe("未同步");
-    expect(resolveFileProgressPresentation(marked[0]).icon).toBe("rotate-cw");
-
-    // Mixed rounds with real errors, or rounds without deferred work, keep the
-    // old error presentation instead of relabelling failures as deferrals.
-    expect(withLegacyDeferredHistoryMarkers({
-      deferred: 2,
-      errors: 1,
-      files: [legacyDownload],
-    })[0].deferred).toBeUndefined();
-    expect(withLegacyDeferredHistoryMarkers({
-      deferred: 0,
-      errors: 0,
-      files: [legacyDownload],
-    })[0].deferred).toBeUndefined();
-    // Explicit modern markers are never rewritten.
-    expect(withLegacyDeferredHistoryMarkers({
-      deferred: 2,
-      errors: 0,
-      files: [{ ...legacyDownload, deferred: false }],
-    })[0].deferred).toBe(false);
-  });
-
   it("marks folder decisions as not checked when the last round stalled before planning", () => {
     const zh = new I18n("zh-cn");
     const history = (
@@ -3010,14 +2677,6 @@ describe("buildSyncViewContentKey", () => {
     expect(resolveLastRunStalled(history({ ordinaryPlanning: "entered" })))
       .toBe(false);
     expect(resolveLastRunStalled([])).toBe(false);
-    expect(resolveLastRunStalled([
-      { id: "mutation-recovery-1", status: "success" },
-      ...history({}),
-    ] as unknown as Parameters<typeof resolveLastRunStalled>[0])).toBe(true);
-    expect(resolveLastRunStalled([
-      { id: "mutation-recovery-1", status: "success" },
-      ...history({ ordinaryPlanning: "entered" }),
-    ] as unknown as Parameters<typeof resolveLastRunStalled>[0])).toBe(false);
     expect(resolvePendingIssueChipLabel({
       actionType: SyncActionType.FolderDeferred,
       issueCode: "target-occupied",
@@ -4087,163 +3746,6 @@ describe("buildSyncViewContentKey", () => {
     }
   });
 
-  it("drops a stale continuation bar once on scan, then rebuilds again when the bar is needed", () => {
-    const prototype = EasySyncSyncView.prototype as unknown as {
-      doRender: () => void;
-      patchProgressOnly: () => void;
-    };
-    const doRender = vi.spyOn(prototype, "doRender")
-      .mockImplementation(() => undefined);
-    const makeEl = () => ({
-      textContent: "",
-      children: [] as unknown[],
-      setText(next: string) {
-        this.textContent = next;
-        return this;
-      },
-      setAttribute() { return this; },
-      removeAttribute() { return this; },
-      addClass() { return this; },
-      removeClass() { return this; },
-      empty() { this.children = []; return this; },
-      remove() { return this; },
-    });
-    const completed = [
-      {
-        path: "a.md",
-        status: "upload" as const,
-        actionType: SyncActionType.Upload,
-      },
-    ];
-    const state: Record<string, unknown> = {
-      activityKind: "fullSync",
-      phase: "scanning",
-      current: 1,
-      total: 0,
-      currentFile: "",
-      currentActionType: undefined,
-      currentItemBytes: 0,
-      currentItemTotalBytes: 0,
-      currentItemComplete: false,
-      cancelRequested: false,
-      completedFiles: completed,
-      completedCount: 1,
-      startedAt: 1,
-      phaseStartedAt: Date.now(),
-    };
-    const view = Object.create(EasySyncSyncView.prototype) as EasySyncSyncView;
-    Object.assign(view as object, {
-      closed: false,
-      lastContentKey: "progress:key",
-      renderedBodyMode: "progress",
-      // Previous pass left the determinate bar mounted; the store now reports
-      // total=0 for the continuation's pre-execution phase.
-      progressPanelEl: makeEl(),
-      progressFillEl: makeEl(),
-      contentEl: { querySelector: () => null } as unknown as HTMLElement,
-      statusLineEl: makeEl(),
-      statusTextEl: makeEl(),
-      statusCounterEl: makeEl(),
-      statusDetailEl: makeEl(),
-      statusDetailMode: "current-file",
-      currentFileTextEl: makeEl(),
-      plugin: {
-        i18n: new I18n("zh-cn"),
-        progressStore: { state },
-        syncExecutor: { isRunning: true, hasSideActionsInFlight: false },
-        syncDirection: "two-way",
-        getMutationRecoveryDisplayState: () => null,
-      },
-    });
-    const patch = () => (
-      view as unknown as { patchProgressOnly: () => void }
-    ).patchProgressOnly();
-
-    try {
-      patch();
-      // Full rebuild removes the stale bar; completed rows are still in state.
-      expect(doRender).toHaveBeenCalledTimes(1);
-
-      // After that rebuild the panel remains (to show completed rows) but the
-      // fill is gone. Further scan ticks must stay on the light path.
-      Object.assign(view as object, {
-        progressPanelEl: makeEl(),
-        progressFillEl: null,
-      });
-      patch();
-      expect(doRender).toHaveBeenCalledTimes(1);
-
-      // Execution starts again with a real total: one rebuild must restore the
-      // determinate bar, which the light path cannot create.
-      state.phase = "executing";
-      state.total = 2;
-      state.current = 1;
-      state.currentActionType = SyncActionType.Download;
-      patch();
-      expect(doRender).toHaveBeenCalledTimes(2);
-    } finally {
-      doRender.mockRestore();
-      const timer = (view as unknown as { statusRevealTimer: number | null })
-        .statusRevealTimer;
-      if (timer !== null && timer !== undefined) window.clearTimeout(timer);
-    }
-  });
-
-  it("renders retained completed rows during a continuation scan without a stale 100% bar", () => {
-    const container = createFakeHistoryElement("div", "easy-sync-view-content");
-    const renderFileResults = vi.fn();
-    const view = Object.create(EasySyncSyncView.prototype) as unknown as {
-      plugin: { i18n: I18n };
-      progressPanelEl: unknown;
-      progressFillEl: unknown;
-      progressSubtitleEl: unknown;
-      renderFileResults: typeof renderFileResults;
-      renderProgressPanel: (
-        target: HTMLElement,
-        state: Record<string, unknown>,
-      ) => void;
-    };
-    Object.assign(view, {
-      plugin: { i18n: new I18n("zh-cn") },
-      progressPanelEl: null,
-      progressFillEl: null,
-      progressSubtitleEl: null,
-      renderFileResults,
-    });
-    const completed = [
-      {
-        path: "a.md",
-        status: "upload",
-        actionType: SyncActionType.Upload,
-      },
-    ];
-    view.renderProgressPanel(
-      container as unknown as HTMLElement,
-      {
-        activityKind: "fullSync",
-        phase: "scanning",
-        current: 1,
-        total: 0,
-        currentFile: "",
-        currentItemBytes: 0,
-        currentItemTotalBytes: 0,
-        currentItemComplete: false,
-        cancelRequested: false,
-        completedFiles: completed,
-        completedCount: 1,
-        startedAt: 1,
-      },
-    );
-
-    const panel = container.children[0];
-    expect(panel).toBeTruthy();
-    expect(panel.children.some((child) =>
-      child.className.split(/\s+/).includes("easy-sync-progress-bar"))).toBe(false);
-    expect(view.progressFillEl).toBeNull();
-    expect(renderFileResults).toHaveBeenCalledOnce();
-    expect(renderFileResults.mock.calls[0][1]).toEqual(completed);
-  });
-
   it("logs a failed render frame instead of dying silently with a frozen panel", async () => {
     // 2026-10-28 真机（焦应行的笔记本）：渲染抛错此前静默死于 rAF 回调——
     // DOM 定格在上一次成功的画面、fullRenderPending 已清、后续每次渲染按
@@ -5096,85 +4598,6 @@ describe("buildSyncViewContentKey", () => {
     expect(text).toContain("暂时无法读取云端同步状态。");
     expect(text).toContain("本轮没有文件变更。");
     expect(renderFileResults).not.toHaveBeenCalled();
-  });
-
-  it("keeps residual deferred rows in the single opened history entry", () => {
-    const root = createFakeHistoryElement();
-    const section = createFakeHistoryElement("section");
-    root.children.push(section);
-    const renderFileResults = vi.fn();
-    const view = Object.create(EasySyncSyncView.prototype) as EasySyncSyncView;
-    Object.assign(view as object, {
-      plugin: { i18n: new I18n("zh-cn") },
-      createSection: vi.fn(() => section),
-      addCollapseIcon: vi.fn(),
-      renderFileResults,
-      applyAdaptivePathLayout: vi.fn(),
-      historyRevealEntryId: null,
-      historyRevealCollapsedIds: new Set<string>(),
-    });
-    (view as unknown as {
-      renderHistorySection(
-        container: HTMLElement,
-        history: Array<Record<string, unknown>>,
-      ): void;
-    }).renderHistorySection(root as unknown as HTMLElement, [{
-      id: "final-residual",
-      mode: "manual",
-      status: "partial",
-      startedAt: 1,
-      endedAt: 2,
-      uploaded: 0,
-      downloaded: 1,
-      deleted: 0,
-      conflicts: 0,
-      deferred: 2,
-      skipped: 0,
-      errors: 1,
-      message: "本轮有 2 项未同步，稍后继续处理",
-      files: [
-        {
-          path: "00-必读规则/进展日志.md",
-          status: "skip",
-          actionType: SyncActionType.Download,
-          reason: "下载期间云端文件已更新，将重新核对",
-          deferred: true,
-        },
-        {
-          path: "04-工作流/文件夹",
-          status: "skip",
-          actionType: SyncActionType.FolderDeferred,
-          reason: "云端文件夹已变化，将重新核对",
-          deferred: true,
-        },
-        {
-          path: "真实失败.md",
-          status: "error",
-          actionType: SyncActionType.Upload,
-          reason: "服务器拒绝了上传",
-        },
-      ],
-      runFacts: {
-        termination: "normal",
-        ordinaryPlanning: "entered",
-        userFileChanges: "performed",
-      },
-    }]);
-
-    const text = collectFakeHistoryText(root).join("\n");
-    expect(text).toContain("本轮有 2 项未同步，稍后继续处理");
-    expect(text).toContain("延后 2");
-    expect(renderFileResults).toHaveBeenCalledOnce();
-    const passed = renderFileResults.mock.calls[0][1] as Array<{
-      path: string;
-      deferred?: boolean;
-    }>;
-    expect(passed.map((file) => file.path)).toEqual([
-      "00-必读规则/进展日志.md",
-      "04-工作流/文件夹",
-      "真实失败.md",
-    ]);
-    expect(passed.filter((file) => file.deferred === true)).toHaveLength(2);
   });
 
   it("does not infer zero file changes for a legacy history entry without run facts", () => {
@@ -7219,167 +6642,6 @@ describe("sync view attention presentation", () => {
     })).toEqual({ status: "success", label: "已同步" });
   });
 
-  it("shows partial instead of synced when the latest visible sync still has residual deferrals", () => {
-    const view = Object.create(EasySyncSyncView.prototype) as {
-      plugin: { i18n: I18n };
-      getStatusPresentation: (state: Record<string, unknown>) => {
-        status: string;
-        label: string;
-      };
-    };
-    view.plugin = { i18n: new I18n("zh-cn") };
-
-    expect(view.getStatusPresentation({
-      isLoggedIn: true,
-      isInitializing: false,
-      isPending: false,
-      isRunning: false,
-      lastSyncTime: 1,
-      pendingCount: 0,
-      planReviewActive: false,
-      autoSyncPaused: false,
-      mutationRecovery: null,
-      latestHistory: {
-        status: "partial",
-        deferred: 2,
-        conflicts: 0,
-        errors: 0,
-      },
-      progress: { cancelRequested: false },
-    })).toEqual({ status: "attention", label: "部分完成" });
-  });
-
-  it("keeps transfer-remote-moving deferral bookkeeping out of sidebar pending work", () => {
-    const deferredIssue = {
-      path: "录音/热文件.m4a",
-      actionType: SyncActionType.Download,
-      issueCode: "transfer-remote-moving" as const,
-      reason: "下载期间云端文件已更新，将重新核对",
-      updatedAt: 10,
-      consecutiveFailures: 1,
-    };
-    const realIssue = {
-      path: "真实失败.md",
-      actionType: SyncActionType.Upload,
-      issueCode: "transfer-network" as const,
-      reason: "网络中断",
-      updatedAt: 11,
-    };
-    const queued = {
-      path: "已排队.md",
-      actionType: SyncActionType.Upload,
-      issueCode: "transfer-network" as const,
-      reason: "网络中断",
-      updatedAt: 12,
-    };
-    expect(selectSidebarPendingIssues([deferredIssue], () => false)).toEqual([]);
-    expect(selectSidebarPendingIssues(
-      [deferredIssue, realIssue, queued],
-      (path) => path === queued.path,
-    )).toEqual([realIssue]);
-
-    const view = Object.create(EasySyncSyncView.prototype) as {
-      plugin: { i18n: I18n };
-      getStatusPresentation: (state: Record<string, unknown>) => {
-        status: string;
-        label: string;
-      };
-    };
-    view.plugin = { i18n: new I18n("zh-cn") };
-    const baseState = {
-      isLoggedIn: true,
-      isInitializing: false,
-      isPending: false,
-      isRunning: false,
-      lastSyncTime: 1,
-      planReviewActive: false,
-      autoSyncPaused: false,
-      mutationRecovery: null,
-      progress: { cancelRequested: false },
-    };
-    expect(view.getStatusPresentation({
-      ...baseState,
-      pendingCount: selectSidebarPendingIssues(
-        [deferredIssue],
-        () => false,
-      ).length,
-      latestHistory: {
-        status: "partial",
-        deferred: 2,
-        conflicts: 0,
-        errors: 0,
-      },
-    })).toEqual({ status: "attention", label: "部分完成" });
-    // A real issue still wins over the residual partial label.
-    expect(view.getStatusPresentation({
-      ...baseState,
-      pendingCount: selectSidebarPendingIssues(
-        [deferredIssue, realIssue],
-        () => false,
-      ).length,
-      latestHistory: {
-        status: "partial",
-        deferred: 2,
-        conflicts: 0,
-        errors: 0,
-      },
-    })).toEqual({ status: "attention", label: "需要处理 1" });
-  });
-
-  it("shows partial when a newer recovery-only entry precedes the latest visible sync", () => {
-    const view = Object.create(EasySyncSyncView.prototype) as {
-      plugin: { i18n: I18n };
-      getStatusPresentation: (state: Record<string, unknown>) => {
-        status: string;
-        label: string;
-      };
-    };
-    view.plugin = { i18n: new I18n("zh-cn") };
-    const recovery = {
-      id: "mutation-recovery-1",
-      mode: "auto",
-      status: "success",
-      startedAt: 5,
-      endedAt: 6,
-      deferred: 0,
-      conflicts: 0,
-      errors: 0,
-      recovery: {
-        state: "recovered",
-        total: 1,
-        settled: 1,
-        remaining: 0,
-        updatedAt: 6,
-      },
-    };
-    const partial = {
-      id: "run-partial",
-      mode: "manual",
-      status: "partial",
-      startedAt: 1,
-      endedAt: 2,
-      deferred: 2,
-      conflicts: 0,
-      errors: 0,
-      message: "本轮有 2 项未同步，稍后继续处理",
-    };
-    const presentation = view.getStatusPresentation({
-      isLoggedIn: true,
-      isInitializing: false,
-      isPending: false,
-      isRunning: false,
-      lastSyncTime: 1,
-      pendingCount: 0,
-      planReviewActive: false,
-      autoSyncPaused: false,
-      mutationRecovery: null,
-      history: [recovery, partial],
-      latestHistory: recovery,
-      progress: { cancelRequested: false },
-    });
-    expect(presentation).toEqual({ status: "attention", label: "部分完成" });
-  });
-
   it("shows the connecting form when the latest round is a retry-pending observation and the device reports a network", () => {
     const view = Object.create(EasySyncSyncView.prototype) as {
       plugin: { i18n: I18n };
@@ -7717,18 +6979,11 @@ describe("continuous click-in for resolution rows", () => {
       renderStart + 400,
     );
     expect(slice).toContain(
-      "selectSidebarPendingIssues(",
-    );
-    expect(slice).toContain(
       "syncState?.pendingIssues ?? []",
     );
-    const helper = functionBody(
-      source,
-      "export function selectSidebarPendingIssues<",
+    expect(slice).toContain(
+      "isSideActionQueued(item.path)",
     );
-    expect(helper).toContain("isSideActionQueued(issue.path)");
-    // Auto-retried transfer-remote-moving bookkeeping is not sidebar pending work.
-    expect(helper).toContain("isDeferredBookkeepingPendingIssue(issue)");
     // The filter must apply before grouping, so a queued resolution row
     // disappears from the pending list the moment its side action is queued.
     expect(source.indexOf("const pendingIssues = ")).toBeLessThan(
@@ -7936,9 +7191,7 @@ describe("history section lazy entry bodies", () => {
     expect(source).toContain(
       "const initiallyOpen = !this.historyRevealCollapsedIds.has(entry.id)",
     );
-    expect(source).toContain(
-      "(revealed || (entry === latest && entry.status !== \"success\"))",
-    );
+    expect(source).toContain("(revealed || (index === 0 && entry.status !== \"success\"))");
     expect(source).toMatch(/details\.open = initiallyOpen;/);
     expect(source).toContain("details.dataset.easySyncHistoryId = entry.id;");
   });
@@ -8161,19 +7414,6 @@ describe("history reveal on failed retry (2026-11-19)", () => {
         latestHistoryStatus: status,
       })).toBe(false);
     }
-    // Residual deferrals make a partial attention-worthy without an auto pause.
-    expect(shouldRevealHistoryOnRetry({
-      ...baseTrigger,
-      autoSyncPaused: false,
-      latestHistoryStatus: "partial",
-      residualDeferrals: true,
-    })).toBe(true);
-    expect(shouldRevealHistoryOnRetry({
-      ...baseTrigger,
-      autoSyncPaused: false,
-      latestHistoryStatus: "partial",
-      residualDeferrals: false,
-    })).toBe(false);
   });
 
   it("opens history and pins the latest failed round on retry", () => {
@@ -8217,67 +7457,6 @@ describe("history reveal on failed retry (2026-11-19)", () => {
     }
   });
 
-  it("opens history for a residual partial even when auto-sync was not paused", () => {
-    const view = revealView();
-    const render = vi.fn();
-    Object.assign(view as object, {
-      plugin: {
-        state: {
-          syncHistory: [{
-            ...historyEntry("run-partial", "partial"),
-            deferred: 2,
-          }],
-        },
-        autoSyncPaused: false,
-      },
-      render,
-    });
-
-    (view as unknown as { revealHistoryForRetry(): void }).revealHistoryForRetry();
-
-    expect(revealState(view).historyExpanded).toBe(true);
-    expect(revealState(view).historyRevealEntryId).toBe("run-partial");
-    expect(render).toHaveBeenCalledTimes(1);
-  });
-
-  it("pins the latest visible partial past a newer recovery-only history row", () => {
-    const view = revealView();
-    const render = vi.fn();
-    Object.assign(view as object, {
-      plugin: {
-        state: {
-          syncHistory: [
-            {
-              id: "mutation-recovery-1",
-              mode: "auto",
-              status: "success",
-              deferred: 0,
-              recovery: {
-                state: "recovered",
-                total: 1,
-                settled: 1,
-                remaining: 0,
-                updatedAt: 6,
-              },
-            },
-            {
-              ...historyEntry("run-partial", "partial"),
-              deferred: 2,
-            },
-          ],
-        },
-        autoSyncPaused: false,
-      },
-      render,
-    });
-
-    (view as unknown as { revealHistoryForRetry(): void }).revealHistoryForRetry();
-
-    expect(revealState(view).historyExpanded).toBe(true);
-    expect(revealState(view).historyRevealEntryId).toBe("run-partial");
-    expect(render).toHaveBeenCalledTimes(1);
-  });
-
   it("keeps the existing default open for the latest non-success round", () => {
     const view = revealView();
     const list = renderHistory(view, [
@@ -8287,29 +7466,6 @@ describe("history reveal on failed retry (2026-11-19)", () => {
 
     expect(list.children[0].open).toBe(true);
     expect(list.children[1].open).toBe(false);
-  });
-
-  it("default-opens the latest visible partial when a newer recovery-only row is prepended", () => {
-    const view = revealView();
-    const list = renderHistory(view, [
-      {
-        ...historyEntry("mutation-recovery-1", "success"),
-        recovery: {
-          state: "recovered",
-          total: 1,
-          settled: 1,
-          remaining: 0,
-          updatedAt: 6,
-        },
-      },
-      {
-        ...historyEntry("run-partial", "partial"),
-        deferred: 2,
-      },
-    ]);
-
-    expect(list.children[0].open).toBe(false);
-    expect(list.children[1].open).toBe(true);
   });
 
   it("expands the pinned round and keeps a user-collapsed round closed", () => {
@@ -8958,29 +8114,25 @@ describe("one-way local-only rows (片④)", () => {
       .toContain("this.plugin.getLocalOnlyRows()");
   });
 
-  it("renders upload/keep chips and shares the read-only open-file action without reading the ignore store", () => {
+  it("renders upload, open-file and keep chips and never reads the ignore store", () => {
     const source = readSourceFile("src/ui/sync-view.ts");
     const renderer = source.slice(
       source.indexOf("private renderLocalOnlyItem("),
       source.indexOf("private renderBatchLocalOnlyRow("),
     );
-    // 两个处置 chip 在行内；只读打开走三行族共用的 helper。
+    // 三个动作 chip 都在展开区、都用现役动作形状与现役执行反馈。
     expect(renderer).toContain('t("syncView.localOnly.upload")');
+    expect(renderer).toContain('t("syncView.issues.openFile")');
     expect(renderer).toContain('t("syncView.localOnly.keep")');
     expect(renderer).toContain(
       "this.plugin.ignoreLocalOnlyEntry(entry.targetPath)",
     );
-    expect(renderer).toContain("this.renderOpenFileChip(actions, entry.targetPath);");
-    expect(renderer).not.toContain('t("syncView.issues.openFile")');
-    expect(renderer.match(/this\.createActionChip\(/g) ?? []).toHaveLength(2);
-    // 打开文件是只读动作，不走 runItemAction 的异步执行反馈。
-    expect(renderer.match(/this\.runItemAction\(/g) ?? []).toHaveLength(2);
-    const pendingIssue = source.slice(
-      source.indexOf("private renderPendingIssue("),
-      source.indexOf("private renderPendingIssueRetryableActions("),
+    expect(renderer).toContain(
+      "this.plugin.app.workspace.getLeaf(false).openFile(localFile)",
     );
-    expect(pendingIssue).toContain("this.renderOpenFileChip(actions, issue.path);");
-    expect(pendingIssue).not.toContain('t("syncView.issues.openFile")');
+    expect(renderer.match(/this\.createActionChip\(/g) ?? []).toHaveLength(3);
+    // 打开文件是同步动作，不走 runItemAction 的异步执行反馈。
+    expect(renderer.match(/this\.runItemAction\(/g) ?? []).toHaveLength(2);
     // 忽略只走单一真源（getLocalOnlyRows）：侧栏不直接读写忽略记忆，
     // 也不建反转界面（本片只留 store 的移除 API）。
     expect(source).not.toContain("localOnlyIgnoreMemory");
@@ -8988,14 +8140,14 @@ describe("one-way local-only rows (片④)", () => {
     expect(source).not.toContain("localOnly.unignore");
   });
 
-  it("colors the upload chip as the primary action and keeps keep/open neutral", () => {
+  it("colors the upload chip as the primary action and keeps open/keep neutral", () => {
     const source = readSourceFile("src/ui/sync-view.ts");
     const renderer = source.slice(
       source.indexOf("private renderLocalOnlyItem("),
       source.indexOf("private renderBatchLocalOnlyRow("),
     );
     const chips = renderer.split("this.createActionChip(").slice(1);
-    expect(chips).toHaveLength(2);
+    expect(chips).toHaveLength(3);
     const variantBeforeCallback = (chip: string): string | null =>
       chip.match(/("accent"|"warning"|""),\s*\n\s*\(\) => \{/)?.[1] ?? null;
 
@@ -9011,17 +8163,11 @@ describe("one-way local-only rows (片④)", () => {
       "this.plugin.ignoreLocalOnlyEntry(entry.targetPath)",
     );
     expect(variantBeforeCallback(chips[1])).toBe('""');
-    expect(renderer).not.toContain('t("syncView.issues.openFile")');
-    const sharedOpen = functionBody(
-      source,
-      "private renderOpenFileChip(actions: HTMLElement, path: string): void",
+    expect(chips[2]).toContain('t("syncView.issues.openFile")');
+    expect(chips[2]).toContain(
+      "this.plugin.app.workspace.getLeaf(false).openFile(localFile)",
     );
-    expect(sharedOpen).toContain(
-      'this.createActionChip(actions, t("syncView.issues.openFile"), "", () => {',
-    );
-    expect(sharedOpen).toContain(
-      "void this.plugin.app.workspace.getLeaf(false).openFile(localFile);",
-    );
+    expect(variantBeforeCallback(chips[2])).toBe('""');
 
     // 同族先例对拍：采纳行主动作 accent／跳过中性；删除行 warning／拒绝中性。
     const adoption = source.slice(
@@ -9036,8 +8182,6 @@ describe("one-way local-only rows (片④)", () => {
     );
     expect(deletion).toContain('t("syncView.delete.confirm"), "warning",');
     expect(deletion).toContain('t("syncView.delete.reject"), "", () => {');
-    expect(deletion).toContain("this.renderOpenFileChip(actions, item.path);");
-    expect(deletion).not.toContain('t("syncView.issues.openFile")');
   });
 
   it("never renders a counts-only row when plan details are missing", () => {

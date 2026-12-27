@@ -1049,6 +1049,7 @@ export class ConfigSyncModal extends EasySyncModal {
       t("settings.communityPlugins.cleanup.confirmTitle"),
       t("settings.communityPlugins.cleanup.confirmAction"),
       t("confirm.cancel"),
+      t,
       {
         message: t("settings.communityPlugins.cleanup.confirmMessage", {
           plugin: displayName,
@@ -1265,6 +1266,7 @@ export class ConfigSyncModal extends EasySyncModal {
       t("settings.communityPlugins.data.experimentalConfirmTitle"),
       t("settings.communityPlugins.data.experimentalConfirm"),
       t("confirm.cancel"),
+      t,
       {
         ...("steps" in copy
           ? { steps: copy.steps }

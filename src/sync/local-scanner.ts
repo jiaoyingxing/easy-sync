@@ -8,8 +8,9 @@
 
 import { EASY_SYNC_RECOVERY_SUFFIX } from "./local-replacement-writer";
 import { TFolder, type Vault } from "obsidian";
-import { quickXorHashBase64Async, sha256Hex } from "../crypto";
+import { quickXorHashBase64, sha256Hex } from "../crypto";
 import {
+  compatSetTimeout,
   DEFAULT_CONFIG_DIR,
   getConfigDir,
   getEasySyncPaths,
@@ -18,7 +19,6 @@ import {
   isPathOverSizeLimit,
   isRecord,
   normalizeVaultPathKey,
-  yieldToHost,
 } from "../obsidian-compat";
 import {
   type LocalFileEntry,
@@ -1593,8 +1593,8 @@ export class LocalScanner {
       }
 
       const hashStartedAt = Date.now();
-      const hash = await sha256Hex(content, yieldToHost);
-      const quickXorHash = await quickXorHashBase64Async(content, yieldToHost);
+      const hash = await sha256Hex(content);
+      const quickXorHash = quickXorHashBase64(content);
       this.scanHashMs += Date.now() - hashStartedAt;
       const size = resolveScannedFileSize(stat.size, content.byteLength);
       if (this.exceedsMaxFileSize(path, size)) {
@@ -1728,8 +1728,8 @@ export class LocalScanner {
     }
 
     const hashStartedAt = Date.now();
-    const hash = await sha256Hex(content, yieldToHost);
-    const quickXorHash = await quickXorHashBase64Async(content, yieldToHost);
+    const hash = await sha256Hex(content);
+    const quickXorHash = quickXorHashBase64(content);
     this.scanHashMs += Date.now() - hashStartedAt;
     const size = resolveScannedFileSize(stat.size, content.byteLength);
     if (this.exceedsMaxFileSize(filePath, size)) {
@@ -1913,8 +1913,8 @@ export class LocalScanner {
       }
 
       const hashStartedAt = Date.now();
-      const hash = await sha256Hex(content, yieldToHost);
-      const quickXorHash = await quickXorHashBase64Async(content, yieldToHost);
+      const hash = await sha256Hex(content);
+      const quickXorHash = quickXorHashBase64(content);
       this.scanHashMs += Date.now() - hashStartedAt;
       const size = resolveScannedFileSize(stat.size, content.byteLength);
       if (this.exceedsMaxFileSize(path, size)) {
@@ -1994,8 +1994,8 @@ export class LocalScanner {
       return { status: "uncertain", reason: "read" };
     }
 
-    const hash = await sha256Hex(content, yieldToHost);
-    const quickXorHash = await quickXorHashBase64Async(content, yieldToHost);
+    const hash = await sha256Hex(content);
+    const quickXorHash = quickXorHashBase64(content);
     const size = resolveScannedFileSize(stat.size, content.byteLength);
     if (this.exceedsMaxFileSize(path, size)) {
       return { status: "uncertain", reason: "too-large" };
@@ -2113,4 +2113,29 @@ function comparePath(left: string, right: string): number {
 
 function normalizeTopologyPath(path: string): string {
   return path.normalize("NFC").toLocaleLowerCase("en-US");
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise<void>((resolve) => compatSetTimeout(() => resolve(), ms));
+}
+
+/** Yield one full macrotask without the browser's nested-timer clamp.
+ *
+ *  `setTimeout(0)` is clamped to ~4 ms once timers are nested a few levels;
+ *  a warm scan yielding every 50 examined files would turn that into seconds
+ *  of wall clock on a 100k-file vault. A MessageChannel task is a normal
+ *  macrotask (the host stays repaintable) without the timer clamp. Hosts
+ *  without MessageChannel fall back to the previous zero-delay timer.
+ */
+function yieldToHost(): Promise<void> {
+  if (typeof MessageChannel === "undefined") return sleep(0);
+  return new Promise<void>((resolve) => {
+    const channel = new MessageChannel();
+    channel.port1.onmessage = () => {
+      channel.port1.close();
+      channel.port2.close();
+      resolve();
+    };
+    channel.port2.postMessage(null);
+  });
 }

@@ -1523,7 +1523,6 @@ describe("Persistent remote delta state", () => {
       stylesPath,
       expect.any(String),
       expect.any(String),
-      "file",
     );
     expect(harness.remoteFiles.has(stylesPath)).toBe(false);
     expect(harness.state.mutationLedger).toEqual([]);

@@ -1,7 +1,4 @@
-import { compatSetTimeout } from "../../obsidian-compat";
 import type { WebDavHttpResponse } from "./webdav-probe";
-
-export { normalizeWebDavETag } from "../../sync/webdav-etag";
 
 /** WebDAV 独占写锁的请求参数；只做文件级 Depth: 0 锁，不碰共享锁或集合锁。 */
 export const WEBDAV_LOCK_TIMEOUT_SECONDS = 600;
@@ -13,17 +10,6 @@ const LOCK_WITH_TOKEN_BODY = "easysync-webdav-probe-lock-with-token";
 const STALE_ETAG = '"easysync-stale-probe"';
 const CONDITIONAL_UPDATED_BODY = "easysync-webdav-probe-v2";
 const LOCK_MOVE_SOURCE_BODY = "easysync-webdav-probe-lock-move";
-const DATE_STALE_BODY = "easysync-webdav-probe-date-stale";
-const DATE_FRESH_BODY = "easysync-webdav-probe-date-fresh";
-const ETAG_TRACK_FIRST_BODY = "easysync-webdav-probe-etag-track-a";
-const ETAG_TRACK_SECOND_BODY = "easysync-webdav-probe-etag-track-b-longer";
-
-/**
- * If-Unmodified-Since 只有 HTTP-date 的秒级精度。使用旧 Last-Modified 当条件
- * 之前先等过它所在的那一秒，重新读到的 ETag/Last-Modified 仍与期望一致，之后
- * 任何新写入的时间戳才会严格晚于条件值。客户端写入与探针共用同一常数。
- */
-export const WEBDAV_DATE_PRECONDITION_SETTLE_MS = 1_100;
 
 /** 成功的 LOCK 响应必须给出 `Lock-Token`（RFC 4918 §10.5）；返回去掉尖括号的令牌本体。 */
 export function webDavLockTokenFromResponse(response: WebDavHttpResponse): string | null {
@@ -60,12 +46,6 @@ function lockRequest(): {
   };
 }
 
-/** 一次 Depth 0 校验读：ETag 与 Last-Modified 由同一次 PROPFIND 取回。 */
-export interface WebDavValidationState {
-  readonly eTag: string | null;
-  readonly lastModified: string | null;
-}
-
 /** 探针侧的小接口：本模块只编排 LOCK/UNLOCK 协议，不直接依赖传输或 PROPFIND。 */
 export interface WebDavLockProbeIo {
   send(
@@ -77,7 +57,6 @@ export interface WebDavLockProbeIo {
     },
   ): Promise<WebDavHttpResponse>;
   readETag(): Promise<string | null>;
-  readValidationState(): Promise<WebDavValidationState>;
   readBodyEquals(expected: string): Promise<boolean>;
   isAbsent(): Promise<boolean>;
   isSuccess(status: number): boolean;
@@ -226,117 +205,6 @@ export async function tryWebDavConditionalUpdate(
   });
   const applied = io.isSuccess(fresh.status) && await io.readBodyEquals(CONDITIONAL_UPDATED_BODY);
   return { staleRejected: true, applied, observed: `HTTP 412/${fresh.status}; bytes ${applied ? "updated" : "not updated"}` };
-}
-
-/**
- * If-Unmodified-Since 实测。只有强 ETag 与可解析的 Last-Modified 才试：过期
- * 日期须 412；等该 Last-Modified 所在秒过去、复读同一版本后用旧日期写入新
- * 正文，要求 Last-Modified 与 ETag 随内容变化；写入成功后再用写入前的旧日期
- * 写一次并须 412。只按同一天内比较的服务器会接受这次旧日期写入，不能被授予
- * 按秒的日期条件。
- */
-export async function tryWebDavDateConditionalUpdate(
-  io: WebDavLockProbeIo,
-): Promise<{ staleRejected: boolean; applied: boolean; observed: string }> {
-  const before = await io.readValidationState();
-  const beforeETag = before.eTag;
-  const lastModified = before.lastModified;
-  if (beforeETag === null || io.isWeakETag(beforeETag) || lastModified === null) {
-    return { staleRejected: false, applied: false, observed: `${beforeETag === null ? "no ETag" : io.isWeakETag(beforeETag) ? "weak ETag" : "no Last-Modified"}` };
-  }
-  const modifiedAt = Date.parse(lastModified);
-  if (!Number.isFinite(modifiedAt)) return { staleRejected: false, applied: false, observed: `invalid Last-Modified ${lastModified}` };
-  const staleDate = new Date(modifiedAt - 86_400_000).toUTCString();
-  const stale = await io.send("PUT", {
-    headers: { "If-Unmodified-Since": staleDate, "Content-Type": "text/plain; charset=utf-8" },
-    body: io.encodeText(DATE_STALE_BODY),
-  });
-  if (stale.status !== 412) return { staleRejected: false, applied: false, observed: `HTTP ${stale.status}; stale If-Unmodified-Since was accepted` };
-  await new Promise<void>((resolve) => compatSetTimeout(() => resolve(), WEBDAV_DATE_PRECONDITION_SETTLE_MS));
-  const recheck = await io.readValidationState();
-  if (recheck.eTag !== beforeETag || recheck.lastModified !== lastModified) {
-    return { staleRejected: true, applied: false, observed: "resource changed while settling the Last-Modified second" };
-  }
-  const fresh = await io.send("PUT", {
-    headers: { "If-Unmodified-Since": lastModified, "Content-Type": "text/plain; charset=utf-8" },
-    body: io.encodeText(DATE_FRESH_BODY),
-  });
-  const applied = io.isSuccess(fresh.status) && await io.readBodyEquals(DATE_FRESH_BODY);
-  const after = await io.readValidationState();
-  const lastModifiedChanged = after.lastModified !== null && after.lastModified !== lastModified;
-  const etagChanged = after.eTag !== null && after.eTag !== beforeETag && !io.isWeakETag(after.eTag);
-  let postWriteRejected = false;
-  let postWrite = "not attempted";
-  if (applied && lastModifiedChanged && etagChanged) {
-    // 写入后资源已有更新的 Last-Modified；用写入前的旧日期再写必须 412。只按
-    // 日粒度比较的服务器会接受同日旧日期，这种结论不能当作秒级版本锁。
-    const lateStale = await io.send("PUT", {
-      headers: { "If-Unmodified-Since": lastModified, "Content-Type": "text/plain; charset=utf-8" },
-      body: io.encodeText(DATE_STALE_BODY),
-    });
-    postWriteRejected = lateStale.status === 412;
-    postWrite = `HTTP ${lateStale.status}`;
-  }
-  return {
-    staleRejected: true,
-    applied: applied && lastModifiedChanged && etagChanged && postWriteRejected,
-    observed: `HTTP 412/${fresh.status}; bytes ${applied ? "updated" : "not updated"}; Last-Modified ${lastModifiedChanged ? "changed" : "unchanged"}; ETag ${etagChanged ? "changed" : "unchanged"}; post-write stale date ${postWrite}`,
-  };
-}
-
-/**
- * 直接证明「内容变了，强 ETag 是否跟着变」。在一个探针自有的对象上无条件
- * 改写一次：字节确实换成了新内容而 ETag 没变＝常量 ETag，陈旧 `If-Match`
- * 会一直匹配新版本；字节没能换成新内容＝无法证明。两种结果都不能授予任何
- * 以 ETag 当版本号的条件能力（条件删除与锁内复核都算）。
- */
-export async function tryWebDavEtagTracksContent(
-  io: WebDavLockProbeIo,
-): Promise<{ tracks: boolean; writeLanded: boolean; observed: string }> {
-  const created = await io.send("PUT", {
-    headers: { "If-None-Match": "*", "Content-Type": "text/plain; charset=utf-8" },
-    body: io.encodeText(ETAG_TRACK_FIRST_BODY),
-  });
-  if (!io.isSuccess(created.status)) {
-    return {
-      tracks: false,
-      writeLanded: false,
-      observed: `HTTP ${created.status} for the ETag-change probe create`,
-    };
-  }
-  const before = await io.readETag();
-  const rewritten = await io.send("PUT", {
-    headers: { "Content-Type": "text/plain; charset=utf-8" },
-    body: io.encodeText(ETAG_TRACK_SECOND_BODY),
-  });
-  if (!io.isSuccess(rewritten.status)) {
-    return {
-      tracks: false,
-      writeLanded: false,
-      observed: `HTTP ${rewritten.status} for the unconditional rewrite`,
-    };
-  }
-  if (!(await io.readBodyEquals(ETAG_TRACK_SECOND_BODY))) {
-    return {
-      tracks: false,
-      writeLanded: false,
-      observed: "the unconditional rewrite did not land, so ETag tracking is unproven",
-    };
-  }
-  if (before === null) {
-    return {
-      tracks: false,
-      writeLanded: true,
-      observed: "no ETag after the create",
-    };
-  }
-  const after = await io.readETag();
-  const tracks = after !== null && after !== before && !io.isWeakETag(after);
-  return {
-    tracks,
-    writeLanded: true,
-    observed: tracks ? `ETag changed to ${after}` : `ETag stayed ${after ?? before}`,
-  };
 }
 
 /** 条件删除实测（If-Match 或 RFC 4918 If）：stale 必须 412，current 必须删除并确认不存在。 */

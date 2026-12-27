@@ -2021,66 +2021,6 @@ describe("plugin data persistence and cold-start cache", () => {
     expect(saveSyncSettings).not.toHaveBeenCalled();
   });
 
-  it("releases a legacy conflict-only pause past a newer recovery-only history row", async () => {
-    const plugin = new EasySyncPlugin();
-    plugin.autoSyncPaused = true;
-    plugin.state = {
-      isV2StateActive: true,
-      planReviewActive: false,
-      hasV2StateLoadRecoveryBlock: false,
-      hasV2RemoteScopeRecovery: false,
-      mutationLedger: [],
-      pendingRemoteDeletes: [],
-      pendingIssues: [],
-      pendingConflicts: [{
-        type: "conflict",
-        path: "notes/conflict.md",
-        reason: "reason.bothSidesModified",
-      }],
-      syncHistory: [{
-        id: "mutation-recovery-1700000000000",
-        mode: "auto",
-        status: "success",
-        startedAt: 3,
-        endedAt: 4,
-        uploaded: 0,
-        downloaded: 0,
-        deleted: 0,
-        conflicts: 0,
-        skipped: 0,
-        errors: 0,
-        message: "notice.sync.recoveryRecovered",
-        files: [],
-      }, {
-        id: "conflict-run",
-        mode: "manual",
-        status: "partial",
-        startedAt: 1,
-        endedAt: 2,
-        uploaded: 0,
-        downloaded: 0,
-        deleted: 0,
-        conflicts: 1,
-        skipped: 0,
-        errors: 0,
-        message: "result.conflictsPending",
-        files: [],
-      }],
-    } as never;
-    const saveSyncSettings = vi.spyOn(plugin, "saveSyncSettings")
-      .mockResolvedValue(undefined);
-    const startAutoSync = vi.spyOn(plugin, "startAutoSync")
-      .mockImplementation(() => undefined);
-
-    await (plugin as never as {
-      releaseLegacyConflictOnlyPauseIfSafe: () => Promise<void>;
-    }).releaseLegacyConflictOnlyPauseIfSafe();
-
-    expect(plugin.autoSyncPaused).toBe(false);
-    expect(saveSyncSettings).toHaveBeenCalledOnce();
-    expect(startAutoSync).toHaveBeenCalledOnce();
-  });
-
   it("applies a policy change to future runs and clears an already reviewed plan", async () => {
     const plugin = new EasySyncPlugin();
     vi.spyOn(plugin, "loadData").mockResolvedValue({});

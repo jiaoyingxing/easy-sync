@@ -1,18 +1,10 @@
 import { describe, expect, it } from "vitest";
-import {
-  bindPathOnlyFileAnchorsFromRemovedRemoteV2,
-  collectPathOnlyFileAnchorRemovalCandidatesV2,
-  convergePathOnlyFileAnchorsV2,
-} from "../src/sync/path-only-anchor-convergence";
+import { convergePathOnlyFileAnchorsV2 } from "../src/sync/path-only-anchor-convergence";
 import type {
   SyncAnchorV2,
   SyncStateEnvelopeV2,
 } from "../src/sync/state-envelope-v2";
-import type {
-  LocalFileEntry,
-  LocalFolderEntry,
-  RemoteFileEntry,
-} from "../src/sync/types";
+import type { LocalFileEntry, LocalFolderEntry } from "../src/sync/types";
 
 const scope = {
   accountId: "account",
@@ -21,7 +13,6 @@ const scope = {
   filesRootId: "root",
 };
 const hashA = "a".repeat(64);
-const hashB = "b".repeat(64);
 const size = 10;
 
 function pathOnlyAnchor(
@@ -124,59 +115,6 @@ function envelope(input: {
 
 function localFile(path: string, overrides: Partial<LocalFileEntry> = {}): LocalFileEntry {
   return { path, hash: hashA, size, mtime: 1, binary: false, ...overrides };
-}
-
-function previousRemote(
-  path = "Notes/a.md",
-  overrides: Partial<RemoteFileEntry> = {},
-): RemoteFileEntry {
-  return {
-    path,
-    driveId: "file-a",
-    parentId: "folder-notes",
-    size,
-    mtime: 1,
-    eTag: "etag-a",
-    cTag: "ctag-a",
-    sha256Hash: hashA,
-    ...overrides,
-  };
-}
-
-function bindRemovedRemote(input: {
-  anchor: SyncAnchorV2;
-  previousRemoteEntries?: RemoteFileEntry[];
-  nextRemoteEntries?: RemoteFileEntry[];
-  nextRemoteFolderPaths?: string[];
-  nextRemoteFolderIds?: string[];
-  extraAnchors?: SyncAnchorV2[];
-  folderAnchors?: Array<{ remoteId: string }>;
-  committedAt?: number;
-  confirmedAbsentRemoteIds?: Iterable<string>;
-}) {
-  const previousRemoteEntries = input.previousRemoteEntries ?? [previousRemote()];
-  return bindPathOnlyFileAnchorsFromRemovedRemoteV2({
-    anchors: Object.fromEntries(
-      [input.anchor, ...(input.extraAnchors ?? [])]
-        .map((anchor) => [anchor.anchorId, anchor]),
-    ),
-    previousRemoteEntries,
-    nextRemoteEntries: input.nextRemoteEntries ?? [],
-    ...(input.nextRemoteFolderPaths === undefined
-      ? {}
-      : { nextRemoteFolderPaths: input.nextRemoteFolderPaths }),
-    ...(input.nextRemoteFolderIds === undefined
-      ? {}
-      : { nextRemoteFolderIds: input.nextRemoteFolderIds }),
-    ...(input.folderAnchors === undefined
-      ? {}
-      : { folderAnchors: input.folderAnchors }),
-    committedAt: input.committedAt ?? 30,
-    confirmedAbsentRemoteIds: new Set(
-      input.confirmedAbsentRemoteIds
-        ?? previousRemoteEntries.map((entry) => entry.driveId),
-    ),
-  });
 }
 
 function converge(
@@ -378,160 +316,5 @@ describe("path-only file anchor convergence", () => {
       status: "rejected",
       reason: "local-folder-scan-incomplete",
     });
-  });
-});
-
-describe("path-only file anchor binding before remote snapshot replacement", () => {
-  it("binds from the previous committed entry when the new snapshot no longer has the path", () => {
-    const anchor = pathOnlyAnchor("Notes/a.md");
-    const result = bindRemovedRemote({ anchor });
-
-    expect(result).toMatchObject({ status: "changed", bound: 1 });
-    expect(result.anchors[anchor.anchorId]).toMatchObject({
-      anchorId: anchor.anchorId,
-      lastPath: "Notes/a.md",
-      remoteId: "file-a",
-      remoteETag: "etag-a",
-      remoteCTag: "ctag-a",
-      confirmedAt: 30,
-      confirmedBy: "equal-read",
-    });
-  });
-
-  it("uses the recorded eTag when the previous entry has no strong hash", () => {
-    const anchor = pathOnlyAnchor("Notes/a.md");
-    const result = bindRemovedRemote({
-      anchor,
-      previousRemoteEntries: [previousRemote("Notes/a.md", {
-        sha256Hash: undefined,
-      })],
-    });
-
-    expect(result).toMatchObject({ status: "changed", bound: 1 });
-    expect(result.anchors[anchor.anchorId].remoteId).toBe("file-a");
-  });
-
-  it("does not bind when the previous entry's version does not match", () => {
-    const anchor = pathOnlyAnchor("Notes/a.md");
-    expect(bindRemovedRemote({
-      anchor,
-      previousRemoteEntries: [previousRemote("Notes/a.md", {
-        sha256Hash: hashB,
-      })],
-    })).toMatchObject({ status: "unchanged", bound: 0 });
-    expect(bindRemovedRemote({
-      anchor,
-      previousRemoteEntries: [previousRemote("Notes/a.md", {
-        sha256Hash: undefined,
-        eTag: "etag-other",
-      })],
-    })).toMatchObject({ status: "unchanged", bound: 0 });
-  });
-
-  it("does not bind when a file or folder still occupies the anchor path", () => {
-    const anchor = pathOnlyAnchor("Notes/a.md");
-    expect(bindRemovedRemote({
-      anchor,
-      nextRemoteEntries: [previousRemote("Notes/a.md", {
-        driveId: "file-replacement",
-        eTag: "etag-replacement",
-        sha256Hash: hashB,
-      })],
-    })).toMatchObject({ status: "unchanged", bound: 0 });
-    expect(bindRemovedRemote({
-      anchor,
-      nextRemoteFolderPaths: ["Notes/a.md"],
-    })).toMatchObject({ status: "unchanged", bound: 0 });
-    expect(bindRemovedRemote({
-      anchor,
-      nextRemoteEntries: [previousRemote("Elsewhere/a.md")],
-    })).toMatchObject({ status: "unchanged", bound: 0 });
-  });
-
-  it("does not bind an ambiguous path or an id already claimed by another anchor", () => {
-    const anchor = pathOnlyAnchor("Notes/a.md");
-    expect(bindRemovedRemote({
-      anchor,
-      previousRemoteEntries: [
-        previousRemote("Notes/a.md"),
-        previousRemote("notes/A.MD", { driveId: "file-a-other" }),
-      ],
-    })).toMatchObject({ status: "unchanged", bound: 0 });
-    expect(bindRemovedRemote({
-      anchor,
-      extraAnchors: [boundAnchor("file-a", "Elsewhere/a.md")],
-    })).toMatchObject({ status: "unchanged", bound: 0 });
-    expect(bindRemovedRemote({
-      anchor,
-      folderAnchors: [{ remoteId: "file-a" }],
-    })).toMatchObject({ status: "unchanged", bound: 0 });
-  });
-
-  it("matches stable-id path identity by fold and is idempotent", () => {
-    const anchor = pathOnlyAnchor("Notes/A.md");
-    const first = bindRemovedRemote({
-      anchor,
-      previousRemoteEntries: [previousRemote("notes/a.md")],
-    });
-    expect(first).toMatchObject({ status: "changed", bound: 1 });
-    expect(first.anchors[anchor.anchorId].remoteId).toBe("file-a");
-
-    const second = bindPathOnlyFileAnchorsFromRemovedRemoteV2({
-      anchors: first.anchors,
-      previousRemoteEntries: [previousRemote("notes/a.md")],
-      nextRemoteEntries: [],
-      committedAt: 40,
-      confirmedAbsentRemoteIds: new Set(["file-a"]),
-    });
-    expect(second).toMatchObject({ status: "unchanged", bound: 0 });
-  });
-
-  it("leaves a path-only anchor untouched when no previous entry matches its path", () => {
-    const anchor = pathOnlyAnchor("Notes/a.md");
-    expect(bindRemovedRemote({
-      anchor,
-      previousRemoteEntries: [previousRemote("Elsewhere/a.md")],
-    })).toMatchObject({ status: "unchanged", bound: 0 });
-  });
-
-  it("fails closed when the caller has not confirmed the old id absent", () => {
-    const anchor = pathOnlyAnchor("Notes/a.md");
-    expect(bindRemovedRemote({
-      anchor,
-      confirmedAbsentRemoteIds: [],
-    })).toMatchObject({ status: "unchanged", bound: 0 });
-  });
-
-  it("does not bind when the old file id is now an in-scope folder id", () => {
-    const anchor = pathOnlyAnchor("Notes/a.md");
-    expect(bindRemovedRemote({
-      anchor,
-      nextRemoteFolderIds: ["file-a"],
-      confirmedAbsentRemoteIds: ["file-a"],
-    })).toMatchObject({ status: "unchanged", bound: 0 });
-  });
-
-  it("collects only ids that pass the pure binding guards", () => {
-    const anchor = pathOnlyAnchor("Notes/a.md");
-    const baseInput = {
-      anchors: { [anchor.anchorId]: anchor },
-      previousRemoteEntries: [previousRemote()],
-      nextRemoteEntries: [] as RemoteFileEntry[],
-      committedAt: 30,
-    };
-
-    expect(collectPathOnlyFileAnchorRemovalCandidatesV2(baseInput)).toEqual([
-      { anchorId: anchor.anchorId, remoteId: "file-a" },
-    ]);
-    expect(collectPathOnlyFileAnchorRemovalCandidatesV2({
-      ...baseInput,
-      nextRemoteFolderIds: ["file-a"],
-    })).toEqual([]);
-    expect(collectPathOnlyFileAnchorRemovalCandidatesV2({
-      ...baseInput,
-      previousRemoteEntries: [previousRemote("Notes/a.md", {
-        sha256Hash: hashB,
-      })],
-    })).toEqual([]);
   });
 });

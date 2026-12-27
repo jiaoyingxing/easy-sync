@@ -98,6 +98,7 @@ export function buildMaintenancePage(
                     t("settings.reset.confirmTitle"),
                     t("settings.reset.confirm"),
                     t("confirm.cancel"),
+                    t,
                     {
                       message: t("settings.reset.confirmMessage"),
                       warning: t("settings.reset.confirmWarning"),

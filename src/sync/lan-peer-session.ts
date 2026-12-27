@@ -292,8 +292,9 @@ export class LanPeerSession {
    */
   private serveInProgress = false;
   private closed = false;
-  /** Last pong seen (ms); `null` until the peer ever replied. */
+  /** Last pong seen (ms) and its nonce; `null` until the peer ever replied. */
   private lastPongAt: number | null = null;
+  private lastPongNonce = 0;
   private pingNonce = 0;
   /** Last time any frame arrived from the peer. The sender pings every
    *  `LAN_HEARTBEAT_INTERVAL_MS`, so an idle but healthy channel keeps this
@@ -611,6 +612,7 @@ export class LanPeerSession {
         this.sendControl({ type: "pong", nonce: frame.nonce });
       } else if (frame.type === "pong") {
         this.lastPongAt = this.now();
+        this.lastPongNonce = frame.nonce;
       }
       return;
     }
@@ -1046,6 +1048,12 @@ export function createLanContentSource(
       );
     },
   };
+}
+
+/** Keep the parser's required final line break (S1 probe finding). */
+export function normalizeSdp(value: string): string {
+  const trimmed = value.trim();
+  return trimmed.length === 0 ? "" : `${trimmed}\n`;
 }
 
 async function waitForDrain(dc: RTCDataChannel): Promise<void> {

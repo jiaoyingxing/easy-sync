@@ -426,26 +426,12 @@ export class SyncPanelController {
      *  on the progress row (and therefore on the history entry) verbatim; it
      *  never changes the row's status, wording or any decision. */
     error?: SyncFileErrorFactV1,
-    /** Explicit executor fact that this row belongs to `result.deferred`.
-     *  `true` makes a version-race Download row a visible "未同步" row instead
-     *  of an error; `false` marks a non-deferred RetryLater/breaker row. */
-    deferred?: boolean,
   ): void {
-    const explicitlyDeferred = deferred === true;
     const safelyDeferred = actionType === SyncActionType.RetryLater
       || actionType === SyncActionType.FolderDeferred;
-    const deferredRow = explicitlyDeferred
-      || (deferred === undefined && safelyDeferred);
-    const status = explicitlyDeferred
-      ? "skip"
-      : success || safelyDeferred
-        ? SyncProgressStore.actionToStatus(actionType)
-        : "error";
-    // Deferred rows are not failures, but the diagnostic report reads
-    // `failedAt` as the per-row "when this row was tried" fact (falling back
-    // to the round start). Stamp them too so a deferral late in a long round
-    // is not reported as if it happened at the round's start.
-    const rowTimestamp = Date.now();
+    const status = success || safelyDeferred
+      ? SyncProgressStore.actionToStatus(actionType)
+      : "error";
     this.progressStore.completeCurrentItem();
     this.progressStore.addCompletedFile({
       path,
@@ -454,13 +440,8 @@ export class SyncPanelController {
       actionType,
       reason,
       fileSize,
-      failedAt: status === "error" || deferredRow ? rowTimestamp : undefined,
+      failedAt: status === "error" ? Date.now() : undefined,
       ...(error ? { error } : {}),
-      ...(deferred !== undefined
-        ? { deferred }
-        : safelyDeferred
-          ? { deferred: true }
-          : {}),
     });
     this.trackSelfSyncBundleUpdate(path, actionType, success);
     this.scheduleSyncNoticeUpdate();

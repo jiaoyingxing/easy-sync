@@ -34,16 +34,12 @@ import type {
   RemoteFileEntry,
   RemoteFolderEntry,
   SyncFileErrorFactV1,
-  SyncActionType,
   SyncPlanItem,
 } from "./types";
 import type { RemoteNodeV2 } from "./remote-index-v2";
 import { buildBlockedUploadRemoteFacts } from "./blocked-upload-version-history";
 import type { PendingIssue, SyncHistoryEntry } from "./state-manager";
-import {
-  collectSyncHistoryDeferredFacts,
-  type RemoteScopeRecoveryVerificationProgress,
-} from "./sync-progress";
+import type { RemoteScopeRecoveryVerificationProgress } from "./sync-progress";
 
 const shortHash = (value?: string): string => value
   ? value.toLowerCase().slice(0, 12)
@@ -1073,65 +1069,4 @@ export function buildBlockedUploadEvidence(
       input.movedElsewhere ? "moved" : "at-path",
     ].join("|"),
   };
-}
-
-/** Bounded per-item deferred detail in the user-exported report. */
-const MAX_DIAGNOSTIC_DEFERRED_ROWS = 200;
-
-interface DiagnosticDeferredSectionInput {
-  history: readonly SyncHistoryEntry[];
-  fmtShort: (ts: number) => string;
-  formatActionLabel: (type?: SyncActionType) => string;
-  formatSize: (bytes?: number) => string;
-}
-
-/**
- * Render the latest user-visible sync's residual deferred work.
- *
- * Only rows actually persisted in that history entry are listed. When the
- * executor's `deferred` count exceeds those rows (for example a whole-round V2
- * wait), the count and the persisted round summary stay visible without
- * inventing paths. Legacy rows without the explicit marker still use the
- * deferred action types; rows explicitly marked `deferred: false` stay out.
- */
-export function formatDiagnosticDeferredSection(
-  input: DiagnosticDeferredSectionInput,
-): string[] {
-  // Recovery-only ledger rows are prepended but are not a user-visible sync.
-  // Look past them so a newer recovery summary cannot hide residual deferrals
-  // from the latest ordinary sync (same rule as the sidebar/status bar).
-  const latest = input.history.find(
-    (entry) => !entry.id.startsWith("mutation-recovery-"),
-  ) ?? input.history[0];
-  if (!latest) return [];
-  const { total: deferredTotal, rows } = collectSyncHistoryDeferredFacts(latest);
-  const total = Math.max(deferredTotal, rows.length);
-  if (total <= 0) return [];
-
-  const listed = rows.slice(0, MAX_DIAGNOSTIC_DEFERRED_ROWS);
-  const notListed = rows.length - listed.length;
-  const unitemized = Math.max(0, total - rows.length);
-  const lines = [
-    `### 延后／待继续项（${total}）`,
-    "",
-    "以下为最近一次同步仍未完成的项目：",
-    "",
-  ];
-  for (const f of listed) {
-    const action = input.formatActionLabel(f.actionType);
-    const size = input.formatSize(f.fileSize);
-    lines.push(`- \`${f.path}\` (${size}) — ${action} (${f.reason ?? "未记录原因"}) — ${input.fmtShort(f.failedAt ?? latest.startedAt)}`);
-  }
-  if (notListed > 0) {
-    lines.push(`- 另有 ${notListed} 项延后未在报告中列出。`);
-  }
-  if (unitemized > 0) {
-    lines.push(`- 另有 ${unitemized} 项延后未记录逐项路径。`);
-  }
-  const summary = (latest.message ?? "").trim();
-  if (summary && (listed.length === 0 || unitemized > 0)) {
-    lines.push(`- 本轮摘要：${summary}`);
-  }
-  lines.push("");
-  return lines;
 }

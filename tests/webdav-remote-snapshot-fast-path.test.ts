@@ -5,7 +5,6 @@ import {
   buildWebDavRemoteManifest,
   parseWebDavRemoteManifest,
   serializeWebDavRemoteManifest,
-  WEBDAV_REMOTE_SNAPSHOT_MAX_AGE_MS,
   webDavRemoteIndexDigest,
 } from "../src/sync/webdav-remote-manifest";
 import type { SyncProviderV2 } from "../src/sync/sync-provider";
@@ -137,11 +136,10 @@ describe("WebDAV remote snapshot fast path", { timeout: 30_000 }, () => {
         .toHaveLength(1);
       expect(roundRequests.filter((request) =>
         request.method === "MOVE")).toHaveLength(0);
-      // 轻量档 S4：成功写不再逐文件回读；PUT 响应自带 ETag 即结算。
       expect(roundRequests.filter((request) =>
         request.method === "PROPFIND"
         && request.decodedPath === `${harness.fake.rootPath}/${path}`))
-        .toHaveLength(0);
+        .toHaveLength(1);
       expect(roundRequests.some((request) =>
         request.method === "PROPFIND"
         && request.depth === "1"
@@ -458,7 +456,7 @@ describe("WebDAV remote snapshot fast path", { timeout: 30_000 }, () => {
       expect(cache).not.toBeNull();
       await harness.state.saveWebDavRemoteSnapshotCache({
         ...cache!,
-        lastFullScanAt: Date.now() - WEBDAV_REMOTE_SNAPSHOT_MAX_AGE_MS - 60_000,
+        lastFullScanAt: Date.now() - 6 * 60 * 1000,
       });
       const expiredStart = harness.fake.requests.length;
       const expired = await harness.runRound("manual");
@@ -477,7 +475,7 @@ describe("WebDAV remote snapshot fast path", { timeout: 30_000 }, () => {
     }
   });
 
-  it("forces a full scan after the snapshot max-age token expires", async () => {
+  it("forces a full scan after the five-minute token expires", async () => {
     const harness = await createWebDavColdStartHarness({ profiles: ["strict"] });
     try {
       expect((await harness.runRound("manual")).message)
@@ -489,7 +487,7 @@ describe("WebDAV remote snapshot fast path", { timeout: 30_000 }, () => {
       expect(cache).not.toBeNull();
       await harness.state.saveWebDavRemoteSnapshotCache({
         ...cache!,
-        lastFullScanAt: Date.now() - WEBDAV_REMOTE_SNAPSHOT_MAX_AGE_MS - 60_000,
+        lastFullScanAt: Date.now() - 6 * 60 * 1000,
       });
 
       const start = harness.fake.requests.length;

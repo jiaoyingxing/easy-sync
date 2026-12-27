@@ -2,22 +2,13 @@ import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { I18n } from "../src/i18n";
 import type { SyncResult } from "../src/sync/sync-executor";
-import {
-  collectSyncHistoryDeferredFacts,
-  isDeferredFileProgress,
-  type FileProgress,
-} from "../src/sync/sync-progress";
+import type { FileProgress } from "../src/sync/sync-progress";
 import type { SyncHistoryEntry } from "../src/sync/state-manager";
 import { SyncActionType } from "../src/sync/types";
 import {
   formatSyncHistoryDurationSeconds,
   formatSyncResultMessage,
-  hasUnresolvedVisibleDeferrals,
-  hasUnresolvedVisibleDeferralsInHistory,
-  isDeferredBookkeepingPendingIssue,
-  isRecoveryOnlySyncHistoryEntry,
   isSyncResultFullyComplete,
-  latestVisibleSyncHistoryEntry,
   resolveSyncHistoryDisplayTimeMs,
   resolveSyncHistoryDurationMs,
   resolveSyncHistoryRecordSpan,
@@ -44,63 +35,6 @@ function result(overrides: Partial<SyncResult> = {}): SyncResult {
 }
 
 describe("sync result presentation", () => {
-  it("separates explicit deferred rows from errors, skips, and non-deferred RetryLater rows", () => {
-    const rows: FileProgress[] = [
-      {
-        path: "race.md",
-        status: "skip",
-        actionType: SyncActionType.Download,
-        deferred: true,
-      },
-      {
-        path: "legacy-folder",
-        status: "skip",
-        actionType: SyncActionType.FolderDeferred,
-      },
-      {
-        path: "legacy-upload-change.md",
-        status: "skip",
-        actionType: SyncActionType.RetryLater,
-      },
-      {
-        path: "breaker.md",
-        status: "skip",
-        actionType: SyncActionType.RetryLater,
-        deferred: false,
-      },
-      {
-        path: "config-skip.bin",
-        status: "skip",
-        actionType: SyncActionType.SkipLargeFile,
-      },
-      {
-        path: "failed.md",
-        status: "error",
-        actionType: SyncActionType.Upload,
-      },
-    ];
-
-    expect(rows.map(isDeferredFileProgress)).toEqual([
-      true,
-      true,
-      true,
-      false,
-      false,
-      false,
-    ]);
-    expect(collectSyncHistoryDeferredFacts({
-      deferred: 5,
-      files: rows,
-    })).toEqual({
-      total: 5,
-      rows: [rows[0], rows[1], rows[2]],
-    });
-    expect(collectSyncHistoryDeferredFacts({
-      deferred: 4,
-      files: [],
-    })).toEqual({ total: 4, rows: [] });
-  });
-
   it("reserves completed status for a fully settled run", () => {
     expect(isSyncResultFullyComplete(result())).toBe(true);
     expect(resolveSyncHistoryStatus(result())).toBe("success");
@@ -545,121 +479,5 @@ describe("sync history duration presentation", () => {
       startedAt: 1_000,
       endedAt: 0,
     }))).toBe(1_000);
-  });
-});
-
-describe("residual visible deferral presentation truth", () => {
-  it("recognises a residual-deferral partial without reviving the old conflict-pause rule", () => {
-    expect(hasUnresolvedVisibleDeferrals({
-      status: "partial",
-      deferred: 2,
-    })).toBe(true);
-    // A conflicts-only partial is what the settled-decision path releases;
-    // it must stay green once the pending decision has actually been resolved.
-    expect(hasUnresolvedVisibleDeferrals({
-      status: "partial",
-      deferred: 0,
-    })).toBe(false);
-    expect(hasUnresolvedVisibleDeferrals({
-      status: "success",
-      deferred: 0,
-    })).toBe(false);
-    expect(hasUnresolvedVisibleDeferrals({
-      status: "retry-pending",
-      deferred: 2,
-    })).toBe(false);
-    expect(hasUnresolvedVisibleDeferrals(undefined)).toBe(false);
-  });
-
-  it("treats only transfer-remote-moving as auto-retried deferral bookkeeping", () => {
-    expect(isDeferredBookkeepingPendingIssue({
-      issueCode: "transfer-remote-moving",
-      actionType: SyncActionType.Download,
-    })).toBe(true);
-    // Breaker rows share the issue code but are real back-off failures; they
-    // must remain 需要处理 so a breaker-only round cannot fall through to green.
-    expect(isDeferredBookkeepingPendingIssue({
-      issueCode: "transfer-remote-moving",
-      actionType: SyncActionType.RetryLater,
-    })).toBe(false);
-    expect(isDeferredBookkeepingPendingIssue({
-      issueCode: "transfer-remote-moving",
-      actionType: SyncActionType.Download,
-      breakerDeferral: true,
-    })).toBe(false);
-    // Real retryable failures and user decisions keep their pending treatment.
-    expect(isDeferredBookkeepingPendingIssue({
-      issueCode: "transfer-network",
-    })).toBe(false);
-    expect(isDeferredBookkeepingPendingIssue({
-      issueCode: "target-occupied",
-    })).toBe(false);
-    expect(isDeferredBookkeepingPendingIssue({})).toBe(false);
-    expect(isDeferredBookkeepingPendingIssue(undefined)).toBe(false);
-  });
-
-  it("looks past a newer recovery-only entry for residual deferral truth", () => {
-    const deferredPartial = {
-      id: "run-partial",
-      mode: "manual",
-      status: "partial",
-      startedAt: 1,
-      endedAt: 2,
-      uploaded: 0,
-      downloaded: 0,
-      deleted: 0,
-      conflicts: 0,
-      deferred: 2,
-      skipped: 0,
-      errors: 0,
-      message: "本轮有 2 项未同步，稍后继续处理",
-      files: [],
-    } satisfies SyncHistoryEntry;
-    const recovery = {
-      id: "mutation-recovery-1",
-      mode: "auto",
-      status: "success",
-      startedAt: 3,
-      endedAt: 4,
-      uploaded: 0,
-      downloaded: 0,
-      deleted: 0,
-      conflicts: 0,
-      deferred: 0,
-      skipped: 0,
-      errors: 0,
-      message: "已自动恢复",
-      files: [],
-      recovery: {
-        state: "recovered",
-        total: 1,
-        settled: 1,
-        remaining: 0,
-        updatedAt: 4,
-      },
-    } satisfies SyncHistoryEntry;
-    const success = {
-      ...deferredPartial,
-      id: "run-success",
-      status: "success",
-      deferred: 0,
-      startedAt: 5,
-      endedAt: 6,
-    } satisfies SyncHistoryEntry;
-
-    expect(isRecoveryOnlySyncHistoryEntry(recovery)).toBe(true);
-    expect(isRecoveryOnlySyncHistoryEntry(deferredPartial)).toBe(false);
-    expect(isRecoveryOnlySyncHistoryEntry(undefined)).toBe(false);
-    expect(latestVisibleSyncHistoryEntry([recovery, deferredPartial]))
-      .toBe(deferredPartial);
-    expect(latestVisibleSyncHistoryEntry([recovery])).toBeUndefined();
-    expect(hasUnresolvedVisibleDeferralsInHistory([recovery, deferredPartial]))
-      .toBe(true);
-    // A newer ordinary success still clears the residual deferral state.
-    expect(hasUnresolvedVisibleDeferralsInHistory([
-      recovery,
-      success,
-      deferredPartial,
-    ])).toBe(false);
   });
 });

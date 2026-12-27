@@ -422,6 +422,9 @@ export async function ensureS3ScopeMarker(
     if (decision.action === "refuse") {
       return initResult("refuse", false, false, markerKey, 0, decision.reason);
     }
+    if (decision.action !== "takeover-required") {
+      return initResult("refuse", false, false, markerKey, 0, decision.reason);
+    }
     if (input.confirmTakeover !== true) {
       return initResult("takeover-required", false, false, markerKey, 0, decision.reason);
     }

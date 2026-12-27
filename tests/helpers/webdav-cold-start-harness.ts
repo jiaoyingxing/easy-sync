@@ -41,10 +41,7 @@ import {
   type WebDavScopeFields,
 } from "../../src/providers/webdav/webdav-scope";
 import { WebDavClient } from "../../src/providers/webdav/webdav-client";
-import {
-  WebDavProvider,
-  type WebDavRemoteSafetyStash,
-} from "../../src/providers/webdav/webdav-provider";
+import { WebDavProvider } from "../../src/providers/webdav/webdav-provider";
 import type { WebDavTransport } from "../../src/providers/webdav/webdav-probe";
 import {
   createLoopbackWebDavTransport,
@@ -127,8 +124,6 @@ export interface WebDavColdStartHarnessOptions {
    * `false` 等价于「账本刚重建、还没见过一次成功同步」，用于钉住身份闸门。
    */
   readonly identityLedgerConfirmed?: boolean;
-  /** 可选：记录/提供轻量档危险动作前的本机留底回调（缺省只记录调用）。 */
-  readonly remoteSafetyStash?: WebDavRemoteSafetyStash;
   readonly diag?: {
     log?: (...args: unknown[]) => void;
     warn?: (...args: unknown[]) => void;
@@ -162,12 +157,6 @@ export interface WebDavColdStartHarness {
   readonly pluginData: Record<string, unknown>;
   readonly plugin: PluginDataStore;
   readonly providerCalls: ProviderCall[];
-  /** 轻量档危险动作前的本机留底调用（字节文本与原因）。 */
-  readonly stashCalls: Array<{
-    readonly path: string;
-    readonly text: string;
-    readonly reason: string;
-  }>;
   readonly diagErrors: string[];
   /** 远端控制对象在 fake 上的绝对路径。 */
   readonly protocolPaths: {
@@ -221,8 +210,6 @@ export interface WebDavColdStartHarness {
   renameLocal(from: string, to: string): void;
   /** 本地删除文件（不经过 vault 事件；下一轮扫描看不到该条目）。 */
   deleteLocal(path: string): void;
-  /** 本地新增或改写文件（不经过 vault 事件；下一轮扫描读取新内容/补齐哈希）。 */
-  setLocalFile(path: string, text: string): void;
   /** 本地文件夹改名（连同子文件夹与文件路径一起迁移）。 */
   renameLocalFolder(from: string, to: string): void;
   resetProviderCalls(): void;
@@ -593,11 +580,6 @@ async function openSession(
   state: StateManager;
   executor: SyncExecutor;
   providerCalls: ProviderCall[];
-  stashCalls: Array<{
-    readonly path: string;
-    readonly text: string;
-    readonly reason: string;
-  }>;
   diagErrors: string[];
 }> {
   const client = new WebDavClient({
@@ -609,22 +591,9 @@ async function openSession(
     transport: shared.transport,
   });
   await client.initialize();
-  const stashCalls: Array<{
-    readonly path: string;
-    readonly text: string;
-    readonly reason: string;
-  }> = [];
   const provider = new WebDavProvider({
     client,
     driveId: shared.scopeFields.endpointId,
-    remoteSafetyStash: async (request) => {
-      stashCalls.push({
-        path: request.path,
-        text: new TextDecoder().decode(request.bytes),
-        reason: request.reason,
-      });
-      await options.remoteSafetyStash?.(request);
-    },
   });
   // W2b-2：夹具充当运行时的替身。默认已确认（标记不在位）；传 false 时
   // 与「刚重建、待一次成功同步」同义，身份推断与自动删除必须保持关闭。
@@ -675,7 +644,7 @@ async function openSession(
     options.executorProviderScope ?? shared.scope,
   );
   if (options.round !== false) installTestRound(executor);
-  return { client, provider, state, executor, providerCalls, stashCalls, diagErrors };
+  return { client, provider, state, executor, providerCalls, diagErrors };
 }
 
 export async function createWebDavColdStartHarness(
@@ -752,7 +721,6 @@ export async function createWebDavColdStartHarness(
     pluginData: shared.pluginData,
     plugin: shared.plugin,
     providerCalls: session.providerCalls,
-    stashCalls: session.stashCalls,
     diagErrors: session.diagErrors,
     protocolPaths: {
       v2: absolute(WEBDAV_SHARED_PROTOCOL_V2_PATH),
@@ -884,32 +852,6 @@ export async function createWebDavColdStartHarness(
         (candidate) => candidate.path === path,
       );
       if (index >= 0) shared.local.entries.splice(index, 1);
-    },
-    setLocalFile(path, text) {
-      shared.local.files.set(path, text);
-      const bytes = new TextEncoder().encode(text);
-      const entry = shared.local.entries.find(
-        (candidate) => candidate.path === path,
-      );
-      if (entry) {
-        entry.size = bytes.byteLength;
-        entry.mtime += 1;
-        // 空哈希让下一次 scanAll 按新字节重算。
-        entry.hash = "";
-      } else {
-        shared.local.entries.push({
-          path,
-          size: bytes.byteLength,
-          mtime: 1,
-          hash: "",
-          binary: false,
-        });
-      }
-      let parent = parentPath(path);
-      while (parent.length > 0) {
-        shared.local.folders.add(parent);
-        parent = parentPath(parent);
-      }
     },
     renameLocalFolder(from, to) {
       if (!shared.local.folders.has(from)) {

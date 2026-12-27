@@ -262,7 +262,6 @@ describe("canonical plan digest v3 (刀 5b)", () => {
       "contentComparison",
       "localOnlyCopyKind",
       "identityMovedTo",
-      "folderRenameTargetOccupied",
     ]);
   });
 

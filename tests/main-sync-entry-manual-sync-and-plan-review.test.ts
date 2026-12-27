@@ -3457,31 +3457,12 @@ describe("main sync entry guards", () => {
     expect(saveSyncSettings).not.toHaveBeenCalled();
     expect(startAutoSync).not.toHaveBeenCalled();
 
-    // A recovery-only row can sit above the visible sync; it must not hide
-    // the conflict-owned pause from the release decision.
-    history.unshift({
-      id: "mutation-recovery-1700000000000",
-      mode: "auto",
-      status: "success",
-      startedAt: 3,
-      endedAt: 4,
-      uploaded: 0,
-      downloaded: 0,
-      deleted: 0,
-      conflicts: 0,
-      skipped: 0,
-      errors: 0,
-      message: "notice.sync.recoveryRecovered",
-      files: [],
-    } as SyncHistoryEntry);
-
     await expect(plugin.resolveConflictKeepLocal("b.md")).resolves.toBe(true);
 
     expect(plugin.autoSyncPaused).toBe(false);
     expect(saveSyncSettings).toHaveBeenCalledOnce();
     expect(startAutoSync).toHaveBeenCalledOnce();
-    expect(history.find((entry) => entry.id === "conflict-run")?.status)
-      .toBe("partial");
+    expect(history[0]?.status).toBe("partial");
   });
 
   it("keeps the automatic pause when the latest conflicted run also had an error", async () => {

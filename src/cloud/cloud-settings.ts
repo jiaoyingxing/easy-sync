@@ -13,8 +13,6 @@
  *   连接测试只记录「成功／失败／原因」，不持久化能力快照。
  */
 
-import { isRecord } from "../obsidian-compat";
-
 /** 云端类型；缺省视为 `onedrive`（OneDrive 用户不写这个字段）。 */
 type CloudProviderKind = "onedrive" | "webdav" | "s3";
 
@@ -380,4 +378,8 @@ function fnv1aHex(value: string): string {
     hash = Math.imul(hash, 0x01000193) >>> 0;
   }
   return hash.toString(16).padStart(8, "0");
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

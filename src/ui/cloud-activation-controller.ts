@@ -25,9 +25,6 @@ import {
   type TimeoutHandle,
 } from "../obsidian-compat";
 import type { WebDavCapabilityProfile } from "../providers/webdav/webdav-probe";
-import type { WebDavRemoteSafetyStash } from "../providers/webdav/webdav-provider";
-import { createWebDavRemoteSafetyStash } from "../cloud/webdav-safety-archive";
-import { getEasySyncPaths } from "../obsidian-compat";
 
 type WebDavRuntime = ReturnType<
   typeof import("../cloud/webdav-runtime").createWebDavRuntime
@@ -101,8 +98,6 @@ export class CloudActivationController {
    * 视为已绑定就会跳过重绑，后续提交拿空账号撞上 scope 完整性闸（C4）。
    */
   private webDavIdentityBoundAccountId: string | null = null;
-  /** 轻量档危险动作本机留底（惰性建一次以串行化索引写入）。 */
-  private webDavSafetyStash: WebDavRemoteSafetyStash | null = null;
   /** 登录意图正在兑换成切换：防止登录状态回调重入同一个切换。 */
   private oneDriveActivationInFlight = false;
   private oneDriveActivationRetryTimer: TimeoutHandle | null = null;
@@ -301,22 +296,6 @@ export class CloudActivationController {
     };
   }
 
-  /** 轻量档危险动作本机留底：按当前库的插件目录惰性建一次并复用。 */
-  private getWebDavSafetyStash(): WebDavRemoteSafetyStash | undefined {
-    const vault = this.app?.vault;
-    const adapter = vault?.adapter;
-    if (!vault || !adapter) return undefined;
-    if (!this.webDavSafetyStash) {
-      const paths = getEasySyncPaths(vault);
-      this.webDavSafetyStash = createWebDavRemoteSafetyStash({
-        adapter,
-        pluginDir: paths.pluginDir,
-        tmpDir: paths.tmpDir,
-      });
-    }
-    return this.webDavSafetyStash;
-  }
-
   /**
    * WebDAV 同步前的准备（W2b-1c）。
    *
@@ -352,9 +331,6 @@ export class CloudActivationController {
           writeCapabilityProfile: (profile) =>
             this.webDavConnectionController.writeWebDavCapabilityProfile(profile),
           pluginVersion: this.manifest.version,
-          ...(this.getWebDavSafetyStash()
-            ? { remoteSafetyStash: this.getWebDavSafetyStash() }
-            : {}),
           // W2b-2：「重建未确认」标记。引导真的重建了账本时由运行时写入，
           // 一轮真的成功同步后清除；存在期间身份推断与自动删除保持关闭。
           // 读写都经 StateManager：与其它设备本地状态同一份内存副本，不会

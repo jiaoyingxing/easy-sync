@@ -7,58 +7,9 @@
  */
 import {
   SyncActionType,
-  type FolderRenameTargetOccupiedIssueCodeV1,
-  type FolderRenameTargetOccupiedV1,
   type SyncPlanItem,
 } from "./types";
 import type { PendingIssue } from "./state-manager";
-
-type Translate = (
-  key: string,
-  params?: Record<string, string | number>,
-) => string;
-
-/** Stable routes for the four ordinary stable-id folder rename collisions. */
-const FOLDER_RENAME_TARGET_OCCUPIED_ISSUE_CODES: ReadonlySet<
-  NonNullable<PendingIssue["issueCode"]>
-> = new Set<FolderRenameTargetOccupiedIssueCodeV1>([
-  "local-rename-target-occupied-folder",
-  "local-rename-target-occupied-file",
-  "remote-rename-target-occupied-folder",
-  "remote-rename-target-occupied-file",
-]);
-
-export function isFolderRenameTargetOccupiedIssueCode(
-  issueCode: PendingIssue["issueCode"],
-): issueCode is FolderRenameTargetOccupiedIssueCodeV1 {
-  return issueCode !== undefined
-    && FOLDER_RENAME_TARGET_OCCUPIED_ISSUE_CODES.has(issueCode);
-}
-
-function folderRenameTargetOccupiedIssueCode(
-  facts: FolderRenameTargetOccupiedV1,
-): FolderRenameTargetOccupiedIssueCodeV1 {
-  if (facts.movedBy === "local") {
-    return facts.occupantKind === "folder"
-      ? "local-rename-target-occupied-folder"
-      : "local-rename-target-occupied-file";
-  }
-  return facts.occupantKind === "folder"
-    ? "remote-rename-target-occupied-folder"
-    : "remote-rename-target-occupied-file";
-}
-
-function folderRenameTargetOccupiedReason(
-  facts: FolderRenameTargetOccupiedV1,
-  translate: Translate,
-): string {
-  const direction = facts.movedBy === "local" ? "local" : "remote";
-  const kind = facts.occupantKind === "folder" ? "Folder" : "File";
-  return translate(
-    `reason.folder.renameTargetOccupied.${direction}${kind}`,
-    { from: facts.fromPath, to: facts.toPath },
-  );
-}
 
 /**
  * Stable, localization-independent route from a plan item's reason to the
@@ -68,7 +19,6 @@ function folderRenameTargetOccupiedReason(
  */
 export function plannerIssueCodeForReason(
   reason: string | undefined,
-  folderRenameTargetOccupied?: FolderRenameTargetOccupiedV1,
 ): PendingIssue["issueCode"] {
   switch (reason) {
     case "reason.folder.anchored-folder-missing-local":
@@ -89,10 +39,6 @@ export function plannerIssueCodeForReason(
       return "remote-subtree-changed";
     case "reason.folder.target-occupied":
       return "target-occupied";
-    case "reason.folder.rename-target-occupied":
-      return folderRenameTargetOccupied
-        ? folderRenameTargetOccupiedIssueCode(folderRenameTargetOccupied)
-        : undefined;
     case "reason.folder.parent-chain-incomplete":
       return "parent-chain-incomplete";
     case "reason.circuitBreaker.network":
@@ -112,23 +58,15 @@ export function plannerIssueCodeForReason(
 /** One pending-issue row for a plan item that is not an executable action. */
 export function buildPendingIssueFromPlanItem(
   item: SyncPlanItem,
-  translate: Translate,
+  translate: (key: string) => string,
   now: number,
 ): PendingIssue {
-  const targetOccupied = item.folderRenameTargetOccupied;
-  const issueCode = plannerIssueCodeForReason(
-    item.reason,
-    targetOccupied,
-  );
+  const issueCode = plannerIssueCodeForReason(item.reason);
   return {
     path: item.path,
     actionType: item.type,
     ...(issueCode ? { issueCode } : {}),
-    reason: targetOccupied
-      ? folderRenameTargetOccupiedReason(targetOccupied, translate)
-      : item.reason
-        ? translate(item.reason)
-        : translate("syncView.failure.local"),
+    reason: item.reason ? translate(item.reason) : translate("syncView.failure.local"),
     updatedAt: now,
     fileSize: item.local?.size ?? item.remote?.size,
     localHash: item.local?.hash,
@@ -138,24 +76,6 @@ export function buildPendingIssueFromPlanItem(
       : {}),
   };
 }
-
-/** Planner-derived issue routes pruned by the fresh plan's exact (path, code). */
-export const PLANNER_DERIVED_PENDING_ISSUE_CODES: ReadonlySet<
-  NonNullable<PendingIssue["issueCode"]>
-> = new Set([
-  "anchored-folder-missing-local",
-  "anchored-folder-missing-remote",
-  "identity-replacement-ambiguous",
-  "unanchored-shared-folder",
-  "folder-location-choice",
-  "local-rename-evidence-conflict",
-  "local-subtree-changed",
-  "remote-subtree-changed",
-  "target-occupied",
-  "parent-chain-incomplete",
-  "scope-crossing",
-  ...FOLDER_RENAME_TARGET_OCCUPIED_ISSUE_CODES,
-]);
 
 /** 这些动作会落一条「待处理」行（计划项本身不是可执行动作的形态）。 */
 export function isPendingIssueAction(type: SyncActionType): boolean {

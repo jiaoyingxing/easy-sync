@@ -127,7 +127,6 @@ type _ProfileKeys = Assert<Equal<
   keyof ProviderProfile,
   | "identity" | "changeFeed" | "conditionalDelete" | "singlePutLimitBytes"
   | "fileMove" | "naming" | "byteSignal" | "capabilities"
-  | "automaticConflictHandling"
 >>;
 type _IdentityMode = Assert<Equal<ProviderProfile["identity"], ProviderIdentityMode>>;
 type _ChangeFeed = Assert<Equal<ProviderProfile["changeFeed"], ProviderChangeFeed>>;

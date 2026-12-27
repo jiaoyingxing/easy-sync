@@ -21,7 +21,6 @@ import {
   IntervalHandle,
   isEasySyncSelfSyncFilePath,
   isRecord,
-  normalizeVaultPathKey,
   TimeoutHandle,
   type HostPlatformFacts,
 } from "./obsidian-compat";
@@ -67,12 +66,6 @@ import {
   type ReviewedContentEqualityProof,
 } from "./sync/sync-executor";
 import { legacyRunArgsToRoundSpec, ordinaryContinuationRunOptions, roundKindIsRecoveryOnly } from "./sync/sync-round-spec";
-import {
-  aggregateSameVisibleSyncPasses,
-  countSameVisibleSyncActions,
-  decideSameVisibleSyncContinuation,
-  isSameVisibleSyncEntryEligible,
-} from "./sync/visible-sync-continuation";
 import * as mutationRecoveryGates from "./sync/mutation-recovery-gates";
 import {
   VaultNameFollowingController,
@@ -80,10 +73,10 @@ import {
 } from "./sync/vault-name-following";
 import { createVaultNameLocalStateStore } from "./sync/vault-name-local-store";
 import {
+  presentVaultNameUnavailableModal,
   resolveFirstSyncVaultNameForEntry,
   runVaultNameExternalChoice,
 } from "./ui/vault-rename-row";
-import { openVaultJoinRepositoryList, presentRunLevelVaultNameUnavailable, presentVaultNameUnavailableFlow } from "./ui/vault-name-unavailable-flow";
 import { SyncPathSettingsUpdateError } from "./sync/sync-path-settings-error";
 import type {
   EmptyFolderResolutionSnapshotV1,
@@ -102,10 +95,8 @@ import type {
   ScopeCrossingResolutionSnapshotV1,
 } from "./sync/scope-crossing-resolution";
 import {
-  collectSyncHistoryDeferredFacts,
   isAnySyncActivityRunning,
   SyncProgressStore,
-  type FileProgress,
 } from "./sync/sync-progress";
 import { resolveSyncActionPresentation } from "./sync/sync-action-presentation";
 import {
@@ -139,6 +130,7 @@ import { CloudActivationController } from "./ui/cloud-activation-controller";
 import { RsMigrationOfferModal } from "./ui/rs-migration-offer-modal";
 import { RsMigrationFailureModal } from "./ui/rs-migration-failure-modal";
 import { VaultJoinOfferModal } from "./ui/vault-join-offer-modal";
+import { VaultJoinRepositoryListModal } from "./ui/vault-join-repository-list-modal";
 import { VaultCloudClientWarningModal } from "./ui/vault-cloud-client-warning-modal";
 import { EMPTY_CLOUD_SETTINGS, readCloudSettings, withSavedWebDavConnection, writeCloudSettings, type CloudSettingsV1 } from "./cloud/cloud-settings";
 import {
@@ -204,9 +196,7 @@ import { SyncPanelController } from "./ui/sync-panel-controller";
 import {
   formatSyncHistoryDurationSeconds,
   formatSyncResultMessage,
-  isDeferredBookkeepingPendingIssue,
   isSyncResultFullyComplete,
-  latestVisibleSyncHistoryEntry,
   resolveSyncPendingAttentionCounts,
   resolveSyncHistoryDisplayTimeMs, resolveSyncHistoryRecordSpan,
   resolveSyncHistoryStatus,
@@ -221,7 +211,6 @@ import {
   normalizeAutoSyncIntervalMinutes,
   normalizeAutoSyncOnStartup,
 } from "./sync/auto-sync-dirty-hint";
-import { LocalHintCaptureGate } from "./sync/local-hint-capture-gate";
 import { LocalChangeWatermark } from "./sync/local-change-watermark";
 import { SelfLocalOperations } from "./sync/self-local-operations";
 import {
@@ -248,7 +237,6 @@ import {
   formatBuildVersionEvidence,
   formatCloudClientEnvironmentSection,
   formatDiagnosticAutomaticSyncSummary,
-  formatDiagnosticDeferredSection,
   formatRecentPluginDataWrites,
   formatSyncFileErrorFactSuffix,
   formatV2StorageAuthorityEvidence,
@@ -687,20 +675,6 @@ interface MutationRecoveryRunContext {
   priorTotal: number;
   priorRemaining: number;
   newRemaining: number;
-}
-
-/** Facts from the internal passes of one visible sync that Main's post-run
- *  handling still needs after the loop aggregates them:
- *  - retryable-observation validity is judged on the final pass, because the
- *    earlier passes legitimately completed work;
- *  - a plan-review/name-wait stop must still record earlier committed work. */
-interface VisibleContinuationOutcomeContext {
-  passCount: number;
-  committedActions: number;
-  finalPassResult: SyncResult;
-  /** New file/mutation progress rows produced by the final pass itself (the
-   *  rows retained from earlier passes are not this pass's evidence). */
-  finalPassCompletedRows: number;
 }
 
 function clonePluginData(data: Record<string, unknown>): Record<string, unknown> {
@@ -1237,7 +1211,6 @@ export default class EasySyncPlugin extends Plugin {
   private v2StateReloadRetryTimer: TimeoutHandle | null = null;
   /** One automatic continuation after a state reload settles a transient IndexedDB failure. */
   private readonly stateReloadRetryHint = new AutoSyncDirtyHint(() => this.runAutomaticSync("state-reload-recovery"), 1_000);
-  private readonly localHintCaptureGate = new LocalHintCaptureGate();
   private statusBarEl: HTMLElement | null = null;
   private mobileStatusBarObserver: MutationObserver | null = null;
   private mobileStatusBarResizeHandler: (() => void) | null = null;
@@ -2161,10 +2134,7 @@ export default class EasySyncPlugin extends Plugin {
    *  and the fast prompt refresh both read them. */
   private selfSyncBundleDownloadedThisRound = false;
   private selfSyncManifestDownloadedThisRound = false;
-  /** Paths whose self-bundle download failed in the visible sync. A later
-   *  internal pass may successfully settle the same path, so membership is
-   *  removed on success; only paths still failed suppress the restart notice. */
-  private selfSyncBundleFailedPathsThisRound = new Set<string>();
+  private selfSyncBundleDownloadFailedThisRound = false;
 
   /** Sidebar row model, or null when nothing should be shown. Single source
    *  of truth for both the body-mode gate and the row render. */
@@ -2575,6 +2545,7 @@ export default class EasySyncPlugin extends Plugin {
       t("settings.reset.forceTitle"),
       t("settings.reset.forceConfirm"),
       t("confirm.cancel"),
+      t,
       {
         message: t("settings.reset.forceMessage"),
         warning: t("settings.reset.forceWarning"),
@@ -2756,7 +2727,7 @@ export default class EasySyncPlugin extends Plugin {
       onFileProgress: (downloaded, total) => {
         this.handleFileProgress(downloaded, total);
       },
-      onFileComplete: (path, actionType, success, reason, fileSize, sourcePath, error, deferred) => {
+      onFileComplete: (path, actionType, success, reason, fileSize, sourcePath, error) => {
         this.handleFileComplete(
           path,
           actionType,
@@ -2765,7 +2736,6 @@ export default class EasySyncPlugin extends Plugin {
           fileSize,
           sourcePath,
           error,
-          deferred,
         );
       },
       onFileReverted: (path, reason) => {
@@ -2910,7 +2880,6 @@ export default class EasySyncPlugin extends Plugin {
     resultOwner?: "sync" | "reset";
   }): Promise<SyncResult | null> {
     if (!this.syncExecutor) return null;
-    await this.localHintCaptureGate.wait();
     const requestedSpec = legacyRunArgsToRoundSpec(
       request.mode, request.skipConfirmation ?? false,
       request.reviewedAuthorization, request.options);
@@ -2986,7 +2955,7 @@ export default class EasySyncPlugin extends Plugin {
       );
       this.selfSyncBundleDownloadedThisRound = false;
       this.selfSyncManifestDownloadedThisRound = false;
-      this.selfSyncBundleFailedPathsThisRound.clear();
+      this.selfSyncBundleDownloadFailedThisRound = false;
       // The row is hidden for the round; stop the fast poll and let the
       // explicit manifest/round-end events do the only reads that matter.
       this.stopUpdatePromptWatch();
@@ -2995,175 +2964,55 @@ export default class EasySyncPlugin extends Plugin {
       this.localChangeWatermark.markRoundStarted();
       this.beginSyncNotice();
     }
-    const sameVisibleSyncEntryEligible = isSameVisibleSyncEntryEligible({
-      mode: request.mode,
-      resultOwner: request.resultOwner,
-      recoveryOnly: requestedRecoveryOnly,
-      reviewedAuthorizationPresent: request.reviewedAuthorization !== undefined,
-      skipConfirmation: request.skipConfirmation === true,
-      hasCompletedState: this.hasCompletedSyncState(),
-      unloaded: this.unloaded,
-      executorBusy,
-      rsAdoptionPending: this.rsAdoptionMarker !== null,
-      pendingCommunityPluginJoin: this.hasPendingCommunityPluginJoin(),
-      preparedCommunityPluginJoins:
-        preparedCommunityPluginJoins.authorizations.length,
-      options: runOptions,
-      state: this.state,
-    });
-    let previousResumablePaths: readonly string[] | null = null;
-    let noProgressContinuations = 0;
-    const passResults: SyncResult[] = [];
-    let result!: SyncResult;
-    let visibleContinuation: VisibleContinuationOutcomeContext | undefined;
-    let carriedDeferredRows = new Map<string, FileProgress>();
-    let finalPassCompletedRows = 0;
-    if (sameVisibleSyncEntryEligible) this.progressStore.holdVisibleContinuation();
-    try {
-      while (true) {
-        let continuedAfterStateOnlyRecovery = false;
-        let retainReviewedAuthorization = false;
-        const completedRowsBeforePass = this.progressStore.state.completedCount;
-        do {
-          const run = this.syncExecutor.run(
-            request.mode,
-            this.createSyncCallbacks(request.mode),
-            continuedAfterStateOnlyRecovery && !retainReviewedAuthorization
-              ? false
-              : request.skipConfirmation ?? false,
-            continuedAfterStateOnlyRecovery && !retainReviewedAuthorization
-              ? undefined
-              : request.reviewedAuthorization,
-            runOptions,
-          );
-          // `run` marks the executor running synchronously. Refresh the fixed
-          // primary action once here so "取消同步" is reachable during the
-          // pre-execution phases; later phase changes stay on the light patch.
-          this.syncView?.render();
-          result = await run;
-          if (
-            result.continueAfterStateOnlyMigrationRecovery
-            && !continuedAfterStateOnlyRecovery
-          ) {
-            this.diag.log(
-              "state",
-              "public 1.1.3 mutation ledger settled under V2 authority; continuing with one ordinary V2 round",
-              { mutations: 0 },
-            );
-            continuedAfterStateOnlyRecovery = true;
-            retainReviewedAuthorization = false;
-            continue;
-          }
-          if (
-            result.continueAfterV2CorruptStateRecovery
-            && !continuedAfterStateOnlyRecovery
-          ) {
-            this.diag.log(
-              "state",
-              "V2 corrupt state republished; continuing with one ordinary V2 round under the same reviewed authorization",
-              { mutations: 0 },
-            );
-            continuedAfterStateOnlyRecovery = true;
-            retainReviewedAuthorization = true;
-            runOptions = ordinaryContinuationRunOptions(runOptions);
-            continue;
-          }
-          break;
-        } while (true as boolean);
-        finalPassCompletedRows = Math.max(
-          0,
-          this.progressStore.state.completedCount - completedRowsBeforePass,
+    let continuedAfterStateOnlyRecovery = false;
+    let retainReviewedAuthorization = false;
+    let result: SyncResult;
+    do {
+      const run = this.syncExecutor.run(
+        request.mode,
+        this.createSyncCallbacks(request.mode),
+        continuedAfterStateOnlyRecovery && !retainReviewedAuthorization
+          ? false
+          : request.skipConfirmation ?? false,
+        continuedAfterStateOnlyRecovery && !retainReviewedAuthorization
+          ? undefined
+          : request.reviewedAuthorization,
+        runOptions,
+      );
+      // `run` marks the executor running synchronously. Refresh the fixed
+      // primary action once here so "取消同步" is reachable during the
+      // pre-execution phases; later phase changes stay on the light patch.
+      this.syncView?.render();
+      result = await run;
+      if (
+        result.continueAfterStateOnlyMigrationRecovery
+        && !continuedAfterStateOnlyRecovery
+      ) {
+        this.diag.log(
+          "state",
+          "public 1.1.3 mutation ledger settled under V2 authority; continuing with one ordinary V2 round",
+          { mutations: 0 },
         );
-        // A continuation pass can lose a race to a side action that queued
-        // after the previous pass finished. Its preflight rejection is not a
-        // failed visible sync: keep the already-committed previous pass's real
-        // result so history, notice and status describe that work, not
-        // `alreadyRunning`.
-        if (
-          passResults.length > 0
-          && result.message === this.i18n.t("result.alreadyRunning")
-        ) {
-          this.diag.log(
-            "execute",
-            "continuation pass was rejected as already running; keeping the previous pass result",
-            {
-              completedPasses: passResults.length,
-              mutations: 0,
-            },
-          );
-          result = passResults[passResults.length - 1];
-          this.progressStore.restoreCarriedDeferredFiles(
-            result.resumableDeferredPaths, carriedDeferredRows);
-          break;
-        }
-        passResults.push(result);
-        const decision = decideSameVisibleSyncContinuation({
-          entryEligible: sameVisibleSyncEntryEligible,
-          result,
-          unloaded: this.unloaded,
-          cancelRequested: this.progressStore.state.cancelRequested,
-          planReviewPaused: this.isPlanReviewPaused(result),
-          sideActionsPending: this.syncExecutor.hasSideActionsInFlight,
-          passesCompleted: passResults.length,
-          state: this.state,
-          previousResumablePaths,
-          noProgressContinuations,
-        });
-        if (!decision.continue) break;
-        this.diag.log("execute", "same visible sync continues after resumable deferrals", {
-          pass: passResults.length, deferred: result.deferred, paths: decision.resumablePaths, mutations: 0,
-        });
-        previousResumablePaths = decision.resumablePaths;
-        noProgressContinuations = decision.noProgressContinuations;
-        // Remember the deferred rows discarded for the next re-observation so
-        // that, if the final pass stops before re-observing these paths, the
-        // carried residual can still be itemized in history/report.
-        carriedDeferredRows = new Map(
-          this.progressStore.state.completedFiles
-            .filter((file) =>
-              file.deferred === true
-              && decision.resumablePaths.includes(file.path))
-            .map((file) => [file.path, file]),
-        );
-        this.progressStore.discardCompletedFilesForPaths(
-          decision.resumablePaths,
-        );
-        this.progressStore.beginVisibleContinuationPass();
-        // The next pass starts a fresh full scan. Re-anchor the "pending local
-        // changes" watermark here so edits that this pass actually scans and
-        // uploads can settle at the healthy round end instead of remaining
-        // falsely pending until another sync.
-        this.localChangeWatermark.markRoundStarted();
-        runOptions = {};
+        continuedAfterStateOnlyRecovery = true;
+        retainReviewedAuthorization = false;
+        continue;
       }
-      visibleContinuation = passResults.length > 1
-        ? {
-            passCount: passResults.length,
-            committedActions: passResults.reduce(
-              (total, pass) => total + countSameVisibleSyncActions(pass),
-              0,
-            ),
-            finalPassResult: passResults[passResults.length - 1],
-            finalPassCompletedRows,
-          }
-        : undefined;
-      if (passResults.length > 1) {
-        result = aggregateSameVisibleSyncPasses(passResults);
-      }
-      if (visibleContinuation) {
-        this.progressStore.restoreCarriedDeferredFiles(
-          result.resumableDeferredPaths,
-          carriedDeferredRows,
-          new Set(visibleContinuation.finalPassResult.resumableDeferredPaths ?? []),
+      if (
+        result.continueAfterV2CorruptStateRecovery
+        && !continuedAfterStateOnlyRecovery
+      ) {
+        this.diag.log(
+          "state",
+          "V2 corrupt state republished; continuing with one ordinary V2 round under the same reviewed authorization",
+          { mutations: 0 },
         );
+        continuedAfterStateOnlyRecovery = true;
+        retainReviewedAuthorization = true;
+        runOptions = ordinaryContinuationRunOptions(runOptions);
+        continue;
       }
-    } finally {
-      if (sameVisibleSyncEntryEligible) {
-        this.progressStore.finishVisibleContinuation(
-          this.i18n.t("syncView.failure.unknown"),
-        );
-      }
-    }
+      break;
+    } while (true as boolean);
     const recoveryOnly = roundKindIsRecoveryOnly(result.roundKind
       ?? legacyRunArgsToRoundSpec(request.mode, false, undefined, runOptions).kind);
     if (this.unloaded) { // A round can outlive the plugin: stop its tail.
@@ -3330,7 +3179,6 @@ export default class EasySyncPlugin extends Plugin {
         request.mode,
         recoveryOnly,
         recoveryContext,
-        visibleContinuation,
       );
     }
     // W2b-2：一轮真的成功了，才算本机「见过一次成功同步」，清掉重建待确认标记。
@@ -3358,7 +3206,7 @@ export default class EasySyncPlugin extends Plugin {
     // later ordinary round can never inherit them. The disk refresh applies to
     // every owner: the row must retire whenever the files actually landed.
     const selfSyncBundleUpdate = this.consumeSelfSyncBundleUpdateFact();
-    if (selfSyncBundleUpdate.downloaded && !selfSyncBundleUpdate.failed) {
+    if (selfSyncBundleUpdate.downloaded) {
       this.refreshUpdatePromptFromDisk();
     }
     if (
@@ -3366,6 +3214,7 @@ export default class EasySyncPlugin extends Plugin {
       && !recoveryOnly
     ) {
       this.maybeNoticeCommunityPluginAutoUpdates(
+        result,
         autoUpdateBaselinePluginIds,
         selfSyncBundleUpdate,
       );
@@ -3387,14 +3236,11 @@ export default class EasySyncPlugin extends Plugin {
   /** Every sync entry (first, manual recovery, automatic) reaches the same
    *  name-unavailable exit after a run-level first-scope refusal. */
   private reflectFirstRemoteScopeNameUnavailable(
-    result: Pick<SyncResult, "firstRemoteScopeNameUnavailable" | "firstRemoteScopeNameUnavailableReason"> | null,
+    result: Pick<SyncResult, "firstRemoteScopeNameUnavailable"> | null,
   ): void {
     if (!result?.firstRemoteScopeNameUnavailable) return;
     this.firstSyncEntryAnswered = null;
-    void presentRunLevelVaultNameUnavailable(
-      this,
-      result.firstRemoteScopeNameUnavailableReason,
-    );
+    presentVaultNameUnavailableModal(this.app, this.t, this.app.vault.getName());
   }
 
   /**
@@ -3429,6 +3275,7 @@ export default class EasySyncPlugin extends Plugin {
    * it, and the round history row stays the durable record.
    */
   private maybeNoticeCommunityPluginAutoUpdates(
+    result: SyncResult,
     baseline: ReadonlySet<string>,
     selfSyncUpdate?: {
       downloaded: boolean;
@@ -4104,7 +3951,7 @@ export default class EasySyncPlugin extends Plugin {
       || (state.pendingIssues?.length ?? 0) > 0
       || (state.pendingConflicts?.length ?? 0) === 0
     ) return;
-    const latestHistory = latestVisibleSyncHistoryEntry(state.syncHistory);
+    const latestHistory = state.syncHistory[0];
     const historyIsConflictOnly = !latestHistory
       || (
         latestHistory.errors === 0
@@ -4191,6 +4038,12 @@ export default class EasySyncPlugin extends Plugin {
         ? {}
         : { retryLabel: this.i18n.t("rsMigration.failureRetry") }),
       freshLabel: this.i18n.t("rsMigration.failureFreshSync"),
+      guideLabel: this.i18n.t("rsMigration.failureGuide"),
+      guideTitle: this.i18n.t("rsMigration.guideTitle"),
+      guideBody: destinationBlocked
+        ? this.i18n.t("rsMigration.guideBodyDestination")
+        : this.i18n.t("rsMigration.guideBody"),
+      guideOk: this.i18n.t("rsMigration.guideOk"),
     }).awaitAction();
   }
 
@@ -4325,19 +4178,8 @@ export default class EasySyncPlugin extends Plugin {
     }
     if (decision.kind === "join-existing" || decision.kind === "resume-incomplete") return { kind: "continue", firstScope: "existing" };
     if (decision.kind === "create-fresh") return { kind: "continue", firstScope: "fresh" };
-    if (decision.kind === "unavailable") {
-      await presentVaultNameUnavailableFlow(this, decision.detail);
-      return { kind: "abort" };
-    }
     if (decision.kind !== "offer") return { kind: "abort" };
     const repositories = decision.repositories;
-    if (!decision.canCreateFresh) {
-      await presentVaultNameUnavailableFlow(this, {
-        reason: "case-conflict",
-        conflictName: decision.caseConflictName,
-      }, repositories);
-      return { kind: "abort" };
-    }
     this.diag.log(
       "state",
       "EasySync join offer shown for a never-synced vault",
@@ -4358,6 +4200,10 @@ export default class EasySyncPlugin extends Plugin {
         },
       }).awaitAction();
       if (offer.action === "fresh-sync") {
+        if (!decision.canCreateFresh) {
+          presentVaultNameUnavailableModal(this.app, this.t, vaultName);
+          return { kind: "abort" };
+        }
         // 新建仓库会把用户带到一条与云端既有仓库互不相通的新线上，且这个
         // 选择后面很难纠正（改名不清同步状态，首同步询问不会再出现），所以
         // 要一次逐字手输确认（2026-12-01 拍板）。取消＝回到本选择页。
@@ -4366,7 +4212,17 @@ export default class EasySyncPlugin extends Plugin {
         return { kind: "continue", firstScope: "fresh" };
       }
       if (offer.action === "dismiss") return { kind: "abort" };
-      await openVaultJoinRepositoryList(this, repositories);
+      await new VaultJoinRepositoryListModal(this.app, {
+        title: this.i18n.t("vaultJoin.listTitle"),
+        guideSteps: [
+          this.i18n.t("vaultJoin.listGuideStepRename"),
+          this.i18n.t("vaultJoin.listGuideStepSync"),
+        ],
+        empty: this.i18n.t("vaultJoin.listEmpty"),
+        rows: repositories,
+        copiedNotice: this.i18n.t("vaultJoin.nameCopied"),
+        copyUnavailableNotice: this.i18n.t("vaultJoin.copyUnavailable"), openVaultManagerLabel: this.i18n.t("syncView.vaultRename.goRename"),
+      }, this.noticeCenter).awaitAction();
     }
   }
 
@@ -4764,6 +4620,7 @@ export default class EasySyncPlugin extends Plugin {
       t("syncPlan.migrationConfirmTitle"),
       t("syncPlan.migrationConfirm"),
       t("confirm.cancel"),
+      t,
       {
         message: t("syncPlan.migrationConfirmMessage"),
       },
@@ -4945,9 +4802,6 @@ export default class EasySyncPlugin extends Plugin {
      *  on the progress row (and therefore on the history entry) verbatim; it
      *  never changes the row's status, wording or any decision. */
     error?: SyncFileErrorFactV1,
-    /** Explicit executor fact: true for rows counted in `result.deferred`,
-     *  false for non-deferred RetryLater/breaker rows, absent on legacy rows. */
-    deferred?: boolean,
   ): void {
     this.syncPanelController.handleFileComplete(
       path,
@@ -4957,7 +4811,6 @@ export default class EasySyncPlugin extends Plugin {
       fileSize,
       sourcePath,
       error,
-      deferred,
     );
   }
 
@@ -4965,12 +4818,11 @@ export default class EasySyncPlugin extends Plugin {
    * Record EasySync's own bundle arriving over the ordinary sync path.
    *
    * Only full-sync downloads count: a side-action "keep cloud" choice is an
-   * explicit user decision and carries its own semantics. The reminder is
-   * refreshed once at round end only when no bundle path is still failed: if
-   * manifest.json landed but another member is still deferred, retiring the
-   * prompt mid-round would leave neither the prompt nor the restart notice.
-   * Failure is tracked per path so a later continuation pass that successfully
-   * settles the same member clears it instead of leaving the round poisoned.
+   * explicit user decision and carries its own semantics. A successful
+   * manifest.json write also refreshes the reminder immediately, so the row
+   * retires even while the rest of the round continues. A failed bundle member
+   * suppresses the round-end restart notice, mirroring community bundles: a
+   * partially written bundle must not be announced as updated.
    */
   private trackSelfSyncBundleUpdate(
     path: string,
@@ -4989,15 +4841,14 @@ export default class EasySyncPlugin extends Plugin {
     ) {
       return;
     }
-    const selfSyncKey = normalizeVaultPathKey(path);
     if (!success) {
-      this.selfSyncBundleFailedPathsThisRound.add(selfSyncKey);
+      this.selfSyncBundleDownloadFailedThisRound = true;
       return;
     }
-    this.selfSyncBundleFailedPathsThisRound.delete(selfSyncKey);
     this.selfSyncBundleDownloadedThisRound = true;
-    if (selfSyncKey.endsWith("/manifest.json")) {
+    if (path.replace(/\\/g, "/").endsWith("/manifest.json")) {
       this.selfSyncManifestDownloadedThisRound = true;
+      this.refreshUpdatePromptFromDisk();
     }
   }
 
@@ -5012,11 +4863,11 @@ export default class EasySyncPlugin extends Plugin {
     const fact = {
       downloaded: this.selfSyncBundleDownloadedThisRound,
       manifestDownloaded: this.selfSyncManifestDownloadedThisRound,
-      failed: this.selfSyncBundleFailedPathsThisRound.size > 0,
+      failed: this.selfSyncBundleDownloadFailedThisRound,
     };
     this.selfSyncBundleDownloadedThisRound = false;
     this.selfSyncManifestDownloadedThisRound = false;
-    this.selfSyncBundleFailedPathsThisRound.clear();
+    this.selfSyncBundleDownloadFailedThisRound = false;
     return fact;
   }
 
@@ -5509,7 +5360,6 @@ export default class EasySyncPlugin extends Plugin {
       priorRemaining: 0,
       newRemaining: 0,
     },
-    continuation?: VisibleContinuationOutcomeContext,
   ): Promise<void> {
     let stateReloadSettled = false;
     if (result.stateReloadRequired && !recoveryOnly) {
@@ -5649,20 +5499,9 @@ export default class EasySyncPlugin extends Plugin {
       return;
     }
 
-    // Continuation passes may have completed real work before the final pass
-    // stopped in remote preparation. Judge retryable-observation validity on
-    // that final pass itself (its own action/deferral counts are zero); the
-    // earlier pass's completed rows are accounted for in the aggregate
-    // history status instead of being misread as a contradiction of the
-    // final pass's disposition.
-    const observationResult = continuation?.finalPassResult ?? result;
     const observationClassification = classifyRetryableObservationResult(
-      observationResult,
-      {
-        completedFileCount: continuation
-          ? continuation.finalPassCompletedRows
-          : this.progressStore.state.completedCount,
-      },
+      result,
+      { completedFileCount: this.progressStore.state.completedCount },
     );
     const retryableObservation =
       observationClassification.kind === "valid"
@@ -5678,19 +5517,16 @@ export default class EasySyncPlugin extends Plugin {
         "execute",
         "retryable observation disposition contradicted the sync result; preserving fail-closed pause",
         {
-          success: observationResult.success,
-          errors: observationResult.errors,
-          uploaded: observationResult.uploaded,
-          downloaded: observationResult.downloaded,
-          deleted: observationResult.deleted,
-          conflicts: observationResult.conflicts,
-          deferred: observationResult.deferred,
-          termination: observationResult.runFacts?.termination ?? "unknown",
-          ordinaryPlanning: observationResult.runFacts?.ordinaryPlanning ?? "unknown",
-          completedFiles: continuation
-            ? continuation.finalPassCompletedRows
-            : this.progressStore.state.completedFiles.length,
-          ...(continuation ? { passes: continuation.passCount } : {}),
+          success: result.success,
+          errors: result.errors,
+          uploaded: result.uploaded,
+          downloaded: result.downloaded,
+          deleted: result.deleted,
+          conflicts: result.conflicts,
+          deferred: result.deferred,
+          termination: result.runFacts?.termination ?? "unknown",
+          ordinaryPlanning: result.runFacts?.ordinaryPlanning ?? "unknown",
+          completedFiles: this.progressStore.state.completedFiles.length,
         },
       );
     }
@@ -5701,7 +5537,6 @@ export default class EasySyncPlugin extends Plugin {
         mode,
         recoveryOnly,
         recoveryContext,
-        continuation,
       );
       this.diag.warn(
         "execute",
@@ -5719,21 +5554,6 @@ export default class EasySyncPlugin extends Plugin {
     if (result.vaultNameFollowingPending === true) {
       // Gate owns this wait; leave auto sync eligible to re-enter it after a host rename.
       this.finishSyncNotice(result);
-      if (
-        continuation
-        && (continuation.committedActions > 0 || result.deferred > 0)
-      ) {
-        // Earlier passes in this visible sync committed work or left residual
-        // deferrals before the name wait stopped the final pass. Record that
-        // truthfully instead of losing the only history of it.
-        await this.recordSyncHistory(
-          result,
-          mode,
-          recoveryOnly,
-          recoveryContext,
-          continuation,
-        );
-      }
       this.stopAutoSync();
       this.clearRibbonSuccess();
       this.updateStatusBar();
@@ -5814,7 +5634,6 @@ export default class EasySyncPlugin extends Plugin {
       mode,
       recoveryOnly,
       recoveryContext,
-      continuation,
     );
     if (pauseAutoSync) {
       this.autoSyncPaused = true;
@@ -5869,7 +5688,6 @@ export default class EasySyncPlugin extends Plugin {
     mode: SyncMode,
     recoveryOnly: boolean,
     recoveryContext: MutationRecoveryRunContext,
-    continuation?: VisibleContinuationOutcomeContext,
   ): Promise<void> {
     if (!this.state) return;
     const progress = this.progressStore.state;
@@ -5882,17 +5700,6 @@ export default class EasySyncPlugin extends Plugin {
     const endedAt = Date.now();
     const recordSpan = resolveSyncHistoryRecordSpan(result.runFacts, progress.startedAt, endedAt);
     const planReviewPaused = this.isPlanReviewPaused(result);
-    // A plan-review pause / vault-name wait normally has no history row because
-    // the round did nothing before it stopped. A visible continuation can have
-    // committed real work or left residual deferrals in earlier passes first;
-    // in that case the row is recorded as a truthful partial outcome instead
-    // of silently losing the only history of it.
-    const stoppedAfterContinuationWork = continuation !== undefined
-      && (continuation.committedActions > 0 || result.deferred > 0)
-      && (
-        planReviewPaused
-        || result.vaultNameFollowingPending === true
-      );
     // A plan-review pause is not an ordinary history row, but the recovery
     // evidence observed by this round must still be written. Skipping it left
     // a settled row at blocked/account-changed, and later ledger churn
@@ -5905,7 +5712,7 @@ export default class EasySyncPlugin extends Plugin {
             recoveryContext,
             endedAt,
           );
-    if (planReviewPaused && !stoppedAfterContinuationWork) return;
+    if (planReviewPaused) return;
 
     const stoppedInsidePriorRecovery =
       recoveryContext.priorTotal > 0
@@ -5921,15 +5728,10 @@ export default class EasySyncPlugin extends Plugin {
       return;
     }
 
-    const status = stoppedAfterContinuationWork
-      && result.errors === 0
-      && !result.authExpired
-      && !this.isCancelled(result)
-      ? "partial"
-      : resolveSyncHistoryStatus(result, {
-          cancelled: this.isCancelled(result),
-          completedFileCount: progress.completedCount,
-        });
+    const status = resolveSyncHistoryStatus(result, {
+      cancelled: this.isCancelled(result),
+      completedFileCount: progress.completedCount,
+    });
     const newRecovery = recoveryContext.newRemaining > 0
       && result.mutationRecovery
       ? this.buildMutationRecoveryHistory(
@@ -7014,11 +6816,13 @@ export default class EasySyncPlugin extends Plugin {
       return;
     }
 
-    // Retain the deletion-gesture evidence before the dirty marker can arm a
-    // round. The hint binds the committed folder ID; the planner consumes it
-    // only after the scan re-confirms the folder is gone and the cloud copy
-    // still sits at the anchor path. Unanchored folders record nothing.
-    await this.localHintCaptureGate.track(this.captureLocalFolderDeleteHint(file.path));
+    // P1: retain the deletion-gesture evidence as soon as the delete is
+    // observed. The capture is not awaited (best effort), so a state write
+    // slower than the dirty debounce can still land after planning starts.
+    // The hint binds the committed folder ID; the planner consumes it only
+    // after the scan re-confirms the folder is gone and the cloud copy still
+    // sits at the anchor path. Unanchored folders record nothing.
+    void this.captureLocalFolderDeleteHint(file.path);
     const pluginId = this.parseCommunityPluginRootPath(file.path);
     if (!pluginId) {
       this.markLocalDirtyFolderHint(file.path);
@@ -7264,7 +7068,7 @@ export default class EasySyncPlugin extends Plugin {
     if (file instanceof TFolder) {
       // The folder identity hint is the durable evidence used by the next
       // scan. Never let the dirty timer overtake that persistence attempt.
-      const recorded = await this.localHintCaptureGate.track(this.captureLocalFolderMoveHint(oldPath, file.path));
+      const recorded = await this.captureLocalFolderMoveHint(oldPath, file.path);
       const previousPluginId = this.parseCommunityPluginRootPath(oldPath);
       const currentPluginId = this.parseCommunityPluginRootPath(file.path);
       if (currentPluginId) {
@@ -7295,7 +7099,7 @@ export default class EasySyncPlugin extends Plugin {
     // scope-crossing exit. The dirty timer must never overtake this persistence
     // attempt.
     const crossesScope = this.isOutOfScopeMoveDestination(file.path, "file");
-    const recorded = await this.localHintCaptureGate.track(this.captureLocalFileMoveHint(oldPath, file.path));
+    const recorded = await this.captureLocalFileMoveHint(oldPath, file.path);
     this.invalidateCommunityPluginLocalReconciliationForPath(file.path);
     this.scheduleCommunityPluginInventoryRevisionForPaths(
       "rename",
@@ -11771,7 +11575,6 @@ export default class EasySyncPlugin extends Plugin {
     this.renderDiagnosticScopeRecoverySection(renderCtx);
     this.renderDiagnosticRecoverySection(renderCtx);
     this.renderDiagnosticSyncHistorySection(renderCtx);
-    renderCtx.lines.push(...formatDiagnosticDeferredSection(renderCtx));
     this.renderDiagnosticFailedFileDetailsSection(renderCtx);
     this.renderDiagnosticConnectionSpeedSection(renderCtx);
     this.renderDiagnosticLanSection(renderCtx);
@@ -12333,9 +12136,7 @@ export default class EasySyncPlugin extends Plugin {
     )}`);
     lines.push(`**同步范围指纹**: account ${accountFingerprint} / drive ${driveFingerprint} / vault ${vaultFingerprint} / files ${filesRootFingerprint}`);
     lines.push(`**云端快照**: generation ${reportState?.remoteGeneration ?? 0}`);
-    const actionablePendingIssueCount = pendingIssues
-      .filter((issue) => !isDeferredBookkeepingPendingIssue(issue)).length;
-    lines.push(`**状态规模**: 基线 ${reportState?.baseSnapshot.length ?? 0} / 云端文件 ${reportState?.remoteSnapshot.length ?? 0} / 云端目录 ${reportState?.remoteFolders.length ?? 0} / 冲突 ${pendingConflicts.length} / 待删除 ${pendingRemoteDeletes.length} / 待处理项 ${actionablePendingIssueCount}`);
+    lines.push(`**状态规模**: 基线 ${reportState?.baseSnapshot.length ?? 0} / 云端文件 ${reportState?.remoteSnapshot.length ?? 0} / 云端目录 ${reportState?.remoteFolders.length ?? 0} / 冲突 ${pendingConflicts.length} / 待删除 ${pendingRemoteDeletes.length} / 待处理项 ${pendingIssues.length}`);
     lines.push(`**增量游标**: ${reportState?.remoteDeltaLink ? "已保存" : "无"}`);
     lines.push(`**最近同步记录 ID**: ${history[0]?.id ?? "—"}`);
     lines.push(`**社区插件策略指纹**: ${communityPluginSummary.policyFingerprint}`);
@@ -12468,15 +12269,9 @@ export default class EasySyncPlugin extends Plugin {
     // ── Failed file details from sync history ──
     const failedFiles = history
       .filter((h) => h.status === "partial" || h.status === "failed")
-      .flatMap((h) => {
-        // Use the same per-entry deferred facts as the deferred section: old
-        // download-race rows were persisted as `status: "error"` without a
-        // marker and must not be shown again as real failures.
-        const deferredRows = new Set(collectSyncHistoryDeferredFacts(h).rows);
-        return (h.files ?? [])
-          .filter((f) => f.status === "error" && !deferredRows.has(f))
-          .map((f) => ({ ...f, historyStartedAt: h.startedAt }));
-      });
+      .flatMap((h) => (h.files ?? [])
+        .filter((f) => f.status === "error")
+        .map((f) => ({ ...f, historyStartedAt: h.startedAt })));
     if (failedFiles.length > 0) {
       lines.push("### 失败文件明细");
       lines.push("");
@@ -12569,10 +12364,7 @@ export default class EasySyncPlugin extends Plugin {
     // ── Pending Issues ──
     // Same frozen snapshot as the overview/history: a background round that
     // lands while the report renders must not swap this section's rows.
-    // `transfer-remote-moving` is an auto-retried deferral bookkeeping row, not
-    // a user decision/failure. The deferred section owns its presentation.
-    const issues = pendingIssues
-      .filter((issue) => !isDeferredBookkeepingPendingIssue(issue));
+    const issues = pendingIssues;
     const conflicts = pendingConflicts;
     const deletes = pendingRemoteDeletes;
     lines.push("## 当前待处理问题");
@@ -12594,7 +12386,7 @@ export default class EasySyncPlugin extends Plugin {
       && conflicts.length === 0
       && deletes.length === 0
     ) {
-      lines.push("*无待处理项、无跳过项、无冲突、无待确认删除。*");
+      lines.push("*无待处理项、无未同步项、无冲突、无待确认删除。*");
       lines.push("");
       return;
     }
@@ -12617,7 +12409,7 @@ export default class EasySyncPlugin extends Plugin {
     lines.push("");
 
     if (skippedItems.length > 0) {
-      lines.push(`### 跳过项（${skippedItems.length}）`);
+      lines.push(`### 未同步项（${skippedItems.length}）`);
       lines.push("");
       lines.push("| 文件 | 大小 | 操作 | 原因 | 最后尝试 |");
       lines.push("|------|------|------|------|----------|");

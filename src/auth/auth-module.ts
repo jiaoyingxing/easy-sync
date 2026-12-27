@@ -1415,7 +1415,7 @@ export class AuthModule {
       }
     }
 
-    const token = await this.ensureFreshAccessToken();
+    const token = await this.ensureFreshAccessToken(this.authGeneration);
 
     // A session recovered through refresh (e.g. cold start while offline) may
     // not have bound the account yet — anchor it via /me before returning.
@@ -1431,7 +1431,7 @@ export class AuthModule {
    *  transient-failure backoff window. Throws NetworkError while in backoff
    *  without touching the network; CredentialsRevoked (after logout already
    *  performed by the caller's path) marks a terminal credential rejection. */
-  private async ensureFreshAccessToken(): Promise<string> {
+  private async ensureFreshAccessToken(generation: number): Promise<string> {
     if (this.accessToken && Date.now() < this.state.accessTokenExpiry) {
       return this.accessToken;
     }
@@ -1493,7 +1493,7 @@ export class AuthModule {
         const established = await this.establishSessionFromStoredCredential();
         if (!established) return;
       }
-      const token = await this.ensureFreshAccessToken();
+      const token = await this.ensureFreshAccessToken(generation);
       if (!this.state.accountId) {
         await this.fetchUserProfile(generation, token);
       }
@@ -2040,7 +2040,7 @@ export class AuthModule {
       if (!cachedAccountId || !boundAccountId || !boundDriveId) return false;
       if (cachedAccountId !== boundAccountId) return false;
 
-      const token = await this.ensureFreshAccessToken();
+      const token = await this.ensureFreshAccessToken(generation);
       this.assertGeneration(generation);
       const currentDriveId = await this.probeDefaultDriveId(token);
       this.assertGeneration(generation);
@@ -2130,7 +2130,7 @@ export class AuthModule {
     const generation = this.authGeneration;
     this.lastVerificationAttemptAt = Date.now();
     try {
-      const token = await this.ensureFreshAccessToken();
+      const token = await this.ensureFreshAccessToken(generation);
       this.assertGeneration(generation);
       // A refresh inside ensureFreshAccessToken may already have established
       // the account through the paired token identity.

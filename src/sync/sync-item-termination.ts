@@ -35,7 +35,6 @@
  */
 
 import type { DiagnosticLogger } from "./diagnostic-logger";
-import { isFolderRenameTargetOccupiedIssueCode } from "./pending-issue-facts";
 import { isVaultNameBlockingIssueCode } from "./vault-name-following";
 import {
   buildSyncRoundFingerprint,
@@ -288,11 +287,6 @@ export function resolvePendingIssueDisposition(input: {
     // changed), so the row waits on an external fact and renders no retry
     // entry at all — there is nothing doomed to remove.
     return input.hasRenderableExit ? "user-decision" : "retryable-external";
-  }
-  // Ordinary folder rename collision: the next ordinary sync completes once
-  // the user renames or moves the occupant outside EasySync.
-  if (isFolderRenameTargetOccupiedIssueCode(input.issueCode)) {
-    return "retryable-external";
   }
   return input.hasRenderableExit ? "user-decision" : "non-retryable";
 }

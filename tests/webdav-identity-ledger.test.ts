@@ -597,10 +597,7 @@ describe("WebDAV 身份账本增量维护（S7）", () => {
       ledgerOf({ [ID_A]: "Notes/a.md" }),
       { kind: "create" },
     );
-    const provider = new WebDavProvider({
-      client,
-      remoteSafetyStash: async () => undefined,
-    });
+    const provider = new WebDavProvider({ client });
     provider.identityLedger.setIdentityLedgerTrust(true);
 
     await provider.uploadFile("vault", "Notes/b.md", textBuffer("b"));
@@ -659,10 +656,7 @@ describe("WebDAV 身份账本增量维护（S7）", () => {
 
   it("延迟移除只删当时观察到的 uuid，不误删同路径上其他设备的新绑定", async () => {
     const client = await makeClient();
-    const provider = new WebDavProvider({
-      client,
-      remoteSafetyStash: async () => undefined,
-    });
+    const provider = new WebDavProvider({ client });
     provider.identityLedger.setIdentityLedgerTrust(true);
     const uploaded = await provider.uploadFile(
       "vault",

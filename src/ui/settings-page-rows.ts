@@ -556,6 +556,7 @@ export function applyCommunityPluginScopeRow(
                 t("settings.communityPlugins.data.experimentalConfirmTitle"),
                 t("settings.communityPlugins.data.experimentalConfirm"),
                 t("confirm.cancel"),
+                t,
                 {
                   steps: [
                     t(

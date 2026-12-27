@@ -682,6 +682,7 @@ export class RecoveryModal extends EasySyncModal {
     this.releaseSingleInstance();
   }
 
+  private enumerate: undefined;
   private readyDetail(): RecoveryDetailReadyV1 | null {
     const detail = this.detail;
     if (

@@ -102,6 +102,7 @@ function renderAboutUpdateAffordance(
 export function buildAboutPage(
   t: I18nFn,
   plugin: EasySyncPlugin,
+  onStateChanged?: () => void,
 ): SettingDefinitionPage {
   return {
     type: "page",

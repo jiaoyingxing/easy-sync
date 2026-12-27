@@ -175,9 +175,6 @@ export function getConfigDir(vault: Pick<Vault, "configDir">): string {
   return vault.configDir || DEFAULT_CONFIG_DIR;
 }
 
-const VAULT_PATH_KEY_CACHE_LIMIT = 200_000;
-const vaultPathKeyCache = new Map<string, string>();
-
 /**
  * Cross-device path identity used by EasySync and OneDrive. Display casing is
  * preserved elsewhere, but identity follows OneDrive's case-insensitive NFC
@@ -185,30 +182,9 @@ const vaultPathKeyCache = new Map<string, string>();
  * collide when another device syncs it. The fold pins en-US: the anchor is
  * the cloud namespace's casing rule, never the host locale (Turkish I→ı
  * and friends would drift identity across devices or locale changes).
- *
- * The fold is a pure function of the path string, so results are kept in a
- * per-path table (2026-12-26). A zero-change round folds the same committed
- * paths from the scope predicate, the host-index-invisible check, remote
- * keys and identity comparisons; on long CJK paths `toLocaleLowerCase` was
- * the hottest call of the planning stretch that blocks the UI thread.
- * `identityPath` reads the same table. The executor drops it at each
- * planning entry (`resetVaultPathKeyCache`), and passing the limit drops it
- * once instead of growing with the session.
  */
 export function normalizeVaultPathKey(path: string): string {
-  const cached = vaultPathKeyCache.get(path);
-  if (cached !== undefined) return cached;
-  const folded = path.replace(/\\/g, "/").normalize("NFC").toLocaleLowerCase("en-US");
-  if (vaultPathKeyCache.size >= VAULT_PATH_KEY_CACHE_LIMIT) {
-    vaultPathKeyCache.clear();
-  }
-  vaultPathKeyCache.set(path, folded);
-  return folded;
-}
-
-/** Drop the per-round path fold table (executor planning entry). */
-export function resetVaultPathKeyCache(): void {
-  vaultPathKeyCache.clear();
+  return path.replace(/\\/g, "/").normalize("NFC").toLocaleLowerCase("en-US");
 }
 
 /** Every sidecar key of the current storage layout, in declaration order.
@@ -558,59 +534,6 @@ export function compatSetTimeout(
 export function compatClearTimeout(handle: TimeoutHandle | null | undefined): void {
   if (handle == null) return;
   getTimerWindow().clearTimeout(handle);
-}
-
-/** Yield one full macrotask without the browser's nested-timer clamp.
- *
- *  `setTimeout(0)` is clamped to ~4 ms once timers are nested a few levels;
- *  a warm scan yielding every 50 examined files would turn that into seconds
- *  of wall clock on a 100k-file vault. A MessageChannel task is a normal
- *  macrotask (the host stays repaintable) without the timer clamp. Hosts
- *  without MessageChannel fall back to the previous zero-delay timer.
- *
- *  The plugin and the host UI share one thread, so any CPU stretch of a sync
- *  round that never yields is a freeze for as long as it runs. Every stretch
- *  that splits at a step boundary takes this in between: the local scan, the
- *  executor's convergence passes and the plan build / finalize steps.
- */
-export function yieldToHost(): Promise<void> {
-  if (typeof MessageChannel === "undefined") {
-    return new Promise<void>((resolve) => {
-      compatSetTimeout(() => resolve(), 0);
-    });
-  }
-  return new Promise<void>((resolve) => {
-    const channel = new MessageChannel();
-    channel.port1.onmessage = () => {
-      channel.port1.close();
-      channel.port2.close();
-      resolve();
-    };
-    channel.port2.postMessage(null);
-  });
-}
-
-/** 规划让出时发现用户已取消；沿调用链抛到主 catch，按取消而非失败收尾。 */
-export class SyncPlanningCancelledError extends Error {
-  constructor() {
-    super("sync cancelled during planning");
-    this.name = "SyncPlanningCancelledError";
-  }
-}
-
-/**
- * 给规划内核与规划期大哈希用的取消感知让出口：先真正让出宿主，再看本轮
- * 是否已取消；取消后立即中断生成器，不再跑完剩余规划/哈希后才在下一个
- * 固定检查点停下。同步调用方（测试/纯函数）仍用同步步骤，不经此口。
- */
-export function createCancellablePlanningYield(
-  yieldHost: () => Promise<void>,
-  isCancelled: () => boolean,
-): () => Promise<void> {
-  return async (): Promise<void> => {
-    await yieldHost();
-    if (isCancelled()) throw new SyncPlanningCancelledError();
-  };
 }
 
 export function compatSetInterval(

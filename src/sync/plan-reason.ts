@@ -57,7 +57,6 @@ export const PLAN_REASON = {
   folderLocalSubtreeChanged: "reason.folder.local-subtree-changed",
   folderRemoteSubtreeChanged: "reason.folder.remote-subtree-changed",
   folderTargetOccupied: "reason.folder.target-occupied",
-  folderRenameTargetOccupied: "reason.folder.rename-target-occupied",
   folderScopeCrossing: "reason.folder.scope-crossing",
   folderParentChainIncomplete: "reason.folder.parent-chain-incomplete",
   folderTypeConflict: "reason.folder.type-conflict",

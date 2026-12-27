@@ -1,11 +1,5 @@
 import { projectRemoteIndexV2, type RemoteNodeV2 } from "./remote-index-v2";
 import {
-  runPlanningStepsAsync,
-  runPlanningStepsSync,
-  type PlanningYieldHost,
-  type PlanningYieldPoint,
-} from "./planning-yield-steps";
-import {
   type FolderAnchorV2,
   type SyncAnchorV2,
   type SyncStateEnvelopeV2,
@@ -14,22 +8,15 @@ import {
   canonicalPlannerStateFromEnvelopeV2,
   type CanonicalPlannerStateV2,
 } from "./canonical-planner-state-v2";
-import {
-  planIdentityRenamesFromStateV2,
-  type IdentityRenameActionV2,
-} from "./identity-rename-v2";
+import { planIdentityRenamesFromStateV2 } from "./identity-rename-v2";
 import { identityPath } from "./recovery-anchor-v2";
-import { PLAN_REASON, type PlanReason } from "./plan-reason";
 import {
   sameSyncScope,
-  SyncActionType,
-  type FolderRenameTargetOccupiedV1,
   type LocalFileEntry,
   type LocalFolderEntry,
   type LocalFolderDeleteHintV1,
   type LocalFolderMoveHintV1,
   type RemoteFolderEntry,
-  type SyncPlanItem,
 } from "./types";
 
 type FolderPlanActionV2 =
@@ -49,7 +36,6 @@ export type FolderPlanConflictReasonV2 =
   | "local-subtree-changed"
   | "remote-subtree-changed"
   | "target-occupied"
-  | "rename-target-occupied"
   | "scope-crossing"
   | "parent-chain-incomplete"
   | "type-conflict"
@@ -69,8 +55,6 @@ interface FolderPlanItemV2 {
   targetPath?: string;
   remoteId?: string;
   reason?: FolderPlanConflictReasonV2;
-  /** Real-name proof for the two ordinary stable-id rename collision shapes. */
-  folderRenameTargetOccupied?: FolderRenameTargetOccupiedV1;
   /** Complete snapshot roots whose ordinary file actions must be held together. */
   affectedPaths?: string[];
   /**
@@ -210,68 +194,32 @@ export function buildInitialFolderAnchorsV2(input: {
  * preserved path or a path that is a local file. The result is authority for a
  * state-only anchor commit only; it authorizes no file or folder mutation.
  */
-interface MissingFolderMappingInputV2 {
+export function deriveMissingFolderMappingCandidatesV2(input: {
   envelope: Pick<SyncStateEnvelopeV2, "remoteIndex" | "folderAnchors" | "scope">;
   localFiles: readonly LocalFileEntry[];
   localFolders: readonly LocalFolderEntry[];
   localFolderScanComplete: boolean;
   includeFolderPath?: (path: string) => boolean;
   preserveFolderPath?: (path: string) => boolean;
-  /** A target another anchored folder is moving into is not a new mapping. */
-  localMoveHints?: readonly LocalFolderMoveHintV1[];
-}
-
-export function deriveMissingFolderMappingCandidatesV2(
-  input: MissingFolderMappingInputV2,
-): RemoteFolderEntry[] {
-  return runPlanningStepsSync(
-    deriveMissingFolderMappingCandidatesStepsV2(input),
-  );
-}
-
-export async function deriveMissingFolderMappingCandidatesAsyncV2(
-  input: MissingFolderMappingInputV2,
-  yieldHost: PlanningYieldHost,
-): Promise<RemoteFolderEntry[]> {
-  return runPlanningStepsAsync(
-    deriveMissingFolderMappingCandidatesStepsV2(input),
-    yieldHost,
-  );
-}
-
-const MISSING_FOLDER_MAPPING_CHUNK_SIZE = 512;
-
-function* deriveMissingFolderMappingCandidatesStepsV2(
-  input: MissingFolderMappingInputV2,
-): Generator<PlanningYieldPoint, RemoteFolderEntry[], void> {
+}): RemoteFolderEntry[] {
   if (!input.localFolderScanComplete) return [];
   if (input.envelope.remoteIndex.complete !== true) return [];
   if (!input.envelope.folderAnchors) return [];
 
   const pathById = projectRemoteIndexV2(input.envelope.remoteIndex);
   const childrenByParent = new Map<string, RemoteNodeV2[]>();
-  let processed = 0;
   for (const node of Object.values(input.envelope.remoteIndex.itemsById)) {
-    processed += 1;
-    if (processed % MISSING_FOLDER_MAPPING_CHUNK_SIZE === 0) yield "chunk";
     if (node.kind !== "folder" || !pathById.has(node.id)) continue;
     const siblings = childrenByParent.get(node.parentId) ?? [];
     siblings.push(node);
     childrenByParent.set(node.parentId, siblings);
   }
-  yield "stage";
-  if (childrenByParent.size === 0) return [];
   const localFolderPaths = new Set(
     input.localFolders.map((entry) => nfcPath(entry.path)),
   );
-  const localFilePaths = new Set<string>();
-  processed = 0;
-  for (const entry of input.localFiles) {
-    localFilePaths.add(identityPath(entry.path));
-    processed += 1;
-    if (processed % MISSING_FOLDER_MAPPING_CHUNK_SIZE === 0) yield "chunk";
-  }
-  yield "stage";
+  const localFilePaths = new Set(
+    input.localFiles.map((entry) => identityPath(entry.path)),
+  );
   const anchoredByRemoteId = new Map<string, FolderAnchorV2>();
   const anchoredPaths = new Set<string>();
   for (const anchor of Object.values(input.envelope.folderAnchors.byAnchorId)) {
@@ -280,37 +228,25 @@ function* deriveMissingFolderMappingCandidatesStepsV2(
   }
   const include = input.includeFolderPath ?? (() => true);
   const preserve = input.preserveFolderPath ?? (() => false);
-  const hintedTargetRoots = (input.localMoveHints ?? [])
-    .filter((hint) => sameSyncScope(hint.scope, input.envelope.scope)
-      && Object.values(input.envelope.folderAnchors?.byAnchorId ?? {})
-        .some((anchor) => anchor.remoteId === hint.remoteId
-          && nfcPath(anchor.lastPath) === nfcPath(hint.fromPath)))
-    .map((hint) => identityPath(hint.toPath));
   const candidates: RemoteFolderEntry[] = [];
   const visited = new Set<string>();
-  let visitedProcessed = 0;
 
-  const visit = function* (parentId: string): Generator<PlanningYieldPoint, void, void> {
+  const visit = (parentId: string): void => {
     const children = (childrenByParent.get(parentId) ?? [])
       .slice()
       .sort((left, right) =>
         left.name.localeCompare(right.name) || left.id.localeCompare(right.id));
     for (const child of children) {
-      visitedProcessed += 1;
-      if (visitedProcessed % MISSING_FOLDER_MAPPING_CHUNK_SIZE === 0) yield "chunk";
       if (visited.has(child.id)) continue;
       visited.add(child.id);
       const path = pathById.get(child.id);
       if (path === undefined) continue;
       if (preserve(path)) continue;
-      const pathKey = identityPath(path);
-      if (hintedTargetRoots.some((root) =>
-        pathKey === root || pathKey.startsWith(`${root}/`))) continue;
       const existing = anchoredByRemoteId.get(child.id);
       if (existing) {
         // A confirmed parent keeps its branch walkable; a drifted anchor is a
         // boundary and its subtree stays untouched.
-        if (nfcPath(existing.lastPath) === nfcPath(path)) yield* visit(child.id);
+        if (nfcPath(existing.lastPath) === nfcPath(path)) visit(child.id);
         continue;
       }
       if (anchoredPaths.has(identityPath(path))) continue;
@@ -329,10 +265,10 @@ function* deriveMissingFolderMappingCandidatesStepsV2(
         ...(child.eTag !== undefined ? { eTag: child.eTag } : {}),
         ...(child.cTag !== undefined ? { cTag: child.cTag } : {}),
       });
-      yield* visit(child.id);
+      visit(child.id);
     }
   };
-  yield* visit(input.envelope.scope.filesRootId);
+  visit(input.envelope.scope.filesRootId);
 
   return candidates.sort((left, right) =>
     pathDepth(left.path) - pathDepth(right.path)
@@ -353,12 +289,6 @@ export function planFolderStateV2(input: FolderStatePlanInputV2): FolderStatePla
 export function planFolderStateFromViewV2(
   input: FolderStatePlanViewInputV2,
 ): FolderStatePlanV2 {
-  return runPlanningStepsSync(planFolderStateFromViewStepsV2(input));
-}
-
-export function* planFolderStateFromViewStepsV2(
-  input: FolderStatePlanViewInputV2,
-): Generator<PlanningYieldPoint, FolderStatePlanV2, void> {
   if (!input.localFolderScanComplete) {
     return rejectedPlan("local-folder-scan-incomplete");
   }
@@ -387,20 +317,12 @@ export function* planFolderStateFromViewStepsV2(
     localFoldersByIdentity.set(key, folder.path);
     localFoldersExact.add(nfcPath(folder.path));
   }
-  const localFilesByIdentity = new Map<string, LocalFileEntry>();
-  let processed = 0;
-  for (const entry of input.localFiles) {
-    localFilesByIdentity.set(identityPath(entry.path), entry);
-    processed += 1;
-    if (processed % FOLDER_EVIDENCE_CHUNK_SIZE === 0) yield "chunk";
-  }
-  yield "stage";
+  const localFilesByIdentity = new Map(
+    input.localFiles.map((entry) => [identityPath(entry.path), entry]),
+  );
   const remoteFoldersByIdentity = new Map<string, { id: string; path: string }>();
   const remoteFilesByIdentity = new Map<string, { id: string; path: string }>();
-  processed = 0;
   for (const node of input.state.remoteNodes) {
-    processed += 1;
-    if (processed % FOLDER_EVIDENCE_CHUNK_SIZE === 0) yield "chunk";
     const path = remotePathById.get(node.id);
     if (!path) continue;
     if (node.kind === "folder") {
@@ -409,7 +331,6 @@ export function* planFolderStateFromViewStepsV2(
       remoteFilesByIdentity.set(identityPath(path), { id: node.id, path });
     }
   }
-  yield "stage";
 
   const anchors = input.state.folderAnchors
     .filter((anchor) => {
@@ -462,7 +383,6 @@ export function* planFolderStateFromViewStepsV2(
   /** Anchored folders whose local move evidence lands inside the vault trash:
    *  the trash move is a deletion gesture, mirrored as delete-remote below. */
   const localTrashDeletes = new Map<string, string>();
-  yield "stage";
 
   resolveAnchorLocalEvidenceV2({
     anchors,
@@ -479,20 +399,18 @@ export function* planFolderStateFromViewStepsV2(
     localScopeCrossings,
     inferredLocalByRemoteId,
   });
-  yield "stage";
 
   const {
     unclaimedLocalFolders,
     unclaimedFileCounts,
     unclaimedRenameSuspects,
-  } = yield* buildUnclaimedFolderEvidenceSteps({
+  } = buildUnclaimedFolderEvidence({
     input,
     anchoredLastPaths,
     inferredLocalByRemoteId,
     includeFilePath,
     includeFolderPath,
   });
-  yield "stage";
 
   const anchoredFolderPlanning = planAnchoredFolderCandidatesV2({
     anchors,
@@ -521,7 +439,6 @@ export function* planFolderStateFromViewStepsV2(
   });
   unresolvedLocalIdentity = anchoredFolderPlanning.unresolvedLocalIdentity;
   unresolvedRemoteIdentity = anchoredFolderPlanning.unresolvedRemoteIdentity;
-  yield "stage";
 
   planUnanchoredLocalFolderCandidatesV2({
     input,
@@ -537,7 +454,6 @@ export function* planFolderStateFromViewStepsV2(
     remotePathById,
     candidates,
   });
-  yield "stage";
 
   planUnanchoredRemoteFolderCandidatesV2({
     input,
@@ -552,7 +468,6 @@ export function* planFolderStateFromViewStepsV2(
     remotePathById,
     candidates,
   });
-  yield "stage";
 
   // A create receipt writes the new folder anchor in the same checkpoint
   // (`folder-state-reducer-v2`), so a move whose destination parent is a
@@ -564,7 +479,6 @@ export function* planFolderStateFromViewStepsV2(
 
   const collapsed = collapseCoveredMoves(candidates)
     .sort(comparePlanCandidate);
-  yield "stage";
   // A new unanchored parent can be the destination of one or more folders the
   // host moved this session. The folder plan itself has no remote identity for
   // that parent yet, so it can only create it; mark the create so the canonical
@@ -622,11 +536,9 @@ interface UnclaimedFolderEvidenceV2 {
  * collector. Extracted verbatim from `planFolderStateFromViewV2`（2026-10-16 第二期
  * 类内分解，逐 token 等价）。
  */
-const FOLDER_EVIDENCE_CHUNK_SIZE = 512;
-
-function* buildUnclaimedFolderEvidenceSteps({
+function buildUnclaimedFolderEvidence({
   input, anchoredLastPaths, inferredLocalByRemoteId, includeFilePath, includeFolderPath,
-}: UnclaimedFolderEvidenceInputV2): Generator<PlanningYieldPoint, UnclaimedFolderEvidenceV2, void> {
+}: UnclaimedFolderEvidenceInputV2): UnclaimedFolderEvidenceV2 {
   const claimedLocalPaths = new Set([
     ...anchoredLastPaths,
     ...[...inferredLocalByRemoteId.values()].map(identityPath),
@@ -646,34 +558,25 @@ function* buildUnclaimedFolderEvidenceSteps({
     unclaimedLocalFolders.map((folder) => [identityPath(folder.path), folder.path]),
   );
   const localFilesByContent = new Map<string, LocalFileEntry[]>();
-  let processed = 0;
   for (const file of input.localFiles) {
-    if (includeFilePath(file.path)) {
-      const key = `${file.hash}:${file.size}`;
-      const bucket = localFilesByContent.get(key);
-      if (bucket) bucket.push(file);
-      else localFilesByContent.set(key, [file]);
-    }
-    processed += 1;
-    if (processed % FOLDER_EVIDENCE_CHUNK_SIZE === 0) yield "chunk";
+    if (!includeFilePath(file.path)) continue;
+    const key = `${file.hash}:${file.size}`;
+    const bucket = localFilesByContent.get(key);
+    if (bucket) bucket.push(file);
+    else localFilesByContent.set(key, [file]);
   }
-  yield "stage";
   const unclaimedFileCounts = new Map<string, number>();
-  processed = 0;
   for (const file of input.localFiles) {
-    if (includeFilePath(file.path)) {
-      let current = identityPath(file.path);
-      for (;;) {
-        const separator = current.lastIndexOf("/");
-        current = separator < 0 ? "" : current.slice(0, separator);
-        if (current === "") break;
-        if (unclaimedIdentityByPath.has(current)) {
-          unclaimedFileCounts.set(current, (unclaimedFileCounts.get(current) ?? 0) + 1);
-        }
+    if (!includeFilePath(file.path)) continue;
+    let current = identityPath(file.path);
+    for (;;) {
+      const separator = current.lastIndexOf("/");
+      current = separator < 0 ? "" : current.slice(0, separator);
+      if (current === "") break;
+      if (unclaimedIdentityByPath.has(current)) {
+        unclaimedFileCounts.set(current, (unclaimedFileCounts.get(current) ?? 0) + 1);
       }
     }
-    processed += 1;
-    if (processed % FOLDER_EVIDENCE_CHUNK_SIZE === 0) yield "chunk";
   }
   /** Suspect collection is deliberately lazy (per missing anchor) so the
    *  per-anchor descendant scan is only paid by anchors that actually need
@@ -1252,24 +1155,7 @@ function planAnchoredFolderCandidatesV2(args: {
       input,
       remotePathById,
     });
-    // A cloud root move to a different identity path is proven by the committed
-    // folder's remote ID, so a changed local subtree must not withhold it: the
-    // local folder is still at its anchored path and the protected folder
-    // checkpoint moves it first. The bounded descendant plan then hands local
-    // edits, additions, deletions and two-sided conflicts to the ordinary file
-    // rules from translated anchors. A spelling-only alias (same identityPath,
-    // e.g. only case or Unicode-fold changes) is not a different path: it keeps
-    // its prior fail-closed subtree gate, where changed descendants stay a
-    // conflict. Contents still have to prove a locally originated move, where
-    // only an exact TFolder hint or an unchanged subtree can establish it.
-    const remoteSpellingOnly =
-      identityPath(anchor.lastPath) === identityPath(remotePath);
-    const remoteRootMoveProved =
-      remoteMoved && !localMoved && !remoteSpellingOnly;
-    if (!remoteRootMoveProved
-      && !localUnchanged
-      && !localTopologyMoveSafe
-      && !localCompositionSafe) {
+    if (!localUnchanged && !localTopologyMoveSafe && !localCompositionSafe) {
       candidates.push(conflictCandidate(
         anchor.lastPath,
         "local-subtree-changed",
@@ -1350,21 +1236,9 @@ function planAnchoredFolderLocalMoveV2({
   const selfOccupied = occupiedRemote?.id === anchor.remoteId
     && input.allowCaseOnlyFolderRename === true;
   if (occupiedRemote && !selfOccupied) {
-    const renamed = input.allowCaseOnlyFolderRename === true
-      && identityPath(anchor.lastPath) !== identityPath(inferredLocalPath);
-    const renameOccupied: FolderRenameTargetOccupiedV1 | undefined = renamed
-      ? {
-          movedBy: "local",
-          fromPath: anchor.lastPath,
-          toPath: inferredLocalPath,
-          occupantKind: remoteFoldersByIdentity.has(targetKey)
-            ? "folder"
-            : "file",
-        }
-      : undefined;
     candidates.push(conflictCandidate(
-      renameOccupied ? inferredLocalPath : anchor.lastPath,
-      renameOccupied ? "rename-target-occupied" : "target-occupied",
+      anchor.lastPath,
+      "target-occupied",
       anchor.remoteId,
       [
         { side: "local", root: inferredLocalPath },
@@ -1372,7 +1246,6 @@ function planAnchoredFolderLocalMoveV2({
       ],
       input,
       remotePathById,
-      renameOccupied,
     ));
     return;
   }
@@ -1424,12 +1297,10 @@ interface AnchoredFolderSubtreeInspectionV2 {
 
 /**
  * Inspect both subtrees for one anchor whose sides moved: whether the local and
- * remote subtrees still match the committed anchors, and whether a locally
- * originated move is still safe on identity grounds (exact TFolder evidence /
- * supported move hints). The remote folder ID is the root evidence for a cloud
- * move: changed descendants (on either side) do not withhold that root move —
- * the caller reconciles them after the folder checkpoint. Extracted from
- * `planAnchoredFolderCandidatesV2`（2026-10-16 第二期类内分解）.
+ * remote subtrees still match the committed anchors, and whether the move is
+ * still safe on identity grounds (exact TFolder evidence / supported move hints
+ * on the local side, remote folder ID on the remote side). Extracted verbatim
+ * from `planAnchoredFolderCandidatesV2`（2026-10-16 第二期类内分解，逐 token 等价）。
  */
 function inspectAnchoredFolderSubtreesV2({
   anchor, inferredLocalPath, remotePath, localMoved, remoteMoved, validLocalMoveHints,
@@ -1538,22 +1409,9 @@ function planAnchoredFolderRemoteMoveV2({
     (!localFolderIsSource && localFoldersByIdentity.has(targetKey))
     || localFilesByIdentity.has(targetKey)
   ) {
-    const renamed = input.allowCaseOnlyFolderRename === true
-      && identityPath(anchor.lastPath) !== identityPath(remotePath);
-    const renameOccupied: FolderRenameTargetOccupiedV1 | undefined = renamed
-      ? {
-          movedBy: "remote",
-          fromPath: anchor.lastPath,
-          toPath: remotePath,
-          occupantKind: !localFolderIsSource
-            && localFoldersByIdentity.has(targetKey)
-            ? "folder"
-            : "file",
-        }
-      : undefined;
     candidates.push(conflictCandidate(
       anchor.lastPath,
-      renameOccupied ? "rename-target-occupied" : "target-occupied",
+      "target-occupied",
       anchor.remoteId,
       [
         { side: "local", root: inferredLocalPath },
@@ -1561,7 +1419,6 @@ function planAnchoredFolderRemoteMoveV2({
       ],
       input,
       remotePathById,
-      renameOccupied,
     ));
     return;
   }
@@ -2217,16 +2074,12 @@ function conflictCandidate(
   coverage: PlannedCandidate["coverage"],
   input: FolderStatePlanViewInputV2,
   remotePathById: ReadonlyMap<string, string>,
-  folderRenameTargetOccupied?: FolderRenameTargetOccupiedV1,
 ): PlannedCandidate {
   return {
     type: "conflict",
     path,
     remoteId,
     reason,
-    ...(folderRenameTargetOccupied
-      ? { folderRenameTargetOccupied }
-      : {}),
     affectedPaths: uniqueCoveragePaths(coverage),
     impact: impactForCoverage(coverage, input, remotePathById),
     coverage,
@@ -2288,72 +2141,6 @@ function calculateReviewImpact(
 ): FolderStatePlanV2["reviewImpact"] {
   const impact = impactForCoverage(items.flatMap((item) => item.coverage), input, remotePathById);
   return { actions: items.length, ...impact };
-}
-
-/**
- * FolderPlanConflictReasonV2 → closed plan reason vocabulary (one-to-one).
- * Kept here so the stable plan taxonomy lives beside the folder planner.
- */
-const FOLDER_PLAN_CONFLICT_REASON: Record<FolderPlanConflictReasonV2, PlanReason> = {
-  "folder-anchors-uninitialized": PLAN_REASON.folderAnchorsUninitialized,
-  "anchored-folder-missing-local": PLAN_REASON.folderAnchoredFolderMissingLocal,
-  "anchored-folder-missing-remote": PLAN_REASON.folderAnchoredFolderMissingRemote,
-  "both-sides-moved": PLAN_REASON.folderBothSidesMoved,
-  "local-subtree-changed": PLAN_REASON.folderLocalSubtreeChanged,
-  "remote-subtree-changed": PLAN_REASON.folderRemoteSubtreeChanged,
-  "target-occupied": PLAN_REASON.folderTargetOccupied,
-  "rename-target-occupied": PLAN_REASON.folderRenameTargetOccupied,
-  "scope-crossing": PLAN_REASON.folderScopeCrossing,
-  "parent-chain-incomplete": PLAN_REASON.folderParentChainIncomplete,
-  "type-conflict": PLAN_REASON.folderTypeConflict,
-  "unanchored-shared-folder": PLAN_REASON.folderUnanchoredSharedFolder,
-  "local-rename-evidence-conflict": PLAN_REASON.folderLocalRenameEvidenceConflict,
-};
-
-/** Build the canonical deferred item, preserving the structured rename facts. */
-export function toDeferredFolderPlanItem(
-  path: string,
-  reason?: FolderPlanConflictReasonV2,
-  folderRenameTargetOccupied?: FolderRenameTargetOccupiedV1,
-): SyncPlanItem {
-  return {
-    type: SyncActionType.FolderDeferred,
-    path,
-    reason: reason
-      ? FOLDER_PLAN_CONFLICT_REASON[reason]
-      : PLAN_REASON.folderDeferred,
-    ...(folderRenameTargetOccupied
-      ? { folderRenameTargetOccupied }
-      : {}),
-  };
-}
-
-/**
- * A rename blocked by a target occupant is a whole-folder stop: no file-level
- * identity action may independently move content into or out of either root.
- */
-export function withoutIdentityActionsInsideOccupiedRenameRoots<
-  T extends IdentityRenameActionV2,
->(
-  actions: readonly T[],
-  items: readonly {
-    folderRenameTargetOccupied?: FolderRenameTargetOccupiedV1;
-  }[],
-): T[] {
-  const roots = items.flatMap((item) => {
-    const facts = item.folderRenameTargetOccupied;
-    return facts ? [facts.fromPath, facts.toPath] : [];
-  });
-  if (roots.length === 0) return [...actions];
-  return actions.filter((action) => {
-    const paths = "fromPath" in action
-      ? [action.fromPath, action.toPath]
-      : action.type === "conflict"
-        ? [action.path, action.relatedPath, ...(action.relatedPaths ?? [])]
-        : [action.path];
-    return !paths.some((path) => path !== undefined
-      && roots.some((root) => isAtOrBelow(path, root)));
-  });
 }
 
 function collapseCoveredMoves(items: readonly PlannedCandidate[]): PlannedCandidate[] {
@@ -2482,17 +2269,13 @@ function suppressDerivedFolderDecisionsCoveredByHigherConflict(
   // the very path it is about (e.g. unanchored-shared-folder, whose local
   // coverage equals its own path) still lets ordinary new children plan; the
   // canonical parent-chain gate stays the authority for those.
-  const destinationRootsOf = (candidate: PlannedCandidate): string[] => {
-    const occupied = candidate.folderRenameTargetOccupied;
-    if (occupied) return [occupied.toPath];
-    return localRootsOf(candidate).filter((root) =>
-      !isAtOrBelow(root, candidate.path));
-  };
+  const destinationRootsOf = (candidate: PlannedCandidate): string[] =>
+    localRootsOf(candidate).filter((root) => !isAtOrBelow(root, candidate.path));
   const destinationRoots = conflicts.flatMap(destinationRootsOf);
   if (destinationRoots.length === 0) return;
   for (let index = candidates.length - 1; index >= 0; index--) {
     const candidate = candidates[index];
-    if (candidate.type === "create-remote" || candidate.type === "create-local") {
+    if (candidate.type === "create-remote") {
       const path = candidate.targetPath ?? candidate.path;
       if (destinationRoots.some((root) => isAtOrBelow(path, root))) {
         candidates.splice(index, 1);

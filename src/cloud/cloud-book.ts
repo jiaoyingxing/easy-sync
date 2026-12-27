@@ -1,4 +1,3 @@
-import { isRecord } from "../obsidian-compat";
 import { readCloudSettings } from "./cloud-settings";
 
 /**
@@ -259,4 +258,8 @@ export function resolveActiveCloudBookId(
     return CLOUD_BOOK_ONEDRIVE;
   }
   return webDavBookIdFromCoordinates(settings.webdav.coordinates);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

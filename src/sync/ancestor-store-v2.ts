@@ -152,7 +152,7 @@ export function toStrictUtf8Bytes(content: string | ArrayBuffer): ArrayBuffer | 
   }
 }
 
-export function sameBytes(left: ArrayBuffer, right: ArrayBuffer): boolean {
+function sameBytes(left: ArrayBuffer, right: ArrayBuffer): boolean {
   if (left.byteLength !== right.byteLength) return false;
   const a = new Uint8Array(left);
   const b = new Uint8Array(right);

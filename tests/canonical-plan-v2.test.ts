@@ -1467,10 +1467,8 @@ describe("canonical V2 plan candidate", () => {
     expect(folderMoveRows(conflicted)).toEqual([]);
     expect(f29Slice2Row(conflicted, "projX")).toBe(true);
 
-    // 本机也改过内容、云端又把后代移出根子树：文件夹层不再用本机子树变化
-    // 扣下它；文件层先跟随远端把该文件挪到新位置，F29 闸据此静默押后根改名
-    // （无 deferral 行），下一轮后代对齐后再发文件夹移动。
-    const localEditedChildMovedOut = build({
+    // 内容冲突（本机也改过）：文件夹层的本机子树检查先一步扣下，同样不静默。
+    const bothChanged = build({
       state: f29Slice2State({
         files: [{ id: "todo", name: "todo.md", parentId: "other" }],
         fileAnchors: [fileAnchor("todo", "proj/sub/todo.md")],
@@ -1478,13 +1476,12 @@ describe("canonical V2 plan candidate", () => {
       localFiles: [localFile("proj/sub/todo.md", hashB)],
       localFolders: localFolders("proj", "proj/sub", "其他"),
     });
-    expect(folderMoveRows(localEditedChildMovedOut)).toEqual([]);
-    expect(localEditedChildMovedOut.items).toContainEqual(expect.objectContaining({
-      type: SyncActionType.MoveLocalFile,
-      path: "其他/todo.md",
-      renameFrom: "proj/sub/todo.md",
+    expect(folderMoveRows(bothChanged)).toEqual([]);
+    expect(bothChanged.items).toContainEqual(expect.objectContaining({
+      type: SyncActionType.FolderDeferred,
+      path: "proj",
+      reason: "reason.folder.local-subtree-changed",
     }));
-    expect(f29Slice2Row(localEditedChildMovedOut, "projX")).toBe(false);
 
     // 被别的文件夹移动携带的文件移动不算「本轮对账」：该动作不会单独发射。
     const carried = build({
@@ -3871,13 +3868,13 @@ describe("canonical plan large-file gate wiring", () => {
       );
       // 2. V2 计划重建闭包（runStep13PrepareCanonicalPlanCandidate）。
       pinSite(
-        "      const candidate = await buildCanonicalPlanCandidateAsyncV2({",
-        "\n      }, this.yieldPlanningTurn);",
+        "      const candidate = buildCanonicalPlanCandidateV2({",
+        "\n      });",
       );
       // 3. 迁移候选状态（同一方法内的第二个构建点）。
       pinSite(
-        "      canonicalPlanCandidate = await buildCanonicalPlanCandidateFromStateAsyncV2({",
-        "\n      }, this.yieldPlanningTurn);",
+        "      canonicalPlanCandidate = buildCanonicalPlanCandidateFromStateV2({",
+        "\n      });",
       );
       // 4／5. 两条 V2 恢复路径各自从已提交信封重建计划。
       const corruptStateSite = pinSite(

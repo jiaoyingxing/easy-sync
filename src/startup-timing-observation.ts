@@ -1,4 +1,3 @@
-import { isRecord } from "./obsidian-compat";
 import type { DataAdapter } from "obsidian";
 import type {
   PluginColdStartSummary,
@@ -258,4 +257,8 @@ function nullableNonNegative(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value >= 0
     ? value
     : null;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
