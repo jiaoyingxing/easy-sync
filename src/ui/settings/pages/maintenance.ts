@@ -1,4 +1,4 @@
-import { Notice, type SettingDefinitionPage } from "obsidian";
+import { type SettingDefinitionPage } from "obsidian";
 import type EasySyncPlugin from "../../../main";
 import type { I18nFn } from "../../confirm-modal";
 import { ConfirmModal } from "../../confirm-modal";
@@ -21,29 +21,6 @@ export function buildMaintenancePage(
     name: t("settings.group.maintenance"),
     items: [
       { type: "group", items: [
-        {
-          name: t("settings.diagLog.name"),
-          desc: t("settings.diagLog.desc"),
-          render: (setting) => {
-            setting.controlEl.empty();
-            setting.addToggle((toggle) => {
-              toggle.setValue(plugin.diagLogEnabled)
-                .onChange(async (value) => {
-                  const previous = plugin.diagLogEnabled;
-                  plugin.diagLogEnabled = value;
-                  try {
-                    await plugin.saveSyncSettings();
-                  } catch {
-                    plugin.diagLogEnabled = previous;
-                    toggle.setValue(previous);
-                    new Notice(t("notice.settingsSaveFailed"));
-                    return;
-                  }
-                  plugin.applyDiagnosticSetting();
-                });
-            });
-          },
-        },
         {
           name: t("settings.diagReport.name"),
           desc: t("settings.diagReport.desc"),

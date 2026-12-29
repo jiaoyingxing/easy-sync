@@ -100,7 +100,6 @@ export class LanRuntimeController {
     if (manager === null) return null;
     return {
       acquire: (hint) => manager.acquire(hint),
-      prewarm: () => manager.prewarm(),
       stop: () => manager.stop(),
     };
   }
@@ -130,21 +129,6 @@ export class LanRuntimeController {
       webdav.setLanDiagnostics(this.ports.getDiagnostics());
       webdav.setLanSourceProvider(webDavActive ? this.sourceSeam() : null);
     }
-  }
-
-  /**
-   * Whether this device should prewarm a LAN acquisition.
-   *
-   * Only mobile qualifies. This feature is receive-only and mobile is the
-   * receive-only platform: a desktop that prewarms competes with its own
-   * sender role (one manager, one acquisition slot), and the desktop is the
-   * side that has to stay free to answer. Field evidence 2026-11-20 23:27:
-   * a desktop that had downloaded a diagnostic report prewarmed, blocked its
-   * watcher for 20 s, and the phone's request went unanswered until long
-   * after the phone had already fallen back to a 79 KB/s cloud download.
-   */
-  private expectsDownloads(): boolean {
-    return this.ports.getPlatform().isMobileApp;
   }
 
   /**
@@ -253,16 +237,23 @@ export class LanRuntimeController {
     return this.managerLoad ?? Promise.resolve();
   }
 
-  prewarmForRun(): void {
-    this.carrier()?.prewarmLanSource?.(this.expectsDownloads());
-  }
-
   pokeWatcher(): void {
     this.manager?.pokeWatcher();
   }
 
-  prewarm(): void {
-    this.manager?.prewarm();
+  /** Mobile background: release the receiver channel (desktop sender stays). */
+  noteAppHidden(): void {
+    this.manager?.noteAppHidden();
+  }
+
+  /** Mobile foreground: allow the next download to acquire on demand. */
+  noteAppVisible(): void {
+    this.manager?.noteAppVisible();
+  }
+
+  /** A visible sync round ended: release mobile's receiver channel. */
+  finishSyncRound(): void {
+    this.manager?.finishSyncRound();
   }
 
   /** Six-check sender gate deps for the automatic LAN manager. */

@@ -632,17 +632,6 @@ export class WebDavProvider
     }
   }
 
-  /**
-   * Start a background acquisition early. A hint only: no source, no wait and
-   * no cloud-call change happens here, so an upload-only machine stays silent.
-   */
-  prewarmLanSource(expectDownloads: boolean): void {
-    if (!expectDownloads) return;
-    if (!this.lanAccelerationEnabled) return;
-    if (this.lanContentSource !== null) return;
-    this.lanSourceProvider?.prewarm?.();
-  }
-
   /** S4: apply the setting immediately; no restart and no extra I/O. */
   setLanAcceleration(config: {
     enabled: boolean;
@@ -900,6 +889,7 @@ export class WebDavProvider
   async restoreVaultScopeByIdentity(
     _vaultName: string,
     scope: RemoteVaultScope,
+    _options?: { allowCaseOnlyVaultName?: boolean },
   ): Promise<RemoteVaultScope> {
     const stat = await this.client.stat("");
     if (!stat || stat.kind !== "collection") {

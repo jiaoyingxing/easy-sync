@@ -112,15 +112,23 @@ describe("diagnostic run summaries", () => {
     expect(row.endsWith(`| ${DIAG_RUN_SUMMARY_MISSING} |`)).toBe(true);
   });
 
-  it("keeps the newest five rounds only", () => {
-    const entries = [1, 2, 3, 4, 5, 6, 7].flatMap((round) =>
+  it("keeps the newest configured number of rounds only", () => {
+    const totalRounds = DIAG_RUN_SUMMARY_LIMIT + 2;
+    const entries = Array.from(
+      { length: totalRounds },
+      (_, index) => index + 1,
+    ).flatMap((round) =>
       roundEntries(round, round * 100)
     );
     const rounds = collectRecentRunSummaries(entries);
     expect(rounds).toHaveLength(DIAG_RUN_SUMMARY_LIMIT);
-    expect(rounds.map((round) => round.phase?.ts)).toEqual([
-      303, 403, 503, 603, 703,
-    ]);
+    const firstKeptRound = totalRounds - DIAG_RUN_SUMMARY_LIMIT + 1;
+    expect(rounds.map((round) => round.phase?.ts)).toEqual(
+      Array.from(
+        { length: DIAG_RUN_SUMMARY_LIMIT },
+        (_, index) => (firstKeptRound + index) * 100 + 3,
+      ),
+    );
     expect(formatDiagRunSummaryTable(rounds, format)).toHaveLength(
       2 + DIAG_RUN_SUMMARY_LIMIT,
     );
@@ -151,39 +159,22 @@ describe("diagnostic run summaries", () => {
   });
 
   it("explains missing rounds instead of leaving the section blank", () => {
-    expect(describeMissingRunSummaries({
+    const emptyWindow = describeMissingRunSummaries({
       roundCount: 0,
-      diagnosticsEnabled: false,
-      hasLogEntries: true,
-    })).toContain("诊断日志未开启");
-    // D5: enabled with an empty log window is not "logging disabled" — the
-    // report's environment section already calls this an empty window.
-    const enabledEmpty = describeMissingRunSummaries({
-      roundCount: 0,
-      diagnosticsEnabled: true,
       hasLogEntries: false,
     });
-    expect(enabledEmpty).toContain("诊断日志已开启");
-    expect(enabledEmpty).toContain("日志窗口为空");
-    expect(enabledEmpty).not.toContain("诊断日志未开启");
+    expect(emptyWindow).toContain("日志窗口为空");
+    expect(emptyWindow).not.toContain("诊断日志");
     expect(describeMissingRunSummaries({
       roundCount: 0,
-      diagnosticsEnabled: false,
-      hasLogEntries: false,
-    })).toContain("诊断日志未开启");
-    expect(describeMissingRunSummaries({
-      roundCount: 0,
-      diagnosticsEnabled: true,
       hasLogEntries: true,
     })).toContain("滚出日志窗口");
     expect(describeMissingRunSummaries({
       roundCount: 3,
-      diagnosticsEnabled: true,
       hasLogEntries: true,
     })).toContain("滚出日志窗口");
     expect(describeMissingRunSummaries({
       roundCount: DIAG_RUN_SUMMARY_LIMIT,
-      diagnosticsEnabled: true,
       hasLogEntries: true,
     })).toBeNull();
   });

@@ -201,7 +201,7 @@ describe("LAN report wiring", () => {
     const runSummary = report.indexOf("this.renderDiagnosticRunSummarySection(");
     expect(speed).toBeGreaterThan(-1);
     expect(lan).toBeGreaterThan(speed);
-    // 2026-12-11 校准：性能证据聚成一族（连接速度 → 局域网 → 最近 5 轮），
+    // 2026-12-11 校准：性能证据聚成一族（连接速度 → 局域网 → 最近 20 轮），
     // 原先夹在中间的「下载通道与分段」区块随生产者退场一并删除。
     expect(runSummary).toBeGreaterThan(lan);
     // Exactly one call site (definition + call = 2 occurrences).
@@ -224,9 +224,8 @@ describe("LAN report wiring", () => {
     expect(anomalies).toContain("const lanEntries = diagEntries.filter(isLanDiagnosticLogEntry)");
   });
 
-  it("adds the section even when diagnostic logging is off", () => {
-    // The LAN block is ordinary read-only evidence, not a logging-gated
-    // section: it must appear in every report.
+  it("adds the section unconditionally", () => {
+    // The LAN block is ordinary read-only evidence: it must appear in every report.
     const source = readSourceFile("src/main.ts");
     const body = functionBody(
       source,
@@ -234,7 +233,6 @@ describe("LAN report wiring", () => {
     );
     expect(body).not.toContain("diagLogEnabled");
     const plugin = new EasySyncPlugin();
-    plugin.diagLogEnabled = false;
     const lines: string[] = [];
     (plugin as unknown as {
       renderDiagnosticLanSection: (ctx: { lines: string[] }) => void;

@@ -770,6 +770,111 @@ describe("V1 to V2 controlled production activation", () => {
     ).toHaveLength(0);
   });
 
+  it("uses the reviewed first-sync scope on confirm instead of re-admitting its name", async () => {
+    const { harness, acquireFirstRemoteScope } = await firstSyncAdmissionHarness();
+    const restoredScopes: unknown[] = [];
+    (harness.client as unknown as {
+      restoreVaultScopeByIdentity: (name: string, scope: unknown) => Promise<unknown>;
+    }).restoreVaultScopeByIdentity = async (_name, scope) => {
+      restoredScopes.push(scope);
+      return { ...(scope as object) };
+    };
+
+    const preview = await harness.executor.run(
+      "first",
+      { onConfirmThreshold: vi.fn().mockResolvedValue(false) },
+      false,
+      undefined,
+      { firstRemoteScopeIntent: "fresh" },
+    );
+    expect(preview.message).toBe("result.pausedForReview");
+    expect(acquireFirstRemoteScope).toHaveBeenCalledWith("testVault", "fresh");
+    const authorization = harness.state.planReviewAuthorization;
+    expect(authorization?.reviewKind).toBe("v2-first-sync");
+
+    acquireFirstRemoteScope.mockClear();
+    acquireFirstRemoteScope.mockResolvedValueOnce({
+      kind: "name-unavailable",
+      reason: "not-joinable",
+    });
+    const executed = await harness.executor.run(
+      "manual",
+      {},
+      true,
+      authorization!,
+    );
+
+    expect(executed.firstRemoteScopeNameUnavailable).toBeUndefined();
+    expect(acquireFirstRemoteScope).not.toHaveBeenCalled();
+    expect(restoredScopes).toHaveLength(1);
+    expect(restoredScopes[0]).toMatchObject({
+      driveId: scope.driveId,
+      vaultFolderId: scope.vaultFolderId,
+      filesRootId: scope.filesRootId,
+    });
+  });
+
+  it("reuses a carried pending first-sync scope during plan recalculation without name admission", async () => {
+    const { harness, acquireFirstRemoteScope } = await firstSyncAdmissionHarness();
+    const restoredScopes: unknown[] = [];
+    (harness.client as unknown as {
+      restoreVaultScopeByIdentity: (name: string, scope: unknown) => Promise<unknown>;
+    }).restoreVaultScopeByIdentity = async (_name, target) => {
+      restoredScopes.push(target);
+      return { ...(target as object) };
+    };
+
+    const preview = await harness.executor.run(
+      "first",
+      { onConfirmThreshold: vi.fn().mockResolvedValue(false) },
+      false,
+      undefined,
+      {
+        pendingFirstRemoteScope: {
+          driveId: scope.driveId,
+          vaultFolderId: scope.vaultFolderId,
+          filesRootId: scope.filesRootId,
+        },
+      },
+    );
+
+    expect(preview.message).toBe("result.pausedForReview");
+    expect(acquireFirstRemoteScope).not.toHaveBeenCalled();
+    expect(restoredScopes).toHaveLength(1);
+    expect(restoredScopes[0]).toEqual({
+      driveId: scope.driveId,
+      vaultFolderId: scope.vaultFolderId,
+      filesRootId: scope.filesRootId,
+    });
+    expect(harness.state.planReviewAuthorization?.reviewKind).toBe("v2-first-sync");
+  });
+
+  it("does not fall back to name admission when the carried pending scope is gone", async () => {
+    const { harness, acquireFirstRemoteScope } = await firstSyncAdmissionHarness();
+    (harness.client as unknown as {
+      restoreVaultScopeByIdentity: () => Promise<never>;
+    }).restoreVaultScopeByIdentity = async () => {
+      throw new RemoteVaultScopeIdentityError("vault-folder-invalid");
+    };
+
+    const failed = await harness.executor.run(
+      "first",
+      {},
+      false,
+      undefined,
+      {
+        pendingFirstRemoteScope: {
+          driveId: scope.driveId,
+          vaultFolderId: scope.vaultFolderId,
+          filesRootId: scope.filesRootId,
+        },
+      },
+    );
+
+    expect(failed.success).toBe(false);
+    expect(acquireFirstRemoteScope).not.toHaveBeenCalled();
+  });
+
   it("classifies an empty device and empty cloud as first V2 sync", async () => {
     const harness = makeHarness({
       base: [],

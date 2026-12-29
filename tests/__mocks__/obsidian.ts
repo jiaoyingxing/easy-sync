@@ -52,6 +52,7 @@ export const Platform = {
   isDesktop: true,
   isDesktopApp: true,
   isMobileApp: false,
+  isTablet: false,
 };
 
 // getLanguage — Obsidian's UI language (tests override per case; "" = unavailable)
@@ -751,6 +752,50 @@ export class TextComponent {
   }
 }
 
+export class TextAreaComponent {
+  static instances: TextAreaComponent[] = [];
+  inputEl: HTMLTextAreaElement;
+  private onChangeCallback: ((value: string) => void | Promise<void>) | null = null;
+  value = "";
+
+  constructor(_containerEl: HTMLElement) {
+    const listeners: Record<string, (event?: unknown) => void> = {};
+    this.inputEl = {
+      rows: 2,
+      disabled: false,
+      focus: () => {},
+      setAttribute: () => {},
+      addEventListener: (type: string, callback: (event?: unknown) => void) => {
+        listeners[type] = callback;
+      },
+      __fire: (type: string) => listeners[type]?.(),
+    } as unknown as HTMLTextAreaElement;
+    TextAreaComponent.instances.push(this);
+  }
+  setPlaceholder(_placeholder: string): this { return this; }
+  setValue(value: string): this {
+    this.value = value;
+    return this;
+  }
+  getValue(): string { return this.value; }
+  setDisabled(disabled: boolean): this {
+    this.inputEl.disabled = disabled;
+    return this;
+  }
+  onChange(callback: (value: string) => void | Promise<void>): this {
+    this.onChangeCallback = callback;
+    return this;
+  }
+  onChanged(): void {
+    void this.onChangeCallback?.(this.value);
+  }
+  /** Test helper: invoke the registered onChange callback. */
+  async triggerChange(value: string): Promise<void> {
+    this.value = value;
+    await this.onChangeCallback?.(value);
+  }
+}
+
 export class DropdownComponent {
   static instances: DropdownComponent[] = [];
   selectEl = {
@@ -820,6 +865,7 @@ export class Setting {
   desc: string | null = null;
   descEl: HTMLElement = createMockElement();
   nameEl: HTMLElement = createMockElement();
+  infoEl: HTMLElement = createMockElement();
   controlEl: HTMLElement = createMockElement();
   settingEl: HTMLElement = createMockElement();
 
@@ -855,6 +901,10 @@ export class Setting {
   }
   addText(callback: (component: TextComponent) => void): this {
     callback(new TextComponent({} as HTMLElement));
+    return this;
+  }
+  addTextArea(callback: (component: TextAreaComponent) => void): this {
+    callback(new TextAreaComponent({} as HTMLElement));
     return this;
   }
   addSlider(callback: (component: SliderComponent) => void): this {

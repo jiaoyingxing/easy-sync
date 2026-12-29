@@ -11,13 +11,20 @@ import {
   type SharedSyncProtocolInconsistencyReason,
 } from "./shared-sync-protocol-profile";
 import { resolveContentEquality } from "./content-equality";
-import type { VaultCloudClientDetection } from "./cloud-client-environment";
+import type {
+  VaultCloudClientDetection,
+  VaultSyncPluginDetection,
+} from "./cloud-client-environment";
 import {
   describeMissingRunSummaries,
   DIAG_RUN_SUMMARY_LIMIT,
   formatDiagRunSummaryTable,
   type DiagRunSummary,
 } from "./diagnostic-run-summary";
+import {
+  isLanDiagnosticLogEntry,
+  LAN_DIAGNOSTIC_LOG_LIMIT,
+} from "./diagnostic-lan-evidence";
 import type { CommunityPluginInventoryItem } from "./community-plugin-inventory";
 import {
   isCommunityPluginDataSelected,
@@ -264,7 +271,7 @@ export function buildConflictEvidence(
 }
 
 /** Latest entry of one fixed round-summary kind. The names live in
- *  `diagnostic-run-summary` (shared with the `snapshot` bypass and the 5-round
+ *  `diagnostic-run-summary` (shared with the `snapshot` bypass and the 20-round
  *  table) so the report can never drift from the logger's side channel. */
 function findLatestRunSummaryEntry(
   entries: readonly DiagEntry[],
@@ -732,14 +739,13 @@ export function countJournalAndLockErrors(
 
 /** 云客户端同步环境节的报告投影：位置签名判定 + 两项日志计数。
  *
- *  两个计数读的是「最近 500 条日志」。**空窗口上写「无」等于替设备出一个假的
- *  健康结论**，所以窗口为空时降级成「无法判定」。窗口不为空但诊断日志已关闭
- *  时，计数照写并另加一行点明窗口只覆盖关闭前留存的日志——留存的日志段仍可
- *  读（`snapshot` 会读磁盘），此时说「无法判定」同样是假话，只是反方向。 */
+ *  两个计数读的是「近期可读日志窗口」（最近 3 个分段，覆盖完整窗口而非尾窗）。
+ *  **空窗口上写「无」等于替设备出一个假的健康结论**，所以窗口为空时降级成
+ *  「无法判定」。 */
 export function formatCloudClientEnvironmentSection(input: {
   environment: VaultCloudClientDetection;
-  diagnosticsEnabled: boolean;
-  /** 本份报告实际读到的日志条数（0 ⇒ 窗口为空，两种降级之一）。 */
+  syncPlugins: VaultSyncPluginDetection;
+  /** 本份报告实际读到的日志条数（0 ⇒ 窗口为空，计数降级）。 */
   windowEntryCount: number;
   journalIntegrityCount: number;
   lockErrorCount: number;
@@ -758,26 +764,91 @@ export function formatCloudClientEnvironmentSection(input: {
   } else {
     lines.push("**仓库位置**: 未命中 OneDrive/iCloud 客户端同步目录签名");
   }
+  const syncPlugins = input.syncPlugins;
+  const missingPluginSources = [
+    ...(syncPlugins.communityAssessable ? [] : ["社区插件启用状态"]),
+    ...(syncPlugins.builtInSyncAssessable ? [] : ["内置 Obsidian Sync 状态"]),
+  ];
+  if (syncPlugins.plugins.length > 0) {
+    const names = syncPlugins.plugins.map((plugin) => plugin.name).join("、");
+    lines.push(
+      `**已启用同步插件**: ${names}（可能与 EasySync 同时改动本仓库${missingPluginSources.length > 0 ? "；另有部分来源无法判定" : ""}）`,
+    );
+    if (missingPluginSources.length > 0) {
+      lines.push(`**未判定的插件来源**: ${missingPluginSources.join("、")}`);
+    }
+  } else if (missingPluginSources.length > 0) {
+    lines.push(
+      `**已启用同步插件**: 无法判定（${missingPluginSources.join("、")}不可读）`,
+    );
+  } else {
+    lines.push("**已启用同步插件**: 未检测到已知的同步插件");
+  }
   const pushCounts = (): void => {
-    lines.push(`**账本完整性异常（近期 500 条日志内）**: ${input.journalIntegrityCount === 0 ? "无" : `${input.journalIntegrityCount} 条（可能由云客户端改动状态文件引起）`}`);
-    lines.push(`**本机文件锁错误（近期 500 条日志内）**: ${input.lockErrorCount === 0 ? "无" : `${input.lockErrorCount} 条`}`);
+    lines.push(`**账本完整性异常（近期可读日志窗口内）**: ${input.journalIntegrityCount === 0 ? "无" : `${input.journalIntegrityCount} 条（可能由云客户端改动状态文件引起）`}`);
+    lines.push(`**本机文件锁错误（近期可读日志窗口内）**: ${input.lockErrorCount === 0 ? "无" : `${input.lockErrorCount} 条`}`);
     lines.push("");
   };
   if (input.windowEntryCount > 0) {
     pushCounts();
-    if (!input.diagnosticsEnabled) {
-      lines.push(`**日志窗口**: 诊断日志未开启；以上两项只覆盖关闭前留存的 ${input.windowEntryCount} 条日志，之后的异常不会进入报告`);
-      lines.push("");
-    }
     return lines;
   }
-  const reason = input.diagnosticsEnabled
-    ? "日志窗口为空：还没有产生日志"
-    : "诊断日志未开启，也没有留存的日志分段";
+  const reason = "日志窗口为空：还没有产生日志";
   lines.push(`**账本完整性异常**: 无法判定（${reason}）`);
   lines.push(`**本机文件锁错误**: 无法判定（${reason}）`);
   lines.push("");
   return lines;
+}
+
+/** 「近期异常日志」最多列出的证据条数；选择器与报告渲染共用，避免两处上限
+ *  各写一个数字后漂移。 */
+export const REPORT_ANOMALY_LOG_LIMIT = 200;
+
+/**
+ * 从可读日志窗口里选出报告证据需要的条目（切片前的完整合并窗口）。
+ *
+ * 普通 info 行不进入报告证据：只有 warn/error、局域网日志、OneDrive 的
+ * `downloadFile` 行和最近一条自动处理摘要需要被报告看到。局域网与
+ * downloadFile 行沿用报告展示上限（LAN 40 / 异常 200），warn/error 全带
+ * 用于环境计数，避免尾窗把旧告警挤掉。
+ */
+export function selectReportEvidenceEntries(
+  entries: readonly DiagEntry[],
+): DiagEntry[] {
+  const selected: DiagEntry[] = [];
+  let lanCount = 0;
+  let downloadCount = 0;
+  let automaticCount = 0;
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index];
+    if (entry.lvl === "warn" || entry.lvl === "error") {
+      selected.push(entry);
+      continue;
+    }
+    if (isLanDiagnosticLogEntry(entry)) {
+      if (lanCount < LAN_DIAGNOSTIC_LOG_LIMIT) {
+        selected.push(entry);
+        lanCount += 1;
+      }
+      continue;
+    }
+    if (
+      entry.cat === "onedrive"
+      && entry.lvl === "log"
+      && entry.msg.includes("downloadFile")
+    ) {
+      if (downloadCount < REPORT_ANOMALY_LOG_LIMIT) {
+        selected.push(entry);
+        downloadCount += 1;
+      }
+      continue;
+    }
+    if (automaticCount === 0 && diagRunSummarySegmentOf(entry) === "automatic") {
+      selected.push(entry);
+      automaticCount += 1;
+    }
+  }
+  return selected.reverse();
 }
 
 /** Format diag entry data for human-readable report output.
@@ -804,27 +875,21 @@ export function formatDiagData(data: unknown): string {
   }
 }
 
-/** 最近几轮的阶段、请求与传输摘要（「最近 5 轮」整节）。
+/** 最近几轮的阶段、请求与传输摘要（「最近 20 轮」整节）。
  *
- *  全部来自诊断日志；关闭日志且没有窗口外轮次时整节压成一行，不留四段
- *  「暂无」。最新一轮的三段详情只投影**同一轮**自己的摘要：该轮缺哪段就
+ *  全部来自诊断日志；没有可读轮次时仍保留空窗口说明与「暂无」详情，不再写
+ *  「诊断日志未开启」。最新一轮的三段详情只投影**同一轮**自己的摘要：
+ *  该轮缺哪段就
  *  写哪段「暂无」，不回退到更早轮次（否则表格标 `missing`、详情却借前几轮
  *  的数据，读者会把两轮拼成一轮）。 */
 export function formatRunSummarySection(input: {
   runSummaries: readonly DiagRunSummary[];
   entries: readonly DiagEntry[];
-  diagnosticsEnabled: boolean;
-  lifecycleLoggingEnabled: boolean;
   time: (ts: number) => string;
   size: (bytes?: number) => string;
 }): string[] {
   const { entries, runSummaries, time } = input;
-  const lines = ["## 最近 5 轮阶段耗时与请求摘要", ""];
-  if (!input.diagnosticsEnabled && runSummaries.length === 0) {
-    lines.push("*诊断日志未开启：没有阶段、请求与传输摘要；开启诊断日志并完成一轮同步后再生成报告。*");
-    lines.push("");
-    return lines;
-  }
+  const lines = ["## 最近 20 轮阶段耗时与请求摘要", ""];
   const latestRunSummary = runSummaries[runSummaries.length - 1];
   // The detail block must stay on the newest round. Falling back to
   // `findLatest*Summary(entries)` pulled an earlier round's phase/transfer in
@@ -833,11 +898,10 @@ export function formatRunSummarySection(input: {
   const latestPhaseSummary = latestRunSummary?.phase;
   const latestNetworkSummary = latestRunSummary?.network;
   const latestTransferSummary = latestRunSummary?.transfer;
-  lines.push(`**最近 5 轮汇总**（新→旧，最多 ${DIAG_RUN_SUMMARY_LIMIT} 轮）:`);
+  lines.push(`**最近 20 轮汇总**（新→旧，最多 ${DIAG_RUN_SUMMARY_LIMIT} 轮）:`);
   lines.push("");
   const missingSummaryNote = describeMissingRunSummaries({
     roundCount: runSummaries.length,
-    diagnosticsEnabled: input.lifecycleLoggingEnabled,
     hasLogEntries: entries.length > 0,
   });
   if (runSummaries.length > 0) {
@@ -1040,7 +1104,7 @@ interface BlockedUploadEvidenceInput {
  * 与 intent 的对比）；②它是不是上传前那一版（eTag 与版本差）。2026-12-12 的现场
  * （判例 F54）报告里只有一行计数，缺的就是这份对照；而「上传前云端没有这个文件」
  * 的形态连节点都没进旧取证入口——所以这里按**路径**取节点，两种形态共用同一份
- * 输出，warn 级落盘（诊断报告默认收 warn，不需要用户先打开诊断日志）。
+ * 输出，warn 级落盘（诊断报告默认收 warn）。
  *
  * 只做取证：不参与结算、不写任何一侧、不产生用户可见文案。
  */

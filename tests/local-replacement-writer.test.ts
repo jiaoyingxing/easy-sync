@@ -26,6 +26,7 @@ const DESKTOP_FACTS: HostPlatformFacts = {
   isAndroidApp: false,
   isDesktop: true,
   isMobile: false,
+  isTablet: false,
 };
 
 const ANDROID_FACTS: HostPlatformFacts = {
@@ -35,6 +36,7 @@ const ANDROID_FACTS: HostPlatformFacts = {
   isAndroidApp: true,
   isDesktop: false,
   isMobile: true,
+  isTablet: false,
 };
 function bytesOf(text: string): ArrayBuffer {
   return new TextEncoder().encode(text).buffer;

@@ -148,6 +148,8 @@ async function makeHarness(): Promise<Harness> {
   let persisted: Record<string, unknown> = {
     "cloud-provider": "onedrive",
     "cloud-webdav": webdavConnection,
+    // 2026-12-29 前的旧开关值：升级后不再读取，诊断日志必须仍然开启。
+    "sync-diagnostic-logging": false,
     "easy-sync-bound-account": "onedrive-account",
     "easy-sync-base-snapshot": {
       "notes/stable.md": { hash: "aaaa", size: 4, eTag: "e1" },
@@ -331,5 +333,14 @@ describe("F1 切换云端后的账本交接", () => {
     );
     expect(harness.probes).toContain(webdavPaths.stateV2ManifestFile);
     expect(harness.probes).not.toContain(ONEDRIVE_PATHS.stateV2ManifestFile);
+  });
+
+  it("诊断日志在 onload 后常开，旧 sync-diagnostic-logging=false 不再生效", async () => {
+    const { plugin } = await makeHarness();
+    expect(plugin.diag.isEnabled("scan")).toBe(true);
+    expect(plugin.diag.isEnabled("plan")).toBe(true);
+    expect(plugin.diag.isEnabled("execute")).toBe(true);
+    expect(plugin.diag.isEnabled("state")).toBe(true);
+    expect(plugin.diag.isEnabled("lifecycle")).toBe(true);
   });
 });

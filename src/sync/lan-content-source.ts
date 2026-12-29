@@ -71,12 +71,6 @@ export interface LanSourceProvider {
    * Must resolve within its own bounded window and must never throw.
    */
   acquire(hint: LanContentHint): Promise<LanContentSource | null>;
-  /**
-   * Begin acquiring without waiting. The sync entry calls this when a round
-   * starts so the handshake overlaps scanning and planning; by the time the
-   * first download asks, the channel is often already open.
-   */
-  prewarm?(): void;
   /** Stop all background polling and drop any cached source immediately. */
   stop(): void;
 }
@@ -84,7 +78,7 @@ export interface LanSourceProvider {
 /**
  * LAN 运行时控制面：运行中的激活云端客户端给 `LanRuntimeController` 的窄面。
  *
- * 成员是设置开关/阈值、安装或清空内容源与连接源、预取、把诊断 sink 接上，
+ * 成员是设置开关/阈值、安装或清空内容源与连接源、把诊断 sink 接上，
  * 以及发送门需要的远端 ETag 读取与「该路径自己的上传是否已落地」等待。
  * 这些动作由运行时控制器在 provider 外部发起，不是同步执行器在传输计划项
  * 时使用的能力。
@@ -101,7 +95,6 @@ export interface LanRuntimeCarrierPort {
   setLanDiagnostics(diagnostics: LanDiagnostics | null): void;
   setLanContentSource(source: LanContentSource | null): void;
   setLanSourceProvider(provider: LanSourceProvider | null): void;
-  prewarmLanSource(expectDownloads: boolean): void;
   getRemoteItemMetadata(
     vaultName: string,
     itemPath: string,

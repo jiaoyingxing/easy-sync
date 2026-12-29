@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConfigSyncModal } from "../src/ui/config-sync-modal";
+import { SequentialSettingsUpdateQueue } from "../src/ui/sequential-settings-update-queue";
 
 // The danger confirm dialog is the user's intent gate; the flow under
 // test starts after it resolves affirmative.
@@ -140,34 +141,57 @@ describe("community plugin manager catalog refresh visibility", () => {
 });
 
 describe("community plugin cleanup confirm row visibility", () => {
-  function createCleanupModal(cleanupResult: Promise<boolean>) {
+  const SCOPE = {
+    accountId: "account-1",
+    driveId: "drive-1",
+    vaultFolderId: "vault-1",
+    filesRootId: "files-1",
+  };
+
+  function createCleanupModal(
+    cleanupImplementation: () => Promise<boolean>,
+  ) {
     const modal = Object.create(ConfigSyncModal.prototype) as ConfigSyncModal;
-    const cleanup = vi.fn().mockReturnValue(cleanupResult);
+    const cleanup = vi.fn(cleanupImplementation);
+    const startSync = vi.fn();
     Object.assign(modal as object, {
       plugin: {
         app: {},
         i18n: { t: (key: string) => key },
+        state: {
+          boundAccountId: "account-1",
+          remoteScope: SCOPE,
+        },
+        runSettingsMutationWhenSyncIdle: (run: () => Promise<void>) => run(),
         runCommunityPluginCloudCleanup: cleanup,
+        startCommunityPluginJoinNow: startSync,
       },
       destroyed: false,
       cleanedPluginIds: new Set<string>(),
+      pendingCommunityPluginCloudCleanupSync: false,
+      settingsUpdateQueue: new SequentialSettingsUpdateQueue(),
       renderPluginListArea: vi.fn(),
       requestCommunityPluginInventoryRefresh: vi.fn(),
     });
-    return { modal, cleanup };
+    return { modal, cleanup, startSync };
   }
 
-  async function confirm(modal: ConfigSyncModal): Promise<void> {
+  async function confirm(
+    modal: ConfigSyncModal,
+    pluginId = "calendar",
+  ): Promise<void> {
     await (modal as unknown as {
       confirmCommunityPluginCloudCleanup(
         item: { id: string },
         displayName: string,
       ): Promise<void>;
-    }).confirmCommunityPluginCloudCleanup({ id: "calendar" }, "Calendar");
+    }).confirmCommunityPluginCloudCleanup({ id: pluginId }, pluginId);
   }
 
   it("removes the row from the list immediately after confirmation and keeps it hidden on success", async () => {
-    const { modal, cleanup } = createCleanupModal(Promise.resolve(true));
+    const { modal, cleanup, startSync } = createCleanupModal(
+      () => Promise.resolve(true),
+    );
     let hiddenAtCallTime = false;
     cleanup.mockImplementation(async () => {
       hiddenAtCallTime = (modal as unknown as {
@@ -184,16 +208,153 @@ describe("community plugin cleanup confirm row visibility", () => {
     }).cleanedPluginIds.has("calendar")).toBe(true);
     expect(modal.renderPluginListArea).toHaveBeenCalled();
     expect(modal.requestCommunityPluginInventoryRefresh).toHaveBeenCalled();
+    // Manager queue owns the immediate-sync tail so a batch starts one round
+    // only after every confirmed cleanup settled.
+    expect(cleanup).toHaveBeenCalledWith("calendar", {
+      deferJoinSyncRound: true,
+      expectedCloudBinding: {
+        boundAccountId: "account-1",
+        scope: SCOPE,
+      },
+    });
+    expect(startSync).toHaveBeenCalledTimes(1);
   });
 
   it("restores the row when the cleanup reports failure or blockage", async () => {
-    const { modal } = createCleanupModal(Promise.resolve(false));
+    const { modal, startSync } = createCleanupModal(
+      () => Promise.resolve(false),
+    );
     await confirm(modal);
     expect((modal as unknown as {
       cleanedPluginIds: Set<string>;
     }).cleanedPluginIds.has("calendar")).toBe(false);
     expect(modal.renderPluginListArea).toHaveBeenCalled();
     expect(modal.requestCommunityPluginInventoryRefresh).not.toHaveBeenCalled();
+    expect(startSync).not.toHaveBeenCalled();
+  });
+
+  it("keeps the confirmed row hidden while a sync-idle wait defers the cleanup", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const { modal, cleanup, startSync } = createCleanupModal(
+      () => Promise.resolve(true),
+    );
+    const plugin = (modal as unknown as {
+      plugin: {
+        runSettingsMutationWhenSyncIdle: (run: () => Promise<void>) => Promise<void>;
+      };
+    }).plugin;
+    const runWhenIdle = vi.fn(async (run: () => Promise<void>) => {
+      await gate;
+      return run();
+    });
+    plugin.runSettingsMutationWhenSyncIdle = runWhenIdle;
+
+    const pending = confirm(modal);
+    await vi.waitFor(() => expect(runWhenIdle).toHaveBeenCalledTimes(1));
+    expect(cleanup).not.toHaveBeenCalled();
+    expect((modal as unknown as {
+      cleanedPluginIds: Set<string>;
+    }).cleanedPluginIds.has("calendar")).toBe(true);
+
+    release();
+    await pending;
+    expect(cleanup).toHaveBeenCalledTimes(1);
+    expect(startSync).toHaveBeenCalledTimes(1);
+  });
+
+  it("restores the row and reports the failure when the queued mutation rejects", async () => {
+    const { modal, cleanup, startSync } = createCleanupModal(
+      () => Promise.resolve(true),
+    );
+    const failure = new Error("unloaded");
+    const plugin = (modal as unknown as {
+      plugin: {
+        runSettingsMutationWhenSyncIdle: (run: () => Promise<void>) => Promise<void>;
+      };
+    }).plugin;
+    plugin.runSettingsMutationWhenSyncIdle = vi.fn().mockRejectedValue(failure);
+    const showError = vi.fn();
+    (modal as unknown as {
+      showSyncPathSettingsError: (error: unknown) => void;
+    }).showSyncPathSettingsError = showError;
+
+    await confirm(modal);
+    expect(cleanup).not.toHaveBeenCalled();
+    expect(showError).toHaveBeenCalledWith(failure);
+    expect((modal as unknown as {
+      cleanedPluginIds: Set<string>;
+    }).cleanedPluginIds.has("calendar")).toBe(false);
+    expect(startSync).not.toHaveBeenCalled();
+  });
+
+  it("finishes a confirmed cleanup after the modal closes and still flushes one tail sync", async () => {
+    const resolvers: Array<(ok: boolean) => void> = [];
+    const { modal, cleanup, startSync } = createCleanupModal(
+      () => new Promise<boolean>((resolve) => resolvers.push(resolve)),
+    );
+    const pending = confirm(modal);
+    await vi.waitFor(() => expect(cleanup).toHaveBeenCalledTimes(1));
+    (modal as unknown as { destroyed: boolean }).destroyed = true;
+    resolvers.shift()!(true);
+    await pending;
+    expect((modal as unknown as {
+      cleanedPluginIds: Set<string>;
+    }).cleanedPluginIds.has("calendar")).toBe(true);
+    expect(startSync).toHaveBeenCalledTimes(1);
+  });
+
+  it("passes a missing cloud binding as null so the main side fails closed", async () => {
+    const { modal, cleanup } = createCleanupModal(() => Promise.resolve(false));
+    (modal as unknown as { plugin: { state?: unknown } }).plugin.state = undefined;
+    await confirm(modal);
+    expect(cleanup).toHaveBeenCalledWith("calendar", {
+      deferJoinSyncRound: true,
+      expectedCloudBinding: null,
+    });
+    expect((modal as unknown as {
+      cleanedPluginIds: Set<string>;
+    }).cleanedPluginIds.has("calendar")).toBe(false);
+  });
+
+  it("runs confirmed cleanups serially and flushes one tail sync after the queue drains", async () => {
+    const resolvers: Array<(ok: boolean) => void> = [];
+    const { modal, cleanup, startSync } = createCleanupModal(
+      () => new Promise<boolean>((resolve) => resolvers.push(resolve)),
+    );
+    const first = confirm(modal, "calendar");
+    const second = confirm(modal, "tasks");
+    await vi.waitFor(() => expect(cleanup).toHaveBeenCalledTimes(1));
+    expect(cleanup).toHaveBeenLastCalledWith(
+      "calendar",
+      expect.objectContaining({ deferJoinSyncRound: true }),
+    );
+    expect((modal as unknown as {
+      cleanedPluginIds: Set<string>;
+    }).cleanedPluginIds.has("tasks")).toBe(true);
+    expect(startSync).not.toHaveBeenCalled();
+
+    resolvers.shift()!(true);
+    await vi.waitFor(() => expect(cleanup).toHaveBeenCalledTimes(2));
+    expect(cleanup).toHaveBeenLastCalledWith(
+      "tasks",
+      expect.objectContaining({ deferJoinSyncRound: true }),
+    );
+    expect(startSync).not.toHaveBeenCalled();
+
+    resolvers.shift()!(false);
+    await Promise.all([first, second]);
+    // Only the successful row stays hidden; the failed row returns and the
+    // batch still triggers its single tail sync for the successful delete.
+    expect((modal as unknown as {
+      cleanedPluginIds: Set<string>;
+    }).cleanedPluginIds.has("calendar")).toBe(true);
+    expect((modal as unknown as {
+      cleanedPluginIds: Set<string>;
+    }).cleanedPluginIds.has("tasks")).toBe(false);
+    expect(startSync).toHaveBeenCalledTimes(1);
   });
 });
 

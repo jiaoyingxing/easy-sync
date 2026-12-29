@@ -18,14 +18,12 @@
 import {
   getEasySyncPaths,
   isEasySyncSelfSyncFilePath,
+  isObsidianConfigWhitelistDirectoryPath,
+  isObsidianManagedConfigPath,
   normalizeVaultPathKey,
 } from "../obsidian-compat";
 import { classifyCommunityPluginManagedPath } from "./community-plugin-deletion-boundary";
 import { normalizePluginIds } from "./community-plugin-sync-policy";
-import {
-  isObsidianConfigWhitelistDirectoryPath,
-  isObsidianManagedConfigPath,
-} from "./file-decision-planner-v2";
 import { PLAN_REASON } from "./plan-reason";
 import {
   SyncActionType,

@@ -19,7 +19,6 @@ function makeReportPlugin(): {
   const plugin = new EasySyncPlugin();
   plugin.app.vault.getName = () => "校准测试库";
   plugin.manifest.version = "1.8.0";
-  plugin.diagLogEnabled = false;
   const write = vi.fn().mockResolvedValue(undefined);
   plugin.app.vault.adapter.write = write;
   plugin.app.vault.adapter.readBinary = vi
@@ -27,7 +26,12 @@ function makeReportPlugin(): {
     .mockRejectedValue(new Error("main.js not readable in test"));
   plugin.app.vault.adapter.stat = vi.fn().mockResolvedValue(null);
   plugin.diag = {
-    snapshot: vi.fn().mockResolvedValue({ entries: [], runSummaries: [] }),
+    snapshot: vi.fn().mockResolvedValue({
+      entries: [],
+      runSummaries: [],
+      reportEntries: [],
+      windowEntryCount: 0,
+    }),
     isEnabled: vi.fn().mockReturnValue(false),
     log: vi.fn(),
     warn: vi.fn(),
@@ -111,31 +115,33 @@ describe("diagnostic report header facts", () => {
 });
 
 describe("diagnostic report empty states", () => {
-  it("downgrades log-window counts to 'unknown' when diagnostics are off", async () => {
+  it("downgrades log-window counts to 'unknown' when the window is empty", async () => {
     const { plugin, written } = makeReportPlugin();
     await plugin.generateDiagnosticReport();
     const text = written();
     expect(text).toContain(
-      "**账本完整性异常**: 无法判定（诊断日志未开启，也没有留存的日志分段）",
+      "**账本完整性异常**: 无法判定（日志窗口为空：还没有产生日志）",
     );
     expect(text).toContain(
-      "**本机文件锁错误**: 无法判定（诊断日志未开启，也没有留存的日志分段）",
+      "**本机文件锁错误**: 无法判定（日志窗口为空：还没有产生日志）",
     );
     // Never claim "no anomalies" from an empty window.
-    expect(text).not.toContain("**账本完整性异常（近期 500 条日志内）**");
+    expect(text).not.toContain("**账本完整性异常（近期可读日志窗口内）**");
+    expect(text).not.toContain("诊断日志未开启");
   });
 
-  it("keeps counting when logging is off but older disk segments survive", async () => {
-    // snapshot() 会读磁盘分段：日志关闭后旧日志仍在。此时写「无法判定」是
-    // 反方向的假话——计数照写，并单独说明窗口只覆盖关闭前的日志。
+  it("keeps counting from readable-window evidence even when the tail has no warnings", async () => {
+    // 报告证据从完整可读窗口旁路取数；500 尾窗为空不影响异常计数。
     const { plugin, written } = makeReportPlugin();
     plugin.diag = {
       snapshot: vi.fn().mockResolvedValue({
-        entries: [
+        entries: [],
+        runSummaries: [],
+        reportEntries: [
           { ts: 1, cat: "state", lvl: "warn", msg: "journal already contains different bytes" },
           { ts: 2, cat: "state", lvl: "error", msg: "EPERM: operation not permitted" },
         ],
-        runSummaries: [],
+        windowEntryCount: 2,
       }),
       isEnabled: vi.fn().mockReturnValue(false),
       log: vi.fn(),
@@ -150,24 +156,27 @@ describe("diagnostic report empty states", () => {
     await plugin.generateDiagnosticReport();
     const text = written();
     expect(text).toContain(
-      "**账本完整性异常（近期 500 条日志内）**: 1 条（可能由云客户端改动状态文件引起）",
+      "**账本完整性异常（近期可读日志窗口内）**: 1 条（可能由云客户端改动状态文件引起）",
     );
-    expect(text).toContain("**本机文件锁错误（近期 500 条日志内）**: 1 条");
-    expect(text).toContain(
-      "**日志窗口**: 诊断日志未开启；以上两项只覆盖关闭前留存的 2 条日志",
-    );
+    expect(text).toContain("**本机文件锁错误（近期可读日志窗口内）**: 1 条");
+    expect(text).not.toContain("**日志窗口**:");
+    expect(text).not.toContain("诊断日志未开启");
   });
 
-  it("says the window is still empty when logging is on but nothing was logged", () => {
+  it("says the window is still empty when nothing was logged", () => {
     const { plugin } = makeReportPlugin();
-    plugin.diagLogEnabled = true;
     const lines: string[] = [];
     (plugin as unknown as {
       renderDiagnosticEnvironmentSection: (value: unknown) => void;
-    }).renderDiagnosticEnvironmentSection({ lines, diagAll: [] });
+    }).renderDiagnosticEnvironmentSection({
+      lines,
+      diagAll: [],
+      diagEvidence: [],
+      diagWindowEntryCount: 0,
+    });
     const text = lines.join("\n");
     expect(text).toContain("无法判定（日志窗口为空：还没有产生日志）");
-    expect(text).not.toContain("**账本完整性异常（近期 500 条日志内）**");
+    expect(text).not.toContain("**账本完整性异常（近期可读日志窗口内）**");
   });
 
   it("collapses an empty recovery ledger into one line instead of zero-value JSON", async () => {
@@ -186,6 +195,8 @@ describe("diagnostic report empty states", () => {
     const ctx = {
       lines,
       diagAll: [],
+      diagEvidence: [],
+      diagWindowEntryCount: 0,
       fmt: () => "12/11 10:00",
       runSummaries: [],
       reportState: {
@@ -227,6 +238,8 @@ describe("diagnostic report empty states", () => {
     const ctx = {
       lines,
       diagAll: [],
+      diagEvidence: [],
+      diagWindowEntryCount: 0,
       fmt: () => "12/11 10:00",
       runSummaries: [],
       reportState: {
@@ -279,13 +292,14 @@ describe("diagnostic report empty states", () => {
     expect(text).not.toContain("### 待处理冲突（0）");
   });
 
-  it("replaces the four 'no summary' lines with one when logging is off", async () => {
+  it("describes an empty log window instead of claiming logging is off", async () => {
     const { plugin, written } = makeReportPlugin();
     await plugin.generateDiagnosticReport();
     const text = written();
-    expect(text).toContain("*诊断日志未开启：没有阶段、请求与传输摘要");
-    expect(text).not.toContain("*暂无结构化 OneDrive 请求摘要。*");
-    expect(text).not.toContain("*暂无结构化文件传输摘要。*");
+    expect(text).toContain("日志窗口为空：还没有产生日志；完成一轮同步后再生成报告。");
+    expect(text).not.toContain("诊断日志未开启");
+    expect(text).not.toContain("诊断日志已开启");
+    expect(text).toContain("每次冷启动会记录一条；当前还没有记录。");
   });
 
   it("hides the remote-scope recovery section when nothing is pending", async () => {

@@ -21,6 +21,7 @@ const MOBILE_APP_FACTS: HostPlatformFacts = {
   isAndroidApp: true,
   isDesktop: false,
   isMobile: true,
+  isTablet: false,
 };
 
 /** `app.emulateMobile()` on a desktop app: UI says mobile, runtime does not. */
@@ -31,6 +32,7 @@ const UI_MOBILE_ON_DESKTOP_APP_FACTS: HostPlatformFacts = {
   isAndroidApp: false,
   isDesktop: false,
   isMobile: true,
+  isTablet: false,
 };
 
 let restoreWindow: () => void = () => {};

@@ -1,6 +1,7 @@
 import { FileSystemAdapter, type Vault } from "obsidian";
 import {
   hostPlatformFacts,
+  isRecord,
   normalizeVaultPathKey,
   type HostPlatformFacts,
 } from "../obsidian-compat";
@@ -18,6 +19,43 @@ export interface VaultCloudClientDetection {
   /** The matched signature in its normalized form, for diagnostics only. */
   signature: string | null;
 }
+
+/** One enabled third-party sync plugin that can modify this vault. */
+interface EnabledVaultSyncPlugin {
+  id: string;
+  name: string;
+}
+
+export interface VaultSyncPluginDetection {
+  /** Whether the current vault's enabled community-plugin set was readable. */
+  communityAssessable: boolean;
+  /** Whether the built-in Obsidian Sync enablement was readable. */
+  builtInSyncAssessable: boolean;
+  plugins: EnabledVaultSyncPlugin[];
+}
+
+/** Both conflict sources the existing "sync conflict risk" warning exposes. */
+export interface VaultSyncConflictSources {
+  path: VaultCloudClientDetection;
+  plugins: VaultSyncPluginDetection;
+}
+
+/**
+ * Explicit allowlist only: a name or description containing "sync" is not
+ * evidence that a plugin manages the whole vault. Enablement is checked for
+ * this vault; installing another sync plugin without enabling it is harmless.
+ */
+const VAULT_SYNC_PLUGIN_ALLOWLIST: readonly {
+  id: string;
+  fallbackName: string;
+}[] = [
+  { id: "nutstore-sync", fallbackName: "Nutstore Sync" },
+  { id: "remotely-save", fallbackName: "Remotely Save" },
+  { id: "fast-note-sync", fallbackName: "Fast Note Sync" },
+  { id: "sync-engine", fallbackName: "Sync Engine" },
+  { id: "obsidian-livesync", fallbackName: "Self-hosted LiveSync" },
+  { id: "obsidian-git", fallbackName: "Obsidian Git" },
+];
 
 interface CloudPathSignature {
   service: VaultCloudClientService;
@@ -126,4 +164,102 @@ export function detectVaultCloudClientEnvironment(
     }
   }
   return { assessable: true, detected: false, service: null, signature: null };
+}
+
+function readEnabledCommunityPluginIds(app: unknown): Set<string> | null {
+  if (!isRecord(app) || !isRecord(app.plugins)) return null;
+  const enabled = app.plugins.enabledPlugins;
+  if (!enabled || typeof enabled !== "object") return null;
+  const iterable = enabled as {
+    [Symbol.iterator]?: unknown;
+  };
+  if (typeof iterable[Symbol.iterator] !== "function") return null;
+  try {
+    return new Set(
+      [...(enabled as Iterable<unknown>)]
+        .filter((id): id is string => typeof id === "string"),
+    );
+  } catch {
+    return null;
+  }
+}
+
+function readBuiltInSyncEnabled(app: unknown): boolean | undefined {
+  if (!isRecord(app) || !isRecord(app.internalPlugins)) return undefined;
+  const internalPlugins = app.internalPlugins;
+  const plugins = isRecord(internalPlugins.plugins)
+    ? internalPlugins.plugins
+    : null;
+  const direct = plugins && isRecord(plugins.sync) ? plugins.sync : null;
+  if (direct && typeof direct.enabled === "boolean") return direct.enabled;
+  const getById = internalPlugins.getPluginById;
+  if (typeof getById !== "function") return undefined;
+  try {
+    const plugin = (getById as (id: string) => unknown).call(
+      internalPlugins,
+      "sync",
+    );
+    return isRecord(plugin) && typeof plugin.enabled === "boolean"
+      ? plugin.enabled
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function readPluginDisplayName(
+  app: unknown,
+  id: string,
+  fallbackName: string,
+): string {
+  if (!isRecord(app) || !isRecord(app.plugins)) return fallbackName;
+  const manifests = app.plugins.manifests;
+  if (!isRecord(manifests) || !isRecord(manifests[id])) return fallbackName;
+  const name = manifests[id].name;
+  return typeof name === "string" && name.trim().length > 0
+    ? name.trim()
+    : fallbackName;
+}
+
+/**
+ * Detect enabled vault-wide sync plugins from Obsidian's plugin registry.
+ * Only an explicit, stable ID allowlist is matched; unknown plugins are
+ * ignored. The current EasySync id is excluded defensively.
+ */
+export function detectEnabledVaultSyncPlugins(
+  app: unknown,
+  selfPluginId?: string,
+): VaultSyncPluginDetection {
+  const enabledIds = readEnabledCommunityPluginIds(app);
+  const builtInSyncEnabled = readBuiltInSyncEnabled(app);
+  const plugins: EnabledVaultSyncPlugin[] = [];
+  if (builtInSyncEnabled === true) {
+    plugins.push({ id: "sync", name: "Obsidian Sync" });
+  }
+  if (enabledIds) {
+    for (const entry of VAULT_SYNC_PLUGIN_ALLOWLIST) {
+      if (entry.id === selfPluginId || !enabledIds.has(entry.id)) continue;
+      plugins.push({
+        id: entry.id,
+        name: readPluginDisplayName(app, entry.id, entry.fallbackName),
+      });
+    }
+  }
+  return {
+    communityAssessable: enabledIds !== null,
+    builtInSyncAssessable: builtInSyncEnabled !== undefined,
+    plugins,
+  };
+}
+
+export function detectVaultSyncConflictSources(
+  vault: Vault,
+  platform: HostPlatformFacts,
+  app: unknown,
+  selfPluginId?: string,
+): VaultSyncConflictSources {
+  return {
+    path: detectVaultCloudClientEnvironment(vault, platform),
+    plugins: detectEnabledVaultSyncPlugins(app, selfPluginId),
+  };
 }

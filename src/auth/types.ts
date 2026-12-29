@@ -175,6 +175,11 @@ export const MS_AUTH_CONFIG = {
   scopes: ["User.Read", "offline_access", "Files.ReadWrite.AppFolder", "Files.Read", "openid", "profile"],
 } as const;
 
+/** Delegated scope for the optional built-in feedback email. It is never part
+ *  of the base login request: the feedback flow asks for it incrementally
+ *  (`DECISIONS` 2026-12-29.06). */
+export const MAIL_SEND_SCOPE = "Mail.Send";
+
 /** SecretStorage slot name for the OneDrive refresh token */
 export const SS_REFRESH_TOKEN = "easy-sync-onedrive-refresh-token";
 

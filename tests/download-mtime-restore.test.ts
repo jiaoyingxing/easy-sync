@@ -34,6 +34,7 @@ const DESKTOP_FACTS: HostPlatformFacts = {
   isAndroidApp: false,
   isDesktop: true,
   isMobile: false,
+  isTablet: false,
 };
 const ANDROID_FACTS: HostPlatformFacts = {
   isDesktopApp: false,
@@ -42,6 +43,7 @@ const ANDROID_FACTS: HostPlatformFacts = {
   isAndroidApp: true,
   isDesktop: false,
   isMobile: true,
+  isTablet: false,
 };
 
 type WriteCall = { path: string; options: { mtime?: number } | undefined };

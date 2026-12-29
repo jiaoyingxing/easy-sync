@@ -188,10 +188,10 @@ describe("startup timing observation", () => {
     expect(empty).toContain("当前还没有记录");
   });
 
-  it("keeps observation writes diagnostics-only and off the sync path", () => {
+  it("keeps observation writes off the sync path and always feeds the report", () => {
     const source = readSourceFile("src/main.ts");
     const emitter = functionBody(source, "private emitColdStartSummaryIfReady(): void");
-    expect(emitter).toContain("if (!this.diagLogEnabled) return;");
+    expect(emitter).not.toContain("diagLogEnabled");
     expect(emitter).toContain("appendStartupTimingObservation(");
     // 断言真正的 fire-and-forget 调用，而不是签名里的 `: void {`（旧写法
     // `toContain("void ")` 被签名满足，删掉调用处的 void 也照样绿）。
@@ -208,7 +208,7 @@ describe("startup timing observation", () => {
     expect(reportStart).toBeGreaterThan(-1);
     expect(reportEnd).toBeGreaterThan(reportStart);
     const report = source.slice(reportStart, reportEnd);
-    expect(report).toContain("if (this.diagLogEnabled)");
+    expect(report).not.toContain("diagLogEnabled");
     expect(report).toContain("formatStartupTimingSection(");
     expect(report).toContain("readStartupTimingObservations(");
     expect(report).not.toContain("## 云客户端同步环境");

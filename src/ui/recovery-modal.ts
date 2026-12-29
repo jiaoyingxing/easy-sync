@@ -130,13 +130,13 @@ export class RecoveryModal extends EasySyncModal {
   private layoutEl: HTMLElement | null = null;
   private listScrollEl: HTMLElement | null = null;
   private detailPaneEl: HTMLElement | null = null;
-  /** 桌面打开时自动选中首条；手机不选（避免自动跳详情）。 */
+  /** 桌面与平板打开时自动选中首条；仅手机不选（避免自动跳详情）。 */
   private autoSelectPending = false;
 
   constructor(
     app: App,
     private readonly options: RecoveryModalOptionsV1,
-    /** UI-mode facts for the single-pane mobile layout; tests may inject a
+    /** UI-mode facts for the phone single-pane layout; tests may inject a
      *  fake, production keeps the live `Platform`-backed default. */
     private readonly platformFacts: HostPlatformFacts = hostPlatformFacts,
   ) {
@@ -153,6 +153,12 @@ export class RecoveryModal extends EasySyncModal {
     this.shown = this.pageSize;
   }
 
+  /** 手机形态（宿主移动 UI 的手机形状）：单栏切换、宿主标题槽与全屏壳。
+   *  平板（isMobile 且 isTablet）保留桌面双栏与宿主侧栏式弹框的居中尺寸。 */
+  private get isPhoneLayout(): boolean {
+    return this.platformFacts.isMobile && !this.platformFacts.isTablet;
+  }
+
   onOpen(): void {
     // This modal owns its own focus intent: on desktop it parks focus in the
     // search box so the user can start typing immediately. Declaring that to
@@ -161,7 +167,7 @@ export class RecoveryModal extends EasySyncModal {
     this.keepBodyFocusOnOpen = false;
     this.contentEl.empty();
     this.contentEl.addClass("easy-sync-recovery-modal");
-    this.autoSelectPending = !this.platformFacts.isMobile;
+    this.autoSelectPending = !this.isPhoneLayout;
 
     // 手机端宿主把 modal-content 的直接子节点全部绝对叠放（`.is-phone …
     // .modal-content > *`，2026-10-20 真机两处错位的根因）：头部与双栏布局
@@ -201,7 +207,8 @@ export class RecoveryModal extends EasySyncModal {
 
     this.renderList();
     this.renderDetail();
-    // 桌面打开即定位搜索框（仅全库模式有搜索框）；手机不聚焦，避免一打开就弹键盘。
+    // 桌面打开即定位搜索框（仅全库模式有搜索框）；移动端形态（手机与平板）不聚焦，
+    // 避免一打开就弹软键盘。
     if (search !== null && !this.platformFacts.isMobile) {
       search.inputEl.focus({ preventScroll: true });
     }
@@ -358,17 +365,17 @@ export class RecoveryModal extends EasySyncModal {
   }
 
   /**
-   * 内容区头部骨架（只建一次）：桌面＝左路径/轻量标题、右＝差异开关＋复制＋
-   * 恢复；手机＝标题与返回键都由宿主标题槽承担，头部只放动作排（不留空壳
-   * 行）。这里不放任何状态判断——显隐/禁用/文案统一由 `updateHeader` 就地
-   * 维护，切换页面不再整头重建。
+   * 内容区头部骨架（只建一次）：桌面与平板＝左路径/轻量标题、右＝差异开关＋
+   * 复制＋恢复；手机＝标题与返回键都由宿主标题槽承担，头部只放动作排（不留
+   * 空壳行）。这里不放任何状态判断——显隐/禁用/文案统一由 `updateHeader`
+   * 就地维护，切换页面不再整头重建。
    */
   private buildHeader(): void {
     const header = this.headerEl;
     if (!header) return;
 
     this.buildTitleSlot();
-    if (!this.platformFacts.isMobile) {
+    if (!this.isPhoneLayout) {
       const main = header.createDiv("easy-sync-recovery-header-main");
       main.createSpan({
         cls: "easy-sync-recovery-header-title",
@@ -439,7 +446,7 @@ export class RecoveryModal extends EasySyncModal {
     if (this.headerBackEl !== null) {
       this.headerBackEl.toggleClass(
         "is-hidden",
-        !this.platformFacts.isMobile || entry === null,
+        !this.isPhoneLayout || entry === null,
       );
     }
     const detail = this.readyDetail();
@@ -851,7 +858,7 @@ export class RecoveryModal extends EasySyncModal {
   private syncMobilePane(): void {
     const layout = this.layoutEl;
     if (!layout) return;
-    const detailOpen = this.platformFacts.isMobile && this.selectedEntry() !== null;
+    const detailOpen = this.isPhoneLayout && this.selectedEntry() !== null;
     layout.toggleClass("is-detail-open", detailOpen);
     this.headerEl?.toggleClass("is-detail-open", detailOpen);
   }

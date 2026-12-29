@@ -588,6 +588,217 @@ describe("main sync entry guards", () => {
     );
   });
 
+  it("defers the success sync tail and validates the captured cloud binding", async () => {
+    const scope = {
+      accountId: "account-1",
+      driveId: "drive-1",
+      vaultFolderId: "vault-1",
+      filesRootId: "files-1",
+    };
+    const plugin = makePlugin();
+    const attached = attachParticipationState(
+      plugin,
+      reduceDeviceCommunityPluginParticipation(
+        createEmptyDeviceCommunityPluginParticipation(true),
+        { type: "confirm-excluded", pluginId: "calendar" },
+      ),
+    );
+    const state = attached.state as unknown as {
+      boundAccountId?: string;
+      remoteScope?: unknown;
+    };
+    state.boundAccountId = "account-1";
+    state.remoteScope = scope;
+    vi.spyOn(plugin as never, "checkAccountBinding").mockResolvedValue(true);
+    attachFreshCleanupCatalog(plugin);
+    const runCommunityPluginCloudCleanup = vi.fn().mockResolvedValue({
+      status: "completed",
+      deleted: 2,
+    });
+    plugin.syncExecutor = {
+      isRunning: false,
+      hasActivityInFlight: false,
+      runCommunityPluginCloudCleanup,
+    } as never;
+    const show = vi.fn();
+    plugin.noticeCenter = {
+      show,
+      clear: vi.fn(),
+      dispose: vi.fn(),
+    } as never;
+    plugin.app.loadLocalStorage = vi.fn().mockReturnValue(null);
+    const saveLocalStorage = vi.fn();
+    plugin.app.saveLocalStorage = saveLocalStorage as never;
+    plugin.commitCommunityPluginParticipationCommand =
+      vi.fn().mockResolvedValue(undefined) as never;
+    plugin.persistCommunityPluginAdoptionCommand =
+      vi.fn().mockResolvedValue(undefined) as never;
+    const startJoinNow = vi.fn();
+    plugin.startCommunityPluginJoinNow = startJoinNow as never;
+
+    await expect(plugin.runCommunityPluginCloudCleanup("calendar", {
+      deferJoinSyncRound: true,
+      expectedCloudBinding: {
+        boundAccountId: "account-1",
+        scope: { ...scope },
+      },
+    })).resolves.toBe(true);
+    expect(runCommunityPluginCloudCleanup).toHaveBeenCalledTimes(1);
+    expect(startJoinNow).not.toHaveBeenCalled();
+    expect(saveLocalStorage).toHaveBeenCalledWith(
+      "easy-sync-community-plugin-cloud-cleanup-v1",
+      [{ pluginId: "calendar", cleanedAt: expect.any(Number) }],
+    );
+  });
+
+  it("blocks a queued cleanup when the captured cloud binding no longer matches", async () => {
+    const scope = {
+      accountId: "account-1",
+      driveId: "drive-1",
+      vaultFolderId: "vault-1",
+      filesRootId: "files-1",
+    };
+    const plugin = makePlugin();
+    const attached = attachParticipationState(
+      plugin,
+      reduceDeviceCommunityPluginParticipation(
+        createEmptyDeviceCommunityPluginParticipation(true),
+        { type: "confirm-excluded", pluginId: "calendar" },
+      ),
+    );
+    const state = attached.state as unknown as {
+      boundAccountId?: string;
+      remoteScope?: unknown;
+    };
+    state.boundAccountId = "account-2";
+    state.remoteScope = scope;
+    const checkAccountBinding = vi.spyOn(plugin as never, "checkAccountBinding")
+      .mockResolvedValue(true);
+    attachFreshCleanupCatalog(plugin);
+    const runCommunityPluginCloudCleanup = vi.fn();
+    plugin.syncExecutor = {
+      isRunning: false,
+      hasActivityInFlight: false,
+      runCommunityPluginCloudCleanup,
+    } as never;
+    const show = vi.fn();
+    plugin.noticeCenter = {
+      show,
+      clear: vi.fn(),
+      dispose: vi.fn(),
+    } as never;
+    plugin.app.loadLocalStorage = vi.fn().mockReturnValue(null);
+    const saveLocalStorage = vi.fn();
+    plugin.app.saveLocalStorage = saveLocalStorage as never;
+    const startJoinNow = vi.fn();
+    plugin.startCommunityPluginJoinNow = startJoinNow as never;
+
+    await expect(plugin.runCommunityPluginCloudCleanup("calendar", {
+      deferJoinSyncRound: true,
+      expectedCloudBinding: {
+        boundAccountId: "account-1",
+        scope: { ...scope },
+      },
+    })).resolves.toBe(false);
+    expect(checkAccountBinding).not.toHaveBeenCalled();
+    expect(runCommunityPluginCloudCleanup).not.toHaveBeenCalled();
+    expect(startJoinNow).not.toHaveBeenCalled();
+    expect(saveLocalStorage).not.toHaveBeenCalled();
+  });
+
+  it("blocks a queued cleanup when confirmation could not capture a cloud binding", async () => {
+    const plugin = makePlugin();
+    attachParticipationState(
+      plugin,
+      reduceDeviceCommunityPluginParticipation(
+        createEmptyDeviceCommunityPluginParticipation(true),
+        { type: "confirm-excluded", pluginId: "calendar" },
+      ),
+    );
+    const checkAccountBinding = vi.spyOn(plugin as never, "checkAccountBinding")
+      .mockResolvedValue(true);
+    attachFreshCleanupCatalog(plugin);
+    const runCommunityPluginCloudCleanup = vi.fn();
+    plugin.syncExecutor = {
+      isRunning: false,
+      hasActivityInFlight: false,
+      runCommunityPluginCloudCleanup,
+    } as never;
+    const show = vi.fn();
+    plugin.noticeCenter = {
+      show,
+      clear: vi.fn(),
+      dispose: vi.fn(),
+    } as never;
+    plugin.app.loadLocalStorage = vi.fn().mockReturnValue(null);
+    const saveLocalStorage = vi.fn();
+    plugin.app.saveLocalStorage = saveLocalStorage as never;
+    const startJoinNow = vi.fn();
+    plugin.startCommunityPluginJoinNow = startJoinNow as never;
+
+    await expect(plugin.runCommunityPluginCloudCleanup("calendar", {
+      deferJoinSyncRound: true,
+      expectedCloudBinding: null,
+    })).resolves.toBe(false);
+    expect(checkAccountBinding).not.toHaveBeenCalled();
+    expect(runCommunityPluginCloudCleanup).not.toHaveBeenCalled();
+    expect(startJoinNow).not.toHaveBeenCalled();
+    expect(saveLocalStorage).not.toHaveBeenCalled();
+  });
+
+  it("blocks a queued cleanup when the live account binding check fails", async () => {
+    const scope = {
+      accountId: "account-1",
+      driveId: "drive-1",
+      vaultFolderId: "vault-1",
+      filesRootId: "files-1",
+    };
+    const plugin = makePlugin();
+    const attached = attachParticipationState(
+      plugin,
+      reduceDeviceCommunityPluginParticipation(
+        createEmptyDeviceCommunityPluginParticipation(true),
+        { type: "confirm-excluded", pluginId: "calendar" },
+      ),
+    );
+    const state = attached.state as unknown as {
+      boundAccountId?: string;
+      remoteScope?: unknown;
+    };
+    state.boundAccountId = "account-1";
+    state.remoteScope = scope;
+    vi.spyOn(plugin as never, "checkAccountBinding").mockResolvedValue(false);
+    attachFreshCleanupCatalog(plugin);
+    const runCommunityPluginCloudCleanup = vi.fn();
+    plugin.syncExecutor = {
+      isRunning: false,
+      hasActivityInFlight: false,
+      runCommunityPluginCloudCleanup,
+    } as never;
+    const show = vi.fn();
+    plugin.noticeCenter = {
+      show,
+      clear: vi.fn(),
+      dispose: vi.fn(),
+    } as never;
+    plugin.app.loadLocalStorage = vi.fn().mockReturnValue(null);
+    const saveLocalStorage = vi.fn();
+    plugin.app.saveLocalStorage = saveLocalStorage as never;
+    const startJoinNow = vi.fn();
+    plugin.startCommunityPluginJoinNow = startJoinNow as never;
+
+    await expect(plugin.runCommunityPluginCloudCleanup("calendar", {
+      deferJoinSyncRound: true,
+      expectedCloudBinding: {
+        boundAccountId: "account-1",
+        scope: { ...scope },
+      },
+    })).resolves.toBe(false);
+    expect(runCommunityPluginCloudCleanup).not.toHaveBeenCalled();
+    expect(startJoinNow).not.toHaveBeenCalled();
+    expect(saveLocalStorage).not.toHaveBeenCalled();
+  });
+
   it("keeps a successful cleanup when the participation exit fails afterwards", async () => {
     const plugin = makePlugin();
     attachParticipationState(

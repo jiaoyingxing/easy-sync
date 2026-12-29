@@ -291,6 +291,23 @@ describe("settings tab", () => {
     expect(rule).toContain("scrollbar-gutter: stable both-edges");
   });
 
+  it("raises only tablet root navigation rows for touch", () => {
+    // 2026-12-29 用户反馈：平板根目录导航行只有约 33px 高，手指难点中。
+    // 只在宿主判定的平板形态加高根页导航行，子页（legacy 子页仍带 tab 类）
+    // 以及桌面 / 手机形态保持原值。
+    const styles = readSourceFile("styles.css");
+    const rule = styles.match(
+      /body\.is-mobile\.is-tablet \.modal\.mod-settings \.easy-sync-settings-tab:not\(\.easy-sync-settings-legacy-page\) \.setting-group\.mod-list \.setting-item\s*\{([^}]*)\}/,
+    )?.[1] ?? "";
+    expect(rule).toContain("min-height: 52px");
+    expect(styles).not.toMatch(
+      /body\.is-phone[^{]*\.setting-group\.mod-list \.setting-item\s*\{[^}]*min-height:\s*52px/,
+    );
+    expect(styles).not.toMatch(
+      /body:not\(\.is-mobile\)[^{]*\.setting-group\.mod-list \.setting-item\s*\{[^}]*min-height:\s*52px/,
+    );
+  });
+
   it("keeps desktop settings action buttons on one shared minimum width", () => {
     // The min-width equals the natural width of a four-CJK-char label at
     // native button metrics, so two-char buttons align with wider ones. The
@@ -1865,7 +1882,7 @@ describe("settings tab", () => {
     expect(zhCN["settings.syncExclusion.empty"]).toBe("尚未添加文件夹。");
     expect(zhCN["settings.maxFileSize.name"]).toBe("不同步的大文件");
     expect(zhCN["settings.maxFileSize.desc"]).toBe(
-      "单个文件超过 {size} 时不同步。选择“不限”则不限制文件大小。",
+      "普通文件（笔记、附件等）超过 {size} 时不同步；插件与配置文件不受此限制。选择“不限”则不限制文件大小。",
     );
     expect(zhCN["settings.maxFileSize.descUnlimited"]).toBe("尚未设置。");
     expect(en["settings.syncExclusion.intro"]).toBe(
@@ -1877,7 +1894,7 @@ describe("settings tab", () => {
     expect(en["settings.syncExclusion.empty"]).toBe("No folders added.");
     expect(en["settings.maxFileSize.name"]).toBe("Large files not synced");
     expect(en["settings.maxFileSize.desc"]).toBe(
-      "A single file larger than {size} won’t sync. Choose “Unlimited” for no file size limit.",
+      "Ordinary files (notes, attachments, etc.) larger than {size} won’t sync; plugins and configuration files are not affected. Choose “Unlimited” for no file size limit.",
     );
     expect(en["settings.maxFileSize.descUnlimited"]).toBe("No limit set.");
     expect(zhCN["settings.syncExclusion.markLargeFile"]).toBe("超过大小上限，不同步");
@@ -2070,14 +2087,13 @@ describe("settings save call sites", () => {
   it("wraps every settings save with rollback and a failure notice (C10-5 同形)", () => {
     // C10-5 同形缺口(账本 §七):saveSyncSettings 调用失败时必须回滚内存与控件并
     // 提示，而不是 unhandled rejection 且其后的 apply*/渲染被跳过。
-    // 现役拆三处承接（2026-12-12 按页拆分后）：模式行在 settings/sync-mode.ts，
-    // 规则行在 settings/rule-row.ts，诊断开关在 settings/pages/maintenance.ts；
+    // 现役拆两处承接（2026-12-12 按页拆分后）：模式行在 settings/sync-mode.ts，
+    // 规则行在 settings/rule-row.ts；诊断开关已随诊断日志常开移除（2026-12-29）。
     // 页面行（通知／滑条×2／启动后立即同步／自动处理×2／大文件排除／移动端状态图标）
     // 在 settings-page-rows.ts。旧命令式轨道已退场；1.11.4–1.12.x 由回退渲染器复用定义树与行模块。
     const writeSourceFiles = [
       "src/ui/settings/sync-mode.ts",
       "src/ui/settings/rule-row.ts",
-      "src/ui/settings/pages/maintenance.ts",
     ];
     const rowsSource = readSourceFile("src/ui/settings-page-rows.ts");
     const count = (text: string, needle: string) => text.split(needle).length - 1;
@@ -2086,11 +2102,11 @@ describe("settings save call sites", () => {
         (sum, file) => sum + count(readSourceFile(file), needle),
         0,
       );
-    expect(tabCount("notice.settingsSaveFailed")).toBe(3);
+    expect(tabCount("notice.settingsSaveFailed")).toBe(2);
     // 页面行现役 9 处：原 7 处＋S4 局域网加速开关/阈值 2 处。
     expect(count(rowsSource, "notice.settingsSaveFailed")).toBe(9);
     // 回滚语义：控件拨回上一值；自动处理开关按内存现值拨回（同义）。
-    expect(tabCount(".setValue(previous)")).toBe(2);
+    expect(tabCount(".setValue(previous)")).toBe(1);
     expect(count(rowsSource, ".setValue(previous)")).toBe(7);
     expect(rowsSource).toContain(
       "toggle.setValue(plugin.automaticHandlingPolicy[policyKey]);",

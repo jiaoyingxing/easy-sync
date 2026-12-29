@@ -17,6 +17,8 @@ import { parseLocalArchiveStampV1 } from "../src/sync/local-archive";
 import type { DeletionLedgerEntryV1 } from "../src/sync/deletion-ledger";
 import type { DriveItemVersion } from "../src/onedrive/types";
 import { formatUserDateTimeFull } from "../src/ui/user-time-format";
+import { readSourceFile } from "./helpers/source-scope";
+import type { HostPlatformFacts } from "../src/obsidian-compat";
 
 const PLUGIN_DIR = ".obsidian/plugins/easy-sync";
 const TMP_DIR = `${PLUGIN_DIR}/tmp`;
@@ -333,6 +335,8 @@ function openModal(input: {
   cloudRecoveryAvailable?: boolean;
   /** stat 不吐 mtime 的变体：只服务于"图例兜底形态"一条用例。 */
   statNoMtime?: boolean;
+  /** 平台 UI 形态事实（平板形态等）；缺省走真实 `Platform` 默认值。 */
+  platformFacts?: HostPlatformFacts;
 } = {}): Harness {
   const adapter = makeAdapter(
     {
@@ -364,7 +368,7 @@ function openModal(input: {
       ? { cloudRecoveryAvailable: false }
       : {}),
     ...(input.path === undefined ? {} : { path: input.path }),
-  });
+  }, input.platformFacts);
   instrument(modal.contentEl);
   instrument(modal.titleEl as unknown as HTMLElement);
   modal.onOpen();
@@ -403,6 +407,7 @@ async function waitForList(content: MockEl, i18n: I18n): Promise<void> {
 afterEach(() => {
   vi.unstubAllGlobals();
   Platform.isMobile = false;
+  Platform.isTablet = false;
   ToggleComponent.instances.length = 0;
   SearchComponent.instances.length = 0;
 });
@@ -1051,6 +1056,86 @@ describe("RecoveryModal mobile switch", () => {
     expect(byClass(title, "modal-setting-back-button")?.classList
       .contains("is-hidden")).toBe(true);
     expect(rowsOf(content)).toHaveLength(1);
+  });
+
+  it("keeps the desktop two-pane layout and header on tablet", async () => {
+    const TABLET_FACTS: HostPlatformFacts = {
+      isDesktopApp: false,
+      isMobileApp: true,
+      isIosApp: false,
+      isAndroidApp: true,
+      isDesktop: false,
+      isMobile: true,
+      isTablet: true,
+    };
+    const { content, title, i18n } = openModal({
+      archives: { [ARCHIVE_PATH]: "留档内容" },
+      platformFacts: TABLET_FACTS,
+    });
+    await waitForList(content, i18n);
+
+    // 平板属于宿主移动 UI（isMobile）但不属于手机：保留桌面双栏与内容区标题，
+    // 自动选中首条，不走手机单栏切换或宿主标题槽返回键。
+    expect(byClass(content, "easy-sync-recovery-header-title")?.textContent)
+      .toBe(i18n.t("recovery.recentTitle"));
+    await vi.waitFor(() => {
+      expect(rowsOf(content)[0].classList.contains("is-selected")).toBe(true);
+      expect(byClass(content, "easy-sync-content-preview")).toBeDefined();
+    });
+    expect(byClass(content, "easy-sync-recovery-layout")!.classList
+      .contains("is-detail-open")).toBe(false);
+    expect(byClass(title, "modal-setting-back-button")?.classList
+      .contains("is-hidden")).toBe(true);
+    // 移动端形态仍不主动聚焦搜索框，避免平板一打开就弹软键盘。
+    expect(SearchComponent.instances.at(-1)?.inputEl.focus)
+      .not.toHaveBeenCalled();
+  });
+
+  it("scopes the full-screen and single-pane recovery rules to phone only", () => {
+    const styles = readSourceFile("styles.css");
+    const shell = styles.match(
+      /body\.is-phone \.easy-sync-recovery-shell\s*\{([^}]*)\}/,
+    )?.[1] ?? "";
+    expect(shell).toContain("width: 100%");
+    expect(shell).toContain("height: 100%");
+    // 平板（body.is-mobile.is-tablet）不得命中 recovery 的 is-mobile 规则：
+    // 宿主自己的侧栏式弹框居中尺寸与桌面双栏形态在平板上继续生效；
+    // 唯一例外是平板头部为宿主放大后的关闭 × 让出的右侧留白（见下一条用例）。
+    const withoutTabletHeader = styles.replace(
+      /body\.is-mobile\.is-tablet \.easy-sync-recovery-header\s*\{[^}]*\}/,
+      "",
+    );
+    expect(withoutTabletHeader).not.toMatch(
+      /body\.is-mobile[^,{}]*\.easy-sync-recovery/u,
+    );
+    expect(withoutTabletHeader).not.toMatch(
+      /body\.is-mobile\s+\.easy-sync-recovery/u,
+    );
+    expect(styles).toMatch(
+      /body\.is-phone\s+\.easy-sync-recovery-layout\s*\{[^}]*flex-direction:\s*column/u,
+    );
+  });
+
+  it("reserves enough header space for the larger tablet close button", () => {
+    const styles = readSourceFile("styles.css");
+    const tabletHeader = styles.match(
+      /body\.is-mobile\.is-tablet \.easy-sync-recovery-header\s*\{([^}]*)\}/,
+    )?.[1] ?? "";
+    // 平板关闭 × 的占位＝移动端右距 + 图标 + 双侧内衬，另加 4px 间隔；
+    // 桌面 40px 只够 24px 的桌面关闭键，不能用在同一行。
+    expect(tabletHeader).toMatch(/padding-inline-end:\s*calc\(/);
+    for (const token of [
+      "var(--page-side-padding, var(--size-4-4))",
+      "var(--icon-l, var(--size-4-6))",
+      "var(--size-2-2)",
+      "var(--size-4-1)",
+    ]) {
+      expect(tabletHeader).toContain(token);
+    }
+    const baseHeader = styles.match(
+      /^\.easy-sync-recovery-header\s*\{([^}]*)\}/m,
+    )?.[1] ?? "";
+    expect(baseHeader).toContain("padding-inline-end: var(--size-4-10)");
   });
 });
 

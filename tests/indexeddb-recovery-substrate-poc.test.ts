@@ -954,3 +954,45 @@ describe("witness log compaction on an overwrite-refusing adapter", () => {
       .resolves.toBe(false);
   });
 });
+
+describe("interrupted recovery staging records", () => {
+  it.each([
+    ["empty", ""],
+    ["truncated", '{"schemaVersion":1'],
+  ])("discards an interrupted %s staged delta on restart", async (_label, raw) => {
+    const source = createLargeV2Envelope(10);
+    const next = nextEnvelope(source, "b".repeat(64), "etag-next");
+    const files = new MemoryRecoveryAdapter();
+    const warnings: string[] = [];
+    const store = (): StateV2IndexedDbRecoveryStore =>
+      new StateV2IndexedDbRecoveryStore(
+        files as unknown as DataAdapter,
+        "recovery",
+        (path, error) => {
+          warnings.push(`${path}: ${String(error)}`);
+        },
+      );
+    const recovery = store();
+    await recovery.publishCheckpoint(source);
+    const staged = `${recovery.deltaPath(next.meta.commitSeq)}.next`;
+    // Field report 2026-12-29: reloading the window while the staged delta was
+    // being written left a 0-byte `.next`; the next load aborted with
+    // "IndexedDB recovery record is unreadable" although the database was
+    // still on the previous committed sequence.
+    await files.write(staged, raw);
+
+    const restarted = store();
+    await expect(restarted.needsCommitWitness(source.meta.commitSeq))
+      .resolves.toBe(false);
+    expect(files.files.has(staged)).toBe(false);
+    expect(warnings).toHaveLength(1);
+    expect(await canonicalEnvelopeDigest(await restarted.rebuild()))
+      .toBe(await canonicalEnvelopeDigest(source));
+
+    // The interrupted sequence can be prepared again without a collision.
+    await restarted.prepareDelta(source, next);
+    await restarted.confirmCommittedDelta(next);
+    expect(await canonicalEnvelopeDigest(await restarted.rebuild()))
+      .toBe(await canonicalEnvelopeDigest(next));
+  });
+});

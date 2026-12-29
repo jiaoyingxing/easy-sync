@@ -1489,24 +1489,34 @@ describe("plugin data persistence and cold-start cache", () => {
     }));
   });
 
-  it("defaults LAN acceleration on, honors an explicit off, and round-trips the switch and threshold", async () => {
-    const defaultPlugin = new EasySyncPlugin();
-    vi.spyOn(defaultPlugin, "loadData").mockResolvedValue({});
-    const defaultSave = vi.spyOn(defaultPlugin, "saveData").mockResolvedValue(undefined);
+  it("defaults LAN acceleration off for a fresh install, keeps existing installs unchanged, and round-trips", async () => {
+    const freshPlugin = new EasySyncPlugin();
+    vi.spyOn(freshPlugin, "loadData").mockResolvedValue(null);
+    const freshSave = vi.spyOn(freshPlugin, "saveData").mockResolvedValue(undefined);
 
-    await defaultPlugin.loadSyncSettings();
+    await freshPlugin.loadSyncSettings();
 
-    expect(defaultPlugin.lanAccelerationEnabled).toBe(true);
-    expect(defaultPlugin.lanAccelerationThresholdMb).toBe(8);
-    expect(defaultSave).not.toHaveBeenCalled();
+    expect(freshPlugin.lanAccelerationEnabled).toBe(false);
+    expect(freshPlugin.lanAccelerationThresholdMb).toBe(8);
+    expect(freshSave).not.toHaveBeenCalled();
 
-    defaultPlugin.lanAccelerationEnabled = true;
-    defaultPlugin.lanAccelerationThresholdMb = 64;
-    await defaultPlugin.saveSyncSettings();
-    expect(defaultSave).toHaveBeenCalledWith(expect.objectContaining({
+    freshPlugin.lanAccelerationEnabled = true;
+    freshPlugin.lanAccelerationThresholdMb = 64;
+    await freshPlugin.saveSyncSettings();
+    expect(freshSave).toHaveBeenCalledWith(expect.objectContaining({
       "lan-acceleration": true,
       "lan-acceleration-threshold-mb": 64,
     }));
+
+    // Existing data created under the old default-on product keeps on when
+    // the key is missing: the 2026-12-29 default flip must not turn LAN
+    // acceleration off for previously installed users.
+    const legacyPlugin = new EasySyncPlugin();
+    vi.spyOn(legacyPlugin, "loadData").mockResolvedValue({
+      "sync-interval": 3,
+    });
+    await legacyPlugin.loadSyncSettings();
+    expect(legacyPlugin.lanAccelerationEnabled).toBe(true);
 
     const loadedPlugin = new EasySyncPlugin();
     vi.spyOn(loadedPlugin, "loadData").mockResolvedValue({
@@ -1527,8 +1537,8 @@ describe("plugin data persistence and cold-start cache", () => {
     await invalidPlugin.loadSyncSettings();
     expect(invalidPlugin.lanAccelerationThresholdMb).toBe(8);
 
-    // A saved explicit false wins over the new product default: a device that
-    // turned the switch off is not flipped back on by the default change.
+    // A saved explicit false wins over either default: a device that turned
+    // the switch off is not flipped back on by an existing-install default.
     const offPlugin = new EasySyncPlugin();
     vi.spyOn(offPlugin, "loadData").mockResolvedValue({
       "lan-acceleration": false,

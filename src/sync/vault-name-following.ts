@@ -28,12 +28,19 @@ import type {
   VaultRepositoryInventory,
   SyncProviderV2,
 } from "./sync-provider";
-import type { SyncScope } from "./types";
+import type { PlanReviewAuthorization, SyncScope } from "./types";
 
 const VAULT_NAME_REGISTRY_VERSION = 1 as const;
 const MAX_FOLLOWING_STEPS = 16;
 /** Unique row key for the durable vault-name notice row. Never a file path. */
 export const VAULT_NAME_PENDING_ISSUE_PATH = "__easy_sync_vault_name__";
+
+/** Plugin-owned LAN signaling artifacts that may appear in a pristine first-sync scaffold. */
+const FIRST_SYNC_LAN_CONTROL_NAMES = new Set([
+  "lan-pairing-v1.json",
+  "lan-presence",
+  "lan-signal",
+]);
 
 /** Read-only explanation for a refused first-sync repository name. */
 export type VaultNameUnavailableDetail =
@@ -635,6 +642,53 @@ export class FirstRemoteScopeNameUnavailableError extends Error {
   }
 }
 
+type PendingActivationReviewInspection =
+  | { kind: "none" }
+  | { kind: "active"; scope: SyncScope }
+  | { kind: "stale"; scope: SyncScope }
+  | { kind: "unreadable"; error: unknown };
+
+/**
+ * Validate the cloud directory identity bound to a pending first-sync /
+ * cloud-join review. A reachable folder that no longer matches the bound
+ * vault/files identity or the current local name is stale; transport/auth
+ * failures stay retryable and keep the review. Other review kinds are not
+ * scope-identity reviews and return `none`.
+ */
+export async function inspectPendingActivationReview(input: {
+  authorization: PlanReviewAuthorization | null;
+  localName: string;
+  restoreScope:
+    | ((vaultName: string, scope: RemoteVaultScope) => Promise<RemoteVaultScope>)
+    | null;
+  isStaleError: (error: unknown) => boolean;
+}): Promise<PendingActivationReviewInspection> {
+  const authorization = input.authorization;
+  if (
+    !authorization
+    || (authorization.reviewKind !== "v2-first-sync"
+      && authorization.reviewKind !== "v2-cloud-join")
+    || input.restoreScope === null
+  ) return { kind: "none" };
+  const expected: RemoteVaultScope = {
+    driveId: authorization.scope.driveId,
+    vaultFolderId: authorization.scope.vaultFolderId,
+    filesRootId: authorization.scope.filesRootId,
+  };
+  try {
+    const restored = await input.restoreScope(input.localName, expected);
+    return restored.driveId === expected.driveId
+      && restored.vaultFolderId === expected.vaultFolderId
+      && restored.filesRootId === expected.filesRootId
+      ? { kind: "active", scope: authorization.scope }
+      : { kind: "stale", scope: authorization.scope };
+  } catch (error) {
+    return input.isStaleError(error)
+      ? { kind: "stale", scope: authorization.scope }
+      : { kind: "unreadable", error };
+  }
+}
+
 /** Step 02's single first-scope route. Only a provider without stable naming
  *  and the separately authorized Remotely Save adoption keep a legacy path. */
 export async function acquireFirstRemoteScopeForRound(args: {
@@ -643,12 +697,43 @@ export async function acquireFirstRemoteScopeForRound(args: {
   vaultName: string;
   intent: "existing" | "fresh" | undefined;
   rsAdoptionPending: boolean;
+  /** The pending first-sync scope created/selected while preparing the plan. */
+  pendingScope?: RemoteVaultScope;
+  /** Reviewed first-sync/cloud-join authorization, whose scope stays bound. */
+  reviewed?: PlanReviewAuthorization;
 }): Promise<RemoteVaultScope> {
   if (!args.provider.vaultNaming) {
     return await args.provider.initVaultScope(args.vaultName);
   }
   if (args.intent === undefined && args.rsAdoptionPending) {
     return await args.provider.initVaultScope(args.vaultName);
+  }
+  // Confirmation and plan recalculation reuse the exact cloud folder already
+  // bound to the pending plan. They never re-admit it by name: a pending folder
+  // that cannot be restored is a stale plan, not a fresh name decision.
+  const pending = args.pendingScope
+    ?? (args.reviewed
+      && (args.reviewed.reviewKind === "v2-first-sync"
+        || args.reviewed.reviewKind === "v2-cloud-join")
+      ? args.reviewed.scope
+      : undefined);
+  if (args.intent === undefined && pending) {
+    const expected = pending;
+    const restored = await args.provider.restoreVaultScopeByIdentity(
+      args.vaultName,
+      {
+        driveId: expected.driveId,
+        vaultFolderId: expected.vaultFolderId,
+        filesRootId: expected.filesRootId,
+      },
+      { allowCaseOnlyVaultName: true },
+    );
+    if (
+      restored.driveId === expected.driveId
+      && restored.vaultFolderId === expected.vaultFolderId
+      && restored.filesRootId === expected.filesRootId
+    ) return restored;
+    throw new Error("Pending cloud repository scope identity changed before confirmation");
   }
   if (!args.controller) {
     throw new Error("Cloud repository name admission is unavailable");
@@ -1167,7 +1252,9 @@ export class VaultNameFollowingController {
         } catch {
           return "unknown";
         }
-        if (control.length > 0) return "blocked";
+        if (control.some((entry) => !FIRST_SYNC_LAN_CONTROL_NAMES.has(entry.name ?? ""))) {
+          return "blocked";
+        }
       } else {
         return "blocked";
       }

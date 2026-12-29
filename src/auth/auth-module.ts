@@ -39,6 +39,7 @@ import {
   type TokenResponse,
   AuthError,
   AuthErrorType,
+  MAIL_SEND_SCOPE,
   MS_AUTH_CONFIG,
   SS_CREDENTIAL_ID,
   SS_REFRESH_TOKEN,
@@ -88,6 +89,21 @@ interface RefreshAttempt {
   generation: number;
   promise: Promise<string>;
   backoffRecorded: boolean;
+}
+
+/** One in-flight incremental Mail.Send consent attempt. It is separate from the
+ *  login pending state: a consent grant must not rotate the credential lineage
+ *  or disturb sync state, and it settles a promise instead of driving a login
+ *  waiting modal. */
+interface PendingMailConsentAttempt {
+  codeVerifier: string;
+  state: string;
+  authUrl: string;
+  createdAt: number;
+  generation: number;
+  timer: TimeoutHandle | null;
+  resolve: () => void;
+  reject: (error: AuthError) => void;
 }
 
 /** Verified-account retry cadence while the session is present but unverified.
@@ -272,6 +288,10 @@ export class AuthModule {
 
   /** Generation that owns the current pending OAuth browser attempt. */
   private pendingGeneration: number | null = null;
+
+  /** Incremental consent for the optional feedback email scope (separate from
+   *  the login pending state; see PendingMailConsentAttempt). */
+  private pendingMailConsent: PendingMailConsentAttempt | null = null;
 
   /** One refresh request per auth generation. */
   private refreshInFlight: RefreshAttempt | null = null;
@@ -630,6 +650,120 @@ export class AuthModule {
     }
   }
 
+  /** Whether the current token grant includes the optional Mail.Send scope. */
+  get hasMailSendScope(): boolean {
+    return this.state.isLoggedIn && scopeIncludes(MAIL_SEND_SCOPE, this.state.grantedScopes);
+  }
+
+  /** Reject and clear any pending incremental Mail.Send consent attempt. */
+  private clearPendingMailConsent(rejectWith?: AuthError): void {
+    const attempt = this.pendingMailConsent;
+    if (!attempt) return;
+    this.pendingMailConsent = null;
+    if (attempt.timer) {
+      compatClearTimeout(attempt.timer);
+      attempt.timer = null;
+    }
+    if (rejectWith) attempt.reject(rejectWith);
+  }
+
+  /** Cancel a pending Mail.Send consent attempt (modal closed by the user). */
+  cancelMailSendScope(): void {
+    if (!this.pendingMailConsent) return;
+    this.clearPendingMailConsent(new AuthError(
+      AuthErrorType.Cancelled,
+      this.tr("auth.error.mailConsentCancelled", "Email authorization was cancelled."),
+    ));
+    this.diag?.log("auth", "Mail.Send consent cancelled by user");
+  }
+
+  /** Ask for the optional Mail.Send scope on top of the existing grant.
+   *  The browser URL is opened synchronously on the caller's click chain
+   *  (mobile popup rules); the returned promise settles on the callback,
+   *  denial, timeout, or logout/login supersession. Does not rotate the
+   *  credential lineage and does not call onFreshLogin. */
+  requestMailSendScope(): Promise<void> {
+    if (!MS_AUTH_CONFIG.clientId) {
+      return Promise.reject(new AuthError(
+        AuthErrorType.ProviderError,
+        this.tr("auth.error.clientNotConfigured", "OneDrive client ID not configured."),
+      ));
+    }
+    if (!this.state.isLoggedIn || !this.state.accountId) {
+      return Promise.reject(new AuthError(
+        AuthErrorType.NoRefreshToken,
+        this.tr("auth.error.notLoggedIn", "Not logged in"),
+      ));
+    }
+    if (this.hasMailSendScope) return Promise.resolve();
+    if (this.pending || this.pendingMailConsent) {
+      if (this.pending) {
+        return Promise.reject(new AuthError(
+          AuthErrorType.ProviderError,
+          this.tr("auth.error.mailConsentBusy", "Another sign-in is in progress."),
+        ));
+      }
+      this.clearPendingMailConsent(new AuthError(
+        AuthErrorType.Cancelled,
+        this.tr("auth.error.mailConsentCancelled", "Email authorization was cancelled."),
+      ));
+    }
+
+    const generation = this.authGeneration;
+    const codeVerifier = generateCodeVerifier();
+    const codeChallenge = generateCodeChallengeSync(codeVerifier);
+    const state = generateState();
+    const params = new URLSearchParams({
+      client_id: MS_AUTH_CONFIG.clientId,
+      response_type: "code",
+      redirect_uri: MS_AUTH_CONFIG.redirectUri,
+      scope: [...MS_AUTH_CONFIG.scopes, MAIL_SEND_SCOPE].join(" "),
+      code_challenge: codeChallenge,
+      code_challenge_method: "S256",
+      state,
+      prompt: "consent",
+    });
+    const authUrl = `${MS_AUTH_CONFIG.authorizeEndpoint}?${params.toString()}`;
+
+    return new Promise<void>((resolve, reject) => {
+      const attempt: PendingMailConsentAttempt = {
+        codeVerifier,
+        state,
+        authUrl,
+        createdAt: Date.now(),
+        generation,
+        timer: null,
+        resolve,
+        reject,
+      };
+      attempt.timer = compatSetTimeout(() => {
+        if (this.pendingMailConsent !== attempt) return;
+        this.pendingMailConsent = null;
+        attempt.timer = null;
+        this.diag?.warn("auth", "Mail.Send consent timed out before callback");
+        attempt.reject(new AuthError(
+          AuthErrorType.NetworkError,
+          this.tr("auth.error.mailConsentTimeout", "Email authorization timed out."),
+        ));
+      }, BROWSER_AUTH_PENDING_TTL_MS);
+      this.pendingMailConsent = attempt;
+      this.diag?.log("auth", "opening Mail.Send consent URL...");
+      try {
+        this.ctx.openUrl(authUrl);
+      } catch (error) {
+        if (this.pendingMailConsent === attempt) {
+          this.clearPendingMailConsent();
+        }
+        reject(new AuthError(
+          AuthErrorType.NetworkError,
+          this.tr("auth.error.networkError", "Network error during authentication.", {
+            details: error instanceof Error ? error.message : "unknown",
+          }),
+        ));
+      }
+    });
+  }
+
   /** Start the OAuth login flow.
    *
    *  IMPORTANT — iOS WKWebView compat:
@@ -651,6 +785,10 @@ export class AuthModule {
     // ---- Synchronous block: entire PKCE + URL construction and browser open ----
     // No await is allowed here. Mobile WebViews require window.open() to stay
     // on the same synchronous chain as the user tap.
+    this.clearPendingMailConsent(new AuthError(
+      AuthErrorType.Cancelled,
+      this.tr("auth.error.mailConsentCancelled", "Email authorization was cancelled."),
+    ));
     const generation = ++this.authGeneration;
     this.browserLoginCompleted = false;
     const codeVerifier = generateCodeVerifier();
@@ -714,6 +852,10 @@ export class AuthModule {
       );
     }
 
+    this.clearPendingMailConsent(new AuthError(
+      AuthErrorType.Cancelled,
+      this.tr("auth.error.mailConsentCancelled", "Email authorization was cancelled."),
+    ));
     const generation = ++this.authGeneration;
     this.browserLoginCompleted = false;
     // Replace any previous attempt of either kind.
@@ -1030,6 +1172,12 @@ export class AuthModule {
     const { code, state, error, error_description } = params;
 
     const pending = this.pending;
+    const mailAttempt = this.pendingMailConsent;
+    const matchesLogin = pending?.kind === "browser" && state === pending.state;
+    if (mailAttempt && !matchesLogin) {
+      await this.handleMailConsentCallback(params, mailAttempt);
+      return;
+    }
     const generation = this.pendingGeneration;
     if (!pending || pending.kind !== "browser" || generation === null) {
       this.diag?.warn("auth", "OAuth callback received but no pending browser auth");
@@ -1096,6 +1244,165 @@ export class AuthModule {
     }
 
     if (generation === this.authGeneration) this.notifyChange();
+  }
+
+  /** Handle the callback of a Mail.Send incremental consent attempt. */
+  private async handleMailConsentCallback(
+    params: Record<string, string>,
+    attempt: PendingMailConsentAttempt,
+  ): Promise<void> {
+    const rejectAttempt = (error: AuthError): void => {
+      if (this.pendingMailConsent === attempt) {
+        this.pendingMailConsent = null;
+        if (attempt.timer) {
+          compatClearTimeout(attempt.timer);
+          attempt.timer = null;
+        }
+      }
+      this.diag?.warn("auth", "Mail.Send consent callback failed", authErrorDiagData(error));
+      attempt.reject(error);
+    };
+    const { code, state, error, error_description } = params;
+    if (Date.now() - attempt.createdAt > BROWSER_AUTH_PENDING_TTL_MS) {
+      rejectAttempt(new AuthError(
+        AuthErrorType.NetworkError,
+        this.tr("auth.error.mailConsentTimeout", "Email authorization timed out."),
+      ));
+      return;
+    }
+    if (state !== attempt.state) {
+      rejectAttempt(new AuthError(
+        AuthErrorType.StateMismatch,
+        this.tr("auth.error.stateMismatch", "OAuth state mismatch."),
+      ));
+      return;
+    }
+    if (error) {
+      rejectAttempt(new AuthError(
+        AuthErrorType.ProviderError,
+        this.tr("auth.error.providerError", "Microsoft error: {details}", {
+          details: error_description || error,
+        }),
+      ));
+      return;
+    }
+    if (!code) {
+      rejectAttempt(new AuthError(
+        AuthErrorType.ProviderError,
+        this.tr("auth.error.noCode", "No authorization code received"),
+      ));
+      return;
+    }
+    if (
+      attempt.generation !== this.authGeneration
+      || !this.canContinue()
+      || !this.state.isLoggedIn
+      || !this.state.accountId
+    ) {
+      rejectAttempt(new AuthError(
+        AuthErrorType.Cancelled,
+        this.tr("auth.error.mailConsentCancelled", "Email authorization was cancelled."),
+      ));
+      return;
+    }
+    try {
+      const tokenResponse = await this.exchangeCodeForTokens(code, attempt.codeVerifier);
+      if (attempt.generation !== this.authGeneration || !this.canContinue()) {
+        throw new AuthOperationInvalidatedError();
+      }
+      await this.commitMailSendScope(tokenResponse, attempt.generation);
+    } catch (e) {
+      if (e instanceof AuthOperationInvalidatedError) {
+        rejectAttempt(new AuthError(
+          AuthErrorType.Cancelled,
+          this.tr("auth.error.mailConsentCancelled", "Email authorization was cancelled."),
+        ));
+      } else if (e instanceof AuthError) {
+        rejectAttempt(e);
+      } else {
+        rejectAttempt(new AuthError(
+          AuthErrorType.NetworkError,
+          this.tr("auth.error.networkError", "Network error during authentication.", {
+            details: e instanceof Error ? e.message : "unknown",
+          }),
+        ));
+      }
+      return;
+    }
+    if (this.pendingMailConsent === attempt) {
+      this.pendingMailConsent = null;
+      if (attempt.timer) {
+        compatClearTimeout(attempt.timer);
+        attempt.timer = null;
+      }
+    }
+    this.diag?.log("auth", "Mail.Send consent completed");
+    attempt.resolve();
+  }
+
+  /** Commit a Mail.Send incremental grant without rotating the credential
+   *  lineage or re-running the fresh-login state reset. The new access token
+   *  must belong to the same verified account before any token is stored. */
+  private async commitMailSendScope(
+    tokenResponse: TokenResponse,
+    generation: number,
+  ): Promise<void> {
+    if (!tokenResponse.access_token || !tokenResponse.refresh_token) {
+      throw new AuthError(
+        AuthErrorType.ProviderError,
+        this.tr("auth.error.mailConsentIncomplete", "Microsoft did not return a renewable email authorization. Please try again."),
+      );
+    }
+    if (!scopeIncludes(MAIL_SEND_SCOPE, tokenResponse.scope)) {
+      throw new AuthError(
+        AuthErrorType.ProviderError,
+        this.tr("auth.error.mailConsentNotGranted", "Microsoft did not grant the email permission."),
+      );
+    }
+    let response: RequestUrlResponse;
+    try {
+      response = await withAuthRequestTimeout(
+        requestUrl({
+          url: "https://graph.microsoft.com/v1.0/me?$select=id",
+          method: "GET",
+          headers: { Authorization: `Bearer ${tokenResponse.access_token}` },
+          throw: false,
+        }),
+        AUTH_REQUEST_TIMEOUT_MS,
+      );
+    } catch (e) {
+      throw new AuthError(
+        AuthErrorType.NetworkError,
+        this.tr("auth.error.networkError", "Network error during authentication.", {
+          details: e instanceof Error ? e.message : "unknown",
+        }),
+      );
+    }
+    if (generation !== this.authGeneration) throw new AuthOperationInvalidatedError();
+    const accountId = response.status === 200
+      ? (response.json as { id?: unknown } | undefined)?.id
+      : undefined;
+    if (typeof accountId !== "string" || accountId.length === 0) {
+      throw new AuthError(
+        AuthErrorType.ProviderError,
+        this.tr("auth.error.mailConsentAccountCheck", "Could not verify the Microsoft account."),
+      );
+    }
+    if (accountId !== this.state.accountId) {
+      throw new AuthError(
+        AuthErrorType.ProviderError,
+        this.tr("auth.error.mailConsentAccountMismatch", "Authorized a different Microsoft account. Please use the account signed in to EasySync."),
+      );
+    }
+    const stored = await this.storeRefreshTokenIfCurrent(tokenResponse.refresh_token, generation);
+    if (!stored) throw new AuthOperationInvalidatedError();
+    this.accessToken = tokenResponse.access_token;
+    this.state.accessTokenExpiry = resolveAccessTokenExpiryAt(tokenResponse.expires_in, Date.now());
+    this.state.isLoggedIn = true;
+    this.state.grantedScopes = tokenResponse.scope ?? "";
+    this.warnOnMissingScopes(tokenResponse.scope);
+    this.resetRefreshBackoff();
+    this.notifyChange();
   }
 
   /** Failure parity with the device flow: keep the attempt so the waiting
@@ -1543,6 +1850,10 @@ export class AuthModule {
 
   /** Log out only after SecretStorage confirms the refresh token is absent. */
   async logout(): Promise<boolean> {
+    this.clearPendingMailConsent(new AuthError(
+      AuthErrorType.Cancelled,
+      this.tr("auth.error.mailConsentCancelled", "Email authorization was cancelled."),
+    ));
     const generation = ++this.authGeneration;
     this.browserLoginCompleted = false;
     this.pending = null;
@@ -2200,6 +2511,7 @@ export class AuthModule {
     // Supersede every in-flight generation as well: a continuation that only
     // follows the generation contract is invalidated without knowing about
     // disposal, so `disposed` is needed only where no generation is in scope.
+    this.clearPendingMailConsent();
     ++this.authGeneration;
     this.disposed = true;
     this.browserLoginCompleted = false;
@@ -2442,6 +2754,13 @@ function resolveAccessTokenExpiryAt(expiresInSeconds: unknown, now: number): num
   return Number.isFinite(seconds) && seconds > 60
     ? now + (seconds - 60) * 1000
     : now;
+}
+
+/** Case-insensitive scope-list membership (provider casing can vary). */
+function scopeIncludes(target: string, scope: string | undefined): boolean {
+  if (!scope) return false;
+  const wanted = target.toLowerCase();
+  return scope.toLowerCase().split(/\s+/).some((token) => token === wanted);
 }
 
 /** Numeric provider fields arrive as JSON numbers; a corrupted value must

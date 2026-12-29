@@ -1084,8 +1084,9 @@ export function renderStatusIconLegendRow(
 }
 
 /**
- * S4 维护页「实验性」组：局域网加速开关。开关只改下载字节来源，默认开（实验性保留）；
- * 关掉后已注入的 dev 下载源也不会被使用（运行时门在客户端与执行器各一道）。
+ * S4 维护页「实验性」组：局域网加速开关。开关只改下载字节来源，新装默认关
+ * （已有安装保持原有效值，实验性保留）；关掉后已注入的 dev 下载源也不会被使用
+ * （运行时门在客户端与执行器各一道）。
  */
 export function applyLanAccelerationRow(
   setting: Setting,

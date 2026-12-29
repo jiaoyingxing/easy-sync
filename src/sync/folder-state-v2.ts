@@ -81,6 +81,12 @@ interface FolderPlanItemV2 {
    * Never user-visible; only the executor continuation consumes it.
    */
   carriesMovedSubtree?: boolean;
+  /**
+   * Internal marker for a remote empty-directory descendant scheduled under an
+   * active local folder delete hint. Only this shape may execute a folder
+   * delete without its own folder anchor; never user-visible.
+   */
+  emptyDeleteUnderActiveHint?: boolean;
   impact: FolderPlanImpactV2;
 }
 
@@ -141,6 +147,12 @@ interface FolderStatePlanInputV2 {
    * 现役 delete/create 判定，避免把重新进入范围的替换 id 当成合并问题。
    */
   allowSamePathSharedFolderReview?: boolean;
+  /**
+   * 稳定身份 provider 下，本机删除意图已绑定的文件夹消失、且云端该文件夹下
+   * 只剩空目录时，允许把这些空目录作为删除候选随父夹收口，而不是重建本机
+   * 空壳。缺省 false：旧调用方与路径身份 provider 保持原行为。
+   */
+  allowEmptyDescendantFolderDelete?: boolean;
   /**
    * Paths whose bytes were deliberately released on this device. A released
    * file keeps its committed anchor and still exists in the cloud, but it must
@@ -493,6 +505,18 @@ export function* planFolderStateFromViewStepsV2(
     includeFolderPath,
   });
   yield "stage";
+  const emptyDescendantDeletes = collectEmptyRemoteDescendantDeletesV2({
+    input,
+    anchors,
+    deleteHintRemoteIds,
+    inferredLocalByRemoteId,
+    localFoldersByIdentity,
+    remotePathById,
+    remoteFoldersByIdentity,
+    remoteFilesByIdentity,
+    includeFolderPath,
+    preserveFolderPath,
+  });
 
   const anchoredFolderPlanning = planAnchoredFolderCandidatesV2({
     anchors,
@@ -522,6 +546,22 @@ export function* planFolderStateFromViewStepsV2(
   unresolvedLocalIdentity = anchoredFolderPlanning.unresolvedLocalIdentity;
   unresolvedRemoteIdentity = anchoredFolderPlanning.unresolvedRemoteIdentity;
   yield "stage";
+  for (const folder of emptyDescendantDeletes.folders.values()) {
+    if (candidates.some((candidate) => candidate.remoteId === folder.remoteId)) {
+      continue;
+    }
+    const candidate = actionCandidate(
+      "delete-remote",
+      folder.path,
+      folder.path,
+      undefined,
+      folder.remoteId,
+      [{ side: "remote", root: folder.path }],
+      input,
+      remotePathById,
+    );
+    candidates.push({ ...candidate, emptyDeleteUnderActiveHint: true });
+  }
 
   planUnanchoredLocalFolderCandidatesV2({
     input,
@@ -550,6 +590,7 @@ export function* planFolderStateFromViewStepsV2(
     unresolvedRemoteIdentity,
     remoteAmbiguityKeys: frozenRemoteKeys,
     remotePathById,
+    emptyDeleteKeys: emptyDescendantDeletes.keys,
     candidates,
   });
   yield "stage";
@@ -804,6 +845,8 @@ interface UnanchoredRemoteFolderPlanInputV2 {
    *  freeze scope, mirror direction). */
   remoteAmbiguityKeys: ReadonlySet<string>;
   remotePathById: FolderStatePlanViewInputV2["state"]["remotePathById"];
+  /** Empty remote directories already planned for deletion under a delete hint. */
+  emptyDeleteKeys: ReadonlySet<string>;
   candidates: PlannedCandidate[];
 }
 
@@ -816,10 +859,11 @@ interface UnanchoredRemoteFolderPlanInputV2 {
 function planUnanchoredRemoteFolderCandidatesV2({
   input, preserveFolderPath, includeFolderPath, anchoredRemoteIds, remoteFoldersByIdentity,
   localFoldersByIdentity, localFilesByIdentity, unresolvedRemoteIdentity,
-  remoteAmbiguityKeys, remotePathById,
+  remoteAmbiguityKeys, remotePathById, emptyDeleteKeys,
   candidates,
 }: UnanchoredRemoteFolderPlanInputV2): void {
   for (const [key, remoteFolder] of remoteFoldersByIdentity) {
+    if (emptyDeleteKeys.has(key)) continue;
     if (preserveFolderPath(remoteFolder.path)) continue;
     if (!includeFolderPath(remoteFolder.path)) continue;
     if (anchoredRemoteIds.has(remoteFolder.id) || localFoldersByIdentity.has(key)) continue;
@@ -850,6 +894,64 @@ function planUnanchoredRemoteFolderCandidatesV2({
       ));
     }
   }
+}
+
+interface EmptyRemoteDescendantDeleteCandidateV2 {
+  path: string;
+  remoteId: string;
+}
+
+/**
+ * Remote empty directories below a folder whose local deletion is still
+ * evidenced by a bound delete hint. The local root is absent and has no local
+ * descendants in this shape, so these directories are not recreated; their
+ * later child-first delete receipts finish the parent deletion in the same
+ * folder phase. Any remote file under a directory keeps it out of this set.
+ */
+function collectEmptyRemoteDescendantDeletesV2(args: {
+  input: FolderStatePlanViewInputV2;
+  anchors: readonly FolderAnchorV2[];
+  deleteHintRemoteIds: ReadonlySet<string>;
+  inferredLocalByRemoteId: ReadonlyMap<string, string>;
+  localFoldersByIdentity: ReadonlyMap<string, string>;
+  remotePathById: ReadonlyMap<string, string>;
+  remoteFoldersByIdentity: ReadonlyMap<string, { id: string; path: string }>;
+  remoteFilesByIdentity: ReadonlyMap<string, { id: string; path: string }>;
+  includeFolderPath: (path: string) => boolean;
+  preserveFolderPath: (path: string) => boolean;
+}): {
+  folders: ReadonlyMap<string, EmptyRemoteDescendantDeleteCandidateV2>;
+  keys: ReadonlySet<string>;
+} {
+  const folders = new Map<string, EmptyRemoteDescendantDeleteCandidateV2>();
+  if (args.input.allowEmptyDescendantFolderDelete !== true) {
+    return { folders, keys: new Set() };
+  }
+  const remoteFileKeys = [...args.remoteFilesByIdentity.keys()];
+  for (const anchor of args.anchors) {
+    if (!args.deleteHintRemoteIds.has(anchor.remoteId)) continue;
+    if (args.inferredLocalByRemoteId.has(anchor.remoteId)) continue;
+    if (args.preserveFolderPath(anchor.lastPath)) continue;
+    if (args.localFoldersByIdentity.has(identityPath(anchor.lastPath))) continue;
+    if (!args.includeFolderPath(anchor.lastPath)) continue;
+    const remotePath = args.remotePathById.get(anchor.remoteId);
+    if (!remotePath || nfcPath(remotePath) !== nfcPath(anchor.lastPath)) continue;
+    if (!args.remoteFoldersByIdentity.has(identityPath(remotePath))) continue;
+    if (args.input.localFolders.some((folder) =>
+      isAtOrBelow(folder.path, anchor.lastPath))) continue;
+    if (args.input.localFiles.some((file) =>
+      isAtOrBelow(file.path, anchor.lastPath))) continue;
+    for (const folder of args.remoteFoldersByIdentity.values()) {
+      if (!isDescendant(folder.path, anchor.lastPath)) continue;
+      if (!args.includeFolderPath(folder.path)
+        || args.preserveFolderPath(folder.path)) continue;
+      const key = identityPath(folder.path);
+      if (folders.has(key)) continue;
+      if (remoteFileKeys.some((fileKey) => isAtOrBelow(fileKey, key))) continue;
+      folders.set(key, { path: folder.path, remoteId: folder.id });
+    }
+  }
+  return { folders, keys: new Set(folders.keys()) };
 }
 
 interface AnchorLocalEvidenceInputV2 {

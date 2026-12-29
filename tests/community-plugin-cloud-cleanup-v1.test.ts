@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   executeCommunityPluginCloudCleanupV1,
+  isCommunityPluginCloudCleanupBindingCurrentV1,
+  isCommunityPluginCloudCleanupBlockedPhaseV1,
   isCommunityPluginCloudCleanupCandidateV1,
   normalizeCommunityPluginCloudCleanupMarkersV1,
   planCommunityPluginCloudCleanupMarkerSweepV1,
@@ -109,6 +111,52 @@ describe("community plugin cloud cleanup", () => {
       local: false,
       remote: false,
     })).toBe(false);
+  });
+
+  it("accepts a queued cleanup binding only while account, scope and phase are unchanged", () => {
+    const scope = {
+      accountId: "account-1",
+      driveId: "drive-1",
+      vaultFolderId: "vault-1",
+      filesRootId: "files-1",
+    };
+    const expected = {
+      boundAccountId: "account-1",
+      scope,
+    };
+    expect(isCommunityPluginCloudCleanupBindingCurrentV1(
+      expected,
+      "account-1",
+      { ...scope },
+    )).toBe(true);
+    expect(isCommunityPluginCloudCleanupBindingCurrentV1(
+      expected,
+      "account-2",
+      { ...scope },
+    )).toBe(false);
+    expect(isCommunityPluginCloudCleanupBindingCurrentV1(
+      expected,
+      "account-1",
+      { ...scope, filesRootId: "files-2" },
+    )).toBe(false);
+    expect(isCommunityPluginCloudCleanupBindingCurrentV1(
+      expected,
+      "account-1",
+      null,
+    )).toBe(false);
+    expect(isCommunityPluginCloudCleanupBindingCurrentV1(
+      null,
+      "account-1",
+      { ...scope },
+    )).toBe(false);
+    expect(isCommunityPluginCloudCleanupBindingCurrentV1(
+      undefined,
+      "account-1",
+      { ...scope },
+    )).toBe(false);
+    expect(isCommunityPluginCloudCleanupBlockedPhaseV1("excluded")).toBe(false);
+    expect(isCommunityPluginCloudCleanupBlockedPhaseV1("join-requested")).toBe(true);
+    expect(isCommunityPluginCloudCleanupBlockedPhaseV1("blocked")).toBe(true);
   });
 
   it("deletes each planned object with If-Match and verifies absence by path read-back", async () => {

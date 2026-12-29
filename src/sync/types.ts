@@ -726,9 +726,38 @@ export interface FileConsolidationSettlementV2 {
   steps: [FileConsolidationStepV2, FileConsolidationStepV2];
 }
 
+interface OccupiedTargetMoveSettlementStepV2 {
+  intent: MutationIntentV1;
+  receipt: MutationReceiptV1 | null;
+}
+
+/**
+ * Automatic two-step settlement for one host-hinted local move A→B that
+ * overwrote a live committed target: step 0 uploads and read-back verifies
+ * B, and only then step 1 deletes the old cloud object at A. Both steps belong
+ * to one reviewed-plan identity and one ledger record. The shared envelope is
+ * reduced only after both receipts exist, through one synthetic
+ * `upload + sourcePath` checkpoint (`DECISIONS` 2026-12-29.03, SC-18).
+ * Unlike the manual v1/v2 settlements this is never a user choice.
+ */
+export interface OccupiedTargetMoveSettlementV2 {
+  version: 2;
+  kind: "occupied-target-move";
+  scope: SyncScope;
+  planRevision: number;
+  canonicalIdentity: CanonicalPlanIdentityV2;
+  sourcePath: string;
+  targetPath: string;
+  steps: [
+    OccupiedTargetMoveSettlementStepV2,
+    OccupiedTargetMoveSettlementStepV2,
+  ];
+}
+
 type ManualMutationResolution =
   | ManualMutationResolutionV1
   | FileConsolidationSettlementV2
+  | OccupiedTargetMoveSettlementV2
   | CommunityPluginBundleSettlementV2;
 
 export interface MutationLedgerEntryV1 {

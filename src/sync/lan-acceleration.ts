@@ -16,13 +16,14 @@ export const LAN_ACCELERATION_THRESHOLD_OPTIONS_MB = [
 export const DEFAULT_LAN_ACCELERATION_THRESHOLD_MB = 8;
 
 /**
- * Product default for the experimental switch.
+ * Product default for the experimental switch on a fresh install.
  *
- * 2026-11-24 user decision: default on. A saved explicit `false` still wins
- * (a device that turned it off stays off); only a missing key falls back to
- * this value. See `EasySyncPlugin.loadSyncSettings`.
+ * 2026-12-29 user decision: default off after side-effect feedback. A saved
+ * explicit boolean always wins; an existing install whose data has no key
+ * keeps the old default-on value in `EasySyncPlugin.loadSyncSettings`, so
+ * previously installed users are not changed by this default flip.
  */
-export const DEFAULT_LAN_ACCELERATION_ENABLED = true;
+export const DEFAULT_LAN_ACCELERATION_ENABLED = false;
 
 export function normalizeLanAccelerationThresholdMb(value: unknown): number {
   return typeof value === "number"

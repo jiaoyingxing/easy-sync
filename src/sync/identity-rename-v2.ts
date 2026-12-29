@@ -960,7 +960,12 @@ function planIdentityRenameForRelocatedLocalV2(args: {
   });
 }
 
-function remoteMatchesAnchor(
+/**
+ * Whether a committed remote node still carries the content version its file
+ * anchor recorded. The stable identity layer and the occupied-target self-heal
+ * gate share this one unchanged-content proof.
+ */
+export function remoteMatchesAnchor(
   remote: Readonly<RemoteNodeV2>,
   anchor: SyncAnchorV2,
 ): boolean {

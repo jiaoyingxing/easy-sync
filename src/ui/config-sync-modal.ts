@@ -192,6 +192,7 @@ export class ConfigSyncModal extends EasySyncModal {
     DeferredSettingsMutationHandle
   >();
   private cleanedPluginIds = new Set<string>();
+  private pendingCommunityPluginCloudCleanupSync = false;
   private settingsUpdateQueue = new SequentialSettingsUpdateQueue();
   private unsubscribeCommunityPluginInventoryRevision: (() => void) | null =
     null;
@@ -1063,13 +1064,31 @@ export class ConfigSyncModal extends EasySyncModal {
     // 既有隐藏机制移出列表（会话内 cleanedPluginIds；成功后持久标记接手，
     // 关闭弹框再开即真实状态），不新造"禁用但仍显示"的 busy 状态。事务在
     // 后台继续；失败/被阻止时行回显，原因由主侧通知说明，可重试。
+    const state = this.plugin.state;
+    const expectedCloudBinding = state?.remoteScope && state.boundAccountId
+      ? {
+          boundAccountId: state.boundAccountId,
+          scope: structuredClone(state.remoteScope),
+        }
+      : null;
     this.cleanedPluginIds.add(item.id);
     if (!this.destroyed) {
       this.renderPluginListArea();
     }
     let ok = false;
     try {
-      ok = await this.plugin.runCommunityPluginCloudCleanup(item.id);
+      await this.settingsUpdateQueue.enqueue(async () => {
+        try {
+          await this.plugin.runSettingsMutationWhenSyncIdle(async () => {
+            ok = await this.plugin.runCommunityPluginCloudCleanup(item.id, {
+              deferJoinSyncRound: true,
+              expectedCloudBinding,
+            });
+          });
+        } catch (error) {
+          if (!this.destroyed) this.showSyncPathSettingsError(error);
+        }
+      });
     } finally {
       if (!ok) {
         this.cleanedPluginIds.delete(item.id);
@@ -1077,10 +1096,20 @@ export class ConfigSyncModal extends EasySyncModal {
       if (!this.destroyed) {
         this.renderPluginListArea();
       }
+      void this.settingsUpdateQueue.whenIdle().then(() => {
+        this.flushPendingCommunityPluginCloudCleanupSync();
+      });
     }
     if (ok) {
+      this.pendingCommunityPluginCloudCleanupSync = true;
       this.requestCommunityPluginInventoryRefresh();
     }
+  }
+
+  private flushPendingCommunityPluginCloudCleanupSync(): void {
+    if (!this.pendingCommunityPluginCloudCleanupSync) return;
+    this.pendingCommunityPluginCloudCleanupSync = false;
+    this.plugin.startCommunityPluginJoinNow();
   }
 
   private getCommunityPluginDisplayName(

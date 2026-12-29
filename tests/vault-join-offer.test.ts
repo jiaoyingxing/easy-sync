@@ -614,15 +614,10 @@ describe("first-scope name-unavailable result presentation", () => {
     vi.restoreAllMocks();
   });
 
-  it("maps a create race to the retry notice and clears the answered entry", async () => {
+  it("maps a create race to the retry notice", async () => {
     const { plugin } = makePlugin();
     const retry = vi.spyOn(plugin, "startManualSync").mockResolvedValue(undefined);
     vaultNameUnavailableAwaitAction.mockResolvedValueOnce("primary");
-    (plugin as unknown as { firstSyncEntryAnswered: unknown }).firstSyncEntryAnswered = {
-      vaultName: "奇奇怪怪",
-      accountId: "account",
-      firstScope: "fresh",
-    };
 
     (plugin as unknown as {
       reflectFirstRemoteScopeNameUnavailable(
@@ -636,8 +631,6 @@ describe("first-scope name-unavailable result presentation", () => {
       firstRemoteScopeNameUnavailableReason: "name-taken",
     });
 
-    expect((plugin as unknown as { firstSyncEntryAnswered: unknown })
-      .firstSyncEntryAnswered).toBeNull();
     await vi.waitFor(() => {
       expect(vaultNameUnavailableArgs).toHaveLength(1);
     });
@@ -691,13 +684,6 @@ describe("first-scope name-unavailable result presentation", () => {
 
   it("does not clear or prompt when the run-result flag is absent", async () => {
     const { plugin } = makePlugin();
-    const answered = {
-      vaultName: "奇奇怪怪",
-      accountId: "account",
-      firstScope: "fresh",
-    };
-    (plugin as unknown as { firstSyncEntryAnswered: unknown })
-      .firstSyncEntryAnswered = answered;
 
     (plugin as unknown as {
       reflectFirstRemoteScopeNameUnavailable(
@@ -705,8 +691,6 @@ describe("first-scope name-unavailable result presentation", () => {
       ): void;
     }).reflectFirstRemoteScopeNameUnavailable({});
 
-    expect((plugin as unknown as { firstSyncEntryAnswered: unknown })
-      .firstSyncEntryAnswered).toBe(answered);
     await Promise.resolve();
     expect(vaultNameUnavailableArgs).toHaveLength(0);
   });
@@ -830,40 +814,86 @@ describe("startFirstSync join-offer wiring", () => {
     expect(harness.dispatch).toHaveBeenCalledOnce();
   });
 
-  it("does not replay entry inquiries after a first-sync plan was shown", async () => {
-    // 本会话已经生成过首同步计划：入口问题已答，后续手动入口不再重问。
+  it("recalculates a pending first-sync review against the same cloud scope", async () => {
     const { plugin } = makePlugin();
     const harness = attachFirstSyncHarness(plugin);
-    (plugin.state as unknown as { boundAccountId: string }).boundAccountId =
-      "account";
-    (plugin as unknown as { firstSyncEntryAnswered: unknown })
-      .firstSyncEntryAnswered = {
-        vaultName: "奇奇怪怪",
-        accountId: "account",
-      };
+    const state = {
+      planReviewActive: true,
+      planReviewAuthorization: {
+        reviewKind: "v2-first-sync",
+        revision: 2,
+        scope: {
+          accountId: "account",
+          driveId: "drive",
+          vaultFolderId: "vault",
+          filesRootId: "files",
+        },
+      },
+      clearPlanReview: vi.fn(async () => {
+        state.planReviewActive = false;
+        return true;
+      }),
+    };
+    plugin.state = state as never;
+    plugin.onedrive = {
+      restoreVaultScopeByIdentity: vi.fn().mockImplementation(
+        async (_name: string, scope: unknown) => scope,
+      ),
+    } as never;
+
+    await plugin.rebuildPlanReview();
+
+    expect(harness.migrate).not.toHaveBeenCalled();
+    expect(harness.join).not.toHaveBeenCalled();
+    expect(harness.dispatch).toHaveBeenCalledOnce();
+    expect(harness.dispatch.mock.calls[0]?.[0].options?.firstRemoteScopeIntent)
+      .toBeUndefined();
+    expect(harness.dispatch.mock.calls[0]?.[0].options?.pendingFirstRemoteScope)
+      .toMatchObject({
+        driveId: "drive",
+        vaultFolderId: "vault",
+        filesRootId: "files",
+      });
+  });
+
+  it("does not re-enter while a first-sync plan is waiting for confirmation", async () => {
+    const { plugin } = makePlugin();
+    const harness = attachFirstSyncHarness(plugin);
+    (plugin.state as unknown as { planReviewActive: boolean })
+      .planReviewActive = true;
 
     await plugin.startFirstSync();
 
     expect(harness.migrate).not.toHaveBeenCalled();
     expect(harness.join).not.toHaveBeenCalled();
-    expect(harness.dispatch).toHaveBeenCalledOnce();
+    expect(harness.dispatch).not.toHaveBeenCalled();
   });
 
-  it("does not replay entry inquiries in an automatic first sync after a plan was shown", async () => {
-    // 自动轮同样按会话记忆让路：同一份首同步计划已生成过，不再重放询问。
+  it("re-observes entry inquiries after a failed first round", async () => {
+    const { plugin } = makePlugin();
+    const harness = attachFirstSyncHarness(plugin);
+    (plugin.state as unknown as { boundAccountId: string }).boundAccountId = "account";
+    harness.migrate.mockResolvedValue("fresh");
+    harness.join.mockResolvedValue({ kind: "continue", firstScope: "fresh" });
+    harness.dispatch.mockResolvedValueOnce({ success: false } as never);
+
+    await plugin.startFirstSync();
+    await plugin.startFirstSync();
+
+    expect(harness.migrate).toHaveBeenCalledTimes(2);
+    expect(harness.join).toHaveBeenCalledTimes(2);
+    expect(harness.dispatch).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not re-enter while a first-sync plan is pending in an automatic round", async () => {
     const { plugin } = makePlugin();
     const harness = attachFirstSyncHarness(plugin);
     plugin.autoSyncPaused = false;
     plugin.activationFirstManualPending = false;
     plugin.syncInterval = 3;
     plugin.auth = { authState: { isLoggedIn: true } } as never;
-    (plugin.state as unknown as { boundAccountId: string }).boundAccountId =
-      "account";
-    (plugin as unknown as { firstSyncEntryAnswered: unknown })
-      .firstSyncEntryAnswered = {
-        vaultName: "奇奇怪怪",
-        accountId: "account",
-      };
+    (plugin.state as unknown as { planReviewActive: boolean })
+      .planReviewActive = true;
     vi.spyOn(plugin as never, "checkAccountBinding").mockResolvedValue(true);
 
     const handled = await (plugin as unknown as {
@@ -873,10 +903,10 @@ describe("startFirstSync join-offer wiring", () => {
     expect(handled).toBe(true);
     expect(harness.migrate).not.toHaveBeenCalled();
     expect(harness.join).not.toHaveBeenCalled();
-    expect(harness.dispatch).toHaveBeenCalledOnce();
+    expect(harness.dispatch).not.toHaveBeenCalled();
   });
 
-  it("remembers answered entry inquiries for later manual entries", async () => {
+  it("re-observes entry inquiries on later manual entries when no plan exists", async () => {
     const { plugin } = makePlugin();
     const harness = attachFirstSyncHarness(plugin);
     (plugin.state as unknown as { boundAccountId: string }).boundAccountId =
@@ -887,12 +917,12 @@ describe("startFirstSync join-offer wiring", () => {
     await plugin.startFirstSync();
     await plugin.startFirstSync();
 
-    expect(harness.migrate).toHaveBeenCalledOnce();
-    expect(harness.join).toHaveBeenCalledOnce();
+    expect(harness.migrate).toHaveBeenCalledTimes(2);
+    expect(harness.join).toHaveBeenCalledTimes(2);
     expect(harness.dispatch).toHaveBeenCalledTimes(2);
   });
 
-  it("remembers answered entry inquiries for later automatic entries", async () => {
+  it("re-observes entry inquiries on later automatic entries when no plan exists", async () => {
     const { plugin } = makePlugin();
     const harness = attachFirstSyncHarness(plugin);
     plugin.autoSyncPaused = false;
@@ -913,8 +943,8 @@ describe("startFirstSync join-offer wiring", () => {
     await run();
     await run();
 
-    expect(harness.migrate).toHaveBeenCalledOnce();
-    expect(harness.join).toHaveBeenCalledOnce();
+    expect(harness.migrate).toHaveBeenCalledTimes(2);
+    expect(harness.join).toHaveBeenCalledTimes(2);
     expect(harness.dispatch).toHaveBeenCalledTimes(2);
   });
 

@@ -373,7 +373,6 @@ describe("F1 分账键清单的完整性", () => {
     "auto-sync-restore-on-startup",
     "sync-plugin-files",
     "sync-max-file-size-mb",
-    "sync-diagnostic-logging",
     "sync-editor",
     "sync-appearance",
     "sync-themes",

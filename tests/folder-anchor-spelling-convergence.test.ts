@@ -3,6 +3,7 @@ import type { DriveItem } from "../src/onedrive/types";
 import {
   applyConvergedFolderAnchorSpellingV2,
   deriveConvergedFolderAnchorSpellingsV2,
+  deriveMovedFolderAnchorRebindsV2,
   deriveSameDestinationFolderAnchorRebindsV2,
 } from "../src/sync/folder-anchor-spelling-convergence";
 import { planFolderStateV2 } from "../src/sync/folder-state-v2";
@@ -674,5 +675,519 @@ describe("same-destination folder rename round (OneDrive)", () => {
       errors: 0,
     });
     expect(harness.state.pendingIssues).toEqual([]);
+  }, 120_000);
+});
+
+const OLD_PARENT = "02 书籍影音";
+const OLD_CHILD = `${OLD_PARENT}/001 书籍`;
+const NEW_PARENT = "02 书籍影音-改名";
+const NEW_CHILD = `${NEW_PARENT}/001 书籍`;
+
+function movedParentEnvelope(fileAnchorAtTarget = false): SyncStateEnvelopeV2 {
+  const state = envelope({
+    remoteFolderName: "001 书籍",
+    anchorPath: OLD_CHILD,
+  });
+  const items = state.remoteIndex.itemsById;
+  items["folder-new-parent"] = {
+    id: "folder-new-parent",
+    parentId: scope.filesRootId,
+    name: NEW_PARENT,
+    kind: "folder",
+    eTag: "etag-folder-new-parent",
+    cTag: "ctag-folder-new-parent",
+  };
+  items["folder-notes"] = {
+    ...items["folder-notes"]!,
+    parentId: "folder-new-parent",
+    eTag: "etag-folder-new",
+    cTag: "ctag-folder-new",
+  };
+  state.folderAnchors!.byAnchorId["folder:folder-notes"] = {
+    ...state.folderAnchors!.byAnchorId["folder:folder-notes"]!,
+    parentRemoteId: "folder-old-parent",
+  };
+  state.folderAnchors!.byAnchorId["folder:folder-old-parent"] = folderAnchor(
+    "folder-old-parent",
+    OLD_PARENT,
+  );
+  if (fileAnchorAtTarget) {
+    state.anchors.byAnchorId["file:file-a"] = {
+      ...state.anchors.byAnchorId["file:file-a"]!,
+      lastPath: `${NEW_CHILD}/a.md`,
+    };
+  }
+  return state;
+}
+
+function movedParentInput(
+  state: SyncStateEnvelopeV2,
+  patches: Partial<Parameters<typeof deriveMovedFolderAnchorRebindsV2>[0]> = {},
+) {
+  return {
+    envelope: state,
+    localFiles: [localFile(`${NEW_CHILD}/a.md`)],
+    localFolders: localFolders(NEW_PARENT, NEW_CHILD),
+    localFolderScanComplete: true,
+    ...patches,
+  };
+}
+
+describe("moved-parent folder anchor convergence", () => {
+  it("derives a live child folder identity under its replacement parent", () => {
+    expect(deriveMovedFolderAnchorRebindsV2(
+      movedParentInput(movedParentEnvelope()),
+    )).toEqual([{
+      anchorId: "folder:folder-notes",
+      remoteId: "folder-notes",
+      fromPath: OLD_CHILD,
+      toPath: NEW_CHILD,
+    }]);
+  });
+
+  it("derives when descendant file anchors already moved to the destination", () => {
+    const state = movedParentEnvelope(true);
+    expect(deriveMovedFolderAnchorRebindsV2(movedParentInput(state))).toEqual([{
+      anchorId: "folder:folder-notes",
+      remoteId: "folder-notes",
+      fromPath: OLD_CHILD,
+      toPath: NEW_CHILD,
+    }]);
+    const result = applyConvergedFolderAnchorSpellingV2(
+      state,
+      {
+        anchorId: "folder:folder-notes",
+        remoteId: "folder-notes",
+        fromPath: OLD_CHILD,
+        toPath: NEW_CHILD,
+      },
+      2,
+    );
+    expect(result.status).toBe("accepted");
+    if (result.status !== "accepted") return;
+    expect(result.convergedFolderAnchors).toBe(1);
+    expect(result.envelope.anchors.byAnchorId["file:file-a"]).toMatchObject({
+      lastPath: `${NEW_CHILD}/a.md`,
+      confirmedBy: "equal-read",
+    });
+  });
+
+  it("applies the parent and descendant projection in one state-only rebind", () => {
+    const state = movedParentEnvelope();
+    const result = applyConvergedFolderAnchorSpellingV2(
+      state,
+      {
+        anchorId: "folder:folder-notes",
+        remoteId: "folder-notes",
+        fromPath: OLD_CHILD,
+        toPath: NEW_CHILD,
+      },
+      20,
+    );
+    expect(result.status).toBe("accepted");
+    if (result.status !== "accepted") return;
+    expect(result.convergedFolderAnchors).toBe(1);
+    expect(result.convergedFileAnchors).toBe(1);
+    expect(
+      result.envelope.folderAnchors!.byAnchorId["folder:folder-notes"],
+    ).toMatchObject({
+      lastPath: NEW_CHILD,
+      parentRemoteId: "folder-new-parent",
+      confirmedGeneration: state.meta.commitSeq + 1,
+    });
+    expect(result.envelope.anchors.byAnchorId["file:file-a"]).toMatchObject({
+      lastPath: `${NEW_CHILD}/a.md`,
+      confirmedBy: "folder-spelling-convergence",
+    });
+    // The dead old parent anchor is left for the existing dead-folder pass.
+    expect(
+      result.envelope.folderAnchors!.byAnchorId["folder:folder-old-parent"],
+    ).toBeDefined();
+  });
+
+  it("stays inert while the old parent identity is still live remotely", () => {
+    const state = movedParentEnvelope();
+    state.remoteIndex.itemsById["folder-old-parent"] = {
+      id: "folder-old-parent",
+      parentId: scope.filesRootId,
+      name: OLD_PARENT,
+      kind: "folder",
+    };
+    expect(deriveMovedFolderAnchorRebindsV2(movedParentInput(state))).toEqual([]);
+  });
+
+  it("stays inert while the old parent path exists locally or remotely", () => {
+    const local = movedParentEnvelope();
+    expect(deriveMovedFolderAnchorRebindsV2(movedParentInput(local, {
+      localFolders: localFolders(OLD_PARENT, NEW_PARENT, NEW_CHILD),
+    }))).toEqual([]);
+
+    const remote = movedParentEnvelope();
+    remote.remoteIndex.itemsById["replacement-old"] = {
+      id: "replacement-old",
+      parentId: scope.filesRootId,
+      name: OLD_PARENT,
+      kind: "folder",
+    };
+    expect(deriveMovedFolderAnchorRebindsV2(
+      movedParentInput(remote),
+    )).toEqual([]);
+  });
+
+  it("stays inert while an old-path descendant survives on either side", () => {
+    const local = movedParentEnvelope();
+    expect(deriveMovedFolderAnchorRebindsV2(movedParentInput(local, {
+      localFiles: [
+        localFile(`${NEW_CHILD}/a.md`),
+        localFile(`${OLD_CHILD}/a.md`),
+      ],
+    }))).toEqual([]);
+
+    const remote = movedParentEnvelope();
+    remote.remoteIndex.itemsById["replacement-old"] = {
+      id: "replacement-old",
+      parentId: scope.filesRootId,
+      name: OLD_PARENT,
+      kind: "folder",
+    };
+    remote.remoteIndex.itemsById["replacement-old-child"] = {
+      id: "replacement-old-child",
+      parentId: "replacement-old",
+      name: "001 书籍",
+      kind: "folder",
+    };
+    expect(deriveMovedFolderAnchorRebindsV2(
+      movedParentInput(remote),
+    )).toEqual([]);
+  });
+
+  it("stays inert on missing or extra local destination entries", () => {
+    const missing = movedParentEnvelope();
+    expect(deriveMovedFolderAnchorRebindsV2(movedParentInput(missing, {
+      localFiles: [],
+    }))).toEqual([]);
+    expect(deriveMovedFolderAnchorRebindsV2(movedParentInput(missing, {
+      localFolders: localFolders(NEW_PARENT),
+    }))).toEqual([]);
+    const extra = movedParentEnvelope();
+    expect(deriveMovedFolderAnchorRebindsV2(movedParentInput(extra, {
+      localFiles: [
+        localFile(`${NEW_CHILD}/a.md`),
+        localFile(`${NEW_CHILD}/extra.md`),
+      ],
+    }))).toEqual([]);
+    expect(deriveMovedFolderAnchorRebindsV2(movedParentInput(extra, {
+      localFolders: [
+        ...localFolders(NEW_PARENT, NEW_CHILD),
+        { path: `${NEW_CHILD}/extra` },
+      ],
+    }))).toEqual([]);
+  });
+
+  it("stays inert when local bytes or remote projections differ", () => {
+    const changed = movedParentEnvelope();
+    expect(deriveMovedFolderAnchorRebindsV2(movedParentInput(changed, {
+      localFiles: [{
+        ...localFile(`${NEW_CHILD}/a.md`),
+        hash: "b".repeat(64),
+      }],
+    }))).toEqual([]);
+
+    const remoteMoved = movedParentEnvelope();
+    remoteMoved.remoteIndex.itemsById["file-a"] = {
+      ...remoteMoved.remoteIndex.itemsById["file-a"]!,
+      name: "moved.md",
+    };
+    expect(deriveMovedFolderAnchorRebindsV2(
+      movedParentInput(remoteMoved),
+    )).toEqual([]);
+  });
+
+  it("stays inert when the target or new parent is occupied or unanchored", () => {
+    const targetOccupied = movedParentEnvelope();
+    targetOccupied.folderAnchors!.byAnchorId["folder:other"] = folderAnchor(
+      "folder-other",
+      NEW_CHILD,
+    );
+    expect(deriveMovedFolderAnchorRebindsV2(
+      movedParentInput(targetOccupied),
+    )).toEqual([]);
+
+    const parentMissing = movedParentEnvelope();
+    expect(deriveMovedFolderAnchorRebindsV2(movedParentInput(parentMissing, {
+      localFolders: localFolders(NEW_CHILD),
+    }))).toEqual([]);
+
+    const parentAnchorConflict = movedParentEnvelope();
+    parentAnchorConflict.folderAnchors!.byAnchorId["folder:folder-new-parent"] =
+      folderAnchor("folder-new-parent", "Elsewhere");
+    expect(deriveMovedFolderAnchorRebindsV2(
+      movedParentInput(parentAnchorConflict),
+    )).toEqual([]);
+  });
+
+  it("stays inert for incomplete scans, incomplete index, or out-of-scope paths", () => {
+    expect(deriveMovedFolderAnchorRebindsV2(movedParentInput(
+      movedParentEnvelope(),
+      { localFolderScanComplete: false },
+    ))).toEqual([]);
+    const incomplete = movedParentEnvelope();
+    incomplete.remoteIndex.complete = false;
+    expect(deriveMovedFolderAnchorRebindsV2(movedParentInput(incomplete))).toEqual([]);
+    expect(deriveMovedFolderAnchorRebindsV2(movedParentInput(
+      movedParentEnvelope(),
+      { preserveFolderPath: (path) => path === NEW_CHILD },
+    ))).toEqual([]);
+    expect(deriveMovedFolderAnchorRebindsV2(movedParentInput(
+      movedParentEnvelope(),
+      { includeFolderPath: (path) => path !== OLD_PARENT },
+    ))).toEqual([]);
+  });
+});
+
+function remoteFolderItem(id: string, name: string, parentId: string): DriveItem {
+  return {
+    id,
+    name,
+    folder: {},
+    parentReference: { id: parentId },
+    eTag: `etag-${id}`,
+    cTag: `ctag-${id}`,
+  };
+}
+
+function remoteFileItem(
+  id: string,
+  name: string,
+  parentId: string,
+): DriveItem {
+  return {
+    id,
+    name,
+    size,
+    file: { hashes: { sha256Hash: hashA } },
+    parentReference: { id: parentId },
+    lastModifiedDateTime: "2026-12-01T00:00:00.000Z",
+    eTag: `etag-${id}`,
+    cTag: `ctag-${id}`,
+  };
+}
+
+async function setupMovedParentHarness(options?: {
+  fileAnchorAtTarget?: boolean;
+}) {
+  const harness = makeHarness({
+    base: [{
+      path: `${OLD_CHILD}/a.md`,
+      hash: hashA,
+      size,
+      eTag: "etag-old-a",
+    }],
+    local: [{
+      path: `${OLD_CHILD}/a.md`,
+      hash: hashA,
+      size,
+      mtime: 1,
+      binary: false,
+    }],
+    localFolders: [{ path: OLD_PARENT }, { path: OLD_CHILD }],
+    remoteItems: [
+      remoteFolderItem("folder-old-parent", OLD_PARENT, scope.filesRootId),
+      remoteFolderItem("folder-books", "001 书籍", "folder-old-parent"),
+      remoteFileItem("file-a", "a.md", "folder-books"),
+    ],
+    initialFiles: { [`${OLD_CHILD}/a.md`]: "0123456789" },
+    remoteFileContents: { [`${OLD_CHILD}/a.md`]: "0123456789" },
+  });
+  await harness.state.load();
+  expect((await harness.executor.run("manual", {}, false, undefined, {
+    activateV2State: true,
+  })).success).toBe(true);
+
+  harness.files.delete(`${OLD_CHILD}/a.md`);
+  harness.localEntryState.splice(0, harness.localEntryState.length);
+  harness.localFolderPaths.clear();
+  harness.localFolderPaths.add(NEW_PARENT);
+  harness.localFolderPaths.add(NEW_CHILD);
+  harness.localEntryState.push({
+    path: `${NEW_CHILD}/a.md`,
+    hash: hashA,
+    size,
+    mtime: 1,
+    binary: false,
+  });
+  harness.files.set(`${NEW_CHILD}/a.md`, "0123456789");
+  harness.remoteItemState.length = 0;
+  harness.remoteItemState.push(
+    remoteFolderItem("folder-new-parent", NEW_PARENT, scope.filesRootId),
+    remoteFolderItem("folder-books", "001 书籍", "folder-new-parent"),
+    remoteFileItem("file-a", "a.md", "folder-books"),
+  );
+  await harness.state.setRemoteState(
+    [{
+      path: `${NEW_CHILD}/a.md`,
+      driveId: "file-a",
+      parentId: "folder-books",
+      size,
+      mtime: 1,
+      eTag: "etag-new-a",
+      cTag: "ctag-new-a",
+      sha256Hash: hashA,
+    }],
+    "https://graph.example/delta-current",
+    harness.state.getCommittedV2Envelope()!.scope,
+    [
+      {
+        path: NEW_PARENT,
+        driveId: "folder-new-parent",
+        parentId: scope.filesRootId,
+        name: NEW_PARENT,
+        eTag: "etag-folder-new-parent",
+        cTag: "ctag-folder-new-parent",
+      },
+      {
+        path: NEW_CHILD,
+        driveId: "folder-books",
+        parentId: "folder-new-parent",
+        name: "001 书籍",
+        eTag: "etag-folder-books",
+        cTag: "ctag-folder-books",
+      },
+    ],
+  );
+  if (options?.fileAnchorAtTarget) {
+    await (harness.state as unknown as {
+      commitV2State: (
+        fn: (current: SyncStateEnvelopeV2) => SyncStateEnvelopeV2,
+      ) => Promise<void>;
+    }).commitV2State((current) => {
+      for (const anchor of Object.values(current.anchors.byAnchorId)) {
+        if (anchor.remoteId === "file-a") anchor.lastPath = `${NEW_CHILD}/a.md`;
+      }
+      return current;
+    });
+  }
+  return harness;
+}
+
+describe("moved-parent folder anchor convergence round (OneDrive)", () => {
+  it.each([false, true])(
+    "clears the report's two deferrals with zero actions (fileAnchorAtTarget=%s)",
+    async (fileAnchorAtTarget) => {
+      const harness = await setupMovedParentHarness({ fileAnchorAtTarget });
+      const rows: string[] = [];
+      const round = await harness.executor.run("manual", {
+        onFileComplete: (path, action, _size, reason) => {
+          rows.push(`${path}|${String(action)}|${reason ?? ""}`);
+        },
+      });
+
+      expect(round).toMatchObject({
+        success: true,
+        uploaded: 0,
+        downloaded: 0,
+        deleted: 0,
+        foldersCreated: 0,
+        foldersMoved: 0,
+        foldersDeleted: 0,
+        filesMoved: 0,
+        deferred: 0,
+        conflicts: 0,
+        errors: 0,
+      });
+      expect(rows).toEqual([]);
+      expect(harness.state.pendingIssues).toEqual([]);
+      expect(harness.state.mutationLedger).toEqual([]);
+      expect(harness.state.getCommittedV2Envelope()!.folderAnchors!.byAnchorId)
+        .not.toHaveProperty("folder:folder-old-parent");
+      expect(
+        harness.state.getCommittedV2Envelope()!
+          .folderAnchors!.byAnchorId["folder:folder-books"],
+      ).toMatchObject({
+        lastPath: NEW_CHILD,
+        parentRemoteId: "folder-new-parent",
+      });
+      expect(
+        harness.state.getCommittedV2Envelope()!
+          .folderAnchors!.byAnchorId["folder:folder-new-parent"],
+      ).toMatchObject({
+        lastPath: NEW_PARENT,
+        parentRemoteId: scope.filesRootId,
+      });
+      expect(Object.values(
+        harness.state.getCommittedV2Envelope()!.anchors.byAnchorId,
+      ).find((anchor) => anchor.remoteId === "file-a")).toMatchObject({
+        lastPath: `${NEW_CHILD}/a.md`,
+      });
+      expect(harness.localFolderPaths.has(NEW_PARENT)).toBe(true);
+      expect(harness.localFolderPaths.has(NEW_CHILD)).toBe(true);
+      expect(harness.localFolderPaths.has(OLD_PARENT)).toBe(false);
+      expect(harness.localFolderPaths.has(OLD_CHILD)).toBe(false);
+      expect(harness.files.get(`${NEW_CHILD}/a.md`)).toBe("0123456789");
+      expect(harness.remoteItemState.map((item) => item.id).sort())
+        .toEqual(["file-a", "folder-books", "folder-new-parent"]);
+
+      const stable = await harness.executor.run("manual");
+      expect(stable).toMatchObject({
+        success: true,
+        uploaded: 0,
+        downloaded: 0,
+        deleted: 0,
+        foldersDeleted: 0,
+        deferred: 0,
+        conflicts: 0,
+        errors: 0,
+      });
+    },
+    120_000,
+  );
+
+  it("stays inert for path-identity providers", async () => {
+    const harness = await setupMovedParentHarness();
+    const client = harness.client as unknown as {
+      profile: Record<string, unknown>;
+    };
+    client.profile = { ...client.profile, identity: "path" };
+
+    const round = await harness.executor.run("manual");
+
+    expect(round.uploaded).toBe(0);
+    expect(round.downloaded).toBe(0);
+    expect(round.deleted).toBe(0);
+    expect(round.deferred).toBeGreaterThan(0);
+    expect(
+      harness.state.getCommittedV2Envelope()!
+        .folderAnchors!.byAnchorId["folder:folder-books"]!.lastPath,
+    ).toBe(OLD_CHILD);
+    expect(
+      harness.state.getCommittedV2Envelope()!
+        .folderAnchors!.byAnchorId["folder:folder-old-parent"],
+    ).toBeDefined();
+    expect(harness.files.get(`${NEW_CHILD}/a.md`)).toBe("0123456789");
+    expect(harness.remoteItemState.map((item) => item.id).sort())
+      .toEqual(["file-a", "folder-books", "folder-new-parent"]);
+  }, 120_000);
+
+  it("keeps the fix inert when the local folder scan is incomplete", async () => {
+    const harness = await setupMovedParentHarness();
+    const scanAll = harness.scanner.scanAll as ReturnType<typeof vi.fn>;
+    const original = scanAll.getMockImplementation()!;
+    scanAll.mockImplementation(async () => ({
+      ...(await original()),
+      folderScanComplete: false,
+    }));
+
+    const round = await harness.executor.run("manual");
+
+    expect(round.uploaded).toBe(0);
+    expect(round.downloaded).toBe(0);
+    expect(round.deleted).toBe(0);
+    expect(
+      harness.state.getCommittedV2Envelope()!
+        .folderAnchors!.byAnchorId["folder:folder-books"]!.lastPath,
+    ).toBe(OLD_CHILD);
+    expect(harness.files.get(`${NEW_CHILD}/a.md`)).toBe("0123456789");
+    expect(harness.remoteItemState.map((item) => item.id).sort())
+      .toEqual(["file-a", "folder-books", "folder-new-parent"]);
   }, 120_000);
 });

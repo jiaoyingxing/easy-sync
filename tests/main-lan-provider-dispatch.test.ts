@@ -1,7 +1,7 @@
 // LAN 加速的选面接线（S2，2026-11-29；刀 4 移入 LanRuntimeController）。
 //
-// 信令传输、内容源注入、prewarm、serve gate 的 readRemoteETag 都按活动云端
-// 派发：OneDrive 激活走 Graph 控制面，WebDAV 激活走已连接 runtime 的客户端；
+// 信令传输、内容源注入、serve gate 的 readRemoteETag 都按活动云端派发：
+// OneDrive 激活走 Graph 控制面，WebDAV 激活走已连接 runtime 的客户端；
 // 「切走时清源」——源 seam 只装活动云端，另一侧清空。
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -10,6 +10,7 @@ import { okResult, makePlugin } from "./helpers/main-sync-entry-harness";
 
 const lanManagerState = vi.hoisted(() => ({
   capturedDeps: null as Record<string, unknown> | null,
+  calls: [] as string[],
 }));
 
 vi.mock("../src/sync/lan-auto-connect", () => ({
@@ -19,13 +20,16 @@ vi.mock("../src/sync/lan-auto-connect", () => ({
       this.deps = deps;
       lanManagerState.capturedDeps = deps;
     }
-    start(): void {}
-    stop(): void {}
-    resetTransport(): void {}
+    start(): void { lanManagerState.calls.push("start"); }
+    stop(): void { lanManagerState.calls.push("stop"); }
+    resetTransport(): void { lanManagerState.calls.push("resetTransport"); }
     async acquire(): Promise<null> {
+      lanManagerState.calls.push("acquire");
       return null;
     }
-    prewarm(): void {}
+    noteAppHidden(): void { lanManagerState.calls.push("noteAppHidden"); }
+    noteAppVisible(): void { lanManagerState.calls.push("noteAppVisible"); }
+    finishSyncRound(): void { lanManagerState.calls.push("finishSyncRound"); }
   },
 }));
 
@@ -74,7 +78,6 @@ function makeOneDriveLanFake(): Record<string, unknown> {
     setLanDiagnostics: vi.fn(),
     setLanContentSource: vi.fn(),
     setLanSourceProvider: vi.fn(),
-    prewarmLanSource: vi.fn(),
     getRemoteItemMetadata: vi.fn(async () => ({ eTag: "onedrive-etag" })),
   };
 }
@@ -85,12 +88,13 @@ function makeWebDavLanFake(): Record<string, unknown> {
     setLanDiagnostics: vi.fn(),
     setLanContentSource: vi.fn(),
     setLanSourceProvider: vi.fn(),
-    prewarmLanSource: vi.fn(),
     getRemoteItemMetadata: vi.fn(async () => ({ eTag: "webdav-etag" })),
   };
 }
 
 async function loadManager(plugin: EasySyncPlugin): Promise<void> {
+  // 默认值自 2026-12-29 起为新装关闭；这些用例验证开关打开时的活动云端接线。
+  plugin.lanAccelerationEnabled = true;
   plugin.lanController.applyAutoConnectRuntime();
   await plugin.lanController.whenAutoConnectLoaded();
 }
@@ -99,6 +103,7 @@ describe("LAN wiring follows the active cloud", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     lanManagerState.capturedDeps = null;
+    lanManagerState.calls = [];
     signalFactories.createOneDriveLanSignalTransport.mockClear();
     signalFactories.createWebDavLanSignalTransport.mockClear();
   });
@@ -191,7 +196,7 @@ describe("LAN wiring follows the active cloud", () => {
       .toHaveBeenLastCalledWith(expect.objectContaining({ acquire: expect.any(Function) }));
   });
 
-  it("dispatches the per-run prewarm to the active cloud", async () => {
+  it("runs a manual sync round without prewarming and releases the receiver at round end", async () => {
     const plugin = makePlugin();
     plugin.i18n = { t: (key: string) => key } as never;
     const onedrive = makeOneDriveLanFake();
@@ -208,7 +213,7 @@ describe("LAN wiring follows the active cloud", () => {
     vi.spyOn(plugin as never, "ensureWebDavSyncReady").mockResolvedValue(true);
     vi.spyOn(plugin as never, "dispatchV2StateLoadBlockIfPresent")
       .mockResolvedValue(false);
-    vi.spyOn(plugin as never, "showVaultCloudClientWarningOnce")
+    const warning = vi.spyOn(plugin as never, "showVaultCloudClientWarningOnce")
       .mockResolvedValue(undefined);
     vi.spyOn(plugin as never, "preparePublic113MigrationSettings")
       .mockResolvedValue(undefined);
@@ -216,16 +221,29 @@ describe("LAN wiring follows the active cloud", () => {
       .mockResolvedValue(undefined);
     vi.spyOn(plugin as never, "prepareCommunityPluginJoinsForSync")
       .mockResolvedValue({ authorizations: [] });
+    await loadManager(plugin);
     const run = vi.spyOn(plugin.syncExecutor, "run");
 
     await plugin.startManualSync();
 
-    expect((webdav.prewarmLanSource as ReturnType<typeof vi.fn>))
-      .toHaveBeenCalledWith(true);
-    expect((onedrive.prewarmLanSource as ReturnType<typeof vi.fn>))
-      .not.toHaveBeenCalled();
-    // 预热发生在本轮派发前（握手与扫描重叠是这条接线的目的）。
     expect(run).toHaveBeenCalledTimes(1);
+    expect(warning).toHaveBeenCalledWith("manual");
+    // 2026-12-29: no unconditional prewarm before the scan/plan; only a real
+    // qualifying download may call acquire. The round end releases mobile's
+    // receiver channel.
+    expect(lanManagerState.calls).not.toContain("acquire");
+    expect(lanManagerState.calls).toContain("finishSyncRound");
+  });
+
+  it("forwards app visibility to the manager", async () => {
+    const plugin = makePlugin();
+    plugin.onedrive = makeOneDriveLanFake() as never;
+    await loadManager(plugin);
+
+    plugin.lanController.noteAppHidden();
+    plugin.lanController.noteAppVisible();
+    expect(lanManagerState.calls).toContain("noteAppHidden");
+    expect(lanManagerState.calls).toContain("noteAppVisible");
   });
 
   it("reads the serve-gate remote ETag from the active cloud", async () => {

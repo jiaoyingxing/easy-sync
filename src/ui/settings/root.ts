@@ -8,6 +8,7 @@ import type EasySyncPlugin from "../../main";
 import type { I18nFn } from "../confirm-modal";
 import type { SettingsPageRowHost } from "../settings-page-rows";
 import { buildSettingsFooterGroup, type SettingsFooterLanguage } from "./footer";
+import { openFeedbackFlow } from "../feedback-controller";
 import { makeRowActivatable } from "./row-activation";
 import { buildAboutPage } from "./pages/about";
 import { buildAutoSyncPage } from "./pages/auto-sync";
@@ -101,7 +102,7 @@ export function buildRootSettingDefinitions(
       items: [displayPage, aboutPage, maintenancePage],
     },
     buildSettingsSupportGroup(t),
-    buildSettingsFooterGroup(t, language),
+    buildSettingsFooterGroup(t, language, () => openFeedbackFlow(plugin)),
   ];
 }
 

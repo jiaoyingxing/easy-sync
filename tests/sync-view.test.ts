@@ -8443,7 +8443,7 @@ describe("native mobile sidebar view actions (Obsidian 1.16.2)", () => {
     expect(usesHostNativeViewActions(undefined, true)).toBe(false);
   });
 
-  it("registers the four actions through ItemView.addAction once, in visible order", () => {
+  it("registers the five actions through ItemView.addAction once, in visible order", () => {
     const actions: Array<{
       icon: string;
       title: string;
@@ -8481,42 +8481,52 @@ describe("native mobile sidebar view actions (Obsidian 1.16.2)", () => {
     view.ensureNativeToolbarActions();
 
     // addAction prepends; the registered order must yield the visible
-    // history → settings → manage scope → expand/collapse order in the menu.
+    // history → feedback → settings → manage scope → expand/collapse order.
     expect(actions.map(({ icon }) => icon)).toEqual([
       "chevrons-up-down",
       "sliders-horizontal",
       "settings",
+      "circle-question-mark",
       "history",
     ]);
-    expect(actions[3].button.setAttr).toHaveBeenCalledWith(
+    expect(actions[3].title).toBe("问题反馈");
+    expect(actions[4].button.setAttr).toHaveBeenCalledWith(
       "aria-pressed",
       "false",
     );
-    expect(actions[3].button.toggleClass).toHaveBeenCalledWith(
+    expect(actions[4].button.toggleClass).toHaveBeenCalledWith(
       "is-active",
       false,
     );
     expect(view.nativeCollapseButtonEl).toBe(actions[0].button);
-    expect(view.nativeHistoryButtonEl).toBe(actions[3].button);
+    expect(view.nativeHistoryButtonEl).toBe(actions[4].button);
     expect(view.collapseToggleButtonEl).toBe(actions[0].button);
 
     view.historyExpanded = true;
     updateNativeHistoryButtonPresentation(
-      actions[3].button as unknown as HTMLButtonElement,
+      actions[4].button as unknown as HTMLButtonElement,
       true,
     );
-    expect(actions[3].button.setAttr).toHaveBeenCalledWith(
+    expect(actions[4].button.setAttr).toHaveBeenCalledWith(
       "aria-pressed",
       "true",
     );
-    expect(actions[3].button.toggleClass).toHaveBeenCalledWith(
+    expect(actions[4].button.toggleClass).toHaveBeenCalledWith(
       "is-active",
       true,
     );
 
     // A full rebuild may run repeatedly; it must not register a second copy.
     view.ensureNativeToolbarActions();
-    expect(actions).toHaveLength(4);
+    expect(actions).toHaveLength(5);
+  });
+
+  it("routes the toolbar feedback action to the shared feedback flow", () => {
+    const source = readSourceFile("src/ui/sync-view.ts");
+    const handlers = functionBody(source, "private toolbarActionHandlers(");
+    expect(handlers).toContain("onFeedback: () => openFeedbackFlow(this.plugin)");
+    const labels = functionBody(source, "private toolbarLabels(");
+    expect(labels).toContain('feedback: this.plugin.i18n.t("syncView.openFeedback")');
   });
 
   it("routes the native full rebuild through host actions and skips the hand-built toolbar", () => {

@@ -14,6 +14,9 @@ export type SettingsFooterLanguage = "en" | "zh-cn";
 interface SettingsFooterLink {
   label: string;
   url: string;
+  /** Host-side action replacing the plain URL navigation (feedback opens the
+   *  three-way chooser modal; `url` stays as the no-callback fallback). */
+  action?: "feedback";
 }
 
 /** 页脚「使用文档」按当前界面语言分流到中文／英文 README。 */
@@ -32,7 +35,11 @@ export function getSettingsFooterLinks(
   return [
     { label: t("settings.footer.docs"), url: settingsDocsUrl(language) },
     { label: t("settings.footer.changelog"), url: GITHUB_RELEASES_URL },
-    { label: t("settings.footer.feedback"), url: GITHUB_ISSUES_URL },
+    {
+      label: t("settings.footer.feedback"),
+      url: GITHUB_ISSUES_URL,
+      action: "feedback",
+    },
     { label: t("settings.footer.contact"), url: XHS_URL },
   ];
 }
@@ -45,6 +52,7 @@ function renderSettingsFooter(
   container: HTMLElement,
   t: I18nFn,
   language: SettingsFooterLanguage,
+  onFeedback?: () => void,
 ): void {
   container.empty();
   const nav = container.createEl("nav", {
@@ -67,6 +75,10 @@ function renderSettingsFooter(
     // 与关于页作者按钮同一外链口径：不接管宿主导航，交系统浏览器打开。
     anchor.onclick = (event: MouseEvent) => {
       event.preventDefault();
+      if (link.action === "feedback" && onFeedback) {
+        onFeedback();
+        return;
+      }
       window.open(link.url, "_blank", "noopener,noreferrer");
     };
   }
@@ -87,6 +99,7 @@ function renderSettingsFooter(
 export function buildSettingsFooterGroup(
   t: I18nFn,
   language: SettingsFooterLanguage,
+  onFeedback?: () => void,
 ): SettingDefinitionItem {
   return {
     type: "group",
@@ -99,7 +112,7 @@ export function buildSettingsFooterGroup(
         render: (setting) => {
           setting.settingEl.empty();
           setting.settingEl.addClass("easy-sync-settings-footer-row");
-          renderSettingsFooter(setting.settingEl, t, language);
+          renderSettingsFooter(setting.settingEl, t, language, onFeedback);
         },
       },
     ],

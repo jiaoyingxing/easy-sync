@@ -29,6 +29,7 @@ import {
   getEasySyncPaths,
   hostPlatformFacts,
   isEasySyncSelfSyncFilePath,
+  isObsidianManagedConfigPath,
   isRecord,
   normalizeVaultPathKey,
   yieldToHost, createCancellablePlanningYield,
@@ -136,7 +137,6 @@ import {
 import type { LocalFileInspection, LocalFileStatInspection, LocalScanner } from "./local-scanner";
 import {
   hasOneDriveInvalidNamePath,
-  isObsidianManagedConfigPath,
   localFileNameLimitBytesFor,
   protectEasySyncSelfSyncPlan,
   remoteContentMatchesBase,
@@ -228,6 +228,7 @@ import type {
   ManualMutationResolutionLocalFactV1,
   ManualMutationResolutionRemoteFactV1,
   FileConsolidationSettlementV2,
+  OccupiedTargetMoveSettlementV2,
   ReceiptedRenameAnchorCollisionEvidenceV1,
   V2ActivationReviewKind,
   CommunityPluginBundleReviewV1,
@@ -235,7 +236,11 @@ import type {
   CommunityPluginBundleSettlementV2,
   CommunityPluginBundlePresentationV1,
   SyncFileErrorFactV1,
+  LocalFolderMoveHintV1,
 } from "./types";
+import {
+  type OccupiedTargetMoveSelfHealBindingV2,
+} from "./occupied-target-move-self-heal";
 import type { DeletionLedgerEntryV1 } from "./deletion-ledger";
 import type { DiagnosticLogger } from "./diagnostic-logger";
 import { BlockedUploadVersionHistoryProbe } from "./blocked-upload-version-history";
@@ -998,6 +1003,8 @@ export interface SyncRunOptions {
   rsAdoptionPending?: boolean;
   /** In-memory first-sync route admitted at the entry (never persisted). */
   firstRemoteScopeIntent?: "existing" | "fresh";
+  /** Pending first-sync scope carried across plan recalculation (never persisted). */
+  pendingFirstRemoteScope?: RemoteVaultScope;
   /** Observe and settle only the active V2 mutation ledger. Even when all
    *  records settle, return before baseline loading, planning, or mutation. */
   recoveryOnly?: boolean;
@@ -1903,6 +1910,7 @@ type DeferPersistedPluginUploadDowngradeToReviewArgs = {
 
 type SettlePersistedManualMutationResolutionArgs = {
   record: MutationLedgerEntryV1;
+  result: SyncResult | undefined;
   observationOnly: boolean;
   operationEpoch: number | undefined;
   currentFootprint: ConservativeResetRecordFootprint;
@@ -2018,6 +2026,12 @@ type ExecutorRound = SyncRoundContext<
   WebDavIncrementalCandidateV1
 >;
 
+interface OccupiedTargetMovePlanPair {
+  binding: OccupiedTargetMoveSelfHealBindingV2;
+  uploadItem: SyncPlanItem;
+  deleteItem: SyncPlanItem;
+}
+
 export class SyncExecutor {
 
   // ---- 00. 构造与字段区（声明顺序固定，不参与类内重排） ----
@@ -2081,6 +2095,26 @@ export class SyncExecutor {
     exactPathKeys: ReadonlySet<string>;
     folderShellKeys: ReadonlySet<string>;
   } | null = null;
+  /** A→B bindings selected for this planning round. The persisted hints stay
+   *  in place; only the planner input hides them so the ordinary file plan can
+   *  emit the target upload and source delete that the settlement couples. */
+  private occupiedTargetMoveSelfHealBindings: OccupiedTargetMoveSelfHealBindingV2[] = [];
+  /** Unpaired source deletes whose target must be read-back verified before
+   *  the ordinary cleanup wave may remove the old cloud object. Keyed by the
+   *  normalized source path of the reviewed plan. */
+  private occupiedTargetMoveCleanupGates = new Map<
+    string,
+    OccupiedTargetMoveSelfHealBindingV2
+  >();
+  /** Reviewed source deletes this round refused to release because their
+   *  matching target-upload shape was missing or ambiguous. */
+  private occupiedTargetMoveBlockedDeletes = new Set<string>();
+  /** Target uploads this round removed from the ordinary pools because their
+   *  selected A→B relation did not form a complete, valid pair. */
+  private occupiedTargetMoveBlockedUploads: SyncPlanItem[] = [];
+  /** Source paths whose normal cleanup delete was target-verified and may
+   *  therefore consume its retained hint in the delete receipt. */
+  private occupiedTargetMoveVerifiedDeletes = new Map<string, string>();
   /** S2 round fact for the third blocking point: operation ids whose durable
    *  receipt this recovery pass verified against the live two-sided facts and
    *  whose checkpoint commit the committed common state then refused to
@@ -11451,6 +11485,7 @@ export class SyncExecutor {
     scope: SyncScope;
     includeFilePath?: (path: string) => boolean;
     allowPendingLedger?: boolean;
+    localFiles?: readonly LocalFileEntry[];
   }): Promise<number> {
     if (typeof this.state.convergeDeadFileAnchorCollisions !== "function") {
       return 0;
@@ -11479,6 +11514,7 @@ export class SyncExecutor {
     committedV2Envelope: SyncStateEnvelopeV2 | null;
     prepareV2MigrationCandidate: boolean;
     localFolderScanComplete: boolean;
+    localEntries: readonly LocalFileEntry[];
     includeFilePath: (path: string) => boolean;
   }): Promise<SyncStateEnvelopeV2 | null> {
     if (args.prepareV2MigrationCandidate) return null;
@@ -11486,9 +11522,79 @@ export class SyncExecutor {
     if (!this.state.hasCompleteRemoteFolderIndex) return null;
     const retired = await this.convergeDeadFileAnchorCollisions({
       scope: args.syncScope,
-      includeFilePath: args.includeFilePath,
+      includeFilePath: args.includeFilePath, localFiles: this.providerKeepsStableIdentity() ? args.localEntries : undefined,
     });
     return retired > 0 ? this.state.getCommittedV2Envelope() : null;
+  }
+
+  /** Planner input view: selected self-heal hints stay persisted as the
+   *  recoverable relation but must not let the identity planner re-classify
+   *  their target as an occupied conflict. Every planning entry point uses
+   *  this same view. */
+  private planningFileMoveHints(): readonly LocalFolderMoveHintV1[] {
+    if (this.occupiedTargetMoveSelfHealBindings.length === 0) {
+      return this.state.localFileMoveHints;
+    }
+    const selected = new Set(
+      this.occupiedTargetMoveSelfHealBindings.map(
+        (binding) => binding.hint.remoteId,
+      ),
+    );
+    return this.state.localFileMoveHints.filter(
+      (hint) => !selected.has(hint.remoteId),
+    );
+  }
+
+  /** Planning-time caller: only full scans, a complete remote index, a clean
+   *  state and a stable-identity provider may select an occupied-target move
+   *  binding. The StateManager owns the clean-state gate; the hint stays
+   *  persisted and is hidden only from this round's planner input. */
+  private async selectOccupiedTargetMoveSelfHealBeforePlan(args: {
+    syncScope: SyncScope;
+    committedV2Envelope: SyncStateEnvelopeV2 | null;
+    prepareV2MigrationCandidate: boolean;
+    localFolderScanComplete: boolean;
+    localEntries: readonly LocalFileEntry[];
+    localFolders: readonly LocalFolderEntry[];
+    skippedLarge: readonly string[];
+    includeFilePath: (path: string) => boolean;
+    configDir: string;
+  }): Promise<SyncStateEnvelopeV2 | null> {
+    this.occupiedTargetMoveSelfHealBindings = [];
+    if (args.prepareV2MigrationCandidate) return null;
+    if (!args.committedV2Envelope || !args.localFolderScanComplete) return null;
+    if (!this.providerKeepsStableIdentity()) return null;
+    if (
+      typeof this.state.selectOccupiedTargetMoveSelfHealBindings !== "function"
+      || !this.state.hasCompleteRemoteFolderIndex
+      || this.state.localFileMoveHints.length === 0
+    ) return null;
+    const maxFileSizeBytes = this.scanner.getMaxFileSize?.();
+    const ownPluginDir = this.scanner.ownPluginDir;
+    const outcome = await this.state.selectOccupiedTargetMoveSelfHealBindings({
+      scope: args.syncScope,
+      localFiles: args.localEntries,
+      localFolders: args.localFolders,
+      skippedLargePaths: args.skippedLarge,
+      includeFilePath: args.includeFilePath,
+      maxFileSizeBytes,
+      configDir: args.configDir,
+      ownPluginDir,
+    });
+    if (outcome.status === "selected") {
+      this.occupiedTargetMoveSelfHealBindings = outcome.bindings;
+      this.diag?.log("state", "occupied target move self-heal selected", {
+        bindings: outcome.bindings.length,
+        mutations: 0,
+      });
+    }
+    if (outcome.status === "blocked") {
+      this.diag?.warn("state", "occupied target move self-heal was not selected", {
+        reason: outcome.reason ?? "unknown",
+        mutations: 0,
+      });
+    }
+    return null;
   }
 
   /**
@@ -12095,7 +12201,7 @@ export class SyncExecutor {
         ownPluginDir: this.scanner.ownPluginDir,
         localMoveHints: this.state.localFolderMoveHints,
         localFolderDeleteHints: this.state.localFolderDeleteHints,
-        localFileMoveHints: this.state.localFileMoveHints,
+        localFileMoveHints: this.planningFileMoveHints(),
         remoteIdentityMoves,
         cloudOnlyPaths,
         cloudOnlyRemoteIds,
@@ -12109,6 +12215,7 @@ export class SyncExecutor {
         pathIdentityFolderMoveDecomposition:
           this.pathIdentityFolderMoveDecompositionInput(),
         allowCaseOnlyFolderRename: this.providerKeepsStableIdentity(),
+        allowEmptyDescendantFolderDelete: this.providerKeepsStableIdentity(),
         allowSamePathSharedFolderReview: this.allowSamePathSharedFolderReview(),
       }, this.yieldPlanningTurn);
       planningDetail?.recordPlanBuild(startedAt);
@@ -12130,7 +12237,7 @@ export class SyncExecutor {
         ownPluginDir: this.scanner.ownPluginDir,
         localMoveHints: this.state.localFolderMoveHints,
         localFolderDeleteHints: this.state.localFolderDeleteHints,
-        localFileMoveHints: this.state.localFileMoveHints,
+        localFileMoveHints: this.planningFileMoveHints(),
         remoteIdentityMoves,
         includeFilePath: includeCanonicalFilePath,
         includeFolderPath: includeCanonicalFolderPath,
@@ -13728,10 +13835,10 @@ export class SyncExecutor {
     const obsidianUploads = plan.items.filter((i) =>
       i.type === SyncActionType.Upload && i.path.startsWith(configPrefix));
     if (obsidianUploads.length > 0) {
-      this.diag?.log("plan", `plan includes ${configPrefix} uploads: ${obsidianUploads.map((i) => i.path).join(', ')}`);
+      this.diag?.log("plan", `plan includes ${configPrefix} uploads: ${obsidianUploads.length}`);
     } else {
       const obsidianLocal = planningLocalEntries.filter((e) => e.path.startsWith(configPrefix));
-      this.diag?.log("plan", `NO ${configPrefix} uploads in plan. localEntries with ${configPrefix}: ${obsidianLocal.map((e) => e.path).join(', ') || '(none)'}`);
+      this.diag?.log("plan", `NO ${configPrefix} uploads in plan. localEntries with ${configPrefix}: ${obsidianLocal.length}`);
     }
     round.planning.plan = plan as SyncPlan & { scope: SyncScope };
     return { terminated: null };
@@ -14617,7 +14724,7 @@ export class SyncExecutor {
         ownPluginDir: this.scanner.ownPluginDir,
         localMoveHints: this.state.localFolderMoveHints,
         localFolderDeleteHints: this.state.localFolderDeleteHints,
-        localFileMoveHints: this.state.localFileMoveHints,
+        localFileMoveHints: this.planningFileMoveHints(),
         cloudOnlyPaths: this.state.cloudOnlyPaths,
         cloudOnlyRemoteIds: this.state.cloudOnlyRemoteIds,
         includeFilePath: includeRootFilePath,
@@ -14991,7 +15098,7 @@ export class SyncExecutor {
           ownPluginDir: this.scanner.ownPluginDir,
           localMoveHints: this.state.localFolderMoveHints,
           localFolderDeleteHints: this.state.localFolderDeleteHints,
-          localFileMoveHints: this.state.localFileMoveHints,
+          localFileMoveHints: this.planningFileMoveHints(),
           cloudOnlyPaths: this.state.cloudOnlyPaths,
           cloudOnlyRemoteIds: this.state.cloudOnlyRemoteIds,
           includeFilePath: includeContinuationFilePath,
@@ -15431,11 +15538,10 @@ export class SyncExecutor {
             provider: this.provider,
             controller: this.vaultNameFollowing,
             vaultName: this.vaultName,
-            intent: round.spec.kind === "sync"
-              ? round.spec.firstRemoteScopeIntent
-              : undefined,
-            rsAdoptionPending: round.spec.kind === "sync"
-              && round.spec.rsAdoptionPending === true,
+            intent: round.spec.kind === "sync" ? round.spec.firstRemoteScopeIntent : undefined,
+            rsAdoptionPending: round.spec.kind === "sync" && round.spec.rsAdoptionPending === true,
+            pendingScope: round.spec.kind === "sync" ? round.spec.pendingFirstRemoteScope : undefined,
+            reviewed: reviewedAuthorization,
           });
     // W2b2b2：首同步还没有已提交 envelope 时，调用方可提供本次连接的
     // provider scope。只有四元相同才合并 provider 字段；不按 provider 类型
@@ -17594,6 +17700,7 @@ export class SyncExecutor {
     reviewedAuthorization?: PlanReviewAuthorization;
     planningLocalEntries: LocalFileEntry[]; localFolders: LocalFolderEntry[];
     localFolderScanComplete: boolean;
+    skippedLarge: readonly string[];
     protectedMutationRecoveryRecords: MutationLedgerEntryV1[];
     communityPluginSyncPolicy: CommunityPluginSyncPolicyV1;
     joinAuthorizationsByPluginId: Map<string, unknown>; configDir: string;
@@ -17611,6 +17718,7 @@ export class SyncExecutor {
     const {
       syncScope, prepareV2MigrationCandidate, reviewedAuthorization,
       planningLocalEntries, localFolders, localFolderScanComplete,
+      skippedLarge,
       protectedMutationRecoveryRecords, communityPluginSyncPolicy,
       joinAuthorizationsByPluginId, configDir, scopeExpansionPreparation,
       planningDetail,
@@ -17650,6 +17758,13 @@ export class SyncExecutor {
       planningDetail.recordPass(name, startedAt, value !== null);
       return value;
     };
+    committedV2Envelope = await timePass("folderAnchorSpellings",
+      () => this.convergeFolderAnchorSpellings({
+        syncScope, committedV2Envelope, prepareV2MigrationCandidate,
+        localEntries: planningLocalEntries, localFolders,
+        localFolderScanComplete, includeFolderPath: includeDerivedFolderPath,
+        preserveFolderPath: preserveDerivedFolderPath,
+      })) ?? committedV2Envelope;
     committedV2Envelope = await timePass("retireDeadFolderFacts",
       () => this.retireDeadFolderFactsBeforePlan({
         syncScope, committedV2Envelope, prepareV2MigrationCandidate,
@@ -17668,7 +17783,14 @@ export class SyncExecutor {
     committedV2Envelope = await timePass("deadFileAnchorCollisions",
       () => this.convergeDeadFileAnchorCollisionsBeforePlan({
         syncScope, committedV2Envelope, prepareV2MigrationCandidate,
-        localFolderScanComplete, includeFilePath: includeCanonicalFilePath,
+        localFolderScanComplete, localEntries: planningLocalEntries, includeFilePath: includeCanonicalFilePath,
+      })) ?? committedV2Envelope;
+    committedV2Envelope = await timePass("occupiedTargetMoveSelfHeal",
+      () => this.selectOccupiedTargetMoveSelfHealBeforePlan({
+        syncScope, committedV2Envelope, prepareV2MigrationCandidate,
+        localFolderScanComplete, localEntries: planningLocalEntries,
+        localFolders, skippedLarge, includeFilePath: includeCanonicalFilePath,
+        configDir,
       })) ?? committedV2Envelope;
     committedV2Envelope = await timePass("releasedFileAnchorPaths",
       () => this.convergeReleasedFileAnchorPathsBeforePlan({
@@ -17691,13 +17813,6 @@ export class SyncExecutor {
         localFolderScanComplete, includeFilePath: includeCanonicalFilePath,
         includeFolderPath: includeDerivedFolderPath,
         preserveFolderPath: preserveDerivedFolderPath, scopeExpansionActive,
-      })) ?? committedV2Envelope;
-    committedV2Envelope = await timePass("folderAnchorSpellings",
-      () => this.convergeFolderAnchorSpellings({
-        syncScope, committedV2Envelope, prepareV2MigrationCandidate,
-        localEntries: planningLocalEntries, localFolders,
-        localFolderScanComplete, includeFolderPath: includeDerivedFolderPath,
-        preserveFolderPath: preserveDerivedFolderPath,
       })) ?? committedV2Envelope;
     committedV2Envelope = await timePass("pathIdentityFolderSpellings",
       () => this.convergePathIdentityFolderSpellings({
@@ -18316,7 +18431,7 @@ public113MigrationInput: round.facts.public113MigrationInput, migrationSourceRem
         const normalizedEnvelope = await this.stepNormalizeEnvelopeFacts({
 syncScope: round.scope.syncScope!, committedV2Envelope: round.planning.committedV2Envelope, prepareV2MigrationCandidate: round.facts.prepareV2MigrationCandidate,
 reviewedAuthorization, planningLocalEntries: round.local.planningLocalEntries, localFolders: round.local.localFolders,
-localFolderScanComplete: round.local.localFolderScanComplete, protectedMutationRecoveryRecords: round.recovery.protectedMutationRecoveryRecords, communityPluginSyncPolicy: round.execution.communityPluginSyncPolicy!,
+localFolderScanComplete: round.local.localFolderScanComplete, skippedLarge, protectedMutationRecoveryRecords: round.recovery.protectedMutationRecoveryRecords, communityPluginSyncPolicy: round.execution.communityPluginSyncPolicy!,
 joinAuthorizationsByPluginId: round.planning.joinAuthorizationsByPluginId, configDir: round.planning.configDir, scopeExpansionPreparation,
           planningDetail,
         });
@@ -18607,6 +18722,8 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       automaticHandlingMetrics,
       communityPluginSyncPolicy,
     );
+    const occupiedTargetMovePairs =
+      this.prepareOccupiedTargetMoveSelfHealExecution(plan, run);
     const pendingPathIdentityFolderMovesBeforeRound = pathIdentityFolderMoveContinuationKeys(this.state);
 
     // B3a: persist the source→target meaning plus its initial member snapshot
@@ -18630,6 +18747,15 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     }
 
     await this.runSequentialPlanPhases(plan, result, callbacks, operationEpoch, automaticHandlingPolicy, run);
+
+    await this.runOccupiedTargetMoveSelfHealPairs({
+      plan,
+      result,
+      callbacks,
+      operationEpoch,
+      run,
+      pairs: occupiedTargetMovePairs,
+    });
 
     // Upload-direction downgrade guard: a local plugin version lower than the
     // remote one must not overwrite the cloud bundle automatically. Whole
@@ -18718,6 +18844,369 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     // throws keeps the previous memory instead.
     this.uploadConcurrencyMemory = run.uploadPolicy.limit;
     this.downloadConcurrencyMemory = run.downloadPolicy.limit;
+  }
+
+  /**
+   * Bind the selected occupied-target relations to this reviewed plan. Only a
+   * plan containing both the target upload and the source delete becomes a
+   * two-step settlement; a target that already holds the moved bytes stays on
+   * the verified single-delete lane, and any unexpected pair shape blocks the
+   * source delete instead of falling back to an independent cleanup.
+   */
+  private prepareOccupiedTargetMoveSelfHealExecution(
+    plan: SyncPlan,
+    run: ExecutionPhaseState,
+  ): OccupiedTargetMovePlanPair[] {
+    this.occupiedTargetMoveCleanupGates = new Map();
+    this.occupiedTargetMoveBlockedDeletes = new Set();
+    this.occupiedTargetMoveBlockedUploads = [];
+    this.occupiedTargetMoveVerifiedDeletes = new Map();
+    const bindings = this.occupiedTargetMoveSelfHealBindings.filter((binding) =>
+      this.state.localFileMoveHints.some((hint) =>
+        hint.remoteId === binding.source.remoteId
+        && sameSyncScope(hint.scope, binding.hint.scope)));
+    if (bindings.length === 0) return [];
+    const uploadsByPath = new Map<string, SyncPlanItem[]>();
+    const deletesByPath = new Map<string, SyncPlanItem[]>();
+    for (const item of plan.items) {
+      const map = item.type === SyncActionType.Upload
+        ? uploadsByPath
+        : item.type === SyncActionType.DeleteRemote
+          ? deletesByPath
+          : null;
+      if (!map) continue;
+      const key = normalizeRemotePathKey(item.path);
+      const rows = map.get(key) ?? [];
+      rows.push(item);
+      map.set(key, rows);
+    }
+    const pairs: OccupiedTargetMovePlanPair[] = [];
+    const removedUploads = new Set<SyncPlanItem>();
+    const removedDeletes = new Set<SyncPlanItem>();
+    const blockUploads = (rows: readonly SyncPlanItem[]): void => {
+      for (const row of rows) {
+        removedUploads.add(row);
+        if (!this.occupiedTargetMoveBlockedUploads.includes(row)) {
+          this.occupiedTargetMoveBlockedUploads.push(row);
+        }
+      }
+    };
+    for (const binding of bindings) {
+      const sourceKey = normalizeRemotePathKey(binding.hint.fromPath);
+      const targetKey = normalizeRemotePathKey(binding.hint.toPath);
+      const deleteRows = deletesByPath.get(sourceKey) ?? [];
+      const deleteItem = deleteRows.length === 1 ? deleteRows[0] : undefined;
+      const uploadRows = uploadsByPath.get(targetKey) ?? [];
+      const uploadItem = uploadRows.length === 1 ? uploadRows[0] : undefined;
+      if (deleteRows.length === 0) {
+        // A selected relation with a target upload but no source delete is not
+        // a complete pair; keep both sides out of the ordinary independent
+        // pools instead of letting B upload outside the transaction.
+        if (uploadRows.length > 0) blockUploads(uploadRows);
+        continue;
+      }
+      if (
+        !deleteItem
+        || !this.planItemMatchesOccupiedTargetMoveSource(deleteItem, binding)
+      ) {
+        this.occupiedTargetMoveBlockedDeletes.add(sourceKey);
+        if (uploadRows.length > 0) blockUploads(uploadRows);
+        continue;
+      }
+      if (uploadRows.length === 0) {
+        // The target already holds the moved bytes; cleanup must verify it by
+        // read-back before the source deletion is allowed.
+        this.occupiedTargetMoveCleanupGates.set(sourceKey, binding);
+        continue;
+      }
+      if (
+        !uploadItem
+        || !this.planItemMatchesOccupiedTargetMoveTarget(uploadItem, binding)
+      ) {
+        this.occupiedTargetMoveBlockedDeletes.add(sourceKey);
+        blockUploads(uploadRows);
+        continue;
+      }
+      pairs.push({ binding, uploadItem, deleteItem });
+      removedUploads.add(uploadItem);
+      removedDeletes.add(deleteItem);
+    }
+    if (removedUploads.size > 0) {
+      run.smallUploads = run.smallUploads.filter(
+        (item) => !removedUploads.has(item),
+      );
+      run.largeUploads = run.largeUploads.filter(
+        (item) => !removedUploads.has(item),
+      );
+    }
+    if (removedDeletes.size > 0) {
+      run.cleanupItems = run.cleanupItems.filter(
+        (item) => !removedDeletes.has(item),
+      );
+    }
+    return pairs;
+  }
+
+  private planItemMatchesOccupiedTargetMoveSource(
+    item: Readonly<SyncPlanItem>,
+    binding: Readonly<OccupiedTargetMoveSelfHealBindingV2>,
+  ): boolean {
+    if (
+      item.type !== SyncActionType.DeleteRemote
+      || item.requiresConfirmation
+      || !item.remote
+      || item.remote.driveId !== binding.source.remoteId
+      || item.remote.eTag !== binding.source.eTag
+      || item.remote.size !== binding.source.size
+    ) return false;
+    const hash = item.remote.sha256Hash?.toLowerCase();
+    if (hash && hash !== binding.source.contentHash.toLowerCase()) return false;
+    return normalizeRemotePathKey(item.path)
+      === normalizeRemotePathKey(binding.hint.fromPath);
+  }
+
+  private planItemMatchesOccupiedTargetMoveTarget(
+    item: Readonly<SyncPlanItem>,
+    binding: Readonly<OccupiedTargetMoveSelfHealBindingV2>,
+  ): boolean {
+    if (
+      item.type !== SyncActionType.Upload
+      || item.requiresConfirmation
+      || !item.local
+      || item.local.hash !== binding.localTarget.hash
+      || item.local.size !== binding.localTarget.size
+      || !item.remote
+      || item.remote.driveId !== binding.target.remoteId
+      || item.remote.eTag !== binding.target.eTag
+      || item.remote.size !== binding.target.size
+    ) return false;
+    const hash = item.remote.sha256Hash?.toLowerCase();
+    if (hash && hash !== binding.target.contentHash.toLowerCase()) return false;
+    return normalizeRemotePathKey(item.path)
+      === normalizeRemotePathKey(binding.hint.toPath);
+  }
+
+  /**
+   * Execute the reviewed target-upload/source-delete pairs as one recoverable
+   * settlement each. A failure leaves the durable record (and the relation
+   * hint) for the next round's recovery; an unstarted settlement whose local
+   * bytes changed is abandoned so the next plan can use the new bytes.
+   */
+  private async runOccupiedTargetMoveSelfHealPairs(args: {
+    plan: SyncPlan;
+    result: SyncResult;
+    callbacks: SyncCallbacks;
+    operationEpoch: number;
+    run: ExecutionPhaseState;
+    pairs: readonly OccupiedTargetMovePlanPair[];
+  }): Promise<void> {
+    const { plan, result, callbacks, operationEpoch, run, pairs } = args;
+    for (const pair of pairs) {
+      if (!this.canContinue(operationEpoch, result)) return;
+      let uploadCounted = false;
+      let deleteCounted = false;
+      let aborted = false;
+      let failure: unknown;
+      try {
+        const scope = plan.scope ?? this.activeSyncScope;
+        if (
+          !scope
+          || !plan.canonicalIdentity
+          || !sameSyncScope(plan.canonicalIdentity.scope, scope)
+        ) {
+          throw new Error("Occupied-target move plan identity is incomplete");
+        }
+        const uploadIntent = this.createMutationIntent(pair.uploadItem, scope);
+        const deleteIntent = this.createMutationIntent(pair.deleteItem, scope);
+        if (uploadIntent.version !== 1 || deleteIntent.version !== 1) {
+          throw new Error("Occupied-target move actions are not file mutations");
+        }
+        const createdAt = Date.now();
+        const outerIntent: MutationIntentV1 = {
+          version: 1,
+          operationId: `${createdAt}-${++this.mutationSequence}-occupiedTargetMove`,
+          planRevision: this.state.planReviewRevision,
+          scope: { ...scope },
+          action: "upload",
+          path: pair.uploadItem.path,
+          sourcePath: pair.deleteItem.path,
+          expectedLocal: uploadIntent.expectedLocal,
+          expectedRemote: uploadIntent.expectedRemote,
+          createdAt,
+        };
+        const settlement: OccupiedTargetMoveSettlementV2 = {
+          version: 2,
+          kind: "occupied-target-move",
+          scope: { ...scope },
+          planRevision: outerIntent.planRevision,
+          canonicalIdentity: structuredClone(plan.canonicalIdentity),
+          sourcePath: pair.deleteItem.path,
+          targetPath: pair.uploadItem.path,
+          steps: [
+            { intent: uploadIntent, receipt: null },
+            { intent: deleteIntent, receipt: null },
+          ],
+        };
+        const entry: MutationLedgerEntryV1 = {
+          intent: outerIntent,
+          receipt: null,
+          manualResolution: settlement,
+        };
+        await this.state.beginOccupiedTargetMoveSettlement(entry);
+        const outcome = await this.resumeOccupiedTargetMoveSettlement({
+          record: entry,
+          operationEpoch,
+          allowExternalMutation: true,
+          onStepReceipt: (stepIndex) => {
+            if (stepIndex === 0) {
+              uploadCounted = true;
+              result.uploaded++;
+              run.metrics.uploadBytes += pair.uploadItem.local?.size ?? 0;
+              callbacks.onFileComplete?.(
+                pair.uploadItem.path,
+                pair.uploadItem.type,
+                true,
+                undefined,
+                pair.uploadItem.local?.size,
+              );
+            } else {
+              deleteCounted = true;
+              result.deleted++;
+              callbacks.onFileComplete?.(
+                pair.deleteItem.path,
+                pair.deleteItem.type,
+                true,
+                undefined,
+                pair.deleteItem.remote?.size,
+              );
+            }
+          },
+        });
+        aborted = outcome === "aborted";
+      } catch (error) {
+        if (this.cancelled || isAuthFailure(error)) throw error;
+        failure = error;
+      }
+      if (failure !== undefined) {
+        this.reportOccupiedTargetMovePairFailure({
+          pair,
+          uploadCounted,
+          deleteCounted,
+          error: failure,
+          result,
+          callbacks,
+          run,
+        });
+      } else if (aborted) {
+        const reason = this.t("syncView.fileStatus.deferred");
+        noteResumableDeferral(result, pair.uploadItem.path);
+        callbacks.onFileComplete?.(
+          pair.uploadItem.path,
+          pair.uploadItem.type,
+          false,
+          reason,
+          pair.uploadItem.local?.size,
+        );
+        callbacks.onFileComplete?.(
+          pair.deleteItem.path,
+          pair.deleteItem.type,
+          false,
+          reason,
+          pair.deleteItem.remote?.size,
+        );
+      }
+      for (const item of [pair.uploadItem, pair.deleteItem]) {
+        run.settled++;
+        this.progressStore?.setProgress(
+          run.settled,
+          run.total,
+          item.path,
+          item.type,
+        );
+        callbacks.onProgress?.(run.settled, run.total, item.path);
+      }
+    }
+    for (const blockedUpload of this.occupiedTargetMoveBlockedUploads) {
+      if (!this.canContinue(operationEpoch, result)) break;
+      await this.reportOccupiedTargetMoveItemGated({
+        item: blockedUpload,
+        reason: this.t("syncView.fileStatus.deferred"),
+        logMessage: "occupied-target move paired upload blocked",
+        result,
+        callbacks,
+        run,
+      });
+    }
+  }
+
+  private reportOccupiedTargetMovePairFailure(args: {
+    pair: OccupiedTargetMovePlanPair;
+    uploadCounted: boolean;
+    deleteCounted: boolean;
+    error: unknown;
+    result: SyncResult;
+    callbacks: SyncCallbacks;
+    run: ExecutionPhaseState;
+  }): void {
+    const {
+      pair,
+      uploadCounted,
+      deleteCounted,
+      error,
+      result,
+      callbacks,
+      run,
+    } = args;
+    const failedItem = !uploadCounted
+      ? pair.uploadItem
+      : !deleteCounted
+        ? pair.deleteItem
+        : pair.uploadItem;
+    const reason = this.failureReason(error, failedItem.path);
+    result.errors++;
+    if (isNetworkClassFailure(error)) {
+      result.networkFailureErrors = (result.networkFailureErrors ?? 0) + 1;
+    }
+    const fileSize = failedItem.local?.size ?? failedItem.remote?.size;
+    const errorFact = fileErrorFactFromError(error);
+    run.pendingIssues.push({
+      path: failedItem.path,
+      actionType: failedItem.type,
+      reason,
+      updatedAt: Date.now(),
+      fileSize,
+      localHash: failedItem.local?.hash,
+      remoteETag: failedItem.remote?.eTag,
+      consecutiveFailures: 1,
+      ...(errorFact ? { error: errorFact } : {}),
+    });
+    callbacks.onFileComplete?.(
+      failedItem.path,
+      failedItem.type,
+      false,
+      reason,
+      fileSize,
+      undefined,
+      errorFact,
+    );
+    if (!uploadCounted) {
+      callbacks.onFileComplete?.(
+        pair.deleteItem.path,
+        pair.deleteItem.type,
+        false,
+        reason,
+        pair.deleteItem.remote?.size,
+      );
+    }
+    this.diag?.error(
+      "execute",
+      `occupied-target move settlement failed — ${failedItem.path}: ${describeError(error)}`,
+      {
+        uploadCounted,
+        deleteCounted,
+        ...errorDiagData(error),
+      },
+    );
   }
 
   /** 建态 — build the shared per-run execution state: the pool partitioning,
@@ -20514,6 +21003,156 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     return preparedCommunityPluginDownloads;
   }
 
+  /**
+   * A selected A→B relation can reach cleanup without a two-step settlement
+   * only when no target upload was planned (the target already held the moved
+   * bytes) or when the reviewed plan shape changed. This pre-pass read-back
+   * verifies the target before the ordinary delete, and removes any delete it
+   * cannot prove. The retained hint therefore never authorizes an unverified
+   * source release.
+   */
+  private async gateOccupiedTargetMoveCleanupDeletes(args: {
+    result: SyncResult;
+    callbacks: SyncCallbacks;
+    operationEpoch: number;
+    run: ExecutionPhaseState;
+  }): Promise<void> {
+    const { result, callbacks, operationEpoch, run } = args;
+    if (
+      this.occupiedTargetMoveCleanupGates.size === 0
+      && this.occupiedTargetMoveBlockedDeletes.size === 0
+    ) return;
+    if (!this.canContinue(operationEpoch, result)) return;
+    const kept: SyncPlanItem[] = [];
+    for (const item of run.cleanupItems) {
+      if (item.type !== SyncActionType.DeleteRemote) {
+        kept.push(item);
+        continue;
+      }
+      const key = normalizeRemotePathKey(item.path);
+      const binding = this.occupiedTargetMoveCleanupGates.get(key);
+      if (this.occupiedTargetMoveBlockedDeletes.has(key)) {
+        await this.reportOccupiedTargetMoveItemGated({
+          item,
+          reason: this.t("syncView.fileStatus.deferred"),
+          result,
+          callbacks,
+          run,
+        });
+        continue;
+      }
+      if (!binding) {
+        kept.push(item);
+        continue;
+      }
+      let verified = false;
+      let verificationError: unknown;
+      try {
+        verified = await this.verifyOccupiedTargetMoveUnpairedDelete(binding);
+      } catch (error) {
+        verificationError = error;
+      }
+      if (verified) {
+        this.occupiedTargetMoveVerifiedDeletes.set(key, binding.source.remoteId);
+        kept.push(item);
+      } else {
+        await this.reportOccupiedTargetMoveItemGated({
+          item,
+          reason: verificationError
+            ? this.failureReason(verificationError, item.path)
+            : this.t("syncView.fileStatus.deferred"),
+          error: verificationError,
+          result,
+          callbacks,
+          run,
+        });
+      }
+    }
+    run.cleanupItems = kept;
+  }
+
+  private async verifyOccupiedTargetMoveUnpairedDelete(
+    binding: Readonly<OccupiedTargetMoveSelfHealBindingV2>,
+  ): Promise<boolean> {
+    if (
+      binding.target.contentHash.toLowerCase()
+      !== binding.localTarget.hash.toLowerCase()
+    ) return false;
+    const local = await this.inspectLocalPath(binding.localTarget.path);
+    if (
+      !local
+      || local.status !== "present"
+      || !local.entry
+      || local.entry.hash !== binding.localTarget.hash
+      || local.entry.size !== binding.localTarget.size
+    ) return false;
+    const remote = await this.inspectRemotePath(binding.target.path);
+    if (
+      !remote
+      || remote.driveId !== binding.target.remoteId
+      || remote.eTag !== binding.target.eTag
+      || remote.size !== binding.target.size
+    ) return false;
+    return await this.remoteMatchesTarget(
+      remote,
+      { hash: binding.localTarget.hash, size: binding.localTarget.size },
+      true,
+    );
+  }
+
+  private async reportOccupiedTargetMoveItemGated(args: {
+    item: SyncPlanItem;
+    reason: string;
+    error?: unknown;
+    logMessage?: string;
+    result: SyncResult;
+    callbacks: SyncCallbacks;
+    run: ExecutionPhaseState;
+  }): Promise<void> {
+    const { item, reason, error, logMessage, result, callbacks, run } = args;
+    result.errors++;
+    const fileSize = item.local?.size ?? item.remote?.size;
+    const errorFact = error === undefined
+      ? undefined
+      : fileErrorFactFromError(error);
+    run.pendingIssues.push({
+      path: item.path,
+      actionType: item.type,
+      reason,
+      updatedAt: Date.now(),
+      fileSize,
+      localHash: item.local?.hash,
+      remoteETag: item.remote?.eTag,
+      consecutiveFailures: 1,
+      ...(errorFact ? { error: errorFact } : {}),
+    });
+    callbacks.onFileComplete?.(
+      item.path,
+      item.type,
+      false,
+      reason,
+      fileSize,
+      undefined,
+      errorFact,
+    );
+    this.diag?.warn(
+      "execute",
+      `${logMessage ?? "target-verified source delete deferred"} — ${item.path}`,
+      {
+        reason,
+        ...(error === undefined ? {} : errorDiagData(error)),
+      },
+    );
+    run.settled++;
+    this.progressStore?.setProgress(
+      run.settled,
+      run.total,
+      item.path,
+      item.type,
+    );
+    callbacks.onProgress?.(run.settled, run.total, item.path);
+  }
+
   /** Step 4 — the file-delete cleanup waves: each wave pre-writes every
    *  member's mutation intent in one device-local commit, runs the DELETEs
    *  with bounded network concurrency, then publishes one shared checkpoint
@@ -20526,6 +21165,12 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     automaticHandlingPolicy: Readonly<AutomaticHandlingPolicy>,
     run: ExecutionPhaseState,
   ): Promise<void> {
+    await this.gateOccupiedTargetMoveCleanupDeletes({
+      result,
+      callbacks,
+      operationEpoch,
+      run,
+    });
     // Step 4 — cleanup (file deletes) after all uploads/downloads. A wave
     // pre-writes every member's mutation intent in one device-local commit,
     // runs the DELETEs with bounded network concurrency, then publishes one
@@ -22699,6 +23344,14 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     ) {
       checkpoint.fileMoveHintRemovals = [item.remote.driveId];
     }
+    if (item.type === SyncActionType.DeleteRemote) {
+      const retainedRelation = this.occupiedTargetMoveVerifiedDeletes.get(
+        normalizeRemotePathKey(item.path),
+      );
+      if (retainedRelation) {
+        checkpoint.fileMoveHintRemovals = [retainedRelation];
+      }
+    }
     if (itemResult.contentAlignedFromRemote) {
       checkpoint.contentAlignedFromRemote = true;
     }
@@ -23421,6 +24074,411 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     await this.state.commitManualMutationResolutionCheckpoint(
       record.intent.operationId,
     );
+  }
+
+  /**
+   * Continue one automatic occupied-target move settlement. Step 0 uploads
+   * the moved bytes to the live target and requires a byte read-back of that
+   * target; step 1 first re-verifies the same target version and only then
+   * deletes the old cloud object at the source path. Missing steps resume from
+   * their durable receipts; a response-lost write is proven by the same
+   * read-back, never by retrying blindly. The shared envelope advances once,
+   * through the combined checkpoint after both receipts exist.
+   */
+  private async resumeOccupiedTargetMoveSettlement(args: {
+    record: Readonly<MutationLedgerEntryV1>;
+    operationEpoch: number | undefined;
+    allowExternalMutation: boolean;
+    onExternalMutation?: () => void;
+    onStepReceipt?: (stepIndex: 0 | 1) => void;
+  }): Promise<"settled" | "aborted"> {
+    const {
+      record,
+      operationEpoch,
+      allowExternalMutation,
+      onExternalMutation,
+      onStepReceipt,
+    } = args;
+    const settlement = record.manualResolution;
+    if (
+      !settlement
+      || settlement.version !== 2
+      || settlement.kind !== "occupied-target-move"
+      || isFolderMutationIntent(record.intent)
+    ) {
+      throw new Error(
+        `Occupied-target move settlement is unavailable: ${record.intent.operationId}`,
+      );
+    }
+    if (operationEpoch !== undefined && !this.canContinue(operationEpoch)) {
+      throw new Error(
+        `Occupied-target move was cancelled: ${record.intent.operationId}`,
+      );
+    }
+    let uploadReceipt = settlement.steps[0].receipt;
+    for (const stepIndex of [0, 1] as const) {
+      const step = settlement.steps[stepIndex];
+      if (step.receipt) continue;
+      if (!allowExternalMutation || operationEpoch === undefined) {
+        throw new Error(
+          `Occupied-target move waits for its authorized continuation: ${record.intent.operationId}`,
+        );
+      }
+      if (!this.canContinue(operationEpoch)) {
+        throw new Error(
+          `Occupied-target move was cancelled: ${record.intent.operationId}`,
+        );
+      }
+      if (stepIndex === 0) {
+        const uploadIntent = step.intent;
+        if (
+          uploadIntent.version !== 1
+          || uploadIntent.action !== "upload"
+          || !uploadIntent.expectedLocal.exists
+          || !uploadIntent.expectedRemote.exists
+        ) {
+          throw new Error(
+            `Occupied-target move upload evidence is invalid: ${record.intent.operationId}`,
+          );
+        }
+        const targetExpectation = uploadIntent.expectedLocal;
+        const oldRemote = uploadIntent.expectedRemote;
+        const [localTarget, remoteTarget] = await Promise.all([
+          this.inspectLocalPath(uploadIntent.path),
+          this.inspectRemotePath(uploadIntent.path),
+        ]);
+        const verifiedTarget = remoteTarget
+          ? await this.verifyOccupiedTargetMoveRemote({
+              remote: remoteTarget,
+              targetRemoteId: oldRemote.driveId,
+              targetHash: targetExpectation.hash,
+              targetSize: targetExpectation.size,
+            })
+          : null;
+        if (verifiedTarget) {
+          if (!localTarget || localTarget.status !== "present") {
+            throw new Error(
+              `Occupied-target move target is missing locally: ${uploadIntent.path}`,
+            );
+          }
+          const receipt = this.buildOccupiedTargetMoveUploadReceipt(
+            uploadIntent,
+            verifiedTarget,
+          );
+          await this.state.recordOccupiedTargetMoveStepReceipt(
+            record.intent.operationId,
+            0,
+            receipt,
+          );
+          uploadReceipt = receipt;
+          onStepReceipt?.(0);
+          continue;
+        }
+        const remoteIsOldBaseline = Boolean(
+          remoteTarget
+          && remoteTarget.driveId === oldRemote.driveId
+          && remoteTarget.eTag === oldRemote.eTag,
+        );
+        const localMatchesExpected = Boolean(
+          localTarget
+          && localTarget.status === "present"
+          && localTarget.entry
+          && localTarget.entry.hash === targetExpectation.hash
+          && localTarget.entry.size === targetExpectation.size,
+        );
+        if (remoteIsOldBaseline && !localMatchesExpected) {
+          await this.state.abandonUnstartedOccupiedTargetMoveSettlement(
+            record.intent.operationId,
+          );
+          return "aborted";
+        }
+        if (!remoteIsOldBaseline) {
+          throw new Error(
+            `Occupied-target move target changed before upload: ${uploadIntent.path}`,
+          );
+        }
+        try {
+          onExternalMutation?.();
+          await this.executeManualMutationIntentWithCanonicalExecutor(
+            uploadIntent,
+            operationEpoch,
+          );
+        } catch (error) {
+          // The PUT may have landed even though its response was lost. Only a
+          // byte read-back of the intended target version authorizes continuing.
+          let recoveredTarget: RemoteFileEntry | null = null;
+          try {
+            const current = await this.inspectRemotePath(uploadIntent.path);
+            if (current) {
+              recoveredTarget = await this.verifyOccupiedTargetMoveRemote({
+                remote: current,
+                targetRemoteId: oldRemote.driveId,
+                targetHash: targetExpectation.hash,
+                targetSize: targetExpectation.size,
+              });
+            }
+          } catch {
+            recoveredTarget = null;
+          }
+          if (!recoveredTarget) {
+            try {
+              const [localNow, remoteNow] = await Promise.all([
+                this.inspectLocalPath(uploadIntent.path),
+                this.inspectRemotePath(uploadIntent.path),
+              ]);
+              const uploadDidNotLand = Boolean(
+                remoteNow
+                && remoteNow.driveId === oldRemote.driveId
+                && remoteNow.eTag === oldRemote.eTag,
+              );
+              const localChanged = Boolean(
+                !localNow
+                || localNow.status !== "present"
+                || !localNow.entry
+                || localNow.entry.hash !== targetExpectation.hash
+                || localNow.entry.size !== targetExpectation.size,
+              );
+              if (uploadDidNotLand && localChanged) {
+                await this.state.abandonUnstartedOccupiedTargetMoveSettlement(
+                  record.intent.operationId,
+                );
+                return "aborted";
+              }
+            } catch {
+              // Preserve the original upload failure below.
+            }
+            throw error;
+          }
+          const receipt = this.buildOccupiedTargetMoveUploadReceipt(
+            uploadIntent,
+            recoveredTarget,
+          );
+          await this.state.recordOccupiedTargetMoveStepReceipt(
+            record.intent.operationId,
+            0,
+            receipt,
+          );
+          uploadReceipt = receipt;
+          onStepReceipt?.(0);
+          continue;
+        }
+        const current = await this.inspectRemotePath(uploadIntent.path);
+        const verified = current
+          ? await this.verifyOccupiedTargetMoveRemote({
+              remote: current,
+              targetRemoteId: oldRemote.driveId,
+              targetHash: targetExpectation.hash,
+              targetSize: targetExpectation.size,
+            })
+          : null;
+        if (!verified) {
+          throw new Error(
+            `Occupied-target move target read-back failed: ${uploadIntent.path}`,
+          );
+        }
+        const receipt = this.buildOccupiedTargetMoveUploadReceipt(
+          uploadIntent,
+          verified,
+        );
+        await this.state.recordOccupiedTargetMoveStepReceipt(
+          record.intent.operationId,
+          0,
+          receipt,
+        );
+        uploadReceipt = receipt;
+        onStepReceipt?.(0);
+        continue;
+      }
+      const deleteIntent = step.intent;
+      if (
+        deleteIntent.version !== 1
+        || deleteIntent.action !== "deleteRemote"
+        || !deleteIntent.expectedRemote.exists
+      ) {
+        throw new Error(
+          `Occupied-target move delete evidence is invalid: ${record.intent.operationId}`,
+        );
+      }
+      if (!uploadReceipt) {
+        throw new Error(
+          `Occupied-target move upload receipt is missing: ${record.intent.operationId}`,
+        );
+      }
+      await this.assertOccupiedTargetMoveTargetStillVerified(
+        settlement.targetPath,
+        uploadReceipt,
+      );
+      const sourceRemote = deleteIntent.expectedRemote;
+      let deleteCheckpoint = await this.recoverOccupiedTargetMoveDeleteCheckpoint(
+        deleteIntent.path,
+        sourceRemote.driveId,
+      );
+      if (deleteCheckpoint) {
+        await this.noteCloudDeletionLedger({
+          remoteId: sourceRemote.driveId,
+          path: deleteIntent.path,
+          kind: "file",
+        });
+      } else {
+        try {
+          onExternalMutation?.();
+          deleteCheckpoint =
+            await this.executeManualMutationIntentWithCanonicalExecutor(
+              deleteIntent,
+              operationEpoch,
+            );
+        } catch (error) {
+          let recovered: MutationCheckpointV1 | null = null;
+          try {
+            recovered = await this.recoverOccupiedTargetMoveDeleteCheckpoint(
+              deleteIntent.path,
+              sourceRemote.driveId,
+            );
+          } catch {
+            recovered = null;
+          }
+          if (!recovered) throw error;
+          await this.noteCloudDeletionLedger({
+            remoteId: sourceRemote.driveId,
+            path: deleteIntent.path,
+            kind: "file",
+          });
+          deleteCheckpoint = recovered;
+        }
+      }
+      const receipt: MutationReceiptV1 = {
+        version: 1,
+        operationId: deleteIntent.operationId,
+        completedAt: Date.now(),
+        checkpoint: deleteCheckpoint,
+      };
+      await this.state.recordOccupiedTargetMoveStepReceipt(
+        record.intent.operationId,
+        1,
+        receipt,
+      );
+      onStepReceipt?.(1);
+    }
+    if (operationEpoch !== undefined && !this.canContinue(operationEpoch)) {
+      throw new Error(
+        `Occupied-target move checkpoint waits after cancellation: ${record.intent.operationId}`,
+      );
+    }
+    await this.state.commitOccupiedTargetMoveSettlementCheckpoint(
+      record.intent.operationId,
+    );
+    return "settled";
+  }
+
+  private async verifyOccupiedTargetMoveRemote(args: {
+    remote: RemoteFileEntry;
+    targetRemoteId: string;
+    targetHash: string;
+    targetSize: number;
+    expectedEtag?: string;
+  }): Promise<RemoteFileEntry | null> {
+    const {
+      remote,
+      targetRemoteId,
+      targetHash,
+      targetSize,
+      expectedEtag,
+    } = args;
+    if (
+      remote.driveId !== targetRemoteId
+      || remote.size !== targetSize
+      || !remote.eTag
+      || (expectedEtag !== undefined && remote.eTag !== expectedEtag)
+    ) return null;
+    if (!await this.remoteMatchesTarget(
+      remote,
+      { hash: targetHash, size: targetSize },
+      true,
+    )) return null;
+    return remote;
+  }
+
+  private buildOccupiedTargetMoveUploadReceipt(
+    intent: MutationIntentV1,
+    verified: RemoteFileEntry,
+  ): MutationReceiptV1 {
+    if (!intent.expectedLocal.exists) {
+      throw new Error(
+        `Occupied-target move upload intent has no local target: ${intent.path}`,
+      );
+    }
+    const checkpoint = emptyMutationCheckpoint();
+    checkpoint.baseUpserts.push({
+      path: intent.path,
+      hash: intent.expectedLocal.hash,
+      size: intent.expectedLocal.size,
+      eTag: verified.eTag,
+    });
+    checkpoint.remoteUpserts.push({
+      ...verified,
+      path: intent.path,
+      parentId: this.requireKnownRemoteParentId(
+        intent.path,
+        verified.parentId,
+      ),
+      sha256Hash: intent.expectedLocal.hash,
+    });
+    return {
+      version: 1,
+      operationId: intent.operationId,
+      completedAt: Date.now(),
+      checkpoint,
+    };
+  }
+
+  private async assertOccupiedTargetMoveTargetStillVerified(
+    targetPath: string,
+    uploadReceipt: Readonly<MutationReceiptV1>,
+  ): Promise<void> {
+    const targetBase = uploadReceipt.checkpoint.baseUpserts[0];
+    const targetRemote = uploadReceipt.checkpoint.remoteUpserts[0];
+    if (!targetBase || !targetRemote) {
+      throw new Error(
+        `Occupied-target move upload receipt is incomplete: ${targetPath}`,
+      );
+    }
+    const [localTarget, remote] = await Promise.all([
+      this.inspectLocalPath(targetPath),
+      this.inspectRemotePath(targetPath),
+    ]);
+    if (!localTarget || localTarget.status !== "present") {
+      throw new Error(
+        `Occupied-target move target is missing locally before source delete: ${targetPath}`,
+      );
+    }
+    const verified = remote
+      ? await this.verifyOccupiedTargetMoveRemote({
+          remote,
+          targetRemoteId: targetRemote.driveId,
+          targetHash: targetBase.hash,
+          targetSize: targetBase.size,
+          expectedEtag: targetRemote.eTag,
+        })
+      : null;
+    if (!verified) {
+      throw new Error(
+        `Occupied-target move target changed before source delete: ${targetPath}`,
+      );
+    }
+  }
+
+  private async recoverOccupiedTargetMoveDeleteCheckpoint(
+    sourcePath: string,
+    sourceRemoteId: string,
+  ): Promise<MutationCheckpointV1 | null> {
+    if (await this.inspectRemotePath(sourcePath)) return null;
+    if (await this.provider.getDriveItemMetadataById(sourceRemoteId) !== null) {
+      return null;
+    }
+    const checkpoint = emptyMutationCheckpoint();
+    checkpoint.baseRemovals.push(sourcePath);
+    checkpoint.remoteDeletes.push(sourcePath);
+    return checkpoint;
   }
 
 
@@ -24429,11 +25487,15 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     // replays or blocks the record. It performs no Vault or Graph mutation,
     // so it also runs during reset observation-only rounds.
     try {
-      if (await this.trySettleReplacedIdentityUpload(
-        persistedRecord,
-        record,
-        operationEpoch,
-      )) {
+      if (
+        !(record.manualResolution?.version === 2
+          && record.manualResolution.kind === "occupied-target-move")
+        && await this.trySettleReplacedIdentityUpload(
+          persistedRecord,
+          record,
+          operationEpoch,
+        )
+      ) {
         settled++;
         return accumulators();
       }
@@ -24459,6 +25521,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     if (isAutomaticMerge && mergeRecovery) mergeRecovery.records++;
     const manualResolution = await this.settlePersistedManualMutationResolution({
       record,
+      result,
       observationOnly,
       operationEpoch,
       currentFootprint,
@@ -24624,7 +25687,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
    *  moved verbatim; every exit hands the caller the accumulator state. */
   private async settlePersistedManualMutationResolution(args: SettlePersistedManualMutationResolutionArgs): Promise<SettlePersistedManualMutationResolutionOutcome> {
     const {
-      record, observationOnly, operationEpoch, currentFootprint, blocked,
+      record, result, observationOnly, operationEpoch, currentFootprint, blocked,
       blockedRecords, hierarchyRefreshedForRecovery,
       reflectedCheckpointRetirementCommitSeq, applied, notApplied,
       receiptCommitted, quarantined,
@@ -24654,7 +25717,22 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       }
       if (record.manualResolution.version === 2) {
         try {
-          if (record.manualResolution.kind === "file-consolidation") {
+          if (record.manualResolution.kind === "occupied-target-move") {
+            await this.resumeOccupiedTargetMoveSettlement({
+              record,
+              operationEpoch,
+              allowExternalMutation: operationEpoch !== undefined,
+              onExternalMutation: () => { externalMutations++; },
+              onStepReceipt: (stepIndex) => {
+                if (!result) return;
+                if (stepIndex === 0) result.uploaded++;
+                else result.deleted++;
+              },
+            });
+            settled += 1;
+          } else if (
+            record.manualResolution.kind === "file-consolidation"
+          ) {
             await this.resumeFileConsolidationSettlement(
               record,
               operationEpoch,
@@ -26094,7 +27172,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
     if (this.blockedUploadEvidenceDigests.get(intent.operationId)
       === evidence.digest) return;
     this.blockedUploadEvidenceDigests.set(intent.operationId, evidence.digest);
-    // warn 级：诊断报告的「近期异常日志」默认收 warn，不需要用户先开诊断日志。
+    // warn 级：诊断报告的「近期异常日志」默认收 warn（诊断日志始终开启）。
     this.diag?.warn("state", evidence.headline, evidence.payload);
   }
 

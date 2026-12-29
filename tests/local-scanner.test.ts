@@ -1912,24 +1912,84 @@ describe("LocalScanner.resolveLocalScopeMark", () => {
     ).toBeNull();
   });
 
-  it("keeps EasySync's own bundle exempt from a low size ceiling", () => {
+  it("keeps EasySync, plugin and managed config paths exempt from a low size ceiling", () => {
     const scanner = makeScopeScanner();
 
     for (const path of [
       ".obsidian/plugins/easy-sync/main.js",
       ".obsidian/plugins/easy-sync/manifest.json",
       ".obsidian/plugins/easy-sync/styles.css",
+      ".obsidian/plugins/resojot/main.js",
+      ".obsidian/plugins/resojot/manifest.json",
+      ".obsidian/plugins/resojot/styles.css",
+      ".obsidian/plugins/resojot/data.json",
+      ".obsidian/app.json",
+      ".obsidian/bookmarks.json",
+      ".obsidian/themes/theme.css",
+      ".obsidian/snippets/snippet.js",
     ]) {
       expect(scanner.resolveLocalScopeMark(path, { folder: false, size: 5000 }))
         .toBeNull();
     }
-    // An ordinary file in the same area still carries the badge.
+    // Ordinary content still carries the badge.
     expect(
-      scanner.resolveLocalScopeMark(".obsidian/plugins/other/main.js", {
+      scanner.resolveLocalScopeMark("Notes/big.bin", {
         folder: false,
         size: 5000,
       }),
     ).toBe("oversized-file");
+  });
+
+  it("exempts selected plugin code/data and managed config from the size gate", async () => {
+    const { scanner } = makeScanner(true, true);
+    scanner.setConfig({ maxFileSize: 1 });
+
+    const result = await scanner.scanAll();
+    expect(result.skippedLarge).toEqual([]);
+    expect(result.entries.map((entry) => entry.path)).toEqual(
+      expect.arrayContaining([
+        ".obsidian/plugins/example-plugin/main.js",
+        ".obsidian/plugins/example-plugin/data.json",
+      ]),
+    );
+    await expect(
+      scanner.inspectFile(".obsidian/plugins/example-plugin/main.js"),
+    ).resolves.toMatchObject({ status: "present" });
+
+    const adapter = {
+      stat: vi.fn(async () => ({ size: 5000, mtime: 1 })),
+      readBinary: vi.fn(async () => content),
+    };
+    const configScanner = new LocalScanner({
+      configDir: ".obsidian",
+      adapter,
+      getFiles: vi.fn(() => []),
+    } as unknown as Vault, {
+      excludePaths: [],
+      includePaths: [".obsidian/app.json", ".obsidian/themes/", ".obsidian/snippets/"],
+      maxFileSize: 1000,
+      includePluginCode: false,
+      includePluginData: false,
+    });
+    for (const path of [
+      ".obsidian/app.json",
+      ".obsidian/themes/theme.css",
+      ".obsidian/snippets/snippet.js",
+    ]) {
+      await expect(configScanner.inspectFile(path)).resolves.toMatchObject({
+        status: "present",
+      });
+    }
+
+    // Exemption never widens scope: deselecting plugin code still excludes it.
+    const { scanner: deselected } = makeScanner(false, false);
+    deselected.setConfig({ maxFileSize: 1 });
+    const deselectedResult = await deselected.scanAll();
+    expect(deselectedResult.entries.map((entry) => entry.path))
+      .not.toContain(".obsidian/plugins/example-plugin/main.js");
+    await expect(
+      deselected.inspectFile(".obsidian/plugins/example-plugin/main.js"),
+    ).resolves.toEqual({ status: "uncertain", reason: "excluded" });
   });
 
   it("follows the live config after a settings change", () => {

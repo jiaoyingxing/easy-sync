@@ -511,9 +511,9 @@ export class OneDriveClient implements LanRuntimeCarrierPort {
    * yet, or sending the receiver to the cloud.
    */
   private readonly inFlightUploads = new Map<string, Set<Promise<void>>>();
-  /** S4 runtime gate. Product default on (2026-11-24); main.ts pushes the
-   *  persisted value before any sync, and no source/provider means no attempt
-   *  regardless of this flag. */
+  /** S4 runtime gate. Product default off for fresh installs (2026-12-29;
+   *  existing installs keep saved/legacy value); main.ts pushes the persisted
+   *  value before sync; no source/provider means no attempt regardless. */
   private lanAccelerationEnabled = DEFAULT_LAN_ACCELERATION_ENABLED;
   private lanAccelerationThresholdBytes = lanAccelerationThresholdBytes(8);
   private lanDiagnostics: LanDiagnostics | null = null;
@@ -676,25 +676,6 @@ export class OneDriveClient implements LanRuntimeCarrierPort {
     if (provider === null) {
       this.lanContentSource = null;
     }
-  }
-
-  /**
-   * Start a background acquisition early.
-   *
-   * The sync entry calls this before planning so the handshake overlaps the
-   * scan instead of starting once a download is already blocked on it. It is
-   * a hint only: no source, no wait and no cloud-call change happens here.
-   *
-   * `expectDownloads` is the caller's honest expectation: on the first round
-   * of a device that has never downloaded anything, prewarming would write a
-   * cloud request that no peer answers. Devices that only upload stay silent
-   * and let the peer (the device that actually downloads) ask for the room.
-   */
-  prewarmLanSource(expectDownloads: boolean): void {
-    if (!expectDownloads) return;
-    if (!this.lanAccelerationEnabled) return;
-    if (this.lanContentSource !== null) return;
-    this.lanSourceProvider?.prewarm?.();
   }
 
   /** S4: apply the setting immediately; no restart and no extra I/O. */
@@ -2154,6 +2135,7 @@ export class OneDriveClient implements LanRuntimeCarrierPort {
   async restoreVaultScopeByIdentity(
     vaultName: string,
     scope: RemoteVaultScope,
+    options: { allowCaseOnlyVaultName?: boolean } = {},
   ): Promise<RemoteVaultScope> {
     if (!scope.driveId || !scope.vaultFolderId || !scope.filesRootId) {
       throw new RemoteVaultScopeIdentityError("scope-incomplete");
@@ -2180,11 +2162,18 @@ export class OneDriveClient implements LanRuntimeCarrierPort {
       allowedVaultNames.add(boundCloudName);
       allowedVaultNames.add(encodeURIComponent(boundCloudName));
     }
+    const observedVaultName = vaultFolder.name;
+    const vaultNameAccepted = observedVaultName !== undefined
+      && (allowedVaultNames.has(observedVaultName)
+        || (options.allowCaseOnlyVaultName === true
+          && [...allowedVaultNames].some(
+            (candidate) => candidate.toLowerCase() === observedVaultName.toLowerCase(),
+          )));
     if (
       vaultFolder.id !== scope.vaultFolderId
       || !vaultFolder.folder
       || !vaultFolder.name
-      || !allowedVaultNames.has(vaultFolder.name)
+      || !vaultNameAccepted
     ) {
       throw new RemoteVaultScopeIdentityError("vault-folder-invalid");
     }

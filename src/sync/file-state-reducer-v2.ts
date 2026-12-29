@@ -16,6 +16,7 @@ import {
   type MutationLedgerEntryV1,
   type MutationReceiptV1,
   type MutationStateEffectV1,
+  type OccupiedTargetMoveSettlementV2,
   type ReceiptedRenameAnchorCollisionEvidenceV1,
   type RemoteFileEntry,
 } from "./types";
@@ -743,6 +744,113 @@ export function buildFileConsolidationCommitV1(
         first.receipt.completedAt,
         second.receipt.completedAt,
       ),
+      checkpoint,
+    },
+  };
+}
+
+/**
+ * Synthesize the single commit for an automatic occupied-target move
+ * settlement: the target upload receipt proves the verified target bytes, the
+ * source delete receipt proves the retired old cloud object, and the reducer
+ * sees one `upload + sourcePath` checkpoint. The shared envelope is only
+ * reachable through this combined receipt after both steps exist (SC-18).
+ */
+export function buildOccupiedTargetMoveCommitV1(
+  record: Readonly<MutationLedgerEntryV1>,
+  settlement: Readonly<OccupiedTargetMoveSettlementV2>,
+): { intent: MutationIntentV1; receipt: MutationReceiptV1 } {
+  const [uploadStep, deleteStep] = settlement.steps;
+  if (!uploadStep.receipt || !deleteStep.receipt) {
+    throw new Error(
+      `Occupied-target move steps are incomplete: ${record.intent.operationId}`,
+    );
+  }
+  const uploadCheckpoint = uploadStep.receipt.checkpoint;
+  const deleteCheckpoint = deleteStep.receipt.checkpoint;
+  if (
+    uploadCheckpoint.baseUpserts.length !== 1
+    || uploadCheckpoint.remoteUpserts.length !== 1
+    || uploadCheckpoint.baseUpserts[0]?.path !== settlement.targetPath
+    || uploadCheckpoint.remoteUpserts[0]?.path !== settlement.targetPath
+    || deleteCheckpoint.baseRemovals.length !== 1
+    || deleteCheckpoint.baseRemovals[0] !== settlement.sourcePath
+    || deleteCheckpoint.remoteDeletes.length !== 1
+    || deleteCheckpoint.remoteDeletes[0] !== settlement.sourcePath
+  ) {
+    throw new Error(
+      `Occupied-target move receipts are incomplete: ${record.intent.operationId}`,
+    );
+  }
+  const targetBase = uploadCheckpoint.baseUpserts[0];
+  const targetRemote = uploadCheckpoint.remoteUpserts[0];
+  if (
+    !targetRemote.parentId
+    || !uploadStep.intent.expectedRemote.exists
+    || targetRemote.driveId !== uploadStep.intent.expectedRemote.driveId
+    || targetRemote.size !== targetBase.size
+    || (targetRemote.sha256Hash !== undefined
+      && targetRemote.sha256Hash.toLowerCase() !== targetBase.hash.toLowerCase())
+  ) {
+    throw new Error(
+      `Occupied-target move target identity is incomplete: ${record.intent.operationId}`,
+    );
+  }
+  const sourceRemote = deleteStep.intent.expectedRemote;
+  if (!sourceRemote.exists) {
+    throw new Error(
+      `Occupied-target move source evidence is incomplete: ${record.intent.operationId}`,
+    );
+  }
+  const completedAt = Math.max(
+    uploadStep.receipt.completedAt,
+    deleteStep.receipt.completedAt,
+  );
+  const checkpoint: MutationCheckpointV1 = {
+    baseUpserts: [targetBase],
+    baseRemovals: [settlement.sourcePath],
+    remoteUpserts: [targetRemote],
+    remoteDeletes: [settlement.sourcePath],
+    pendingConflictRemovals: [
+      ...uploadCheckpoint.pendingConflictRemovals,
+      ...deleteCheckpoint.pendingConflictRemovals,
+    ],
+    pendingDeleteRemovals: [
+      ...uploadCheckpoint.pendingDeleteRemovals,
+      ...deleteCheckpoint.pendingDeleteRemovals,
+    ],
+    fileMoveHintRemovals: [sourceRemote.driveId],
+  };
+  const intent: MutationIntentV1 = {
+    version: 1,
+    operationId: `${record.intent.operationId}-occupied-target-move`,
+    planRevision: record.intent.planRevision,
+    scope: { ...record.intent.scope },
+    action: "upload",
+    path: settlement.targetPath,
+    sourcePath: settlement.sourcePath,
+    expectedLocal: {
+      exists: true,
+      hash: targetBase.hash,
+      size: targetBase.size,
+    },
+    expectedRemote: {
+      exists: true,
+      driveId: targetRemote.driveId,
+      eTag: targetRemote.eTag,
+      size: targetRemote.size,
+      ...(targetRemote.sha256Hash
+        ? { sha256Hash: targetRemote.sha256Hash }
+        : {}),
+    },
+    createdAt: completedAt,
+  };
+  return {
+    intent,
+    receipt: {
+      version: 1,
+      operationId: intent.operationId,
+      completedAt,
       checkpoint,
     },
   };

@@ -87,10 +87,13 @@ describe("OneDriveClient LAN provider seam (S5a)", () => {
     ]);
   });
 
-  it("defaults to on at the product 8 MiB threshold", () => {
+  it("defaults off until settings enable it, then uses the product 8 MiB threshold", () => {
     const client = new OneDriveClient(async () => "token");
     client.setLanContentSource(sourceFor(bytes("lan")));
 
+    expect(client.shouldAttemptLan(8 * MIB)).toBe(false);
+
+    client.setLanAcceleration({ enabled: true, thresholdBytes: 8 * MIB });
     expect(client.shouldAttemptLan(8 * MIB - 1)).toBe(false);
     expect(client.shouldAttemptLan(8 * MIB)).toBe(true);
   });

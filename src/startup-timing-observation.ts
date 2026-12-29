@@ -170,7 +170,7 @@ export function formatStartupTimingSection(
   );
   lines.push("");
   if (records.length === 0) {
-    lines.push("开启诊断日志后，每次冷启动会记录一条；当前还没有记录。");
+    lines.push("每次冷启动会记录一条；当前还没有记录。");
     return lines;
   }
   const sorted = [...records].sort((left, right) =>

@@ -568,6 +568,45 @@ describe("OneDriveClient vault initialization", () => {
     });
   });
 
+  it("accepts a case-only renamed vault folder only when the pending-scope option is set", async () => {
+    vi.spyOn(obsidian, "requestUrl").mockImplementation(async (options) => {
+      if (options.url.endsWith("/me/drive/items/vault-folder-id")) {
+        return {
+          status: 200,
+          headers: {},
+          json: {
+            id: "vault-folder-id",
+            name: "MyVault",
+            folder: {},
+            parentReference: { driveId: "drive-id", id: "vaults-root-id" },
+          },
+        };
+      }
+      return {
+        status: 200,
+        headers: {},
+        json: {
+          id: "files-root-id",
+          name: "files",
+          folder: {},
+          parentReference: { driveId: "drive-id", id: "vault-folder-id" },
+        },
+      };
+    });
+    const client = new OneDriveClient(async () => "token");
+    const scope = {
+      driveId: "drive-id",
+      vaultFolderId: "vault-folder-id",
+      filesRootId: "files-root-id",
+    };
+
+    await expect(client.restoreVaultScopeByIdentity("myvault", scope))
+      .rejects.toMatchObject({ reason: "vault-folder-invalid" });
+    await expect(client.restoreVaultScopeByIdentity("myvault", scope, {
+      allowCaseOnlyVaultName: true,
+    })).resolves.toEqual(scope);
+  });
+
   it("follows a vault rename when the new name does not collide with another repository", async () => {
     // 2026-12-01：改名不重置。本机名下没有别的仓库时，直接沿用已提交目录。
     vi.spyOn(obsidian, "requestUrl").mockImplementation(async (options) => {

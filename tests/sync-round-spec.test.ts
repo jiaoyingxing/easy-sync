@@ -138,6 +138,27 @@ const productionCombinations: ProductionCombination[] = [
     expectedSpec: { kind: "preview", origin: "first" },
   },
   {
+    name: "pending first-sync scope recalculation",
+    mode: "first",
+    skipConfirmation: true,
+    options: {
+      pendingFirstRemoteScope: {
+        driveId: "drive",
+        vaultFolderId: "vault",
+        filesRootId: "root",
+      },
+    },
+    expectedSpec: {
+      kind: "sync",
+      origin: "first",
+      pendingFirstRemoteScope: {
+        driveId: "drive",
+        vaultFolderId: "vault",
+        filesRootId: "root",
+      },
+    },
+  },
+  {
     name: "community plugin join",
     mode: "manual",
     skipConfirmation: false,

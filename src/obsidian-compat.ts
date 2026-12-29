@@ -8,9 +8,10 @@ export const DEFAULT_CONFIG_DIR = `.${"obsidian"}`;
  * - App/runtime facts (`isDesktopApp`, `isMobileApp`, `isIosApp`,
  *   `isAndroidApp`) describe where the code is running. They are the only
  *   correct gate for device behaviour and host capabilities.
- * - UI-mode facts (`isDesktop`, `isMobile`) describe how the host lays out its
- *   UI. `app.emulateMobile()` flips these on a desktop app, so they must never
- *   stand in for "is this a phone".
+ * - UI-mode facts (`isDesktop`, `isMobile`, `isTablet`) describe how the host
+ *   lays out its UI. `app.emulateMobile()` flips these on a desktop app, so
+ *   they must never stand in for "is this a phone"; `isTablet` splits the
+ *   host's mobile UI into tablet (desktop-level layout) and phone shapes.
  *
  * Consumers take this interface as an optional constructor/parameter default
  * so tests can construct a fake platform (e.g. `isMobile: true` with
@@ -30,6 +31,11 @@ export interface HostPlatformFacts {
   readonly isDesktop: boolean;
   /** Host UI is in mobile mode (layout only — not a device fact). */
   readonly isMobile: boolean;
+  /**
+   * Host UI is in tablet shape (mobile mode with a large viewport; layout
+   * only — the host recomputes it on resize/rotation). Phones report false.
+   */
+  readonly isTablet: boolean;
 }
 
 /**
@@ -60,6 +66,9 @@ export const hostPlatformFacts: HostPlatformFacts = Object.freeze({
   },
   get isMobile(): boolean {
     return Platform.isMobile;
+  },
+  get isTablet(): boolean {
+    return Platform.isTablet;
   },
 });
 
@@ -443,11 +452,120 @@ export function isEasySyncSelfSyncFilePath(
     && EASY_SYNC_SELF_SYNC_FILE_NAMES.has(relativePath);
 }
 
+const OBSIDIAN_MANAGED_CONFIG_FILES: ReadonlySet<string> = new Set([
+  "app.json",
+  "appearance.json",
+  "hotkeys.json",
+  "core-plugins.json",
+  "community-plugins.json",
+  "bookmarks.json",
+]);
+
+/** Obsidian configuration whitelist single-file objects under `<configDir>/`. */
+export function isObsidianManagedConfigPath(
+  path: string,
+  configDir: string,
+): boolean {
+  // These files are live host-owned state. Their absence is not a durable
+  // delete signal, so the present side restores the missing side.
+  const normalizedDir = normalizeVaultPathKey(configDir)
+    .replace(/^\/+|\/+$/g, "");
+  const normalizedPath = normalizeVaultPathKey(path);
+  if (!normalizedDir || !normalizedPath.startsWith(`${normalizedDir}/`)) return false;
+  return OBSIDIAN_MANAGED_CONFIG_FILES.has(
+    normalizedPath.slice(normalizedDir.length + 1),
+  );
+}
+
+/**
+ * The config-whitelist owner surface that is a *directory subtree* rather than
+ * a single managed file: the 「主题与代码片段」row of the sync-scope settings
+ * (`docs/topics/同步范围边界.md` 功能矩阵, `<configDir>/themes/` +
+ * `<configDir>/snippets/`). It travels with the managed config files because
+ * both are one row each on the same settings screen, so a mode rule that keeps
+ * 「配置」 untouched has to cover them together (2026-10-12 review: leaving
+ * these two out made one-way mode revert local CSS edits and hide new snippets
+ * from uploads).
+ */
+const CONFIG_WHITELIST_DIRECTORIES: ReadonlySet<string> = new Set([
+  "themes",
+  "snippets",
+]);
+
+/**
+ * True for a path inside a whitelisted config *directory* subtree, including
+ * the directory itself (folder plan items target the directory path exactly).
+ * Matches on the normalized relative remainder, so `<configDir>/themes/x.css`
+ * counts while a vault-level `themes/x.css` does not.
+ */
+export function isObsidianConfigWhitelistDirectoryPath(
+  path: string,
+  configDir: string,
+): boolean {
+  const normalizedDir = normalizeVaultPathKey(configDir)
+    .replace(/^\/+|\/+$/g, "");
+  const normalizedPath = normalizeVaultPathKey(path);
+  if (!normalizedDir || !normalizedPath.startsWith(`${normalizedDir}/`)) {
+    return false;
+  }
+  const remainder = normalizedPath.slice(normalizedDir.length + 1);
+  const firstSegment = remainder.split("/")[0];
+  return CONFIG_WHITELIST_DIRECTORIES.has(firstSegment);
+}
+
+const COMMUNITY_PLUGIN_MANAGED_FILE_NAMES: ReadonlySet<string> = new Set([
+  "main.js",
+  "manifest.json",
+  "styles.css",
+  "data.json",
+]);
+
+/** Shared plugin-id grammar for bundle paths, manifest ids and scope exemption. */
+export const COMMUNITY_PLUGIN_ID_PATTERN = /^[a-z0-9][a-z0-9_-]*$/i;
+
+/** One community-plugin managed file (`<configDir>/plugins/<id>/<file>`):
+ *  the code bundle members and plugin data. */
+function isCommunityPluginManagedPath(
+  path: string,
+  configDir: string,
+): boolean {
+  const normalizedDir = normalizeVaultPathKey(configDir)
+    .replace(/^\/+|\/+$/g, "");
+  const normalizedPath = normalizeVaultPathKey(path);
+  const prefix = `${normalizedDir}/plugins/`;
+  if (!normalizedDir || !normalizedPath.startsWith(prefix)) return false;
+  const parts = normalizedPath.slice(prefix.length).split("/");
+  if (parts.length !== 2) return false;
+  return COMMUNITY_PLUGIN_ID_PATTERN.test(parts[0])
+    && COMMUNITY_PLUGIN_MANAGED_FILE_NAMES.has(parts[1]);
+}
+
+/** Plugin code/data and managed configuration are functional objects under
+ *  their own switches, not user content; the device large-file ceiling must
+ *  not silently exclude them (2026-12-30). Scope predicates still decide
+ *  whether they participate at all. */
+function isPathExemptFromSizeLimit(
+  path: string,
+  configDir: string,
+  installedPluginDir?: string,
+): boolean {
+  return isEasySyncSelfSyncFilePath(
+    path,
+    configDir,
+    undefined,
+    installedPluginDir,
+  )
+    || isCommunityPluginManagedPath(path, configDir)
+    || isObsidianManagedConfigPath(path, configDir)
+    || isObsidianConfigWhitelistDirectoryPath(path, configDir);
+}
+
 /** Device large-file ceiling as a scope rule (2026-12-14): a path over it is
- *  outside the sync scope. Missing size is fail-open; the self-sync bundle is
- *  exempt so a low ceiling cannot cut the plugin's update channel. Both the
- *  scanner and the pure planner already import this module, so the shared
- *  predicate adds no startup module. */
+ *  outside the sync scope. Missing size is fail-open; plugin code/data and
+ *  managed configuration are exempt (2026-12-30) so a low content ceiling
+ *  cannot silently cut functional sync objects. Both the scanner and the pure
+ *  planner already import this module, so the shared predicate adds no
+ *  startup module. */
 export function isPathOverSizeLimit(
   path: string,
   size: number | undefined,
@@ -460,12 +578,7 @@ export function isPathOverSizeLimit(
     && typeof maxFileSize === "number"
     && Number.isFinite(maxFileSize)
     && size > maxFileSize
-    && !isEasySyncSelfSyncFilePath(
-      path,
-      configDir,
-      undefined,
-      installedPluginDir,
-    );
+    && !isPathExemptFromSizeLimit(path, configDir, installedPluginDir);
 }
 
 /**

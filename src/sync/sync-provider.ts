@@ -102,7 +102,7 @@ export interface ProviderScopeGroup {
   restoreVaultScopeByIdentity(
     vaultName: string,
     scope: RemoteVaultScope,
-  ): Promise<RemoteVaultScope>;
+    options?: { allowCaseOnlyVaultName?: boolean }): Promise<RemoteVaultScope>;
   invalidateVaultScope(vaultName: string): void;
   isDeltaLinkForVault(vaultName: string, deltaLink: string): boolean;
   downloadBaseline(vaultName: string): Promise<string | null>;

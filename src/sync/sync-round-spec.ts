@@ -15,6 +15,7 @@
  */
 
 import type { CommunityPluginJoinAuthorization } from "./community-plugin-join";
+import type { RemoteVaultScope } from "./provider-types";
 import type { PlanReviewAuthorization } from "./types";
 import type { SyncRunOptions } from "./sync-executor";
 
@@ -43,6 +44,7 @@ type SyncRoundSync = SyncRoundBase & {
   rsAdoptionPending?: true;
   /** 首同步入口准入选择的新建/已有路线；只用于本轮建立首个远端范围。 */
   firstRemoteScopeIntent?: "existing" | "fresh";
+  pendingFirstRemoteScope?: RemoteVaultScope; // 改范围重算时沿用的待确认范围身份（不持久化）
   /** 设备本地恢复授权；只有普通同步轮可以携带。 */
   communityPluginJoins?: readonly CommunityPluginJoinAuthorization[];
 };
@@ -275,6 +277,7 @@ export function legacyRunArgsToRoundSpec(
     kind: "sync",
     ...(rsAdoptionPending ? { rsAdoptionPending: true } : {}),
     ...(firstRemoteScopeIntent ? { firstRemoteScopeIntent } : {}),
+    ...(options.pendingFirstRemoteScope ? { pendingFirstRemoteScope: options.pendingFirstRemoteScope } : {}),
     ...(joinAuthorizations && joinAuthorizations.length > 0
       ? { communityPluginJoins: joinAuthorizations }
       : {}),

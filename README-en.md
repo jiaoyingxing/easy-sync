@@ -142,7 +142,7 @@ The current Microsoft permissions are:
 - `Files.Read`: read and download files;
 - `User.Read` and `offline_access`: identify the active account and maintain sign-in.
 
-No telemetry, ads, or behavioral analytics; diagnostic logs stay in the local plugin directory, and a diagnostic report is written to the vault only when you explicitly generate one — it is redacted and contains no note content or account credentials. The source is published on GitHub for review.
+No telemetry, ads, or behavioral analytics; diagnostic logging is always on and stays in the local plugin directory (about 7 days / 30 MB at most, never synced), and a diagnostic report is written to the vault only when you explicitly generate one — it is redacted and contains no note content or account credentials. The source is published on GitHub for review.
 
 ### 2.3 Recovering files and backups
 
@@ -171,7 +171,6 @@ Other options can be enabled as needed:
 | Status icon | Display | On by default; shows a persistent sync status icon in the bottom corner; click it to sync now or view details. The meaning of each icon is listed under **Icon meanings** on the same page |
 | Notification banners | Display | All by default; can be set to "Important only" or "Off"; critical alerts such as sign-in expiration are always shown |
 | LAN acceleration | Maintenance → Experimental | On by default; a phone on the same local network can take files straight from the computer — see [2.2](#22-how-data-is-transferred) |
-| Diagnostic logging | Maintenance | Off by default; enable it when investigating a problem and generating a diagnostic report |
 
 Settings are stored in the plugin data for each repository and device (for example, folders not synced and notification banner levels); they do not automatically change other devices or other repositories.
 

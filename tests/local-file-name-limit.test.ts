@@ -31,6 +31,7 @@ const ANDROID: HostPlatformFacts = {
   isAndroidApp: true,
   isDesktop: false,
   isMobile: true,
+  isTablet: false,
 };
 const DESKTOP: HostPlatformFacts = {
   isDesktopApp: true,
@@ -39,6 +40,7 @@ const DESKTOP: HostPlatformFacts = {
   isAndroidApp: false,
   isDesktop: true,
   isMobile: false,
+  isTablet: false,
 };
 
 function makeRemote(path: string, size = 365): RemoteFileEntry {

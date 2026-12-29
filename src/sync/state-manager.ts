@@ -81,6 +81,7 @@ import {
 } from "./file-state-controller-v2";
 import {
   buildFileConsolidationCommitV1,
+  buildOccupiedTargetMoveCommitV1,
   inspectReceiptedRenameAnchorCollisionV2,
   reduceFileStateEnvelopeV2,
   reduceFileStateEnvelopeV2Deletions,
@@ -116,6 +117,7 @@ import { rebindPathIdentityFolderAnchorsV2 } from "./folder-anchor-rebind-v2";
 import {
   applyConvergedFolderAnchorSpellingV2,
   deriveConvergedFolderAnchorSpellingsV2,
+  deriveMovedFolderAnchorRebindsV2,
   deriveSameDestinationFolderAnchorRebindsV2,
   type ConvergedFolderAnchorSpellingV2,
 } from "./folder-anchor-spelling-convergence";
@@ -126,6 +128,10 @@ import {
 import {
   convergeDeadFileAnchorCollisionsV2,
 } from "./dead-file-anchor-collision";
+import {
+  findOccupiedTargetMoveSelfHealBindingsV2,
+  type OccupiedTargetMoveSelfHealBindingV2,
+} from "./occupied-target-move-self-heal";
 import { convergeReleasedFileAnchorPathsV2 } from "./identity-rename-v2";
 import {
   convergeDeadFolderFactsAsyncV2,
@@ -582,6 +588,7 @@ import {
   type ManualMutationResolutionV1,
   type FileConsolidationStepV2,
   type FileConsolidationSettlementV2,
+  type OccupiedTargetMoveSettlementV2,
   type CommunityPluginBundleSettlementV2,
   type ManualMutationResolutionAuditV1,
   type ReceiptedRenameAnchorCollisionEvidenceV1,
@@ -4157,6 +4164,13 @@ export class StateManager {
     return new StateV2IndexedDbRecoveryStore(
       this.plugin.app.vault.adapter,
       paths.stateV2IndexedDbRecoveryDir,
+      (path, error) => {
+        this.plugin.diag?.warn(
+          "state",
+          "discarded an unreadable IndexedDB recovery staging record",
+          { path, error: describeError(error) },
+        );
+      },
     );
   }
 
@@ -7238,6 +7252,290 @@ export class StateManager {
     });
   }
 
+  /**
+   * Persist one automatic occupied-target move settlement before its first
+   * mutation. The entry carries both step intents, the reviewed plan identity
+   * and the retained A→B relation hint; nothing is executed here.
+   */
+  async beginOccupiedTargetMoveSettlement(
+    entry: Readonly<MutationLedgerEntryV1>,
+  ): Promise<void> {
+    if (this.v2StateLoadBlock || !this.v2Envelope || this.legacyStateAllowed) {
+      throw new Error(
+        "Occupied-target move settlement requires active V2 authority",
+      );
+    }
+    if (
+      this.mutationLedgerCorrupt
+      || this.data[KEY_PUBLIC_MUTATION_LEDGER].length > 0
+      || !isOccupiedTargetMoveSettlementEntry(entry)
+      || !sameSyncScope(entry.intent.scope, this.v2Envelope.scope)
+    ) {
+      throw new Error("Occupied-target move settlement evidence is invalid");
+    }
+    const settlement = entry.manualResolution;
+    const sourceRemote = settlement.steps[1].intent.expectedRemote;
+    if (!sourceRemote.exists) {
+      throw new Error("Occupied-target move settlement source is invalid");
+    }
+    await this.commitPluginData((current) => {
+      const ledger = current[KEY_MUTATION_LEDGER];
+      const existing = ledger.find(
+        (record) => record.intent.operationId === entry.intent.operationId,
+      );
+      if (existing) {
+        if (JSON.stringify(existing) === JSON.stringify(entry)) return current;
+        throw new Error(
+          `Occupied-target move settlement changed: ${entry.intent.operationId}`,
+        );
+      }
+      const endpointKeys = new Set([
+        normalizeFolderIdentityPath(settlement.sourcePath),
+        normalizeFolderIdentityPath(settlement.targetPath),
+      ]);
+      const overlapping = ledger.find((record) => {
+        const paths = [
+          record.intent.path,
+          ...(record.intent.sourcePath ? [record.intent.sourcePath] : []),
+          ...conservativeResetRecordPaths(record),
+        ];
+        return paths.some((path) =>
+          endpointKeys.has(normalizeFolderIdentityPath(path)));
+      });
+      if (overlapping) {
+        throw new Error(
+          `Occupied-target move settlement overlaps a pending mutation: ${overlapping.intent.operationId}`,
+        );
+      }
+      const relation = current[KEY_LOCAL_FILE_MOVE_HINTS].find((hint) =>
+        sameSyncScope(hint.scope, settlement.scope)
+        && hint.remoteId === sourceRemote.driveId
+        && normalizeFolderIdentityPath(hint.fromPath)
+          === normalizeFolderIdentityPath(settlement.sourcePath)
+        && normalizeFolderIdentityPath(hint.toPath)
+          === normalizeFolderIdentityPath(settlement.targetPath));
+      if (!relation) {
+        throw new Error(
+          `Occupied-target move relation hint is missing: ${settlement.targetPath}`,
+        );
+      }
+      return {
+        ...current,
+        [KEY_MUTATION_LEDGER]: [...ledger, structuredClone(entry)],
+      };
+    });
+  }
+
+  /**
+   * Persist one verified step receipt of an occupied-target move settlement.
+   * The shared V2 envelope is untouched until both receipts exist.
+   */
+  async recordOccupiedTargetMoveStepReceipt(
+    sourceOperationId: string,
+    stepIndex: 0 | 1,
+    receipt: Readonly<MutationReceiptV1>,
+  ): Promise<void> {
+    if (this.v2StateLoadBlock || !this.v2Envelope || this.legacyStateAllowed) {
+      throw new Error(
+        "Occupied-target move receipt requires active V2 authority",
+      );
+    }
+    if (this.mutationLedgerCorrupt) {
+      throw new Error("Mutation recovery ledger is corrupt");
+    }
+    await this.commitPluginData((current) => {
+      const index = findUniqueMutationLedgerRecordIndex(
+        current[KEY_MUTATION_LEDGER],
+        sourceOperationId,
+      );
+      if (index < 0) {
+        throw new Error(`Mutation intent missing: ${sourceOperationId}`);
+      }
+      const active = current[KEY_MUTATION_LEDGER][index];
+      const settlement = active.manualResolution;
+      if (
+        !settlement
+        || settlement.version !== 2
+        || settlement.kind !== "occupied-target-move"
+      ) {
+        throw new Error(
+          `Occupied-target move settlement missing: ${sourceOperationId}`,
+        );
+      }
+      const step = settlement.steps[stepIndex];
+      if (!step || receipt.operationId !== step.intent.operationId) {
+        throw new Error(
+          `Occupied-target move step missing: ${sourceOperationId}`,
+        );
+      }
+      if (stepIndex === 1 && settlement.steps[0].receipt === null) {
+        throw new Error(
+          `Occupied-target move upload step is not proven: ${sourceOperationId}`,
+        );
+      }
+      if (step.receipt) {
+        if (JSON.stringify(step.receipt) === JSON.stringify(receipt)) {
+          return current;
+        }
+        throw new Error(
+          `Occupied-target move step receipt changed: ${sourceOperationId}`,
+        );
+      }
+      const steps: [
+        OccupiedTargetMoveSettlementV2["steps"][0],
+        OccupiedTargetMoveSettlementV2["steps"][1],
+      ] = [settlement.steps[0], settlement.steps[1]];
+      steps[stepIndex] = { ...step, receipt: structuredClone(receipt) };
+      const entries = [...current[KEY_MUTATION_LEDGER]];
+      entries[index] = {
+        ...active,
+        manualResolution: { ...settlement, steps },
+      };
+      return { ...current, [KEY_MUTATION_LEDGER]: entries };
+    });
+  }
+
+  /**
+   * Publish the combined target-upload + source-delete checkpoint and retire
+   * the automatic settlement and its retained relation hint. The reducer only
+   * sees the merged receipt after both durable step receipts exist.
+   */
+  async commitOccupiedTargetMoveSettlementCheckpoint(
+    sourceOperationId: string,
+  ): Promise<void> {
+    if (this.v2StateLoadBlock || !this.v2Envelope || this.legacyStateAllowed) {
+      throw new Error(
+        "Occupied-target move checkpoint requires active V2 authority",
+      );
+    }
+    if (this.mutationLedgerCorrupt) {
+      throw new Error("Mutation recovery ledger is corrupt");
+    }
+    const recordIndex = findUniqueMutationLedgerRecordIndex(
+      this.data[KEY_MUTATION_LEDGER],
+      sourceOperationId,
+    );
+    const record = recordIndex < 0
+      ? undefined
+      : this.data[KEY_MUTATION_LEDGER][recordIndex];
+    const settlement = record?.manualResolution;
+    if (
+      !record
+      || !settlement
+      || settlement.version !== 2
+      || settlement.kind !== "occupied-target-move"
+    ) {
+      throw new Error(
+        `Occupied-target move receipt missing: ${sourceOperationId}`,
+      );
+    }
+    const commit = buildOccupiedTargetMoveCommitV1(record, settlement);
+    const checkpoint = commit.receipt.checkpoint;
+    assertRemoteUpsertsHaveParentIdentity(checkpoint.remoteUpserts);
+    const ancestorHashes = await this.publishPendingV2Ancestors(
+      checkpoint.baseUpserts,
+    );
+    await this.commitV2State((current) => {
+      const reduced = reduceFileStateEnvelopeV2(current, {
+        intent: commit.intent,
+        receipt: commit.receipt,
+      });
+      return Object.keys(ancestorHashes).length === 0
+        ? reduced
+        : attachBaseAncestorHashesV2(
+            current,
+            reduced,
+            checkpoint.baseUpserts,
+            ancestorHashes,
+          );
+    });
+    this.clearPendingV2AncestorContent(checkpoint.baseUpserts);
+    await this.commitPluginData((current) => {
+      const activeIndex = findUniqueMutationLedgerRecordIndex(
+        current[KEY_MUTATION_LEDGER],
+        sourceOperationId,
+      );
+      const active = activeIndex < 0
+        ? undefined
+        : current[KEY_MUTATION_LEDGER][activeIndex];
+      if (!active) {
+        throw new Error(
+          `Occupied-target move intent missing: ${sourceOperationId}`,
+        );
+      }
+      if (JSON.stringify(active.manualResolution) !== JSON.stringify(settlement)) {
+        throw new Error(
+          `Occupied-target move changed before checkpoint: ${sourceOperationId}`,
+        );
+      }
+      const hintRemovals = new Set(checkpoint.fileMoveHintRemovals ?? []);
+      const conflictRemovals = new Set(checkpoint.pendingConflictRemovals);
+      const deleteRemovals = new Set(checkpoint.pendingDeleteRemovals);
+      return {
+        ...current,
+        [KEY_PENDING_CONFLICTS]: current[KEY_PENDING_CONFLICTS].filter(
+          (item) => !conflictRemovals.has(item.path),
+        ),
+        [KEY_PENDING_DELETES]: current[KEY_PENDING_DELETES].filter(
+          (item) => !deleteRemovals.has(item.path),
+        ),
+        [KEY_MUTATION_LEDGER]: current[KEY_MUTATION_LEDGER].filter(
+          (_entry, index) => index !== activeIndex,
+        ),
+        [KEY_LOCAL_FILE_MOVE_HINTS]: current[KEY_LOCAL_FILE_MOVE_HINTS].filter(
+          (hint) => !hintRemovals.has(hint.remoteId),
+        ),
+      };
+    });
+  }
+
+  /**
+   * Drop an automatic settlement proven unstarted (both step receipts absent)
+   * so the retained hint can be re-planned against changed local bytes. The
+   * caller owns that non-application proof.
+   */
+  async abandonUnstartedOccupiedTargetMoveSettlement(
+    sourceOperationId: string,
+  ): Promise<boolean> {
+    if (this.v2StateLoadBlock || !this.v2Envelope || this.legacyStateAllowed) {
+      throw new Error(
+        "Occupied-target move abandon requires active V2 authority",
+      );
+    }
+    if (this.mutationLedgerCorrupt) {
+      throw new Error("Mutation recovery ledger is corrupt");
+    }
+    let abandoned = false;
+    await this.commitPluginData((current) => {
+      const index = findUniqueMutationLedgerRecordIndex(
+        current[KEY_MUTATION_LEDGER],
+        sourceOperationId,
+      );
+      if (index < 0) return current;
+      const active = current[KEY_MUTATION_LEDGER][index];
+      const settlement = active.manualResolution;
+      if (
+        !settlement
+        || settlement.version !== 2
+        || settlement.kind !== "occupied-target-move"
+        || active.receipt !== null
+        || settlement.steps.some((step) => step.receipt !== null)
+      ) {
+        throw new Error(
+          `Occupied-target move is not unstarted: ${sourceOperationId}`,
+        );
+      }
+      abandoned = true;
+      return {
+        ...current,
+        [KEY_MUTATION_LEDGER]: current[KEY_MUTATION_LEDGER].filter(
+          (_entry, activeIndex) => activeIndex !== index,
+        ),
+      };
+    });
+    return abandoned;
+  }
+
   /** Publish a reviewed continuation checkpoint, then retire its outer block. */
   async commitManualMutationResolutionCheckpoint(
     sourceOperationId: string,
@@ -9823,12 +10121,12 @@ export class StateManager {
   }
 
   /**
-   * Move stale folder anchors to the path both sides already use. Two
-   * state-only slices share this path: the case-only spelling rename and the
-   * non-case same-final-destination rename where the ordinary planner would
-   * otherwise emit `both-sides-moved`. In both cases local and remote already
-   * agree, but the committed anchor keeps the old path and every round
-   * re-emits the same conflict.
+   * Move stale folder anchors to the path both sides already use. Three
+   * state-only slices share this path: case-only spelling rename, non-case
+   * same-final-destination rename, and moved-parent identity rebind after the
+   * old parent was replaced. In all three local and remote already agree, but
+   * the committed anchor keeps the old path and every round repeats the same
+   * conflict or deferred delete. No Vault or Graph write happens here.
    *
    * The candidate slice is derived from current facts outside the commit and
    * every subtree anchor is re-projected against the committed remote index
@@ -9872,13 +10170,12 @@ export class StateManager {
         ? { preserveFolderPath: input.preserveFolderPath }
         : {}),
     };
-    // Two disjoint state-only rebinds share the same apply: the case-only
-    // spelling convergence and the same-final-destination (non-case) rebind.
-    // Collapse nested candidates to the outer root so the apply order never
-    // makes a child review stale; a nested child waits for the next round.
+    // Three disjoint state-only rebinds share one apply (case spelling,
+    // same-destination, moved-parent); nested candidates collapse to the root.
     const reviews = [
       ...deriveConvergedFolderAnchorSpellingsV2(deriveInput),
       ...deriveSameDestinationFolderAnchorRebindsV2(deriveInput),
+      ...deriveMovedFolderAnchorRebindsV2(deriveInput),
     ]
       .sort((left, right) =>
         left.fromPath.split("/").length - right.fromPath.split("/").length
@@ -10060,12 +10357,11 @@ export class StateManager {
   }
 
   /**
-   * Retire file anchors whose remote identity is provably gone when another
-   * live identity already owns the same path and has a prior anchor elsewhere.
-   * That ownership collision makes `applyBaseUpsert` refuse the path forever.
-   * The pure rule in `dead-file-anchor-collision.ts` owns the evidence gates;
-   * this method only previews it, checks the clean-state gate for planning
-   * callers, and commits through the normal envelope CAS.
+   * Retire provably dead file anchors blocking ordinary convergence: a live
+   * identity already owns the path, or a bound host move hint targets the sole
+   * dead claim. The pure rule in `dead-file-anchor-collision.ts` owns the
+   * evidence gates; this method previews it, checks the planning clean-state
+   * gate, and commits through the normal envelope CAS.
    *
    * `allowPendingLedger` is for the recovery caller: a receipted download may
    * already have applied its bytes locally while the ledger still holds the
@@ -10077,6 +10373,7 @@ export class StateManager {
     includeFilePath?: (path: string) => boolean;
     allowPendingLedger?: boolean;
     now?: number;
+    localFiles?: readonly LocalFileEntry[];
   }): Promise<{
     status: "accepted" | "none" | "blocked";
     retired: number;
@@ -10092,6 +10389,8 @@ export class StateManager {
         envelope: current,
         includeFilePath: input.includeFilePath,
         committedAt,
+        localFiles: input.localFiles,
+        localFileMoveHints: this.localFileMoveHints,
       });
     const preview = converge(envelope);
     if (preview.status === "unchanged") {
@@ -10137,6 +10436,76 @@ export class StateManager {
       throw error;
     }
     return { status: "accepted", retired: preview.retired };
+  }
+
+  /**
+   * Select the host A→B file-move bindings whose local move overwrote a live
+   * synced target and whose evidence is complete (`DECISIONS` 2026-12-29.03).
+   * This is read-only: the device-local hint stays persisted as the relation
+   * until the two-step settlement commits (or a target-verified single delete
+   * finishes). The ordinary planner owns the upload/delete plan, its baselines
+   * and its CAS guards; the executor owns the transaction and the hint's
+   * eventual removal. `findOccupiedTargetMoveSelfHealBindingsV2` owns the
+   * facts; this method owns the clean-state gate and pins the selection to the
+   * committed envelope snapshot it evaluated.
+   */
+  async selectOccupiedTargetMoveSelfHealBindings(input: {
+    scope: Readonly<SyncScope>;
+    localFiles: readonly LocalFileEntry[];
+    localFolders?: readonly LocalFolderEntry[];
+    skippedLargePaths?: readonly string[];
+    includeFilePath?: (path: string) => boolean;
+    maxFileSizeBytes?: number;
+    configDir?: string;
+    ownPluginDir?: string;
+  }): Promise<{
+    status: "selected" | "none" | "blocked";
+    bindings: OccupiedTargetMoveSelfHealBindingV2[];
+    reason?: string;
+  }> {
+    const envelope = this.v2Envelope;
+    if (!envelope || !sameSyncScope(envelope.scope, input.scope)) {
+      return { status: "blocked", bindings: [], reason: "scope-changed" };
+    }
+    const select = (
+      current: SyncStateEnvelopeV2,
+      hints: readonly LocalFolderMoveHintV1[],
+    ): OccupiedTargetMoveSelfHealBindingV2[] =>
+      findOccupiedTargetMoveSelfHealBindingsV2({
+        envelope: current,
+        localFiles: input.localFiles,
+        localFolders: input.localFolders,
+        localFileMoveHints: hints,
+        includeFilePath: input.includeFilePath,
+        skippedLargePaths: input.skippedLargePaths,
+        cloudOnlyPaths: this.cloudOnlyPaths,
+        cloudOnlyRemoteIds: this.cloudOnlyRemoteIds,
+        cloudOnlyRecordsUnreadable: this.cloudOnlyRecordsCorrupt,
+        maxFileSizeBytes: input.maxFileSizeBytes,
+        configDir: input.configDir,
+        ownPluginDir: input.ownPluginDir,
+      });
+    const expectedCommitSeq = envelope.meta.commitSeq;
+    const expectedLifecycleEpoch = envelope.meta.lifecycleEpoch;
+    if (select(envelope, this.localFileMoveHints).length === 0) {
+      return { status: "none", bindings: [] };
+    }
+    if (await this.confirmedDescendantEvidenceBlocked(input.scope)) {
+      return { status: "blocked", bindings: [], reason: "state-not-clean" };
+    }
+    const latest = this.v2Envelope;
+    if (
+      !latest
+      || latest.meta.commitSeq !== expectedCommitSeq
+      || latest.meta.lifecycleEpoch !== expectedLifecycleEpoch
+      || !sameSyncScope(latest.scope, input.scope)
+    ) {
+      return { status: "blocked", bindings: [], reason: "facts-changed" };
+    }
+    const bindings = select(latest, this.localFileMoveHints);
+    return bindings.length > 0
+      ? { status: "selected", bindings }
+      : { status: "blocked", bindings: [], reason: "facts-changed" };
   }
 
   /**
@@ -15409,6 +15778,11 @@ function isMutationLedgerEntry(value: unknown): value is MutationLedgerEntryV1 {
         entry.manualResolution,
         entry.intent,
         entry.receipt,
+      )
+      || isOccupiedTargetMoveSettlementV2(
+        entry.manualResolution,
+        entry.intent,
+        entry.receipt,
       ));
 }
 
@@ -15507,7 +15881,117 @@ function isFileConsolidationSettlementV2(
     && stepOne.expectedRemote.exists
     && stepTwo.action === "deleteLocal"
     && stepTwo.expectedLocal.exists
-    && !stepTwo.expectedRemote.exists;
+      && !stepTwo.expectedRemote.exists;
+}
+
+/**
+ * Automatic occupied-target move settlement: the outer intent is a
+ * non-executable coordinator carrying both endpoints (so recovery protects
+ * both paths), while the two ordered steps are the ordinary target upload and
+ * source delete. Only the combined checkpoint may advance the shared state.
+ */
+function isOccupiedTargetMoveSettlementV2(
+  value: unknown,
+  sourceIntent?: MutationIntent,
+  sourceReceipt?: MutationReceiptV1 | null,
+): value is OccupiedTargetMoveSettlementV2 {
+  if (!isRecord(value) || !sourceIntent) return false;
+  if (
+    value.version !== 2
+    || value.kind !== "occupied-target-move"
+    || !isCachedSyncScope(value.scope)
+    || !Number.isSafeInteger(value.planRevision)
+    || typeof value.sourcePath !== "string"
+    || typeof value.targetPath !== "string"
+    || !isVaultRelativeMutationPath(value.sourcePath)
+    || !isVaultRelativeMutationPath(value.targetPath)
+    || value.sourcePath === value.targetPath
+    || !Array.isArray(value.steps)
+    || value.steps.length !== 2
+  ) return false;
+  if (
+    sourceIntent.version !== 1
+    || sourceIntent.action !== "upload"
+    || sourceIntent.stateEffect !== undefined
+    || sourceReceipt !== null && sourceReceipt !== undefined
+    || !sameSyncScope(sourceIntent.scope, value.scope)
+    || sourceIntent.planRevision !== value.planRevision
+    || sourceIntent.path !== value.targetPath
+    || sourceIntent.sourcePath !== value.sourcePath
+    || !sourceIntent.expectedLocal.exists
+    || !sourceIntent.expectedRemote.exists
+  ) return false;
+  const canonical = value.canonicalIdentity;
+  if (
+    !isRecord(canonical)
+    || canonical.version !== 3
+    || !isCachedSyncScope(canonical.scope)
+    || !sameSyncScope(canonical.scope, value.scope)
+    || !Number.isSafeInteger(canonical.sourceCommitSeq)
+    || Number(canonical.sourceCommitSeq) < 1
+    || typeof canonical.digest !== "string"
+    || canonical.digest.length === 0
+  ) return false;
+  const first: unknown = value.steps[0];
+  const second: unknown = value.steps[1];
+  if (!isRecord(first) || !isRecord(second)) return false;
+  if (
+    !isMutationIntent(first.intent, true)
+    || !isMutationIntent(second.intent, true)
+    || first.intent.version !== 1
+    || second.intent.version !== 1
+  ) return false;
+  const upload = first.intent;
+  const remove = second.intent;
+  if (
+    upload.action !== "upload"
+    || remove.action !== "deleteRemote"
+    || upload.stateEffect !== undefined
+    || remove.stateEffect !== undefined
+    || upload.sourcePath !== undefined
+    || remove.sourcePath !== undefined
+    || upload.path !== value.targetPath
+    || remove.path !== value.sourcePath
+    || !sameSyncScope(upload.scope, value.scope)
+    || !sameSyncScope(remove.scope, value.scope)
+    || upload.planRevision !== value.planRevision
+    || remove.planRevision !== value.planRevision
+    || !upload.expectedLocal.exists
+    || !upload.expectedRemote.exists
+    || remove.expectedLocal.exists
+    || !remove.expectedRemote.exists
+    || JSON.stringify(upload.expectedLocal)
+      !== JSON.stringify(sourceIntent.expectedLocal)
+    || JSON.stringify(upload.expectedRemote)
+      !== JSON.stringify(sourceIntent.expectedRemote)
+  ) return false;
+  if (
+    (first.receipt !== null && !isMutationReceipt(first.receipt, upload.operationId))
+    || (second.receipt !== null && !isMutationReceipt(second.receipt, remove.operationId))
+  ) return false;
+  const operationIds = [
+    sourceIntent.operationId,
+    upload.operationId,
+    remove.operationId,
+  ];
+  return new Set(operationIds).size === operationIds.length;
+}
+
+function isOccupiedTargetMoveSettlementEntry(
+  value: unknown,
+): value is MutationLedgerEntryV1 & {
+  intent: MutationIntentV1;
+  receipt: null;
+  manualResolution: OccupiedTargetMoveSettlementV2;
+} {
+  if (!isRecord(value) || value.receipt !== null) return false;
+  const intent = value.intent;
+  return isMutationIntent(intent)
+    && isOccupiedTargetMoveSettlementV2(
+      value.manualResolution,
+      intent,
+      null,
+    );
 }
 
 function isCommunityPluginBundleSettlementEntry(

@@ -456,6 +456,7 @@ describe("platform local file name limit preflight", () => {
     isAndroidApp: true,
     isDesktop: false,
     isMobile: true,
+    isTablet: false,
   };
   const desktop = {
     isDesktopApp: true,
@@ -464,6 +465,7 @@ describe("platform local file name limit preflight", () => {
     isAndroidApp: false,
     isDesktop: true,
     isMobile: false,
+    isTablet: false,
   };
 
   it("only enables the byte limit for the mobile apps and keeps desktop unchanged", () => {
@@ -716,6 +718,42 @@ describe("V2 planner download-side large-file gate", () => {
     expect(generateFileDecisionPlanV2({
       ...facts,
       remoteEntries: [remote("video.mp4", { size: 300 * MB })],
+    }).items).toEqual([
+      { type: SyncActionType.SkipLargeFile, path: "video.mp4", reason: "reason.fileExceedsSizeLimit" },
+    ]);
+  });
+
+  it("keeps community plugin code/data and managed config exempt from the device ceiling", () => {
+    const MB = 1024 * 1024;
+    const exemptPaths = [
+      ".obsidian/plugins/resojot/main.js",
+      ".obsidian/plugins/resojot/manifest.json",
+      ".obsidian/plugins/resojot/styles.css",
+      ".obsidian/plugins/resojot/data.json",
+      ".obsidian/app.json",
+      ".obsidian/themes/theme.css",
+      ".obsidian/snippets/snippet.js",
+    ];
+    for (const path of exemptPaths) {
+      const plan = generateFileDecisionPlanV2({
+        localEntries: [],
+        remoteEntries: [remote(path, { size: 300 * MB })],
+        baseEntries: [],
+        skippedLarge: [],
+        configDir: ".obsidian",
+        maxFileSizeBytes: 200 * MB,
+      });
+      expect(plan.items).toEqual([
+        expect.objectContaining({ type: SyncActionType.Download, path }),
+      ]);
+    }
+    expect(generateFileDecisionPlanV2({
+      localEntries: [],
+      remoteEntries: [remote("video.mp4", { size: 300 * MB })],
+      baseEntries: [],
+      skippedLarge: [],
+      configDir: ".obsidian",
+      maxFileSizeBytes: 200 * MB,
     }).items).toEqual([
       { type: SyncActionType.SkipLargeFile, path: "video.mp4", reason: "reason.fileExceedsSizeLimit" },
     ]);

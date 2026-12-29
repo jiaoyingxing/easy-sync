@@ -4,6 +4,7 @@ import { setIcon, setTooltip, type IconName } from "obsidian";
 export interface SyncViewToolbarLabels {
   history: string;
   settings: string;
+  feedback: string;
   openScopeManage: string;
   expandAll: string;
   collapseAll: string;
@@ -12,6 +13,7 @@ export interface SyncViewToolbarLabels {
 export interface SyncViewToolbarActionHandlers {
   onHistory: () => void;
   onSettings: () => void;
+  onFeedback: () => void;
   onOpenScopeManage: () => void;
   onToggleAllDetails: () => void;
 }
@@ -39,9 +41,9 @@ export function usesHostNativeViewActions(
 }
 
 /**
- * Register the four actions through the public ItemView API. addAction
- * prepends, so register in reverse visible order: history, settings, scope
- * management, expand/collapse.
+ * Register the five actions through the public ItemView API. addAction
+ * prepends, so register in reverse visible order: history, feedback, settings,
+ * scope management, expand/collapse.
  */
 export function registerHostNativeViewActions(
   addAction: (
@@ -66,6 +68,7 @@ export function registerHostNativeViewActions(
     handlers.onOpenScopeManage,
   );
   add("settings", labels.settings, handlers.onSettings);
+  add("circle-question-mark", labels.feedback, handlers.onFeedback);
   const history = add("history", labels.history, handlers.onHistory);
   return { history, collapse };
 }
@@ -141,6 +144,12 @@ export function renderLegacySyncViewToolbar(
     labels.history,
     handlers.onHistory,
     state.historyExpanded,
+  );
+  createLegacyIconButton(
+    buttons,
+    "circle-question-mark",
+    labels.feedback,
+    handlers.onFeedback,
   );
   createLegacyIconButton(buttons, "settings", labels.settings, handlers.onSettings);
   createLegacyIconButton(

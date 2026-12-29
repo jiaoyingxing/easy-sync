@@ -368,6 +368,15 @@ export class LanPeerSession {
     return this.serveInProgress || this.activeServe !== null;
   }
 
+  /** True while any request, serve, or payload is in flight on this channel.
+   *  The manager's idle close uses this so a long transfer or a parked
+   *  request is never treated as an idle session. */
+  isBusy(): boolean {
+    return this.isServing()
+      || this.pending !== null
+      || this.queuedRequest !== null;
+  }
+
   /**
    * Selected pair's local candidate type for S4 diagnostics. Only the type
    * leaves this method: the stats report also carries addresses and ports,

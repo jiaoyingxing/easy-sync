@@ -141,7 +141,7 @@ EasySync 把每个仓库分别存放在 OneDrive 的应用目录中（OneDrive �
 - `Files.Read`：完成文件读取和下载；
 - `User.Read`、`offline_access`：确认当前账号并维持登录状态。
 
-没有遥测、广告或行为分析；诊断日志保存在本地插件目录，诊断报告只在你主动生成时才写入仓库，内容已脱敏，不含笔记内容和账号凭据。源码公开在 GitHub，供用户审查。
+没有遥测、广告或行为分析；诊断日志始终开启，只保存在本地插件目录（最多约 7 天／30 MB，不参与同步），诊断报告只在你主动生成时才写入仓库，内容已脱敏，不含笔记内容和账号凭据。源码公开在 GitHub，供用户审查。
 
 ### 2.3 找回文件与备份说明
 
@@ -170,7 +170,6 @@ EasySync 删除云端文件或文件夹后会留下找回线索，可在“同�
 | 状态图标 | 显示 | 默认开启；在右下角常驻显示同步状态，点击可立即同步或查看详情；各图标的含义见同一页的“图标含义” |
 | 通知横幅 | 显示 | 默认“全部”；可改为“仅重要”或“关闭”；登录过期等关键提醒始终显示 |
 | 局域网加速 | 维护 → 实验性 | 默认开启；手机在同一局域网内可以直接从电脑取文件，见 [2.2](#22-数据如何传输) |
-| 诊断日志 | 维护 | 默认关闭；排查同步问题时开启并生成诊断报告 |
 
 设置按仓库、按设备保存在插件数据中（如不同步的文件夹、通知横幅等级）；不会自动改变其他设备或其他仓库的配置。
 
@@ -472,7 +471,7 @@ The current Microsoft permissions are:
 - `Files.Read`: read and download files;
 - `User.Read` and `offline_access`: identify the active account and maintain sign-in.
 
-No telemetry, ads, or behavioral analytics; diagnostic logs stay in the local plugin directory, and a diagnostic report is written to the vault only when you explicitly generate one — it is redacted and contains no note content or account credentials. The source is published on GitHub for review.
+No telemetry, ads, or behavioral analytics; diagnostic logging is always on and stays in the local plugin directory (about 7 days / 30 MB at most, never synced), and a diagnostic report is written to the vault only when you explicitly generate one — it is redacted and contains no note content or account credentials. The source is published on GitHub for review.
 
 ### 2.3 Recovering files and backups
 
@@ -501,7 +500,6 @@ Other options can be enabled as needed:
 | Status icon | Display | On by default; shows a persistent sync status icon in the bottom corner; click it to sync now or view details. The meaning of each icon is listed under **Icon meanings** on the same page |
 | Notification banners | Display | All by default; can be set to "Important only" or "Off"; critical alerts such as sign-in expiration are always shown |
 | LAN acceleration | Maintenance → Experimental | On by default; a phone on the same local network can take files straight from the computer — see [2.2](#22-how-data-is-transferred) |
-| Diagnostic logging | Maintenance | Off by default; enable it when investigating a problem and generating a diagnostic report |
 
 Settings are stored in the plugin data for each repository and device (for example, folders not synced and notification banner levels); they do not automatically change other devices or other repositories.
 

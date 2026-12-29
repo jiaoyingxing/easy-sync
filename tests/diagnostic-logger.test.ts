@@ -509,4 +509,22 @@ describe("DiagnosticLogger snapshot across segments", () => {
     });
     expect(snapshot.runSummaries[0].automatic?.data).toMatchObject({ round: 1 });
   });
+
+  it("selects report evidence from the full readable window, not the 500-entry tail", async () => {
+    const { logger } = makeRoundSummaryLogger();
+    logger.warn("state", "older warning");
+    vi.advanceTimersByTime(1);
+    for (let index = 0; index < 600; index++) {
+      logger.log("scan", `filler-${index}`);
+      vi.advanceTimersByTime(1);
+    }
+
+    const snapshot = await logger.snapshot(
+      500,
+      (entries) => entries.filter((entry) => entry.lvl === "warn"),
+    );
+    expect(snapshot.entries.some((entry) => entry.msg === "older warning")).toBe(false);
+    expect(snapshot.reportEntries.map((entry) => entry.msg)).toEqual(["older warning"]);
+    expect(snapshot.windowEntryCount).toBe(601);
+  });
 });

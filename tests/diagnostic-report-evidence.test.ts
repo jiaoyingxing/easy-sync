@@ -10,14 +10,18 @@ import {
   findLatestSharedProtocolProfileSummary,
   findLatestTransferSummary,
   fingerprintOpaqueValue,
+  formatCloudClientEnvironmentSection,
   formatDiagnosticAutomaticSyncSummary,
   formatRecentPluginDataWrites,
   formatV2StorageAuthorityEvidence,
+  REPORT_ANOMALY_LOG_LIMIT,
   projectSyncHistoryActionCounts,
   RecentPluginDataWriteLog,
+  selectReportEvidenceEntries,
   summarizeCommunityPluginSync,
   summarizeMutationRecovery,
 } from "../src/sync/diagnostic-report-evidence";
+import type { DiagEntry } from "../src/sync/diagnostic-logger";
 import { I18n } from "../src/i18n";
 import { SyncActionType, type MutationLedgerEntryV1 } from "../src/sync/types";
 
@@ -371,7 +375,7 @@ describe("diagnostic report evidence", () => {
 
   it("keeps the report wired to build, scope, state, conflict, and phase evidence", () => {
     const source = readFileSync("src/main.ts", "utf8");
-    // 2026-12-11：纯排版的两节（云客户端环境、最近 5 轮摘要）落在证据模块，
+    // 2026-12-11：纯排版的两节（云客户端环境、最近 20 轮摘要）落在证据模块，
     // 装配根只留「把哪些事实交给它」。标签断言因此按模块各自核对。
     const evidenceSource = readFileSync(
       "src/sync/diagnostic-report-evidence.ts",
@@ -395,8 +399,8 @@ describe("diagnostic report evidence", () => {
     }
     for (const label of [
       "## 云客户端同步环境",
-      "## 最近 5 轮阶段耗时与请求摘要",
-      "**最近 5 轮汇总**",
+      "## 最近 20 轮阶段耗时与请求摘要",
+      "**最近 20 轮汇总**",
     ]) {
       expect(evidenceSource).toContain(label);
     }
@@ -430,9 +434,9 @@ describe("diagnostic report evidence", () => {
     expect(evidenceSource).not.toContain("?? findLatestPhaseSummary(entries)");
     expect(evidenceSource).not.toContain("?? findLatestNetworkSummary(entries)");
     expect(evidenceSource).not.toContain("?? findLatestTransferSummary(entries)");
-    expect(source).toContain("findLatestAutomaticHandlingSummary(diagAll)");
-    expect(source).toContain("findLatestSharedProtocolProfileSummary(diagAll)");
-    // A1 (2026-10-26): the 5-round table and its missing reason come from the
+    expect(source).toContain("findLatestAutomaticHandlingSummary(diagEvidence)");
+    expect(source).toContain("findLatestSharedProtocolProfileSummary(diagEvidence)");
+    // A1 (2026-10-26): the round table and its missing reason come from the
     // pre-window bypass, and the latest JSON prefers that same newest round.
     expect(evidenceSource).toContain("formatDiagRunSummaryTable(runSummaries");
     expect(evidenceSource).toContain("describeMissingRunSummaries(");
@@ -669,5 +673,117 @@ describe("diagnostic report host version", () => {
     expect(pluginVersion).toBeGreaterThan(-1);
     expect(hostVersion).toBeGreaterThan(pluginVersion);
     expect(vaultName).toBeGreaterThan(hostVersion);
+  });
+});
+
+describe("diagnostic report sync-conflict environment", () => {
+  const base = {
+    windowEntryCount: 0,
+    journalIntegrityCount: 0,
+    lockErrorCount: 0,
+  };
+  const noPath = {
+    assessable: true,
+    detected: false,
+    service: null,
+    signature: null,
+  };
+
+  it("names enabled sync plugins separately from path-based clients", () => {
+    const lines = formatCloudClientEnvironmentSection({
+      ...base,
+      environment: {
+        assessable: true,
+        detected: true,
+        service: "onedrive",
+        signature: "onedrive",
+      },
+      syncPlugins: {
+        communityAssessable: true,
+        builtInSyncAssessable: true,
+        plugins: [
+          { id: "nutstore-sync", name: "Nutstore Sync" },
+          { id: "remotely-save", name: "Remotely Save" },
+        ],
+      },
+    });
+
+    expect(lines).toContain(
+      "**已启用同步插件**: Nutstore Sync、Remotely Save（可能与 EasySync 同时改动本仓库）",
+    );
+    expect(lines).toContain(
+      "**仓库位置**: 位于 OneDrive 客户端同步范围内（命中签名：onedrive）",
+    );
+  });
+
+  it("reports no known sync plugins only when both sources are assessable", () => {
+    const lines = formatCloudClientEnvironmentSection({
+      ...base,
+      environment: noPath,
+      syncPlugins: {
+        communityAssessable: true,
+        builtInSyncAssessable: true,
+        plugins: [],
+      },
+    });
+    expect(lines).toContain("**已启用同步插件**: 未检测到已知的同步插件");
+  });
+
+  it("does not turn unreadable plugin sources into a healthy finding", () => {
+    const lines = formatCloudClientEnvironmentSection({
+      ...base,
+      environment: noPath,
+      syncPlugins: {
+        communityAssessable: false,
+        builtInSyncAssessable: false,
+        plugins: [],
+      },
+    });
+    expect(lines).toContain(
+      "**已启用同步插件**: 无法判定（社区插件启用状态、内置 Obsidian Sync 状态不可读）",
+    );
+  });
+
+  it("selects report evidence from the full window with the display caps applied", () => {
+    const entries: DiagEntry[] = [
+      { ts: 1, cat: "state", lvl: "warn", msg: "older warning" },
+    ];
+    for (let index = 0; index < 500; index++) {
+      entries.push({ ts: 2 + index, cat: "scan", lvl: "log", msg: `scan-${index}` });
+    }
+    for (let index = 0; index < 60; index++) {
+      entries.push({
+        ts: 1000 + index,
+        cat: "execute",
+        lvl: "log",
+        msg: `LAN hit ${index}`,
+      });
+    }
+    for (let index = 0; index < REPORT_ANOMALY_LOG_LIMIT + 50; index++) {
+      entries.push({
+        ts: 2000 + index,
+        cat: "onedrive",
+        lvl: "log",
+        msg: `downloadFile ${index}`,
+      });
+    }
+    entries.push(
+      { ts: 3000, cat: "execute", lvl: "log", msg: "sync automatic handling summary", data: { round: 1 } },
+      { ts: 3001, cat: "execute", lvl: "log", msg: "sync automatic handling summary", data: { round: 2 } },
+    );
+
+    const selected = selectReportEvidenceEntries(entries);
+    const messages = selected.map((entry) => entry.msg);
+    expect(messages).toContain("older warning");
+    expect(messages.filter((message) => message.startsWith("LAN hit "))).toHaveLength(40);
+    expect(messages.filter((message) => message.startsWith("downloadFile ")))
+      .toHaveLength(REPORT_ANOMALY_LOG_LIMIT);
+    expect(messages.filter((message) => message === "sync automatic handling summary"))
+      .toHaveLength(1);
+    expect(selected.find((entry) => entry.msg === "sync automatic handling summary")?.data)
+      .toMatchObject({ round: 2 });
+    expect(messages.some((message) => message.startsWith("scan-"))).toBe(false);
+    const positions = selected.map((entry) => entries.indexOf(entry));
+    expect(positions).toEqual([...positions].sort((left, right) => left - right));
   });
 });

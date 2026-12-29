@@ -230,3 +230,194 @@ describe("dead competing file anchor convergence", () => {
     expect(result).toMatchObject({ status: "unchanged" });
   });
 });
+
+describe("dead move target file anchor convergence", () => {
+  const sourcePath = "A/doc.md";
+  const targetPath = "B/doc.md";
+  const sourceHint = {
+    version: 1 as const,
+    scope,
+    remoteId: "file-a",
+    fromPath: sourcePath,
+    toPath: targetPath,
+    observedAt: 10,
+  };
+  const movedLocal = {
+    path: targetPath,
+    hash: hashA,
+    size: 10,
+    mtime: 10,
+    binary: false,
+  };
+
+  function moveTargetEnvelope(options: {
+    complete?: boolean;
+    liveTarget?: boolean;
+    targetIdentityAliveElsewhere?: boolean;
+  } = {}): SyncStateEnvelopeV2 {
+    const items: SyncStateEnvelopeV2["remoteIndex"]["itemsById"] = {
+      "folder-a": {
+        id: "folder-a",
+        parentId: scope.filesRootId,
+        name: "A",
+        kind: "folder",
+      },
+      "folder-b": {
+        id: "folder-b",
+        parentId: scope.filesRootId,
+        name: "B",
+        kind: "folder",
+      },
+      "file-a": {
+        id: "file-a",
+        parentId: "folder-a",
+        name: "doc.md",
+        kind: "file",
+        size: 10,
+        eTag: "etag-a",
+        cTag: "ctag-a",
+        contentHash: hashA,
+      },
+    };
+    if (options.liveTarget) {
+      items["file-b"] = {
+        id: "file-b",
+        parentId: "folder-b",
+        name: "doc.md",
+        kind: "file",
+        size: 258,
+        eTag: "etag-b",
+        cTag: "ctag-b",
+        contentHash: hashB,
+      };
+    }
+    if (options.targetIdentityAliveElsewhere) {
+      items["file-b"] = {
+        id: "file-b",
+        parentId: "folder-b",
+        name: "old-doc.md",
+        kind: "file",
+        size: 258,
+        eTag: "etag-b",
+        cTag: "ctag-b",
+        contentHash: hashB,
+      };
+    }
+    return {
+      meta: { schemaVersion: 2, lifecycleEpoch: 1, commitSeq: 5, committedAt: 1 },
+      scope,
+      remoteIndex: {
+        schemaVersion: 2,
+        filesRootId: scope.filesRootId,
+        cursorRevision: 1,
+        deltaLink: "delta-1",
+        complete: options.complete ?? true,
+        itemsById: items,
+      },
+      anchors: {
+        schemaVersion: 2,
+        byAnchorId: {
+          "file:file-a": {
+            anchorId: "file:file-a",
+            remoteId: "file-a",
+            lastPath: sourcePath,
+            contentHash: hashA,
+            size: 10,
+            remoteETag: "etag-a",
+            confirmedAt: 1,
+            confirmedBy: "equal-read",
+          },
+          "file:file-b": {
+            anchorId: "file:file-b",
+            remoteId: "file-b",
+            lastPath: targetPath,
+            contentHash: hashB,
+            size: 258,
+            remoteETag: "etag-b",
+            confirmedAt: 1,
+            confirmedBy: "equal-read",
+          },
+        },
+      },
+      folderAnchors: { schemaVersion: 2, byAnchorId: {} },
+    };
+  }
+
+  function converge(
+    envelope: SyncStateEnvelopeV2,
+    options: {
+      hints?: Array<typeof sourceHint>;
+      localFiles?: Array<typeof movedLocal>;
+      includeFilePath?: (path: string) => boolean;
+    } = {},
+  ) {
+    return convergeDeadFileAnchorCollisionsV2({
+      envelope,
+      committedAt: 20,
+      localFiles: options.localFiles ?? [movedLocal],
+      localFileMoveHints: options.hints ?? [sourceHint],
+      ...(options.includeFilePath
+        ? { includeFilePath: options.includeFilePath }
+        : {}),
+    });
+  }
+
+  it("retires only the dead target anchor claimed by a bound host move hint", () => {
+    const before = moveTargetEnvelope();
+    const result = converge(before);
+
+    expect(result.status).toBe("converged");
+    if (result.status !== "converged") throw new Error("expected convergence");
+    expect(result.retired).toBe(1);
+    expect(result.envelope.anchors.byAnchorId["file:file-b"]).toBeUndefined();
+    expect(result.envelope.anchors.byAnchorId["file:file-a"]).toMatchObject({
+      remoteId: "file-a",
+      lastPath: sourcePath,
+    });
+    expect(result.envelope.meta).toMatchObject({
+      commitSeq: 6,
+      committedAt: 20,
+    });
+    expect(converge(result.envelope)).toMatchObject({ status: "unchanged" });
+  });
+
+  it("leaves a live target identity alone and keeps its anchor", () => {
+    const state = moveTargetEnvelope({ liveTarget: true });
+    const result = converge(state);
+    expect(result).toMatchObject({ status: "unchanged" });
+    expect(result.envelope.anchors.byAnchorId["file:file-b"]).toBeDefined();
+  });
+
+  it("does not retire a target anchor whose remote identity is still alive elsewhere", () => {
+    const state = moveTargetEnvelope({ targetIdentityAliveElsewhere: true });
+    const result = converge(state);
+    expect(result).toMatchObject({ status: "unchanged" });
+    expect(result.envelope.anchors.byAnchorId["file:file-b"]).toBeDefined();
+  });
+
+  it("requires the bound hint, both local endpoints, and an included path", () => {
+    expect(converge(moveTargetEnvelope(), { hints: [] })).toMatchObject({ status: "unchanged" });
+    expect(converge(moveTargetEnvelope(), { localFiles: [] })).toMatchObject({ status: "unchanged" });
+    expect(converge(moveTargetEnvelope(), {
+      localFiles: [
+        movedLocal,
+        { ...movedLocal, path: sourcePath },
+      ],
+    })).toMatchObject({ status: "unchanged" });
+    expect(converge(moveTargetEnvelope(), {
+      includeFilePath: () => false,
+    })).toMatchObject({ status: "unchanged" });
+  });
+
+  it("leaves a duplicate or unbound hint alone", () => {
+    expect(converge(moveTargetEnvelope(), {
+      hints: [sourceHint, { ...sourceHint, observedAt: 11 }],
+    })).toMatchObject({ status: "unchanged" });
+    expect(converge(moveTargetEnvelope(), {
+      hints: [{ ...sourceHint, fromPath: "A/other.md" }],
+    })).toMatchObject({ status: "unchanged" });
+    expect(converge(moveTargetEnvelope(), {
+      hints: [{ ...sourceHint, remoteId: "file-b" }],
+    })).toMatchObject({ status: "unchanged" });
+  });
+});

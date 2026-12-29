@@ -247,6 +247,247 @@ export function deriveSameDestinationFolderAnchorRebindsV2(
     || left.fromPath.localeCompare(right.fromPath));
 }
 
+/**
+ * Derive folder anchors whose remote identity survived a replacement parent:
+ * the parent folder id was retired while this child folder id moved under a
+ * renamed/new parent. The old path is gone on both sides and every tracked
+ * descendant already lives under the live remote destination — still spelled
+ * under the old relative path or already rebound there — with local bytes
+ * matching. This is the cross-device tail of PC rename + keep-both + delete
+ * of the recreated old folder; ordinary planning otherwise locks the old
+ * anchor into execution-phase delete deferrals forever.
+ *
+ * Kept deliberately narrow: changed parent only, old parent identity absent
+ * from the complete remote index, old parent path gone on both sides, target
+ * local/remote subtrees byte-complete and conflict-free. State-only; never
+ * writes Vault or provider content.
+ */
+export function deriveMovedFolderAnchorRebindsV2(
+  input: DeriveInputV2,
+): ConvergedFolderAnchorSpellingV2[] {
+  if (!input.localFolderScanComplete) return [];
+  if (input.envelope.remoteIndex.complete !== true) return [];
+  if (!input.envelope.folderAnchors) return [];
+
+  const pathById = projectRemoteIndexV2(input.envelope.remoteIndex);
+  const remotePathsByIdentity = new Map<string, string>();
+  for (const path of pathById.values()) {
+    const key = identityPath(path);
+    const previous = remotePathsByIdentity.get(key);
+    if (previous !== undefined && previous !== path) return [];
+    remotePathsByIdentity.set(key, path);
+  }
+  const localFoldersByIdentity = new Map<string, string>();
+  for (const folder of input.localFolders) {
+    const key = identityPath(folder.path);
+    const previous = localFoldersByIdentity.get(key);
+    if (previous !== undefined && previous !== folder.path) return [];
+    localFoldersByIdentity.set(key, folder.path);
+  }
+  const localFilesByIdentity = new Set(
+    input.localFiles.map((entry) => identityPath(entry.path)),
+  );
+  const localFilesByNfc = new Map(
+    input.localFiles.map((entry) => [nfcPath(entry.path), entry]),
+  );
+  const localFolderNfc = new Set(
+    input.localFolders.map((entry) => nfcPath(entry.path)),
+  );
+  const folderAnchors = Object.values(input.envelope.folderAnchors.byAnchorId);
+  const fileAnchors = Object.values(input.envelope.anchors.byAnchorId);
+  const anchoredFolderPaths = new Set(
+    folderAnchors.map((anchor) => identityPath(anchor.lastPath)),
+  );
+  const anchoredFilePaths = new Set(
+    fileAnchors.map((anchor) => identityPath(anchor.lastPath)),
+  );
+  const include = input.includeFolderPath ?? (() => true);
+  const preserve = input.preserveFolderPath ?? (() => false);
+  const pathAbsentBothSides = (path: string): boolean =>
+    !localFoldersByIdentity.has(identityPath(path))
+    && !localFilesByIdentity.has(identityPath(path))
+    && !remotePathsByIdentity.has(identityPath(path));
+  const candidates: ConvergedFolderAnchorSpellingV2[] = [];
+
+  for (const anchor of folderAnchors) {
+    const node = input.envelope.remoteIndex.itemsById[anchor.remoteId];
+    const remotePath = pathById.get(anchor.remoteId);
+    if (!node || node.kind !== "folder" || remotePath === undefined) continue;
+    if (nfcPath(anchor.lastPath) === nfcPath(remotePath)) continue;
+    // Same-parent path changes belong to the existing same-destination slice.
+    if (anchor.parentRemoteId === node.parentId) continue;
+    if (!include(anchor.lastPath) || !include(remotePath)) continue;
+    if (preserve(anchor.lastPath) || preserve(remotePath)) continue;
+    if (!pathAbsentBothSides(anchor.lastPath)) continue;
+    if (input.localFiles.some((entry) =>
+      isAtOrBelow(entry.path, anchor.lastPath))) continue;
+    if (input.localFolders.some((entry) =>
+      isAtOrBelow(entry.path, anchor.lastPath))) continue;
+    if ([...pathById.values()].some((path) =>
+      isAtOrBelow(path, anchor.lastPath))) continue;
+    const localPath = localFoldersByIdentity.get(identityPath(remotePath));
+    if (!localPath || nfcPath(localPath) !== nfcPath(remotePath)) continue;
+    if (localFilesByIdentity.has(identityPath(remotePath))) continue;
+    if (anchoredFolderPaths.has(identityPath(remotePath))) continue;
+    if (anchoredFilePaths.has(identityPath(remotePath))) continue;
+
+    // The replaced parent identity must be gone from the complete remote
+    // index, and every old parent path must be absent on both sides. A live
+    // old parent is an ordinary reparent/move and stays with the planner.
+    const oldParentId = anchor.parentRemoteId;
+    if (!oldParentId) continue;
+    if (input.envelope.remoteIndex.itemsById[oldParentId] !== undefined) continue;
+    const oldParentAnchorPaths = folderAnchors
+      .filter((candidate) => candidate.remoteId === oldParentId)
+      .map((candidate) => candidate.lastPath);
+    const impliedOldParent = parentPath(anchor.lastPath);
+    if (impliedOldParent.length > 0) oldParentAnchorPaths.push(impliedOldParent);
+    if (oldParentAnchorPaths.length === 0) continue;
+    let oldParentGone = true;
+    for (const parentAnchorPath of oldParentAnchorPaths) {
+      if (!include(parentAnchorPath) || preserve(parentAnchorPath)) {
+        oldParentGone = false;
+        break;
+      }
+      if (!pathAbsentBothSides(parentAnchorPath)) {
+        oldParentGone = false;
+        break;
+      }
+    }
+    if (!oldParentGone) continue;
+
+    // The new parent must be a live remote folder, present locally with the
+    // exact spelling, and not claimed by a conflicting anchor.
+    const newParentNode = input.envelope.remoteIndex.itemsById[node.parentId];
+    const newParentPath = pathById.get(node.parentId);
+    if (!newParentNode || newParentNode.kind !== "folder"
+      || newParentPath === undefined) continue;
+    if (!include(newParentPath) || preserve(newParentPath)) continue;
+    const localNewParent = localFoldersByIdentity.get(identityPath(newParentPath));
+    if (!localNewParent || nfcPath(localNewParent) !== nfcPath(newParentPath)) {
+      continue;
+    }
+    if (localFilesByIdentity.has(identityPath(newParentPath))) continue;
+    if (folderAnchors.some((candidate) =>
+      candidate.anchorId !== anchor.anchorId
+      && identityPath(candidate.lastPath) === identityPath(newParentPath)
+      && candidate.remoteId !== node.parentId)) continue;
+    if (folderAnchors.some((candidate) =>
+      candidate.remoteId === node.parentId
+      && identityPath(candidate.lastPath) !== identityPath(newParentPath))) {
+      continue;
+    }
+
+    // Every tracked identity inside the live remote subtree must already be
+    // spelled under the old path or the live destination; mixed/foreign paths
+    // stay ambiguous.
+    const subtreeIds = new Set<string>();
+    for (const [id, path] of pathById) {
+      if (isAtOrBelow(path, remotePath)) subtreeIds.add(id);
+    }
+    let descendantFolderCount = 0;
+    let descendantFileCount = 0;
+    let valid = true;
+    for (const descendant of folderAnchors) {
+      if (descendant.anchorId === anchor.anchorId) continue;
+      if (!subtreeIds.has(descendant.remoteId)) continue;
+      const underOld = isAnchoredDescendantV2(descendant.lastPath, anchor.lastPath);
+      const underNew = isAnchoredDescendantV2(descendant.lastPath, remotePath);
+      if (!underOld && !underNew) {
+        valid = false;
+        break;
+      }
+      const descendantNode = input.envelope.remoteIndex.itemsById[descendant.remoteId];
+      const descendantPath = pathById.get(descendant.remoteId);
+      const expectedRemotePath = underOld
+        ? translateAnchoredPathV2(descendant.lastPath, anchor.lastPath, remotePath)
+        : descendant.lastPath;
+      if (
+        !descendantNode
+        || descendantNode.kind !== "folder"
+        || descendantPath !== expectedRemotePath
+        || (underNew && descendant.parentRemoteId !== descendantNode.parentId)
+        || !localFolderNfc.has(nfcPath(expectedRemotePath))
+      ) {
+        valid = false;
+        break;
+      }
+      descendantFolderCount++;
+    }
+    if (!valid) continue;
+    for (const descendant of fileAnchors) {
+      if (!descendant.remoteId) {
+        if (isAnchoredDescendantV2(descendant.lastPath, anchor.lastPath)
+          || isAnchoredDescendantV2(descendant.lastPath, remotePath)) {
+          valid = false;
+          break;
+        }
+        continue;
+      }
+      if (!subtreeIds.has(descendant.remoteId)) {
+        if (isAnchoredDescendantV2(descendant.lastPath, anchor.lastPath)
+          || isAnchoredDescendantV2(descendant.lastPath, remotePath)) {
+          valid = false;
+          break;
+        }
+        continue;
+      }
+      const underOld = isAnchoredDescendantV2(descendant.lastPath, anchor.lastPath);
+      const underNew = isAnchoredDescendantV2(descendant.lastPath, remotePath);
+      if (!underOld && !underNew) {
+        valid = false;
+        break;
+      }
+      const descendantNode = input.envelope.remoteIndex.itemsById[descendant.remoteId];
+      const descendantPath = pathById.get(descendant.remoteId);
+      const expectedRemotePath = underOld
+        ? translateAnchoredPathV2(descendant.lastPath, anchor.lastPath, remotePath)
+        : descendant.lastPath;
+      const local = localFilesByNfc.get(nfcPath(expectedRemotePath));
+      if (
+        !descendantNode
+        || descendantNode.kind !== "file"
+        || descendantPath !== expectedRemotePath
+        || !local
+        || local.hash !== descendant.contentHash
+        || local.size !== descendant.size
+      ) {
+        valid = false;
+        break;
+      }
+      descendantFileCount++;
+    }
+    if (!valid) continue;
+    if (input.localFiles.filter((entry) =>
+      isAnchoredDescendantV2(entry.path, remotePath)).length !== descendantFileCount) {
+      continue;
+    }
+    if (input.localFolders.filter((entry) =>
+      isAnchoredDescendantV2(entry.path, remotePath)).length
+      !== descendantFolderCount) continue;
+
+    candidates.push({
+      anchorId: anchor.anchorId,
+      remoteId: anchor.remoteId,
+      fromPath: anchor.lastPath,
+      toPath: remotePath,
+    });
+  }
+  if (candidates.length === 0) return [];
+
+  const roots = candidates.filter((candidate) => !candidates.some((other) =>
+    other !== candidate
+    && isAnchoredDescendantV2(candidate.fromPath, other.fromPath)));
+  return roots.sort((left, right) =>
+    pathDepth(left.fromPath) - pathDepth(right.fromPath)
+    || left.fromPath.localeCompare(right.fromPath));
+}
+
+function parentPath(path: string): string {
+  const separator = path.lastIndexOf("/");
+  return separator < 0 ? "" : path.slice(0, separator);
+}
+
 function remoteSubtreeProjectsToDestination(
   anchor: FolderAnchorV2,
   targetPath: string,
@@ -320,14 +561,15 @@ function localSubtreeMatchesAtDestination(
 }
 
 /**
- * Pure state-only rebind of one reviewed spelling convergence. Every anchor in
- * the source subtree must project exactly to its translated path in the
- * committed remote index — the same byte-exact descendant projection the folder
- * move reducer requires from a receipt. Any mismatch rejects the whole rebind
- * (fail closed) instead of leaving half the subtree under the old spelling.
+ * Pure state-only rebind of one reviewed folder path convergence. Every anchor
+ * still under the source subtree must project exactly to its translated path in
+ * the committed remote index — the same byte-exact descendant projection the
+ * folder move reducer requires from a receipt. Any mismatch rejects the whole
+ * rebind (fail closed) instead of leaving half the subtree under the old path.
+ * Descendants already rebound to the destination stay in place.
  *
  * No provider mutation is authorized and no remote node is added or removed:
- * the remote index already describes the new spelling.
+ * the remote index already describes the destination.
  */
 export function applyConvergedFolderAnchorSpellingV2(
   envelope: SyncStateEnvelopeV2,

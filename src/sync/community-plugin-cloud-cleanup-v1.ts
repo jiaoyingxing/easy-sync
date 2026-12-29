@@ -1,5 +1,5 @@
 import { describeError } from "../obsidian-compat";
-import type { RemoteFileEntry } from "./types";
+import { sameSyncScope, type RemoteFileEntry, type SyncScope } from "./types";
 
 /**
  * LocalStorage marker recording a completed cloud cleanup for one plugin.
@@ -182,6 +182,51 @@ export function planCommunityPluginCloudCleanupIndexReappearanceV1(input: Readon
   return reappeared;
 }
 
+/** Phases that must never enter the cloud-cleanup transaction, whether the
+ *  request runs directly or after waiting in the manager queue: active
+ *  joins/restores/participations, in-flight exits and blocked restores. */
+export function isCommunityPluginCloudCleanupBlockedPhaseV1(
+  phase: string | undefined,
+): boolean {
+  switch (phase) {
+    case "join-requested":
+    case "restoring":
+    case "participating":
+    case "exit-requested":
+    case "blocked":
+      return true;
+    default:
+      return false;
+  }
+}
+
+/** Options for the main-side cleanup entry. The manager batch passes
+ *  `deferJoinSyncRound` and one tail round starts after the queue settles;
+ *  a queued request also carries the cloud binding captured at confirmation
+ *  so it cannot delete after the cloud/account changed underneath it. */
+export interface CommunityPluginCloudCleanupOptionsV1 {
+  deferJoinSyncRound?: boolean;
+  /** `null` means the confirmation could not capture a cloud binding and
+   *  the queued request must fail closed. */
+  expectedCloudBinding?: Readonly<{
+    boundAccountId: string;
+    scope: SyncScope;
+  }> | null;
+}
+
+export function isCommunityPluginCloudCleanupBindingCurrentV1(
+  expected: NonNullable<
+    CommunityPluginCloudCleanupOptionsV1["expectedCloudBinding"]
+  > | null | undefined,
+  boundAccountId: string,
+  scope: SyncScope | null,
+): boolean {
+  if (expected === null || expected === undefined) return false;
+  return scope !== null
+    && boundAccountId === expected.boundAccountId
+    && sameSyncScope(scope, expected.scope);
+}
+
 /**
  * A row is cleanable once this device holds no managed files for the plugin
  * (`local: false`) AND the cloud index still lists it (`remote: true`) AND
@@ -198,16 +243,7 @@ export function isCommunityPluginCloudCleanupCandidateV1(input: Readonly<{
   remote: boolean;
 }>): boolean {
   if (input.local !== false || !input.remote) return false;
-  switch (input.phase) {
-    case "join-requested":
-    case "restoring":
-    case "participating":
-    case "exit-requested":
-    case "blocked":
-      return false;
-    default:
-      return true;
-  }
+  return !isCommunityPluginCloudCleanupBlockedPhaseV1(input.phase);
 }
 
 /**

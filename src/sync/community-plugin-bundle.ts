@@ -1,4 +1,5 @@
 import { sha256Hex } from "../crypto";
+import { COMMUNITY_PLUGIN_ID_PATTERN } from "../obsidian-compat";
 import {
   isSyncScope,
   sameSyncScope,
@@ -91,7 +92,6 @@ export function communityPluginIdentityIssueCode(
   }
 }
 
-const SAFE_PLUGIN_ID = /^[a-z0-9][a-z0-9_-]*$/i;
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 const BUNDLE_FILES = new Set<CommunityPluginBundleFileName>([
   "main.js",
@@ -109,7 +109,7 @@ export function parseCommunityPluginBundlePath(
   if (parts.length !== 2) return null;
   const [pluginId, fileName] = parts;
   if (
-    !SAFE_PLUGIN_ID.test(pluginId)
+    !COMMUNITY_PLUGIN_ID_PATTERN.test(pluginId)
     || !BUNDLE_FILES.has(fileName as CommunityPluginBundleFileName)
   ) return null;
   return {
@@ -140,7 +140,7 @@ export function parseCommunityPluginBundleManifest(
   const manifest = parsed as Record<string, unknown>;
   if (
     typeof manifest.id !== "string"
-    || !SAFE_PLUGIN_ID.test(manifest.id)
+    || !COMMUNITY_PLUGIN_ID_PATTERN.test(manifest.id)
   ) {
     throw new CommunityPluginIdentityBlockError(
       `Selected plugin manifest identity is invalid: ${directoryId}`,
@@ -309,7 +309,7 @@ export async function readCommunityPluginManifestObservation(
     record.version !== 1
     || !isSyncScope(record.scope)
     || typeof record.pluginId !== "string"
-    || !SAFE_PLUGIN_ID.test(record.pluginId)
+    || !COMMUNITY_PLUGIN_ID_PATTERN.test(record.pluginId)
     || typeof record.manifestText !== "string"
     || !sourceValue
     || typeof sourceValue !== "object"

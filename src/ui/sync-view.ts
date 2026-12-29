@@ -98,6 +98,7 @@ import { formatFileSize } from "./file-comparison-modal";
 import { EmptyFolderResolutionModal } from "./empty-folder-resolution-modal";
 import { ConflictDetailModal } from "./conflict-detail-modal";
 import { ConfigSyncModal } from "./config-sync-modal";
+import { openFeedbackFlow } from "./feedback-controller";
 import { MutationRecoveryResolutionModal } from "./mutation-recovery-resolution-modal";
 import {
   RIBBON_STATUS_ICONS,
@@ -127,7 +128,7 @@ import {
 import type { LocalOnlyEntryRowV1 } from "../sync/local-only-copies";
 import { parseCommunityPluginBundlePath } from "../sync/community-plugin-bundle";
 import { collectLocalDeleteDecisionCoveredPaths } from "../sync/local-delete-decision";
-import { isObsidianManagedConfigPath } from "../sync/file-decision-planner-v2";
+import { isObsidianManagedConfigPath } from "../obsidian-compat";
 import {
   retireOutdatedResolutionRow,
   type ManualResolutionEntryReason,
@@ -3530,13 +3531,13 @@ export class EasySyncSyncView extends ItemView {
   }
 
   private toolbarLabels(): SyncViewToolbarLabels {
-    const t = this.plugin.i18n.t.bind(this.plugin.i18n);
     return {
-      history: t("syncView.history.title"),
-      settings: t("syncView.openSettings"),
-      openScopeManage: t("syncView.openScopeManage"),
-      expandAll: t("syncView.expandAll"),
-      collapseAll: t("syncView.collapseAll"),
+      history: this.plugin.i18n.t("syncView.history.title"),
+      settings: this.plugin.i18n.t("syncView.openSettings"),
+      feedback: this.plugin.i18n.t("syncView.openFeedback"),
+      openScopeManage: this.plugin.i18n.t("syncView.openScopeManage"),
+      expandAll: this.plugin.i18n.t("syncView.expandAll"),
+      collapseAll: this.plugin.i18n.t("syncView.collapseAll"),
     };
   }
 
@@ -3544,6 +3545,7 @@ export class EasySyncSyncView extends ItemView {
     return {
       onHistory: () => this.toggleHistoryExpandedFromToolbar(),
       onSettings: () => this.plugin.openPluginSettings(),
+      onFeedback: () => openFeedbackFlow(this.plugin),
       onOpenScopeManage: () => { new ConfigSyncModal(this.plugin).open(); },
       onToggleAllDetails: () => this.toggleAllDetailsFromToolbar(),
     };
@@ -3562,13 +3564,10 @@ export class EasySyncSyncView extends ItemView {
   }
 
   private usesNativeViewActionMenu(): boolean {
-    return usesHostNativeViewActions(
-      this.app,
-      this.platformFacts?.isMobile ?? false,
-    );
+    return usesHostNativeViewActions(this.app, this.platformFacts?.isMobile ?? false);
   }
 
-  /** Register the four sidebar actions through the public ItemView API when
+  /** Register the five sidebar actions through the public ItemView API when
    *  the native mobile interface is active; the host owns the More menu. */
   private ensureNativeToolbarActions(): void {
     if (this.nativeToolbarRegistered) return;

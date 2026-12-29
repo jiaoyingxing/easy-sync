@@ -43,14 +43,19 @@ export interface DiagEntry {
   data?: unknown;
 }
 
-/** What one report read sees: the tail window unchanged, plus the per-round
- *  summaries that window would otherwise hide. */
+/** What one report read sees: the tail window unchanged, plus the report
+ *  evidence and per-round summaries that window would otherwise hide. */
 interface DiagnosticSnapshot {
   /** Recent entries, capped exactly as before (report passes 500). */
   entries: DiagEntry[];
   /** Up to 5 most recent rounds, extracted by fixed message name *before* the
    *  window is applied. Never persisted. */
   runSummaries: DiagRunSummary[];
+  /** Entries the report needs for its evidence sections, selected from the
+   *  complete readable window before the tail slice. Never persisted. */
+  reportEntries: DiagEntry[];
+  /** Number of entries in the complete readable window (before slicing). */
+  windowEntryCount: number;
 }
 
 const ALL_CATEGORIES: DiagCategory[] = [
@@ -123,7 +128,7 @@ export class DiagnosticLogger {
     this.retainedBytes = null;
   }
 
-  /** Enable all categories. Called when the user turns on diagnostic logging. */
+  /** Enable all categories. The plugin calls this at startup; there is no user switch. */
   enableAll(): void {
     for (const c of ALL_CATEGORIES) this.enabled.add(c);
   }
@@ -486,12 +491,16 @@ export class DiagnosticLogger {
    *  includes events that haven't been persisted yet.
    *
    *  `entries` keeps the historical tail-window contract verbatim: the same
-   *  merged set is sliced to `count` after sorting. `runSummaries` is a bypass
-   *  over the *unsliced* set, by fixed message name only, so a round whose
-   *  four summary lines sit behind a busy window still reaches the report.
-   *  The bypass costs no extra I/O: the recent segments are already parsed in
-   *  full before the window is applied. */
-  async snapshot(count = 500): Promise<DiagnosticSnapshot> {
+   *  merged set is sliced to `count` after sorting. `runSummaries` and
+   *  `reportEntries` are bypasses over the *unsliced* set: the former by fixed
+   *  message name, the latter by the caller's report-evidence selector, so a
+   *  warning, summary or other report fact behind a busy window still reaches
+   *  the report. The bypasses cost no extra I/O: the recent segments are
+   *  already parsed in full before the window is applied. */
+  async snapshot(
+    count = 500,
+    selectReportEntries?: (entries: readonly DiagEntry[]) => DiagEntry[],
+  ): Promise<DiagnosticSnapshot> {
     // ① Flush pending so the latest events are on disk
     await this.forceFlush();
 
@@ -513,6 +522,8 @@ export class DiagnosticLogger {
       entries: merged.slice(-count),
       // The bypass must read the unsliced set: this is the whole point of A1.
       runSummaries: collectRecentRunSummaries(merged),
+      reportEntries: selectReportEntries ? selectReportEntries(merged) : [],
+      windowEntryCount: merged.length,
     };
   }
 

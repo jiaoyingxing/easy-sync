@@ -861,11 +861,10 @@ export class LocalScanner {
     return this.config.maxFileSize;
   }
 
-  /** The device large-file ceiling never applies to EasySync's own bundle.
-   *  Self-sync is a device-local switch (default on); on a device that keeps
-   *  it on, letting a low local threshold hide the running bundle would
-   *  silently cut the only channel that delivers plugin fixes. Called only
-   *  after the size comparison fails, so an ordinary round pays nothing extra. */
+  /** Functional objects (EasySync's own bundle, community plugin code/data and
+   *  managed Obsidian config) are exempt from the device large-file ceiling;
+   *  see `isPathExemptFromSizeLimit` in obsidian-compat. Called only after the
+   *  size comparison fails, so an ordinary round pays nothing extra. */
   private exceedsMaxFileSize(path: string, size: number): boolean {
     return isPathOverSizeLimit(
       path,
@@ -1795,7 +1794,7 @@ export class LocalScanner {
     try {
       listed = await this.vault.adapter.list(base);
       folderPaths.add(base);
-      this.diag?.log("scan", `scanDir("${base}") → ${listed.files.length} files, ${listed.folders.length} folders: [${listed.files.join(', ')}]`);
+      this.diag?.log("scan", `scanDir("${base}") → ${listed.files.length} files, ${listed.folders.length} folders`);
     } catch (err) {
       this.diag?.warn("scan", `scanDir("${base}") — list failed`, err);
       failedPaths.push(base);
@@ -1859,9 +1858,6 @@ export class LocalScanner {
 
       if (this.isExcludedPath(path)) {
         if (path.endsWith(EASY_SYNC_RECOVERY_SUFFIX)) recoveryCopies?.push(path);
-        if (path.endsWith("/data.json")) {
-          this.diag?.log("scan", `isExcluded("${path}") → true (/data.json, self-referential protection)`);
-        }
         continue;
       }
 

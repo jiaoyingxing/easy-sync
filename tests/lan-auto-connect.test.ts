@@ -26,8 +26,10 @@ import {
   LAN_ACQUIRE_AWAIT_MS,
   LAN_ACQUIRE_CHANNEL_WAIT_MS,
   LAN_ACQUIRE_FAILURE_COOLDOWN_MS,
+  LAN_ACQUIRE_FAILURE_COOLDOWN_STEPS_MS,
   LAN_ACQUIRE_OFFER_WAIT_MS,
-  LAN_ACQUIRE_POLL_MS,
+  LAN_ACQUIRE_POLL_INITIAL_MS,
+  LAN_ACQUIRE_POLL_MAX_MS,
   LAN_ACQUIRE_WAIT_FULL_BYTES,
   LAN_ACQUIRE_WAIT_MAX_MS,
   LAN_AUTO_CONNECT_CANDIDATE_WINDOW_MS,
@@ -35,9 +37,8 @@ import {
   LAN_HEARTBEAT_INTERVAL_MS,
   LAN_HOST_ANSWER_WAIT_MS,
   LAN_HOST_CHANNEL_WAIT_MS,
+  LAN_SESSION_IDLE_TIMEOUT_MS,
   LAN_TRANSFER_SILENCE_MS,
-  LAN_WATCHER_ACTIVE_INTERVAL_MS,
-  LAN_WATCHER_ACTIVE_WINDOW_MS,
   LAN_WATCHER_IDLE_INTERVAL_MS,
   LanAutoConnectManager,
   acquireAwaitMs,
@@ -85,7 +86,7 @@ function sdpWithFingerprint(fingerprint: string): string {
 /** Deterministic clock: every sleep advances it instead of waiting. */
 class FakeClock implements LanAutoConnectTimers {
   value = 1_000_000;
-  readonly scheduled: Array<{ id: number; at: number }> = [];
+  readonly scheduled: Array<{ id: number; at: number; handler: () => void }> = [];
   private nextId = 1;
   readonly sleeps: number[] = [];
 
@@ -93,9 +94,9 @@ class FakeClock implements LanAutoConnectTimers {
     return this.value;
   }
 
-  setTimeout(_handler: () => void, ms: number): unknown {
+  setTimeout(handler: () => void, ms: number): unknown {
     const id = this.nextId++;
-    this.scheduled.push({ id, at: this.value + ms });
+    this.scheduled.push({ id, at: this.value + ms, handler });
     return id;
   }
 
@@ -365,6 +366,7 @@ function harness(options: HarnessOptions = {}) {
       isAndroidApp: false,
       isDesktop: !options.mobile,
       isMobile: options.mobile === true,
+      isTablet: false,
     },
     timers: clock,
     createPeerConnection: () => {
@@ -471,13 +473,10 @@ describe("LAN auto connect watcher", () => {
     // Cadence is the cost/benefit stop condition for this slice. Idle polls
     // must stay cheap enough to leave running all day; the 2026-12-02 decision
     // accepts up to 15 s of first-connect latency after a long idle in exchange
-    // for ~4x fewer cloud control reads. Active cadence stays fast while a
-    // request is recent, and foreground/online events still poke immediately.
+    // for ~4x fewer cloud control reads. 2026-12-29 removes the active window:
+    // the watcher returns to this idle cadence after every session.
     expect(LAN_WATCHER_IDLE_INTERVAL_MS).toBeGreaterThanOrEqual(10_000);
     expect(LAN_WATCHER_IDLE_INTERVAL_MS).toBeLessThanOrEqual(20_000);
-    expect(LAN_WATCHER_ACTIVE_INTERVAL_MS).toBeGreaterThanOrEqual(1_000);
-    expect(LAN_WATCHER_ACTIVE_INTERVAL_MS).toBeLessThanOrEqual(2_000);
-    expect(LAN_WATCHER_ACTIVE_WINDOW_MS).toBe(10 * 60_000);
     // The acquisition window must exceed the real handshake (~19–20 s on the
     // field control plane), otherwise the peer answers after the phone gave up.
     expect(LAN_ACQUIRE_OFFER_WAIT_MS).toBeGreaterThanOrEqual(30_000);
@@ -486,9 +485,15 @@ describe("LAN auto connect watcher", () => {
     // cloud copy would itself take longer than a handshake.
     expect(LAN_ACQUIRE_AWAIT_MS).toBeGreaterThan(0);
     expect(LAN_ACQUIRE_AWAIT_MS).toBeLessThanOrEqual(5_000);
-    expect(LAN_ACQUIRE_POLL_MS).toBe(1_000);
+    expect(LAN_ACQUIRE_POLL_INITIAL_MS).toBe(500);
+    expect(LAN_ACQUIRE_POLL_MAX_MS).toBe(4_000);
     expect(LAN_ACQUIRE_CHANNEL_WAIT_MS).toBeGreaterThan(0);
-    expect(LAN_ACQUIRE_FAILURE_COOLDOWN_MS).toBeGreaterThan(0);
+    expect(LAN_ACQUIRE_FAILURE_COOLDOWN_MS).toBe(60_000);
+    expect(LAN_ACQUIRE_FAILURE_COOLDOWN_STEPS_MS).toEqual([
+      60_000, 5 * 60_000, 15 * 60_000, 30 * 60_000,
+    ]);
+    expect(LAN_SESSION_IDLE_TIMEOUT_MS).toBeGreaterThanOrEqual(2 * 60_000);
+    expect(LAN_SESSION_IDLE_TIMEOUT_MS).toBeLessThanOrEqual(5 * 60_000);
     expect(LAN_HOST_ANSWER_WAIT_MS).toBeGreaterThan(0);
     expect(LAN_HOST_CHANNEL_WAIT_MS).toBeGreaterThan(0);
     // A short gather before publishing keeps candidates off the cloud control
@@ -672,7 +677,7 @@ describe("LAN auto connect watcher", () => {
 
     const state = h.manager.getState();
     expect(state.hostSessionActive).toBe(true);
-    expect(state.watcherIntervalMs).toBe(LAN_WATCHER_ACTIVE_INTERVAL_MS);
+    expect(state.watcherIntervalMs).toBe(LAN_WATCHER_IDLE_INTERVAL_MS);
     expect(h.transport.writePaths.filter((path) => path.endsWith("/offer.json")))
       .toHaveLength(1);
 
@@ -1010,6 +1015,9 @@ describe("LAN auto connect acquirer", () => {
     expect(h.injected).toHaveLength(0);
     expect(h.transport.files.has(LAN_PRESENCE_REQUEST_PATH)).toBe(false);
     expect(h.manager.getState().lastStep).toBe("acquire-no-offer");
+    // The offer poll backs off exponentially instead of hammering every
+    // 0.25–0.5 s for the whole window.
+    expect(h.clock.sleeps.slice(0, 4)).toEqual([500, 1_000, 2_000, 4_000]);
 
     // A second file immediately after a failure must not pay the same wait.
     const readsBefore = h.transport.readPaths.length;
@@ -1021,6 +1029,253 @@ describe("LAN auto connect acquirer", () => {
     expect(h.transport.readPaths.length).toBe(readsBefore);
     expect(h.clock.now()).toBeGreaterThan(0);
     expect(LAN_ACQUIRE_FAILURE_COOLDOWN_MS).toBeGreaterThan(0);
+    h.manager.stop();
+  });
+
+  it("escalates the failure cooldown across consecutive failed acquisitions", async () => {
+    const room = await pairing();
+    const h = harness({ mobile: true });
+    await seedPairing(h.transport, room);
+    h.manager.start();
+    const hint = { path: "note.bin", eTag: "etag-1", size: 11 };
+
+    expect(await h.manager.acquire(hint)).toBeNull();
+    const readsAfterFirst = h.transport.readPaths.length;
+
+    // First cooldown is one minute; after it elapses the next attempt runs.
+    h.clock.value += LAN_ACQUIRE_FAILURE_COOLDOWN_STEPS_MS[0];
+    expect(await h.manager.acquire(hint)).toBeNull();
+    const readsAfterSecond = h.transport.readPaths.length;
+    expect(readsAfterSecond).toBeGreaterThan(readsAfterFirst);
+
+    // The second failure now holds for five minutes, not the old fixed 60 s.
+    h.clock.value += LAN_ACQUIRE_FAILURE_COOLDOWN_STEPS_MS[0] + 1;
+    expect(await h.manager.acquire(hint)).toBeNull();
+    expect(h.transport.readPaths.length).toBe(readsAfterSecond);
+
+    h.clock.value += LAN_ACQUIRE_FAILURE_COOLDOWN_STEPS_MS[1] - LAN_ACQUIRE_FAILURE_COOLDOWN_STEPS_MS[0];
+    expect(await h.manager.acquire(hint)).toBeNull();
+    expect(h.transport.readPaths.length).toBeGreaterThan(readsAfterSecond);
+    h.manager.stop();
+  });
+
+  it("resets the failure streak after a successful acquisition", async () => {
+    const room = await pairing();
+    const h = harness({ mobile: true });
+    await seedPairing(h.transport, room);
+    h.manager.start();
+    const hint = { path: "note.bin", eTag: "etag-1", size: 11 };
+
+    expect(await h.manager.acquire(hint)).toBeNull();
+    const stateWithFailure = h.manager as unknown as {
+      acquireFailureCount: number;
+      lastAcquireFailureAt: number | null;
+    };
+    expect(stateWithFailure.acquireFailureCount).toBe(1);
+
+    h.clock.value += LAN_ACQUIRE_FAILURE_COOLDOWN_STEPS_MS[0];
+    const host = publishOnce(h.transport, room, h.clock);
+    expect(await h.manager.acquire(hint)).not.toBeNull();
+    await host;
+    expect(stateWithFailure.acquireFailureCount).toBe(0);
+    expect(stateWithFailure.lastAcquireFailureAt).toBeNull();
+    h.manager.stop();
+  });
+
+  it("drops an in-flight handshake on background without recording a failure", async () => {
+    const room = await pairing();
+    const h = harness({ mobile: true });
+    await seedPairing(h.transport, room);
+    h.manager.start();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let held = false;
+    h.clock.sleep = async (ms: number) => {
+      h.clock.sleeps.push(ms);
+      h.clock.value += ms;
+      if (!held) {
+        held = true;
+        await gate;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    };
+    const hint = { path: "note.bin", eTag: "etag-1", size: 11 };
+    const pending = h.manager.acquire(hint);
+    await vi.waitFor(() => { expect(held).toBe(true); });
+    h.manager.noteAppHidden();
+    release();
+
+    await expect(pending).resolves.toBeNull();
+    expect(h.injected).toHaveLength(0);
+    expect(h.transport.files.has(LAN_PRESENCE_REQUEST_PATH)).toBe(false);
+    // No stale cooldown: returning to the foreground connects immediately.
+    h.manager.noteAppVisible();
+    const host = publishOnce(h.transport, room, h.clock);
+    expect(await h.manager.acquire(hint)).not.toBeNull();
+    await host;
+    h.manager.stop();
+  });
+
+  it("drops an in-flight handshake on stop and reset without poisoning the next attempt", async () => {
+    for (const mode of ["stop", "reset"] as const) {
+      const room = await pairing();
+      const h = harness({ mobile: true });
+      await seedPairing(h.transport, room);
+      h.manager.start();
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      let held = false;
+      h.clock.sleep = async (ms: number) => {
+        h.clock.sleeps.push(ms);
+        h.clock.value += ms;
+        if (!held) {
+          held = true;
+          await gate;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      };
+      const hint = { path: "note.bin", eTag: "etag-1", size: 11 };
+      const pending = h.manager.acquire(hint);
+      await vi.waitFor(() => { expect(held).toBe(true); });
+      if (mode === "stop") {
+        h.manager.stop();
+      } else {
+        h.manager.resetTransport();
+      }
+      release();
+
+      await expect(pending).resolves.toBeNull();
+      expect(h.injected).toHaveLength(0);
+      expect(h.transport.files.has(LAN_PRESENCE_REQUEST_PATH)).toBe(false);
+      if (mode === "stop") h.manager.start();
+      const host = publishOnce(h.transport, room, h.clock);
+      expect(await h.manager.acquire(hint)).not.toBeNull();
+      await host;
+      h.manager.stop();
+    }
+  });
+
+  it("closes the receiver session on app background and round end, and ignores acquire while hidden", async () => {
+    const room = await pairing();
+    const h = harness({ mobile: true });
+    await seedPairing(h.transport, room);
+    const host = publishOnce(h.transport, room, h.clock);
+    h.manager.start();
+    const source = await h.manager.acquire({
+      path: "note.bin",
+      eTag: "etag-1",
+      size: 11,
+    });
+    await host;
+    expect(source).not.toBeNull();
+    expect(h.manager.getState().acquirerSessionActive).toBe(true);
+
+    h.manager.noteAppHidden();
+    expect(h.manager.getState().acquirerSessionActive).toBe(false);
+    expect(h.logs.some((entry) =>
+      entry.event.step === "acquirer-closed"
+      && entry.event.result === "app-background")).toBe(true);
+
+    const readsWhileHidden = h.transport.readPaths.length;
+    expect(await h.manager.acquire({
+      path: "note2.bin",
+      eTag: "etag-2",
+      size: 11,
+    })).toBeNull();
+    expect(h.transport.readPaths.length).toBe(readsWhileHidden);
+
+    h.manager.noteAppVisible();
+    const hostAgain = publishOnce(h.transport, room, h.clock);
+    expect(await h.manager.acquire({
+      path: "note.bin",
+      eTag: "etag-1",
+      size: 11,
+    })).not.toBeNull();
+    await hostAgain;
+    expect(h.manager.getState().acquirerSessionActive).toBe(true);
+
+    h.manager.finishSyncRound();
+    expect(h.manager.getState().acquirerSessionActive).toBe(false);
+    expect(h.logs.some((entry) =>
+      entry.event.step === "acquirer-closed"
+      && entry.event.result === "round-ended")).toBe(true);
+    h.manager.stop();
+  });
+
+  it("does not treat desktop app background as closing the sender session", async () => {
+    const room = await pairing();
+    const h = harness();
+    await seedPairing(h.transport, room);
+    await seedPresence(h.transport, room, h.clock);
+    const joiner = answerOnce(h.transport, room, h.clock);
+    h.manager.start();
+    await h.manager.pollOnce();
+    await joiner;
+    expect(h.manager.getState().hostSessionActive).toBe(true);
+
+    h.manager.noteAppHidden();
+    h.manager.finishSyncRound();
+    expect(h.manager.getState().hostSessionActive).toBe(true);
+    h.manager.stop();
+  });
+
+  it("closes an idle host session after the idle timeout and defers while busy", async () => {
+    const room = await pairing();
+    const h = harness();
+    await seedPairing(h.transport, room);
+    await seedPresence(h.transport, room, h.clock);
+    const joiner = answerOnce(h.transport, room, h.clock);
+    h.manager.start();
+    await h.manager.pollOnce();
+    await joiner;
+    expect(h.manager.getState().hostSessionActive).toBe(true);
+
+    const idleIndex = h.clock.scheduled.findIndex((entry) =>
+      entry.at === h.clock.now() + LAN_SESSION_IDLE_TIMEOUT_MS);
+    expect(idleIndex).toBeGreaterThanOrEqual(0);
+    const [idle] = h.clock.scheduled.splice(idleIndex, 1);
+    const hostSession = (h.manager as unknown as {
+      hostSession: { session: { isBusy(): boolean } };
+    }).hostSession;
+    const originalIsBusy = hostSession.session.isBusy.bind(hostSession.session);
+    hostSession.session.isBusy = () => true;
+    idle.handler();
+    expect(h.manager.getState().hostSessionActive).toBe(true);
+    const rearmedIndex = h.clock.scheduled.findIndex((entry) =>
+      entry.at === h.clock.now() + LAN_SESSION_IDLE_TIMEOUT_MS);
+    expect(rearmedIndex).toBeGreaterThanOrEqual(0);
+    hostSession.session.isBusy = originalIsBusy;
+    const [rearmed] = h.clock.scheduled.splice(rearmedIndex, 1);
+    rearmed.handler();
+    expect(h.manager.getState().hostSessionActive).toBe(false);
+    expect(h.logs.some((entry) =>
+      entry.event.step === "host-closed"
+      && entry.event.result === "idle-timeout")).toBe(true);
+    h.manager.stop();
+  });
+
+  it("closes an idle receiver session and stops its timers", async () => {
+    const room = await pairing();
+    const h = harness({ mobile: true });
+    await seedPairing(h.transport, room);
+    const host = publishOnce(h.transport, room, h.clock);
+    h.manager.start();
+    const source = await h.manager.acquire({
+      path: "note.bin",
+      eTag: "etag-1",
+      size: 11,
+    });
+    await host;
+    expect(source).not.toBeNull();
+    const idleIndex = h.clock.scheduled.findIndex((entry) =>
+      entry.at === h.clock.now() + LAN_SESSION_IDLE_TIMEOUT_MS);
+    expect(idleIndex).toBeGreaterThanOrEqual(0);
+    const [idle] = h.clock.scheduled.splice(idleIndex, 1);
+    idle.handler();
+    expect(h.manager.getState().acquirerSessionActive).toBe(false);
+    expect(h.logs.some((entry) =>
+      entry.event.step === "acquirer-closed"
+      && entry.event.result === "idle-timeout")).toBe(true);
     h.manager.stop();
   });
 
@@ -1059,78 +1314,11 @@ describe("LAN auto connect acquirer", () => {
     expect(h.transport.readPaths).toEqual([]);
   });
 
-  it("prewarms without waiting and never starts a second acquisition", async () => {
-    const room = await pairing();
-    const h = harness({ mobile: true });
-    await seedPairing(h.transport, room);
-    const host = publishOnce(h.transport, room, h.clock);
-
-    // The sync entry calls this before planning. It must return immediately,
-    // not block on the handshake.
-    h.manager.start();
-    const startedAt = h.clock.now();
-    h.manager.prewarm();
-    expect(h.clock.now()).toBe(startedAt);
-    // A second call while the first is in flight must not double the work.
-    h.manager.prewarm();
-
-    await host;
-    // Wait for the background acquisition to land, then the next file finds a
-    // ready channel instead of paying for a handshake.
-    await vi.waitFor(() => {
-      expect(h.manager.getState().acquirerSessionActive).toBe(true);
-    });
-    const writes = h.transport.writePaths.filter((path) =>
-      path === LAN_PRESENCE_REQUEST_PATH);
-    expect(writes).toHaveLength(1);
-    h.manager.stop();
-  });
-
-  it("prewarm is a no-op once a channel is open or the manager stopped", async () => {
-    const room = await pairing();
-    const h = harness({ mobile: true });
-    await seedPairing(h.transport, room);
-    const host = publishOnce(h.transport, room, h.clock);
-    h.manager.start();
-    h.manager.prewarm();
-    await host;
-    await vi.waitFor(() => {
-      expect(h.manager.getState().acquirerSessionActive).toBe(true);
-    });
-    const before = h.transport.writePaths.length;
-    h.manager.prewarm();
-    expect(h.transport.writePaths.length).toBe(before);
-
-    h.manager.stop();
-    h.manager.prewarm();
-    expect(h.transport.writePaths.length).toBe(before);
-  });
-
-  it("never prewarms on desktop: that would block the sender role", async () => {
-    // 2026-11-20 field failure: a desktop that prewarmed held its single
-    // acquisition slot for 20 s, could not answer the phone's request, and the
-    // phone fell back to a 79 KB/s cloud download. Desktop must stay a sender.
-    const room = await pairing();
-    const h = harness();
-    await seedPairing(h.transport, room);
-    h.manager.start();
-    h.manager.prewarm();
-    // Give the (forbidden) acquisition a chance to write anything at all.
-    for (let i = 0; i < 5; i += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
-    expect(h.transport.writePaths).toEqual([]);
-    expect(h.manager.getState().acquirerSessionActive).toBe(false);
-    h.manager.stop();
-  });
-
   it("never acquires on desktop: a desktop that acquires loses the sender role", async () => {
-    // 2026-11-22 review finding. `prewarm()` refused to run on desktop, but the
-    // per-download entry `acquire()` had no platform gate: the desktop does
-    // register a LAN source provider (`src/main.ts`), so a desktop download
-    // above the threshold did start a handshake as the joiner. The signalling
-    // carries no device identity, so the same desktop could then read back the
-    // active pointer it had just published as a host and answer itself.
+    // 2026-11-22 review finding: desktop registers a LAN source provider, so a
+    // desktop download above the threshold must not start a joiner handshake.
+    // Signalling carries no device identity, so the handshake could read back
+    // the active pointer this machine published as a host and answer itself.
     const room = await pairing();
     const h = harness();
     await seedPairing(h.transport, room);

@@ -61,7 +61,6 @@ function createMockPlugin(): EasySyncPlugin {
     lanAccelerationThresholdMb: 8,
     lanDiagnostics: new LanDiagnostics(),
     applyLanAccelerationRuntime: vi.fn(),
-    diagLogEnabled: false,
     syncDirection: "two-way",
     autoSyncPaused: false,
     isAutoSyncMasterEnabled: function (
@@ -92,7 +91,6 @@ function createMockPlugin(): EasySyncPlugin {
     saveSyncSettings: vi.fn().mockResolvedValue(undefined),
     applyMaxFileSize: vi.fn(),
     applyNotificationPopups: vi.fn(),
-    applyDiagnosticSetting: vi.fn(),
     restartAutoSync: vi.fn(),
     setAutoSyncChangeDelaySeconds: vi.fn(),
     resetSyncState: vi.fn().mockResolvedValue(undefined),
@@ -244,7 +242,6 @@ describe("buildSettingDefinitions", () => {
       t("settings.about.feedback.name"),
     ]);
     expect(labels(pageItems(t("settings.group.maintenance")))).toEqual([
-      t("settings.diagLog.name"),
       t("settings.diagReport.name"),
       // 「高级」组（2026-10-20 用户拍板）：同步回收站在上、件③ 常备、重置收尾；
       // 顶部诊断为无标题组（首组无标题口径同 2026-10-12 拍板）。

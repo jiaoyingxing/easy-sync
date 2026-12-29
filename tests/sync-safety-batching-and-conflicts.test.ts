@@ -4881,6 +4881,7 @@ describe("Conflict resolution actions report standalone transfer progress", () =
         isAndroidApp: false,
         isDesktop: false,
         isMobile: true,
+        isTablet: false,
       },
     });
     expect(mobile.result.status).toBe("downloaded");
@@ -4971,6 +4972,7 @@ describe("Conflict resolution actions report standalone transfer progress", () =
         isAndroidApp: false,
         isDesktop: false,
         isMobile: true,
+        isTablet: false,
       },
     });
     const internals = executor as unknown as {

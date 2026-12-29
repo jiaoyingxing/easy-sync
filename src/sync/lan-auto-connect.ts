@@ -1,11 +1,11 @@
 /**
  * Automatic LAN connection manager (S5a, experimental).
  *
- * One handshake, one long-lived data channel. The desktop keeps a watcher on
- * the fixed presence request; a device that needs bytes writes one request,
- * answers the offer once, and then reuses the same open channel for every
- * later file in this run and later runs. The channel is only dropped when it
- * actually closes or errors; the next transfer then acquires again.
+ * One handshake, one reusable data channel. The desktop keeps a watcher on the
+ * fixed presence request; a device that needs bytes writes one request only
+ * when a qualifying download starts, answers the offer once, and reuses the
+ * same open channel for later files until it is idle or closes. The next
+ * transfer then acquires again on demand.
  *
  * Boundaries that do not move:
  *   - the cloud stays authoritative; this module only chooses where bytes come
@@ -72,14 +72,11 @@ import {
  * desktop about 900 control-plane GETs per hour (~21,600/day) even when no
  * phone was around. 15 s cuts that to ~240/hour; a request written after a
  * long idle can wait up to 15 s, which is the accepted trade. Foreground,
- * online and round-end events still call `pokeWatcher()` for an immediate poll,
- * and a request keeps the 1.5 s cadence for ten minutes after it is seen.
+ * online and round-end events still call `pokeWatcher()` for an immediate poll.
+ * 2026-12-29: after a session/handshake ends the watcher returns to this idle
+ * cadence directly; the old 10-minute 1.5 s fast tail is removed.
  */
 export const LAN_WATCHER_IDLE_INTERVAL_MS = 15_000;
-/** Watcher period while a valid request was seen in the recent window. */
-export const LAN_WATCHER_ACTIVE_INTERVAL_MS = 1_500;
-/** How long one valid request keeps the watcher in the fast mode. */
-export const LAN_WATCHER_ACTIVE_WINDOW_MS = 10 * 60_000;
 /**
  * Acquirer: overall window to find the active pointer and its offer.
  *
@@ -116,12 +113,26 @@ export const LAN_ACQUIRE_WAIT_FULL_BYTES = 64 * 1024 * 1024;
  */
 export const LAN_ACQUIRE_WAIT_MAX_MS =
   LAN_ACQUIRE_OFFER_WAIT_MS + 10_000;
-/** Acquirer: fixed active-pointer poll period. */
-export const LAN_ACQUIRE_POLL_MS = 1_000;
+/**
+ * Acquirer: offer poll backoff while waiting for a host to publish the offer.
+ *
+ * 2026-12-29: a peerless phone used to poll every 0.25–0.5 s for the full
+ * 30 s window (~60–90 cloud reads per attempt). Exponential backoff keeps the
+ * peer-present handshake quick without that request storm.
+ */
+export const LAN_ACQUIRE_POLL_INITIAL_MS = 500;
+export const LAN_ACQUIRE_POLL_MAX_MS = 4_000;
 /** Acquirer: data channel open window after the answer is written. */
 export const LAN_ACQUIRE_CHANNEL_WAIT_MS = 10_000;
-/** After a failed acquire, do not stall the next files again for this long. */
-export const LAN_ACQUIRE_FAILURE_COOLDOWN_MS = 60_000;
+/**
+ * Acquirer: escalating cooldown after consecutive failed acquisitions
+ * (1 min → 5 min → 15 min → 30 min). A live channel clears the streak.
+ */
+export const LAN_ACQUIRE_FAILURE_COOLDOWN_STEPS_MS = [
+  60_000, 5 * 60_000, 15 * 60_000, 30 * 60_000,
+] as const;
+export const LAN_ACQUIRE_FAILURE_COOLDOWN_MS =
+  LAN_ACQUIRE_FAILURE_COOLDOWN_STEPS_MS[0];
 /** Host: how long the answer may take after publishing. */
 export const LAN_HOST_ANSWER_WAIT_MS = 20_000;
 /** Host: data channel open window. */
@@ -167,6 +178,15 @@ const CANDIDATE_POLL_MS = 1_000;
 export const LAN_TRANSFER_SILENCE_MS = 6_000;
 /** Sender-side heartbeat cadence on an idle open channel. */
 export const LAN_HEARTBEAT_INTERVAL_MS = 2_000;
+/**
+ * Close a LAN session after this long without transfer activity.
+ *
+ * 2026-12-29: an open channel used to stay alive with a 2 s heartbeat forever,
+ * even when no file was moving. Closing after an idle window (and on mobile
+ * background / round end) stops that battery/radio cost; the next download
+ * reconnects on demand while the cloud already starts immediately.
+ */
+export const LAN_SESSION_IDLE_TIMEOUT_MS = 2 * 60_000;
 /**
  * Sender: how long a LAN request may wait for this device's own upload of the
  * same path. The upload keeps running in parallel; the receiver gets a
@@ -259,6 +279,11 @@ export class LanAutoConnectManager {
   private transport: LanSignalTransport | null = null;
   /** Sender-side liveness timer; one per open host session. */
   private hostHeartbeat: unknown = null;
+  /** Close each role after LAN_SESSION_IDLE_TIMEOUT_MS without transfer activity. */
+  private hostIdleTimer: unknown = null;
+  private acquirerIdleTimer: unknown = null;
+  /** Mobile background suppresses new acquisitions until the app is visible. */
+  private appForeground = true;
   private watcherPolling = false;
   private lastRequestSeenAt: number | null = null;
   private watcherIntervalMs = LAN_WATCHER_IDLE_INTERVAL_MS;
@@ -283,6 +308,11 @@ export class LanAutoConnectManager {
    */
   private readonly pendingPeerConnections = new Set<RTCPeerConnection>();
   private lastAcquireFailureAt: number | null = null;
+  private acquireFailureCount = 0;
+  /** Bumped when an in-flight handshake must be ignored (stop, background,
+   *  round end, cloud switch). The old attempt still unwinds and cleans up,
+   *  but never injects a source or records a failure against the new state. */
+  private acquireEpoch = 0;
   private transferChain: Promise<void> = Promise.resolve();
   /** Last phase handed to the sidebar sink; `undefined` = never reported.
    *  Repeats are skipped: the sink is a per-session display, not an event log. */
@@ -296,6 +326,7 @@ export class LanAutoConnectManager {
   start(): void {
     if (!this.stopped) return;
     this.stopped = false;
+    this.appForeground = true;
     this.lastStep = "started";
     if (!this.deps.platform.isDesktopApp || this.deps.platform.isMobileApp) {
       // Mobile is acquisition-only: it must never publish an offer.
@@ -339,6 +370,7 @@ export class LanAutoConnectManager {
    */
   stop(): void {
     this.stopped = true;
+    this.acquireEpoch += 1;
     if (this.watcherTimer !== null) {
       this.timers.clearTimeout(this.watcherTimer);
       this.watcherTimer = null;
@@ -348,6 +380,9 @@ export class LanAutoConnectManager {
     this.ownNonces.clear();
     this.lastRequestSeenAt = null;
     this.watcherIntervalMs = LAN_WATCHER_IDLE_INTERVAL_MS;
+    this.appForeground = true;
+    this.lastAcquireFailureAt = null;
+    this.acquireFailureCount = 0;
     this.closeHostSession("stopped");
     this.closeAcquirerSession("stopped");
     for (const pending of [...this.pendingPeerConnections]) {
@@ -379,6 +414,7 @@ export class LanAutoConnectManager {
    * next tick/acquire build an adapter for the new cloud.
    */
   resetTransport(): void {
+    this.acquireEpoch += 1;
     this.closeHostSession("transport-reset");
     this.closeAcquirerSession("transport-reset");
     this.transport = null;
@@ -388,8 +424,35 @@ export class LanAutoConnectManager {
     this.ownNonces.clear();
     this.lastRequestSeenAt = null;
     this.watcherIntervalMs = LAN_WATCHER_IDLE_INTERVAL_MS;
+    this.lastAcquireFailureAt = null;
+    this.acquireFailureCount = 0;
     this.syncPhaseFromSessions();
     this.lastStep = "transport-reset";
+  }
+
+  /**
+   * Mobile went to the background: close the receiver channel and stop any
+   * handshake that would otherwise open a channel out of sight. The desktop
+   * sender role is untouched (its watcher must keep serving the phone).
+   */
+  noteAppHidden(): void {
+    if (!this.deps.platform.isMobileApp) return;
+    this.appForeground = false;
+    this.acquireEpoch += 1;
+    this.closeAcquirerSession("app-background");
+  }
+
+  /** Mobile returned to the foreground; the next download acquires on demand. */
+  noteAppVisible(): void {
+    if (!this.deps.platform.isMobileApp) return;
+    this.appForeground = true;
+  }
+
+  /** The visible sync round is over on mobile: drop the receiver channel. */
+  finishSyncRound(): void {
+    if (!this.deps.platform.isMobileApp) return;
+    this.acquireEpoch += 1;
+    this.closeAcquirerSession("round-ended");
   }
 
   /** Read-only state for host-side verification. */
@@ -418,72 +481,25 @@ export class LanAutoConnectManager {
   }
 
   /**
-   * Start acquiring without waiting.
-   *
-   * Called when a sync round is about to scan, so the handshake overlaps
-   * planning instead of starting only after the first download is already
-   * waiting. Safe to call repeatedly; never waits and never throws.
-   *
-   * Desktop never prewarms. One manager owns one acquisition slot, and a
-   * desktop that acquires is unavailable to answer a peer: the 2026-11-20
-   * field run lost a whole round exactly that way. The desktop's job in this
-   * feature is to stay free as the sender; only the receive-only mobile side
-   * starts a handshake on its own.
-   */
-  prewarm(): void {
-    if (this.stopped) return;
-    if (!this.deps.platform.isMobileApp) return;
-    if (this.acquirerSession !== null) {
-      // An open channel that stopped answering is worse than no channel: the
-      // first download would spend its whole LAN window on it. Drop it and
-      // acquire fresh instead of treating `readyState` as health.
-      const health = this.acquirerSession.session.getHealth(
-        LAN_TRANSFER_SILENCE_MS,
-      );
-      if (health.healthy) return;
-      this.closeAcquirerSession(health.open ? "peer-silent" : "channel-not-open");
-    }
-    if (this.acquireInFlight !== null) return;
-    const now = this.timers.now();
-    if (
-      this.lastAcquireFailureAt !== null
-      && now - this.lastAcquireFailureAt < LAN_ACQUIRE_FAILURE_COOLDOWN_MS
-    ) {
-      return;
-    }
-    // An empty hint is safe: `doAcquire` only uses the size for logging, and
-    // the real per-file size check still happens in the sender gate.
-    this.acquireInFlight = this.runAcquire({
-      path: "",
-      eTag: "",
-      size: 0,
-    });
-  }
-
-  /**
    * Return a live reusable source, acquiring one only when needed.
    *
    * A cached source whose channel is no longer open is discarded, never
-   * reused. Concurrent callers share one in-flight acquisition. A failed
-   * acquisition starts a short cooldown so later files of the same round do not
-   * each pay the same wait.
+   * reused. Concurrent callers share one in-flight acquisition. Only a real
+   * qualifying download calls this; there is no foreground, network or round
+   * prewarm, so a device with nothing to download never writes a cloud request.
+   * Failed acquisitions back off progressively so a phone without a peer does
+   * not repeat the full cloud poll every round.
    *
-   * Desktop never acquires, for the same reason it never prewarms: a desktop
-   * that holds the joiner half stops being the sender. `acquire()` used to be
-   * the one entry without that gate, and it is the entry a real download calls
-   * (`OnedriveClient.resolveLanSource`), so a desktop downloading a file above
-   * the threshold opened its own handshake. Signalling carries no device
-   * identity — one room, one key — so that handshake could then read back the
-   * `active.json` the same machine had just published as a host and answer it,
-   * burning the whole offer window before falling back to the cloud
-   * (2026-11-22 review).
+   * Desktop never acquires: a desktop that holds the joiner half stops being
+   * the sender. Signalling carries no device identity — one room, one key — so
+   * it would read back the `active.json` the same machine had just published
+   * as a host and answer itself (2026-11-22 review).
    */
   acquire(hint: LanContentHint): Promise<LanContentSource | null> {
-    if (this.stopped) return Promise.resolve(null);
+    if (this.stopped || !this.appForeground) return Promise.resolve(null);
     if (!this.deps.platform.isMobileApp) {
-      // Same one-way rule as `prewarm`: only the receive-only side starts a
-      // handshake on its own. `lastStep` keeps the reason visible to host
-      // verification instead of a silent null.
+      // Same one-way rule: only the receive-only side starts a handshake.
+      // `lastStep` keeps the reason visible to host verification.
       this.lastStep = "acquirer-only";
       return Promise.resolve(null);
     }
@@ -494,13 +510,7 @@ export class LanAutoConnectManager {
       this.closeAcquirerSession(health.open ? "peer-silent" : "channel-not-open");
     }
     if (this.acquireInFlight === null) {
-      const now = this.timers.now();
-      if (
-        this.lastAcquireFailureAt !== null
-        && now - this.lastAcquireFailureAt < LAN_ACQUIRE_FAILURE_COOLDOWN_MS
-      ) {
-        return Promise.resolve(null);
-      }
+      if (this.acquireCooldownActive()) return Promise.resolve(null);
       this.acquireInFlight = this.runAcquire(hint);
     }
     // Waiting only pays off when the LAN transfer can still beat the cloud
@@ -514,11 +524,13 @@ export class LanAutoConnectManager {
   }
 
   private async runAcquire(hint: LanContentHint): Promise<LanContentSource | null> {
+    const epoch = this.acquireEpoch;
     let source: LanContentSource | null = null;
     try {
-      source = await this.doAcquire(hint);
+      source = await this.doAcquire(hint, epoch);
       return source;
     } catch (error) {
+      if (this.isAcquireCancelled(epoch)) return null;
       this.recordAcquireFailure("error");
       this.deps.log?.({
         step: "acquire-error",
@@ -531,6 +543,10 @@ export class LanAutoConnectManager {
       // successful one leaves a live acquirer session and this is a no-op.
       if (source === null) this.syncPhaseFromSessions();
     }
+  }
+
+  private isAcquireCancelled(epoch: number): boolean {
+    return this.stopped || !this.appForeground || epoch !== this.acquireEpoch;
   }
 
   /** True when a live channel is cached and safe to hand out. */
@@ -548,8 +564,12 @@ export class LanAutoConnectManager {
     return this.transport;
   }
 
-  private async doAcquire(hint: LanContentHint): Promise<LanContentSource | null> {
+  private async doAcquire(
+    hint: LanContentHint,
+    epoch: number,
+  ): Promise<LanContentSource | null> {
     const startedAt = this.timers.now();
+    if (this.isAcquireCancelled(epoch)) return null;
     // Everything until the data channel opens is pairing: request write,
     // active-pointer discovery, offer read, answer write and ICE/DTLS. A live
     // session (the desktop sender role) outranks this state: acquiring next
@@ -567,6 +587,7 @@ export class LanAutoConnectManager {
       return null;
     }
     const pairing = await this.ensurePairing(transport, true);
+    if (this.isAcquireCancelled(epoch)) return null;
     if (pairing === null) {
       this.recordAcquireFailure("pairing");
       return null;
@@ -582,6 +603,7 @@ export class LanAutoConnectManager {
       nonce,
     });
     if (written.status !== "written") {
+      if (this.isAcquireCancelled(epoch)) return null;
       this.recordAcquireFailure("request-write");
       return null;
     }
@@ -612,6 +634,9 @@ export class LanAutoConnectManager {
     let signalAnswerWritten = false;
     try {
       const offer = await pollLanSignal(async () => {
+        if (this.isAcquireCancelled(epoch)) {
+          throw new Error("LAN acquire suspended");
+        }
         const read = await readLanSignalOffer(transport, {
           pairing,
           session: signalSession,
@@ -628,12 +653,14 @@ export class LanAutoConnectManager {
         return read;
       }, {
         timeoutMs: remainingOfferMs(),
-        initialIntervalMs: 250,
-        maxIntervalMs: 500,
+        initialIntervalMs: LAN_ACQUIRE_POLL_INITIAL_MS,
+        maxIntervalMs: LAN_ACQUIRE_POLL_MAX_MS,
+        backoffMultiplier: 2,
         now: () => this.timers.now(),
         sleep: (ms) => this.timers.sleep(ms),
       });
-      if (offer === null || this.stopped) {
+      if (this.isAcquireCancelled(epoch)) return null;
+      if (offer === null) {
         this.recordAcquireFailure("no-offer");
         return null;
       }
@@ -660,7 +687,7 @@ export class LanAutoConnectManager {
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
       await waitForIce(pc, LAN_AUTO_CONNECT_ICE_WINDOW_MS, this.timers);
-      if (this.stopped) return null;
+      if (this.isAcquireCancelled(epoch)) return null;
       const sdp = pc.localDescription?.sdp ?? "";
       if (sdp.length === 0) {
         this.recordAcquireFailure("answer-sdp");
@@ -674,6 +701,7 @@ export class LanAutoConnectManager {
         skipActivePointer: true,
       });
       if (answerWritten.status !== "written") {
+        if (this.isAcquireCancelled(epoch)) return null;
         this.recordAcquireFailure("answer-write");
         return null;
       }
@@ -691,16 +719,19 @@ export class LanAutoConnectManager {
         transport, pairing, signalSession, pc, "host", candidateState,
       );
       const dc = await channelReady.wait(LAN_ACQUIRE_CHANNEL_WAIT_MS, this.timers);
-      if (dc === null || this.stopped) {
+      if (this.isAcquireCancelled(epoch)) return null;
+      if (dc === null) {
         this.recordAcquireFailure("no-channel");
         return null;
       }
       try {
         await waitForChannelOpen(dc, LAN_ACQUIRE_CHANNEL_WAIT_MS, this.timers);
       } catch {
+        if (this.isAcquireCancelled(epoch)) return null;
         this.recordAcquireFailure("channel-open");
         return null;
       }
+      if (this.isAcquireCancelled(epoch)) return null;
       this.log("channel-open", "LAN data channel open", {
         result: "ok",
         elapsedMs: this.timers.now() - startedAt,
@@ -719,6 +750,7 @@ export class LanAutoConnectManager {
         source,
       };
       this.acquirerSession = record;
+      this.armAcquirerIdleTimer(record);
       dc.addEventListener("close", () => {
         if (this.acquirerSession === record) {
           this.closeAcquirerSession("channel-closed");
@@ -726,6 +758,10 @@ export class LanAutoConnectManager {
         // Another session may still own the chip; the helper decides.
         this.syncPhaseFromSessions();
       });
+      if (this.isAcquireCancelled(epoch)) {
+        this.closeAcquirerSession("suspended");
+        return null;
+      }
       if (!this.deps.injectSource(source)) {
         this.closeAcquirerSession("inject-failed");
         this.recordAcquireFailure("inject");
@@ -734,6 +770,7 @@ export class LanAutoConnectManager {
       // A live channel clears an older handshake-failure cooldown: the next
       // file after a stall must be allowed to reconnect immediately.
       this.lastAcquireFailureAt = null;
+      this.acquireFailureCount = 0;
       this.lastStep = "acquirer-ready";
       this.reportTransferPhase("connected");
       this.log("acquirer-ready", "LAN auto connect ready", {
@@ -750,11 +787,6 @@ export class LanAutoConnectManager {
         .then(() => this.cleanupStale(transport, pairing));
       return source;
     } catch (error) {
-      this.recordAcquireFailure("error");
-      this.deps.log?.({
-        step: "acquire-error",
-        result: "error",
-      }, `LAN acquire failed: ${describeError(error)}`);
       session?.close();
       if (session !== null && this.acquirerSession?.session === session) {
         this.closeAcquirerSession("error");
@@ -764,6 +796,12 @@ export class LanAutoConnectManager {
       } catch {
         // Already closed.
       }
+      if (this.isAcquireCancelled(epoch)) return null;
+      this.recordAcquireFailure("error");
+      this.deps.log?.({
+        step: "acquire-error",
+        result: "error",
+      }, `LAN acquire failed: ${describeError(error)}`);
       return null;
     } finally {
       // Only this caller's request: the eTag guard keeps a newer request from
@@ -806,11 +844,23 @@ export class LanAutoConnectManager {
 
   private recordAcquireFailure(step: string): void {
     this.lastAcquireFailureAt = this.timers.now();
+    this.acquireFailureCount += 1;
     this.lastStep = `acquire-${step}`;
     this.log(`acquire-${step}`, "LAN auto connect acquire failed", {
       result: "fallback",
       elapsedMs: 0,
     });
+  }
+
+  private acquireCooldownMs(): number {
+    const steps = LAN_ACQUIRE_FAILURE_COOLDOWN_STEPS_MS;
+    const index = Math.min(Math.max(this.acquireFailureCount, 1), steps.length) - 1;
+    return steps[index] ?? LAN_ACQUIRE_FAILURE_COOLDOWN_MS;
+  }
+
+  private acquireCooldownActive(): boolean {
+    return this.lastAcquireFailureAt !== null
+      && this.timers.now() - this.lastAcquireFailureAt < this.acquireCooldownMs();
   }
 
   private scheduleWatcher(delayMs: number): void {
@@ -899,12 +949,7 @@ export class LanAutoConnectManager {
       }, `LAN watcher tick failed: ${describeError(error)}`);
     } finally {
       this.watcherPolling = false;
-      const recent = this.lastRequestSeenAt !== null
-        && this.timers.now() - this.lastRequestSeenAt
-          <= LAN_WATCHER_ACTIVE_WINDOW_MS;
-      this.watcherIntervalMs = recent
-        ? LAN_WATCHER_ACTIVE_INTERVAL_MS
-        : LAN_WATCHER_IDLE_INTERVAL_MS;
+      this.watcherIntervalMs = LAN_WATCHER_IDLE_INTERVAL_MS;
       if (!this.stopped && this.hostSession === null) {
         this.scheduleWatcher(this.watcherIntervalMs);
       }
@@ -1022,6 +1067,7 @@ export class LanAutoConnectManager {
         dc,
       };
       this.hostSession = record;
+      this.armHostIdleTimer(record);
       dc.addEventListener("close", () => {
         if (this.hostSession === record) this.closeHostSession("channel-closed");
         // Another session may still own the chip; the helper decides.
@@ -1029,6 +1075,7 @@ export class LanAutoConnectManager {
       });
       session.serveRequests(
         async (serveRequest, context) => {
+          this.touchHostActivity(record);
           // The request arrival is the missing link when a receiver stalls:
           // without it there is no way to tell "request never reached the
           // sender" from "sender parked in the serve gate".
@@ -1050,9 +1097,11 @@ export class LanAutoConnectManager {
           return outcome;
         },
         (sent, total) => {
+          this.touchHostActivity(record);
           this.reportTransferProgress(sent, total);
         },
         (served) => {
+          this.touchHostActivity(record);
           void (async () => {
             const route = await session!.getRouteType();
             this.log("served", "LAN serve complete", {
@@ -1138,12 +1187,36 @@ export class LanAutoConnectManager {
     const host = this.hostSession;
     if (host === null) return;
     this.hostSession = null;
+    this.clearHostIdleTimer();
     this.stopHostHeartbeat();
     host.session.close();
     this.lastStep = `host-closed:${reason}`;
     this.log("host-closed", "LAN host session closed", { result: reason });
     this.syncPhaseFromSessions();
-    if (!this.stopped) this.scheduleWatcher(LAN_WATCHER_ACTIVE_INTERVAL_MS);
+    if (!this.stopped) this.scheduleWatcher(LAN_WATCHER_IDLE_INTERVAL_MS);
+  }
+
+  private armHostIdleTimer(record: LanHostSession): void {
+    this.clearHostIdleTimer();
+    this.hostIdleTimer = this.timers.setTimeout(() => {
+      this.hostIdleTimer = null;
+      if (this.stopped || this.hostSession !== record) return;
+      if (record.session.isBusy()) {
+        this.armHostIdleTimer(record);
+        return;
+      }
+      this.closeHostSession("idle-timeout");
+    }, LAN_SESSION_IDLE_TIMEOUT_MS);
+  }
+
+  private touchHostActivity(record: LanHostSession): void {
+    if (this.hostSession === record) this.armHostIdleTimer(record);
+  }
+
+  private clearHostIdleTimer(): void {
+    if (this.hostIdleTimer === null) return;
+    this.timers.clearTimeout(this.hostIdleTimer);
+    this.hostIdleTimer = null;
   }
 
   /**
@@ -1190,11 +1263,36 @@ export class LanAutoConnectManager {
     const acquirer = this.acquirerSession;
     if (acquirer === null) return;
     this.acquirerSession = null;
+    this.clearAcquirerIdleTimer();
     acquirer.session.close();
     this.deps.clearSource();
     this.lastStep = `acquirer-closed:${reason}`;
     this.log("acquirer-closed", "LAN acquirer session closed", { result: reason });
     this.syncPhaseFromSessions();
+  }
+
+  private armAcquirerIdleTimer(record: LanAcquirerSession): void {
+    this.clearAcquirerIdleTimer();
+    this.acquirerIdleTimer = this.timers.setTimeout(() => {
+      this.acquirerIdleTimer = null;
+      if (this.stopped || this.acquirerSession !== record) return;
+      if (record.session.isBusy()) {
+        this.armAcquirerIdleTimer(record);
+        return;
+      }
+      this.closeAcquirerSession("idle-timeout");
+    }, LAN_SESSION_IDLE_TIMEOUT_MS);
+  }
+
+  private touchAcquirerActivity(): void {
+    const record = this.acquirerSession;
+    if (record !== null) this.armAcquirerIdleTimer(record);
+  }
+
+  private clearAcquirerIdleTimer(): void {
+    if (this.acquirerIdleTimer === null) return;
+    this.timers.clearTimeout(this.acquirerIdleTimer);
+    this.acquirerIdleTimer = null;
   }
 
   /** True when either role currently owns an open-channel session record. */
@@ -1433,7 +1531,12 @@ export class LanAutoConnectManager {
           }
           peer.ping();
         }
-        return task();
+        this.touchAcquirerActivity();
+        try {
+          return await task();
+        } finally {
+          this.touchAcquirerActivity();
+        }
       });
       if (signal === undefined) return next;
       return new Promise<T>((resolve, reject) => {
@@ -1467,9 +1570,18 @@ export class LanAutoConnectManager {
         );
       });
     };
+    const withActivity = (
+      progress?: (downloaded: number, total: number) => void,
+    ): ((downloaded: number, total: number) => void) | undefined =>
+      progress === undefined
+        ? () => this.touchAcquirerActivity()
+        : (downloaded, total) => {
+          this.touchAcquirerActivity();
+          progress(downloaded, total);
+        };
     return {
       downloadFile: (hint, progress, signal) => guarded(
-        () => source.downloadFile(hint, progress, signal),
+        () => source.downloadFile(hint, withActivity(progress), signal),
         signal,
       ),
       downloadFileToPath: (hint, localPath, adapter, progress, signal) =>
@@ -1478,7 +1590,7 @@ export class LanAutoConnectManager {
             hint,
             localPath,
             adapter,
-            progress,
+            withActivity(progress),
             signal,
           ),
           signal,

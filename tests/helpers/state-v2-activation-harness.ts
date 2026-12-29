@@ -2002,12 +2002,13 @@ export async function addHashlessReconstructionFiles(
 export function createRestartedExecutor(
   harness: ReturnType<typeof makeHarness>,
   state: StateManager,
+  vaultName = "testVault",
 ): V2ActivationTestExecutor {
   return new V2ActivationTestExecutor(
     harness.client,
     harness.scanner,
     state,
-    "testVault",
+    vaultName,
     harness.diag as never,
     harness.fileManager as never,
     harness.localFolderPaths,

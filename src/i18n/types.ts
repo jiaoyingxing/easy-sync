@@ -285,8 +285,6 @@ export interface LocaleStrings {
   "settings.communityPlugins.guidance.reinstall": string;
   "settings.communityPlugins.guidance.reconfirm": string;
   "settings.communityPlugins.guidance.retry": string;
-  "settings.diagLog.name": string;
-  "settings.diagLog.desc": string;
   "settings.diagReport.name": string;
   "settings.diagReport.desc": string;
   "settings.diagReport.generate": string;
@@ -358,6 +356,8 @@ export interface LocaleStrings {
   "settings.lanAccelerationThreshold.optionMb": string;
   "notice.vaultCloudClient.onedrive": string;
   "notice.vaultCloudClient.icloud": string;
+  "notice.vaultCloudClient.pluginListSeparator": string;
+  "notice.vaultCloudClient.syncPlugins": string;
   "vaultCloudClientWarning.title": string;
   "vaultCloudClientWarning.snoozeToday": string;
   "settings.about.product.name": string;
@@ -904,6 +904,62 @@ export interface LocaleStrings {
   "auth.error.networkError": string;
   "auth.error.secretStorageUnavailable": string;
   "auth.error.refreshFailed": string;
+  "auth.error.mailConsentCancelled": string;
+  "auth.error.mailConsentBusy": string;
+  "auth.error.mailConsentTimeout": string;
+  "auth.error.mailConsentIncomplete": string;
+  "auth.error.mailConsentNotGranted": string;
+  "auth.error.mailConsentAccountCheck": string;
+  "auth.error.mailConsentAccountMismatch": string;
+
+  // ---- Feedback ----
+  "feedback.choice.title": string;
+  "feedback.choice.mail.title": string;
+  "feedback.choice.mail.desc": string;
+  "feedback.choice.mailManual.title": string;
+  "feedback.choice.mailManual.desc": string;
+  "feedback.choice.issue.title": string;
+  "feedback.choice.issue.desc": string;
+  "feedback.choice.dm.title": string;
+  "feedback.choice.dm.desc": string;
+  "feedback.guide.title": string;
+  "feedback.guide.intro": string;
+  "feedback.guide.step1": string;
+  "feedback.guide.step2": string;
+  "feedback.guide.step3": string;
+  "feedback.guide.privacy": string;
+  "feedback.compose.title": string;
+  "feedback.compose.placeholder": string;
+  "feedback.compose.messageTitle": string;
+  "feedback.compose.screenshotsTitle": string;
+  "feedback.compose.screenshotsDesc": string;
+  "feedback.compose.attachReport": string;
+  "feedback.compose.addScreenshot": string;
+  "feedback.compose.screenshotChip": string;
+  "feedback.compose.removeScreenshot": string;
+  "feedback.compose.privacyNote": string;
+  "feedback.compose.send": string;
+  "feedback.compose.status.authorizing": string;
+  "feedback.compose.status.sending": string;
+  "feedback.compose.error.reportFailed": string;
+  "feedback.compose.error.authorization": string;
+  "feedback.compose.error.mailbox": string;
+  "feedback.compose.error.mailboxNoReport": string;
+  "feedback.compose.error.unknownResult": string;
+  "feedback.compose.error.rateLimited": string;
+  "feedback.compose.error.payloadTooLarge": string;
+  "feedback.compose.error.tooManyScreenshots": string;
+  "feedback.compose.error.unsupportedImage": string;
+  "feedback.compose.error.imageTooLarge": string;
+  "feedback.compose.error.imageProcessFailed": string;
+  "feedback.compose.error.failed": string;
+  "feedback.compose.error.failedWithReport": string;
+  "feedback.compose.error.reason.auth": string;
+  "feedback.compose.error.reason.network": string;
+  "feedback.compose.error.reason.invalidRequest": string;
+  "feedback.compose.error.reason.unknown": string;
+  "feedback.mail.subject": string;
+  "feedback.notice.sent": string;
 
   // ---- General ----
   "general.unknown": string;
@@ -1239,6 +1295,7 @@ export interface LocaleStrings {
   "syncView.history.title": string;
   "syncView.transferRate.title": string;
   "syncView.openSettings": string;
+  "syncView.openFeedback": string;
   "syncView.openScopeManage": string;
   "syncView.history.empty": string;
   "syncView.history.noFileChanges": string;

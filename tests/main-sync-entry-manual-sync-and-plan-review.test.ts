@@ -13,6 +13,7 @@ import {
 import { SyncActionType, type SyncPlan } from "../src/sync/types";
 import { NOTICE_PRIORITY } from "../src/ui/notice-center";
 import { I18n } from "../src/i18n";
+import { RemoteVaultScopeIdentityError } from "../src/onedrive/types";
 import {
   okResult,
   makePlugin,
@@ -772,6 +773,45 @@ describe("main sync entry guards", () => {
     expect(run.mock.calls[0]?.[4]).toEqual({
       recoverV2RemoteScope: true,
     });
+  });
+
+  it("drops a pending first-sync plan bound to the old name when manual sync starts after a rename", async () => {
+    const plugin = makePlugin();
+    const clearPlanReview = vi.fn().mockResolvedValue(true);
+    plugin.state = {
+      planReviewActive: true,
+      planReviewAuthorization: {
+        reviewKind: "v2-first-sync",
+        revision: 3,
+        scope: {
+          accountId: "account",
+          driveId: "drive",
+          vaultFolderId: "vault",
+          filesRootId: "files",
+        },
+      },
+      clearPlanReview,
+      lastSyncTime: 1,
+      baseSnapshot: [{ path: "old.md" }],
+    } as never;
+    plugin.onedrive = {
+      restoreVaultScopeByIdentity: vi.fn().mockRejectedValue(
+        new RemoteVaultScopeIdentityError("vault-folder-invalid"),
+      ),
+    } as never;
+    vi.spyOn(plugin as never, "checkAccountBindingForSync").mockResolvedValue(true);
+    vi.spyOn(plugin as never, "resolveRenamedVaultBeforeSync").mockResolvedValue(true);
+    vi.spyOn(plugin as never, "isWebDavSyncActive").mockReturnValue(false);
+    const startFirstSync = vi.spyOn(plugin, "startFirstSync")
+      .mockResolvedValue(undefined);
+    const run = vi.fn().mockResolvedValue(okResult());
+    plugin.syncExecutor = { isRunning: false, run } as never;
+
+    await plugin.startManualSync();
+
+    expect(run).not.toHaveBeenCalled();
+    expect(clearPlanReview).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(startFirstSync).toHaveBeenCalledOnce());
   });
 
   it("retries a missing repository without confirming creation, and opens the new-repository gate only from its own action", async () => {
@@ -3173,6 +3213,216 @@ describe("main sync entry guards", () => {
     expect(run.mock.calls[0]?.[4]).toEqual({
       acknowledgeMigrationRisk: true,
     });
+  });
+
+  it("drops a pending first-sync plan bound to the old repository name after a local rename", async () => {
+    const plugin = makePlugin();
+    vi.spyOn(plugin as never, "checkAccountBinding").mockResolvedValue(true);
+    const clearPlanReview = vi.fn().mockResolvedValue(true);
+    plugin.state = {
+      planReviewActive: true,
+      planReviewAuthorization: {
+        reviewKind: "v2-first-sync",
+        revision: 4,
+        scope: {
+          accountId: "account",
+          driveId: "drive",
+          vaultFolderId: "vault",
+          filesRootId: "files",
+        },
+      },
+      clearPlanReview,
+    } as never;
+    plugin.onedrive = {
+      restoreVaultScopeByIdentity: vi.fn().mockRejectedValue(
+        new RemoteVaultScopeIdentityError("vault-folder-invalid"),
+      ),
+    } as never;
+    const startFirstSync = vi.spyOn(plugin, "startFirstSync")
+      .mockResolvedValue(undefined);
+    const run = vi.fn().mockResolvedValue(okResult());
+    plugin.syncExecutor = { isRunning: false, run } as never;
+
+    await plugin.executePlanReview();
+
+    expect(run).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(startFirstSync).toHaveBeenCalledOnce());
+    expect(clearPlanReview).toHaveBeenCalledOnce();
+  });
+
+  it("keeps a pending first-sync plan whose cloud repository still matches the local vault", async () => {
+    const plugin = makePlugin();
+    vi.spyOn(plugin as never, "checkAccountBinding").mockResolvedValue(true);
+    const clearPlanReview = vi.fn().mockResolvedValue(true);
+    const authorization = {
+      reviewKind: "v2-first-sync" as const,
+      revision: 4,
+      scope: {
+        accountId: "account",
+        driveId: "drive",
+        vaultFolderId: "vault",
+        filesRootId: "files",
+      },
+    };
+    plugin.state = {
+      planReviewActive: true,
+      planReviewAuthorization: authorization,
+      clearPlanReview,
+    } as never;
+    const restoreVaultScopeByIdentity = vi.fn().mockImplementation(
+      async (_name: string, scope: unknown) => scope,
+    );
+    plugin.onedrive = { restoreVaultScopeByIdentity } as never;
+    const run = vi.fn().mockResolvedValue(okResult());
+    plugin.syncExecutor = { isRunning: false, run } as never;
+
+    await plugin.executePlanReview();
+
+    expect(clearPlanReview).not.toHaveBeenCalled();
+    expect(run).toHaveBeenCalledOnce();
+    expect(run.mock.calls[0]?.[3]).toBe(authorization);
+    expect(restoreVaultScopeByIdentity.mock.calls[0]?.[2])
+      .toEqual({ allowCaseOnlyVaultName: true });
+  });
+
+  it("re-enters first sync when a pending first-sync review no longer matches a renamed vault", async () => {
+    const plugin = makePlugin();
+    const clearPlanReview = vi.fn().mockResolvedValue(true);
+    plugin.state = {
+      planReviewActive: true,
+      planReviewAuthorization: {
+        reviewKind: "v2-first-sync",
+        revision: 2,
+        scope: {
+          accountId: "account",
+          driveId: "drive",
+          vaultFolderId: "vault",
+          filesRootId: "files",
+        },
+      },
+      clearPlanReview,
+    } as never;
+    plugin.onedrive = {
+      restoreVaultScopeByIdentity: vi.fn().mockRejectedValue(
+        new RemoteVaultScopeIdentityError("vault-folder-invalid"),
+      ),
+    } as never;
+    plugin.syncExecutor = { isRunning: false } as never;
+    const startFirstSync = vi.spyOn(plugin, "startFirstSync")
+      .mockResolvedValue(undefined);
+
+    await plugin.rebuildPlanReview();
+
+    await vi.waitFor(() => expect(startFirstSync).toHaveBeenCalledOnce());
+    expect(clearPlanReview).toHaveBeenCalledOnce();
+  });
+
+  it("recalculates a pending first-sync review against the same cloud scope", async () => {
+    const plugin = makePlugin();
+    const clearPlanReview = vi.fn().mockResolvedValue(true);
+    const authorization = {
+      reviewKind: "v2-first-sync" as const,
+      revision: 2,
+      scope: {
+        accountId: "account",
+        driveId: "drive",
+        vaultFolderId: "vault",
+        filesRootId: "files",
+      },
+    };
+    plugin.state = {
+      planReviewActive: true,
+      planReviewAuthorization: authorization,
+      clearPlanReview,
+    } as never;
+    plugin.onedrive = {
+      restoreVaultScopeByIdentity: vi.fn().mockImplementation(
+        async (_name: string, scope: unknown) => scope,
+      ),
+    } as never;
+    plugin.syncExecutor = { isRunning: false } as never;
+    const startFirstSync = vi.spyOn(plugin, "startFirstSync")
+      .mockResolvedValue(undefined);
+
+    await plugin.rebuildPlanReview();
+
+    expect(clearPlanReview).toHaveBeenCalledOnce();
+    expect(startFirstSync.mock.calls[0]?.[0]).toMatchObject({
+      pendingFirstRemoteScope: {
+        driveId: "drive",
+        vaultFolderId: "vault",
+        filesRootId: "files",
+      },
+    });
+    expect(startFirstSync.mock.calls[0]?.[1]).toEqual({ skipInquiry: true });
+  });
+
+  it("keeps a pending first-sync review and reports when its identity cannot be read", async () => {
+    const plugin = makePlugin();
+    vi.spyOn(plugin as never, "checkAccountBinding").mockResolvedValue(true);
+    const clearPlanReview = vi.fn().mockResolvedValue(true);
+    plugin.state = {
+      planReviewActive: true,
+      planReviewAuthorization: {
+        reviewKind: "v2-first-sync",
+        revision: 2,
+        scope: {
+          accountId: "account",
+          driveId: "drive",
+          vaultFolderId: "vault",
+          filesRootId: "files",
+        },
+      },
+      clearPlanReview,
+    } as never;
+    const networkError = new Error("network down");
+    plugin.onedrive = {
+      restoreVaultScopeByIdentity: vi.fn().mockRejectedValue(networkError),
+    } as never;
+    const run = vi.fn().mockResolvedValue(okResult());
+    plugin.syncExecutor = { isRunning: false, run } as never;
+    const present = vi.spyOn(plugin as never, "presentSyncEntryFailure")
+      .mockImplementation(() => undefined);
+
+    await plugin.executePlanReview();
+
+    expect(clearPlanReview).not.toHaveBeenCalled();
+    expect(run).not.toHaveBeenCalled();
+    expect(present).toHaveBeenCalledWith(networkError, "plan review execution");
+  });
+
+  it("keeps a pending first-sync review when recalculation cannot read its identity", async () => {
+    const plugin = makePlugin();
+    const clearPlanReview = vi.fn().mockResolvedValue(true);
+    plugin.state = {
+      planReviewActive: true,
+      planReviewAuthorization: {
+        reviewKind: "v2-cloud-join",
+        revision: 2,
+        scope: {
+          accountId: "account",
+          driveId: "drive",
+          vaultFolderId: "vault",
+          filesRootId: "files",
+        },
+      },
+      clearPlanReview,
+    } as never;
+    const networkError = new Error("timeout");
+    plugin.onedrive = {
+      restoreVaultScopeByIdentity: vi.fn().mockRejectedValue(networkError),
+    } as never;
+    plugin.syncExecutor = { isRunning: false } as never;
+    const startFirstSync = vi.spyOn(plugin, "startFirstSync")
+      .mockResolvedValue(undefined);
+    const present = vi.spyOn(plugin as never, "presentSyncEntryFailure")
+      .mockImplementation(() => undefined);
+
+    await plugin.rebuildPlanReview();
+
+    expect(clearPlanReview).not.toHaveBeenCalled();
+    expect(startFirstSync).not.toHaveBeenCalled();
+    expect(present).toHaveBeenCalledWith(networkError, "plan recalculation");
   });
 
   it("keeps a missing remote scope pending without writes when new-repository confirmation is cancelled", async () => {

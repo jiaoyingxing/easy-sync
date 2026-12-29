@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 /**
  * Structure guard for the sidebar toolbar — the host-takeover bar on legacy
  * desktop/mobile, now moved into its focused module together with the native
- * ItemView.addAction registration. Its four buttons must survive every
+ * ItemView.addAction registration. Its five buttons must survive every
  * indicator/refactor pass.
  */
 const source = [
@@ -17,10 +17,12 @@ describe("sidebar toolbar guard (host-taken-over bar)", () => {
     expect(source).toContain('createDiv("nav-buttons-container")');
   });
 
-  it("keeps all four bar buttons", () => {
+  it("keeps all five bar buttons", () => {
     expect(source).toContain('"history"');
     expect(source).toContain('"settings"');
+    expect(source).toContain('"circle-question-mark"');
     expect(source).toContain('"sliders-horizontal"');
+    expect(source).toContain("handlers.onFeedback");
     expect(source).toContain("handlers.onToggleAllDetails");
     expect(source).toContain('"chevrons-up-down"');
     expect(source).toContain('"chevrons-down-up"');

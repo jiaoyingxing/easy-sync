@@ -1,9 +1,9 @@
 {
   "name": "easy-sync",
-  "version": "1.8.8",
+  "version": "1.8.9",
   "description": "EasySync / 易同步 — Obsidian OneDrive sync with minimal setup, clear status, and controlled conflict handling",
   "main": "main.js",
-  "easySyncBuildStamp": 1798295888084,
+  "easySyncBuildStamp": 1798569605908,
   "scripts": {
     "typecheck": "tsc -noEmit -skipLibCheck && npm run typecheck:contracts",
     "typecheck:contracts": "tsc -p tsconfig.type-contracts.json --noEmit",

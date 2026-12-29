@@ -11,7 +11,7 @@
 interface PlanningPassDetailV1 {
   name: string;
   ms: number;
-  /** The pass returned a changed envelope (i.e. committed a state-only fix). */
+  /** The pass committed a state-only fix (envelope or device-local hint state). */
   changed: boolean;
 }
 

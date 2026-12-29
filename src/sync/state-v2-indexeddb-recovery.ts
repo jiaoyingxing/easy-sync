@@ -176,6 +176,10 @@ export class StateV2IndexedDbRecoveryStore {
   constructor(
     private readonly adapter: DataAdapter,
     readonly directory: string,
+    private readonly onDiscardedStagedRecord?: (
+      path: string,
+      error: unknown,
+    ) => void,
   ) {
     if (!directory || directory.endsWith("/")) {
       throw new Error(
@@ -1290,7 +1294,23 @@ export class StateV2IndexedDbRecoveryStore {
       ) {
         throw new Error("IndexedDB recovery staging path is unsupported");
       }
-      await validateRecordRaw(raw);
+      try {
+        await validateRecordRaw(raw);
+      } catch (error) {
+        // Publication renames the staged bytes into place only after exact
+        // read-back validation, so bytes that fail validation were never
+        // committed. A window reload during the staged write can leave an
+        // empty or truncated `.next`; retaining it would block every later
+        // load while the committed chain is still intact. Drop the dead
+        // staging bytes and leave the target untouched.
+        await this.adapter.remove(staged);
+        try {
+          this.onDiscardedStagedRecord?.(staged, error);
+        } catch {
+          // Diagnostics must never turn a recovered load back into a failure.
+        }
+        continue;
+      }
       if (await this.adapter.exists(target)) {
         if (await this.adapter.read(target) !== raw) {
           throw new Error(

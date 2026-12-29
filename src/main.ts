@@ -29,6 +29,11 @@ import { OneDriveClient } from "./onedrive/client";
 import { DriveQuotaCache, type DriveQuotaSnapshot } from "./onedrive/drive-quota";
 import { OneDriveDriveUnavailableError } from "./onedrive/types";
 import {
+  OneDriveError,
+  OneDriveErrorType,
+  RemoteVaultScopeIdentityError,
+} from "./onedrive/types";
+import {
   createFolderSyncScopeSnapshotV1,
   isEasySyncInternalPath,
   LocalScanner,
@@ -48,7 +53,7 @@ import {
   public113IndexedDbDatabaseName,
 } from "./sync/indexeddb-public-1-1-3-state";
 import { StateV2IndexedDbActiveStore } from "./sync/state-v2-indexeddb-active";
-import { detectVaultCloudClientEnvironment } from "./sync/cloud-client-environment";
+import { detectVaultSyncConflictSources } from "./sync/cloud-client-environment";
 import {
   IndexedDbRemoteScopeRecoveryEvidenceStore,
 } from "./sync/remote-scope-recovery-evidence-store";
@@ -76,6 +81,7 @@ import {
 import * as mutationRecoveryGates from "./sync/mutation-recovery-gates";
 import {
   VaultNameFollowingController,
+  inspectPendingActivationReview,
   type FirstSyncVaultNameDecision,
 } from "./sync/vault-name-following";
 import { createVaultNameLocalStateStore } from "./sync/vault-name-local-store";
@@ -139,7 +145,7 @@ import { CloudActivationController } from "./ui/cloud-activation-controller";
 import { RsMigrationOfferModal } from "./ui/rs-migration-offer-modal";
 import { RsMigrationFailureModal } from "./ui/rs-migration-failure-modal";
 import { VaultJoinOfferModal } from "./ui/vault-join-offer-modal";
-import { VaultCloudClientWarningModal } from "./ui/vault-cloud-client-warning-modal";
+import { VaultSyncConflictController } from "./ui/vault-sync-conflict-controller";
 import { EMPTY_CLOUD_SETTINGS, readCloudSettings, withSavedWebDavConnection, writeCloudSettings, type CloudSettingsV1 } from "./cloud/cloud-settings";
 import {
   cloudBookDirectory,
@@ -159,6 +165,7 @@ import type {
   PlanReviewAuthorization,
   RemoteFileEntry,
   ScanConfig,
+  SyncScope,
   SyncFileErrorFactV1,
   SyncPlan,
 } from "./sync/types";
@@ -258,10 +265,12 @@ import {
   countJournalAndLockErrors,
   parseDiagnosticResetFacts,
   PRE_RESET_REPORT_EMBED_CHAR_LIMIT,
+  REPORT_ANOMALY_LOG_LIMIT,
   projectSyncFileErrorFactColumns,
   projectSyncHistoryActionCounts,
   resetPhasePrefix,
   RecentPluginDataWriteLog,
+  selectReportEvidenceEntries,
   summarizeCommunityPluginSync,
   summarizeMutationRecovery,
   type DiagnosticReportStateSnapshot,
@@ -369,9 +378,12 @@ import {
 } from "./sync/community-plugin-local-reconciliation";
 import {
   COMMUNITY_PLUGIN_CLOUD_CLEANUP_MARKER_KEY,
+  isCommunityPluginCloudCleanupBindingCurrentV1,
+  isCommunityPluginCloudCleanupBlockedPhaseV1,
   normalizeCommunityPluginCloudCleanupMarkersV1,
   planCommunityPluginCloudCleanupIndexReappearanceV1,
   planCommunityPluginCloudCleanupMarkerSweepV1,
+  type CommunityPluginCloudCleanupOptionsV1,
 } from "./sync/community-plugin-cloud-cleanup-v1";
 import { StartupPerformanceTracker } from "./startup-performance";
 import {
@@ -395,7 +407,6 @@ const KEY_AUTO_SYNC_ON_STARTUP = "auto-sync-on-startup";
 const KEY_AUTO_SYNC_RESTORE_ON_STARTUP = "auto-sync-restore-on-startup";
 const KEY_SYNC_PLUGIN_FILES = "sync-plugin-files";
 const KEY_MAX_FILE_SIZE_MB = "sync-max-file-size-mb";
-const KEY_DIAG_LOG = "sync-diagnostic-logging";
 const KEY_SYNC_EDITOR = "sync-editor";
 const KEY_SYNC_APPEARANCE = "sync-appearance";
 const KEY_SYNC_THEMES = "sync-themes";
@@ -797,8 +808,12 @@ type DiagnosticReportRenderContext = {
   vaultFingerprint: Awaited<ReturnType<typeof fingerprintOpaqueValue>>;
   filesRootFingerprint: Awaited<ReturnType<typeof fingerprintOpaqueValue>>;
   v2DatabaseFingerprint: Awaited<ReturnType<typeof fingerprintOpaqueValue>>;
-  /** 一次日志快照（500 条窗口 + 窗口外的轮次摘要）；各节只读同一份。 */
+  /** 一次日志快照（500 条尾窗 + 窗口外的报告证据与轮次摘要）；各节只读同一份。 */
   diagAll: DiagEntry[];
+  /** 从完整可读窗口筛出的报告证据；异常、环境计数与最新摘要回退都读这份。 */
+  diagEvidence: DiagEntry[];
+  /** 完整可读窗口的条数（切片前）；用于空态与窗口说明。 */
+  diagWindowEntryCount: number;
   runSummaries: DiagRunSummary[];
   remoteScopeRecoverySummary:
     | StateManager["syncHistory"][number]["remoteScopeRecovery"]
@@ -910,7 +925,6 @@ export default class EasySyncPlugin extends Plugin {
     DEFAULT_COMMUNITY_PLUGIN_SYNC_POLICY,
   );
   excludedFolders: string[] = [];
-  diagLogEnabled = false;
   autoSyncPaused = false;
   /** 切换活动云端后，自动轮在第一次成功的手动同步之前一律让路（F3-c）。 */
   activationFirstManualPending = false;
@@ -936,7 +950,7 @@ export default class EasySyncPlugin extends Plugin {
   /** 状态图标开关（「显示」页，默认开）。桌面＝本插件状态项的显隐；移动端 UI
    *  形态＝宿主隐藏状态栏的强显（2026-11-29 起跨端同一个开关）。 */
   statusIcon = true;
-  /** S4 局域网加速（实验性，默认开）：只影响下载字节来源。 */
+  /** S4 局域网加速（实验性，新装默认关；已有安装保持原有效值）：只影响下载字节来源。 */
   lanAccelerationEnabled = DEFAULT_LAN_ACCELERATION_ENABLED;
   lanAccelerationThresholdMb = DEFAULT_LAN_ACCELERATION_THRESHOLD_MB;
   /** 设置页「最近一次局域网尝试」的唯一来源；纯内存，不落盘、不进同步历史。 */
@@ -1058,6 +1072,16 @@ export default class EasySyncPlugin extends Plugin {
     startAutoSync: () => this.startAutoSync(),
     opHolderNameKey: (lock) => this.opHolderNameKey(lock),
   });
+  /** 同库多同步来源提醒；状态与现有提示载体由控制器持有。 */
+  readonly vaultSyncConflictController = new VaultSyncConflictController({
+    getApp: () => this.app,
+    getPlatformFacts: () => this.platformFacts,
+    getManifestId: () => this.manifest.id,
+    getI18n: () => this.i18n,
+    getNoticeCenter: () => this.noticeCenter,
+    getDiag: () => this.diag,
+    saveSyncSettings: () => this.saveSyncSettings(),
+  });
   /** WebDAV 连接配置控制器（刀 4 外移）；端口全是活读取闭包。 */
   readonly webDavConnectionController = new WebDavConnectionController({
     getApp: () => this.app,
@@ -1178,13 +1202,6 @@ export default class EasySyncPlugin extends Plugin {
   /** 入口只读准备期的取消范围（2026-10-10 R1）：非空＝armed，期间两个云端仓库
    *  检测可被「取消同步」中止；进入弹框/写事务前清空（见 endEntryCancellation）。 */
   private entryCancelController: AbortController | null = null;
-  /** 本会话已答过首同步入口询问（RS 迁移、新建/加入）：按库名＋账号记，
-   *  计划生成时置位；换库名、重置或退出登录即失效。纯内存，不落盘。 */
-  private firstSyncEntryAnswered: { vaultName: string; accountId: string; firstScope?: "existing" | "fresh" } | null = null;
-  /** 本会话已经提示过（模态或 Notice）；检测失败不置位，下一轮可重试。 */
-  private vaultCloudClientWarningShown = false;
-  /** 本设备「今日不再提醒」的本地日期；空串＝未设置。 */
-  private vaultCloudClientWarningSnoozeDate = "";
   /** 卸载即置位：晚到的 onLayoutReady 回调（vault 监听挂载）据此退场。 */
   private unloaded = false;
   private deferredSettingsMutations: Array<{
@@ -1460,6 +1477,9 @@ export default class EasySyncPlugin extends Plugin {
         typeof document === "undefined" ? "" : document.visibilityState,
     });
     this.startupPerformance.markStage("onload:begin");
+    // Diagnostics are always on (no user switch). Enable before the first
+    // onload line so startup evidence reaches the log too.
+    this.diag.enableAll();
     this.diag.log("lifecycle", "====== onload start ======");
     this.diag.log(
       "lifecycle",
@@ -1947,9 +1967,12 @@ export default class EasySyncPlugin extends Plugin {
         // push the pending diagnostic lines to disk now (2026-10-13 F26).
         void this.diag.forceFlush();
         this.auth?.setVerificationRetryActive(false);
+        // Mobile background drops the LAN receiver channel and its heartbeat.
+        this.lanController.noteAppHidden();
         return;
       }
       if (document.visibilityState === "visible") {
+        this.lanController.noteAppVisible();
         this.auth?.setVerificationRetryActive(true);
         this.requestMutationRecoveryObservation("foreground");
         this.requestDescendantFileReconstructionContinuation("foreground");
@@ -1968,10 +1991,6 @@ export default class EasySyncPlugin extends Plugin {
         // A peer that wants to download writes its request at the start of its
         // own round; returning to this window is the best moment to look.
         this.lanController.pokeWatcher();
-        // Mobile: establish the LAN channel before the next download instead
-        // of starting the first file on the cloud while the handshake runs.
-        // The desktop manager's prewarm() is a no-op.
-        this.lanController.prewarm();
       }
     });
     this.registerDomEvent(window, "focus", () => {
@@ -2004,9 +2023,6 @@ export default class EasySyncPlugin extends Plugin {
       this.auth?.setVerificationRetryActive(true);
       void this.auth?.refreshNowIfNeeded(true);
       this.lanController.pokeWatcher();
-      // Mobile: a network change is another good moment to establish the
-      // channel before the next download; desktop remains a no-op.
-      this.lanController.prewarm();
     });
     this.registerDomEvent(window, "offline", () => {
       // Mirror the online listener: the retry-pending presentation splits on
@@ -2784,120 +2800,9 @@ export default class EasySyncPlugin extends Plugin {
     };
   }
 
-  /**
-   * Warn once per session when the vault sits inside a desktop cloud client's
-   * sync folder. The client edits, locks and rolls back vault files behind
-   * the plugin's back — the failure shape behind repeated "state cannot be
-   * loaded safely" deadlocks and failed resets. Manual / first-sync rounds
-   * use the modal and wait for dismissal before the sync starts; automatic
-   * rounds keep the lightweight notice and never block. The local-day snooze
-   * suppresses both carriers. Detection is pure string classification.
-   */
+  /** 手动与自动入口统一经冲突控制器交付现有提示。 */
   private async showVaultCloudClientWarningOnce(mode: SyncMode): Promise<void> {
-    if (this.vaultCloudClientWarningShown) return;
-    if (this.vaultCloudClientWarningSnoozeDate === this.localDateKey()) {
-      this.vaultCloudClientWarningShown = true;
-      return;
-    }
-    try {
-      const detection = detectVaultCloudClientEnvironment(
-        this.app.vault,
-        this.platformFacts,
-      );
-      if (!detection.detected || !detection.service) {
-        this.vaultCloudClientWarningShown = true;
-        return;
-      }
-      this.diag.log(
-        "state",
-        "vault located inside a cloud client sync folder",
-        { service: detection.service, signature: detection.signature },
-      );
-      const message = this.i18n.t(
-        `notice.vaultCloudClient.${detection.service}`,
-      );
-      let presented = false;
-      if (mode !== "auto" && !this.hasOpenModal()) {
-        presented = await this.presentVaultCloudClientWarningModal(message);
-      }
-      if (!presented) {
-        presented = this.noticeCenter.show({
-          key: "vault-cloud-client-warning",
-          message,
-          priority: NOTICE_PRIORITY.attention,
-          durationMs: 10_000,
-          category: "safety",
-        });
-      }
-      if (presented) this.vaultCloudClientWarningShown = true;
-    } catch (error) {
-      this.diag.warn(
-        "state",
-        "vault cloud client detection failed",
-        describeError(error),
-      );
-    }
-  }
-
-  /** True while any host modal is open; the warning must not stack on it. */
-  private hasOpenModal(): boolean {
-    return document.querySelector(".modal-container") !== null;
-  }
-
-  /** Open the manual/first-sync warning and wait for dismissal; false means
-   *  fall back to the notice. The session flag is set before the wait so a
-   *  second sync entry cannot stack a duplicate modal; it is rolled back when
-   *  the modal fails to open. */
-  private async presentVaultCloudClientWarningModal(
-    message: string,
-  ): Promise<boolean> {
-    const previousShown = this.vaultCloudClientWarningShown;
-    this.vaultCloudClientWarningShown = true;
-    try {
-      const modal = new VaultCloudClientWarningModal(
-        this.app,
-        this.i18n.t("vaultCloudClientWarning.title"),
-        message,
-        this.i18n.t("vaultCloudClientWarning.snoozeToday"),
-        () => {
-          this.snoozeVaultCloudClientWarningForToday();
-        },
-      );
-      await modal.awaitDismiss();
-      return true;
-    } catch (error) {
-      this.vaultCloudClientWarningShown = previousShown;
-      this.diag.warn(
-        "state",
-        "vault cloud client warning modal failed to open",
-        describeError(error),
-      );
-      return false;
-    }
-  }
-
-  /** Local calendar day key; the snooze follows the device's local midnight. */
-  private localDateKey(now = new Date()): string {
-    const month = String(now.getMonth() + 1).padStart(2, "0");
-    const day = String(now.getDate()).padStart(2, "0");
-    return `${now.getFullYear()}-${month}-${day}`;
-  }
-
-  /** Persist "today no reminder"; a failed write leaves the in-memory day
-   *  active for this session but rolls back so the next session can retry. */
-  private snoozeVaultCloudClientWarningForToday(): void {
-    const today = this.localDateKey();
-    if (this.vaultCloudClientWarningSnoozeDate === today) return;
-    const previous = this.vaultCloudClientWarningSnoozeDate;
-    this.vaultCloudClientWarningSnoozeDate = today;
-    void this.saveSyncSettings().catch((error) => {
-      this.vaultCloudClientWarningSnoozeDate = previous;
-      this.diag.warn(
-        "state",
-        "vault cloud client warning snooze save failed",
-        describeError(error),
-      );
-    });
+    await this.vaultSyncConflictController.warnIfNeeded(mode);
   }
 
   private async dispatchSyncRun(request: {
@@ -2915,15 +2820,6 @@ export default class EasySyncPlugin extends Plugin {
       request.mode, request.skipConfirmation ?? false,
       request.reviewedAuthorization, request.options);
     const requestedRecoveryOnly = roundKindIsRecoveryOnly(requestedSpec.kind);
-    // LAN acceleration starts its handshake here, before the scan and plan, so
-    // a same-network peer is usually connected by the time the first download
-    // needs bytes. Only the receive-only mobile platform prewarms: desktop
-    // competes with its own sender role and must stay free to answer.
-    if (!requestedRecoveryOnly) {
-      // S2（2026-11-29）：按活动云端预热——WebDAV 激活时预热 WebDAV provider，
-      // 不再向未使用的 OneDrive 发信令获取。
-      this.lanController.prewarmForRun();
-    }
     await this.showVaultCloudClientWarningOnce(request.mode);
     await this.preparePublic113MigrationSettings(request.options);
     if (!requestedRecoveryOnly) {
@@ -3170,8 +3066,9 @@ export default class EasySyncPlugin extends Plugin {
       this.diag.log("lifecycle", "sync round finished into an unloaded plugin; post-run bookkeeping and auto-sync arming skipped", { mode: request.mode, mutations: 0 });
       return result;
     }
-    // The round just ended, which is exactly when a peer's request is most
-    // likely to be waiting: look once now instead of waiting out the timer.
+    // Mobile drops its LAN receiver channel when the round ends; the desktop
+    // sender stays available and looks once for a waiting peer request.
+    this.lanController.finishSyncRound();
     this.lanController.pokeWatcher();
     if (this.rsAdoptionMarker && this.state?.isV2StateActive === true) {
       await this.clearRsAdoptionMarkerAfterAuthorityCommit();
@@ -3390,11 +3287,62 @@ export default class EasySyncPlugin extends Plugin {
     result: Pick<SyncResult, "firstRemoteScopeNameUnavailable" | "firstRemoteScopeNameUnavailableReason"> | null,
   ): void {
     if (!result?.firstRemoteScopeNameUnavailable) return;
-    this.firstSyncEntryAnswered = null;
+    this.diag?.warn("state", "sync run refused the cloud repository name", {
+      reason: result.firstRemoteScopeNameUnavailableReason ?? "unknown",
+      mutations: 0,
+    });
     void presentRunLevelVaultNameUnavailable(
       this,
       result.firstRemoteScopeNameUnavailableReason,
     );
+  }
+
+  /**
+   * Validate the cloud scope bound to a pending first-sync / cloud-join review.
+   * Stale or unreadable scopes are handled here once for every confirmation
+   * and recalculation entry; valid scopes stay authoritative.
+   */
+  private async resolvePendingActivationReview(
+    context: string,
+  ): Promise<
+    | { kind: "none" }
+    | { kind: "active"; scope: SyncScope }
+    | { kind: "aborted" }
+  > {
+    const outcome = await inspectPendingActivationReview({
+      authorization: this.state?.planReviewAuthorization ?? null,
+      localName: this.app.vault.getName(),
+      restoreScope: this.isWebDavSyncActive() || !this.onedrive
+        ? null
+        : (name, scope) => this.onedrive!.restoreVaultScopeByIdentity(name, scope, { allowCaseOnlyVaultName: true }),
+      isStaleError: (error) => error instanceof RemoteVaultScopeIdentityError
+        || (error instanceof OneDriveError
+          && error.type === OneDriveErrorType.NotFound),
+    });
+    if (outcome.kind === "none" || outcome.kind === "active") return outcome;
+    if (outcome.kind === "unreadable") {
+      this.diag?.warn(
+        "state",
+        "pending first-sync review identity read failed; keeping review",
+        { context, mutations: 0 },
+      );
+      this.presentSyncEntryFailure(outcome.error, context);
+      return { kind: "aborted" };
+    }
+    try {
+      const cleared = await this.state?.clearPlanReview();
+      if (!cleared) throw new Error("Pending first-sync review could not be cleared");
+    } catch (error) {
+      this.presentSyncEntryFailure(error, context);
+      return { kind: "aborted" };
+    }
+    this.diag?.log(
+      "state",
+      "pending first-sync review no longer matches the current vault; recalculating",
+      { context, mutations: 0 },
+    );
+    compatSetTimeout(() => { void this.startFirstSync(); }, 0);
+    return { kind: "aborted" };
   }
 
   /**
@@ -3772,6 +3720,7 @@ export default class EasySyncPlugin extends Plugin {
     }
     if (!this.state.planReviewActive) return;
     if (!await this.checkAccountBinding()) return;
+    if ((await this.resolvePendingActivationReview("plan review execution")).kind === "aborted") return;
     const reviewedAuthorization = this.state.planReviewAuthorization ?? undefined;
     const acknowledgeMigrationRisk =
       reviewedAuthorization?.reviewKind === "v2-migration";
@@ -3877,10 +3826,17 @@ export default class EasySyncPlugin extends Plugin {
       await this.startFirstSync();
       return;
     }
+    const pendingReview = await this.resolvePendingActivationReview("plan recalculation");
+    if (pendingReview.kind === "aborted") return;
     await this.state.clearPlanReview();
     // 只重算计划，不重放首同步入口询问：新建/加入与 RS 迁移在生成这份
     // 待确认计划时已经问过，改设置（如调整范围）不应让同一仓库再选一次。
-    await this.startFirstSync({}, { skipInquiry: true });
+    await this.startFirstSync(
+      pendingReview.kind === "active"
+        ? { pendingFirstRemoteScope: pendingReview.scope }
+        : {},
+      { skipInquiry: true },
+    );
   }
 
   hasCompletedSyncState(): boolean {
@@ -4402,20 +4358,6 @@ export default class EasySyncPlugin extends Plugin {
     });
   }
 
-  /** Whether this session already answered the first-sync entry questions for
-   *  the current vault/account. Set when a first-sync entry passes its
-   *  inquiries (manual and automatic paths both do this before dispatch), so
-   *  later re-entries must not ask again. In-memory on purpose; reset/logout
-   *  clear it, and a different vault name or account makes it inapplicable. */
-  private firstSyncEntryInquiryAnswered(): boolean {
-    const answered = this.firstSyncEntryAnswered;
-    return Boolean(
-      answered
-      && answered.vaultName === this.app.vault.getName()
-      && answered.accountId === (this.state?.boundAccountId ?? ""),
-    );
-  }
-
   /** Start a first sync (manual trigger from settings).
    *
    *  `entryOptions.skipInquiry` is internal to plan-review recalculation: the
@@ -4460,10 +4402,7 @@ export default class EasySyncPlugin extends Plugin {
     await this.activateSyncView();
     let rsMigration: "migrated" | "fresh" | "abort" = "fresh";
     let firstScopeIntent: "existing" | "fresh" | undefined;
-    if (
-      entryOptions.skipInquiry !== true
-      && !this.firstSyncEntryInquiryAnswered()
-    ) {
+    if (entryOptions.skipInquiry !== true) {
       // 只读准备期＝可取消窗口（2026-10-10 R1）：两个云端仓库检测并发（R4），
       // 期间侧栏主动作显示现役「取消同步」；进入弹框/写事务前由各自负责点收回。
       const entryCancel = this.beginEntryCancellation();
@@ -4481,16 +4420,7 @@ export default class EasySyncPlugin extends Plugin {
       } finally {
         this.endEntryCancellation();
       }
-    } else {
-      firstScopeIntent = this.firstSyncEntryAnswered?.firstScope;
     }
-    // 入口问题（或计划重算的续做）已经通过：本会话后续手动/自动入口
-    // 不再重问；重置、退出登录、换库名或换账号会让它失效。
-    this.firstSyncEntryAnswered = {
-      vaultName: this.app.vault.getName(),
-      accountId: this.state?.boundAccountId ?? "",
-      ...(firstScopeIntent ? { firstScope: firstScopeIntent } : {}),
-    };
     await this.dispatchSyncRun({
       mode: "first",
       options: {
@@ -4601,6 +4531,8 @@ export default class EasySyncPlugin extends Plugin {
     // V2 stable-identity vaults decide names inside the round gate before scan/plan.
     if (!(this.vaultNameFollowing !== null && this.state?.isV2StateActive === true)
       && !await this.resolveRenamedVaultBeforeSync()) return;
+    if (this.state?.planReviewActive
+      && (await this.resolvePendingActivationReview("manual sync reviewed plan")).kind === "aborted") return;
 
     // If a plan review is pending, execute it directly — but keep the
     // reviewed bundle in state until SyncExecutor re-validates its digest.
@@ -5283,7 +5215,7 @@ export default class EasySyncPlugin extends Plugin {
       // 规则行的「已读」记忆随重置一并清空（2026-10-12 用户裁决）：重置是用户的大扫除出口，设置页的规则随之重新显示——不再单设恢复入口、零新增文案。
       this.acknowledgedRules = [];
       // 「今日不再提醒」也随重置清空，让云同步环境提醒按当前事实重新出现。
-      this.vaultCloudClientWarningSnoozeDate = "";
+      this.vaultSyncConflictController.clearSnoozeDate();
       // 重置丢弃本机基线，「待同步」的水位线一并清空：重置后的重新加入由各自的入口承接，不再让旧改动时间在状态栏上继续亮着。
       this.localChangeWatermark.clear();
       try {
@@ -5313,7 +5245,6 @@ export default class EasySyncPlugin extends Plugin {
       });
       // A reset starts a new sync history: the next first-sync entry must be
       // free to ask the entry questions again.
-      this.firstSyncEntryAnswered = null;
       const leftoverDirectories =
         this.state?.lastResetLeftoverDirectories ?? [];
       if (leftoverDirectories.length === 1) {
@@ -5495,7 +5426,6 @@ export default class EasySyncPlugin extends Plugin {
       });
       await this.auth?.logout();
     } finally {
-      this.firstSyncEntryAnswered = null;
       this.releaseOpLock();
     }
   }
@@ -7677,30 +7607,20 @@ export default class EasySyncPlugin extends Plugin {
         // 用户可以从侧栏取消这段等待。本会话已经生成过首同步计划时不再重问。
         let rsMigration: "migrated" | "fresh" | "abort" = "fresh";
         let firstScopeIntent: "existing" | "fresh" | undefined;
-        if (!this.firstSyncEntryInquiryAnswered()) {
-          const entryCancel = this.beginEntryCancellation();
-          try {
-            const nameInspection = this.prefetchFirstSyncNameInspection();
-            rsMigration = await this.rsMigrationController.maybeRunOffer();
-            if (rsMigration === "abort") return true;
-            if (rsMigration !== "migrated") {
-              const vaultJoin = await this.maybeOfferExistingVaultJoin(nameInspection);
-              if (vaultJoin.kind === "abort") return true;
-              firstScopeIntent = vaultJoin.firstScope;
-            }
-            if (entryCancel.signal.aborted) return true;
-          } finally {
-            this.endEntryCancellation();
+        const entryCancel = this.beginEntryCancellation();
+        try {
+          const nameInspection = this.prefetchFirstSyncNameInspection();
+          rsMigration = await this.rsMigrationController.maybeRunOffer();
+          if (rsMigration === "abort") return true;
+          if (rsMigration !== "migrated") {
+            const vaultJoin = await this.maybeOfferExistingVaultJoin(nameInspection);
+            if (vaultJoin.kind === "abort") return true;
+            firstScopeIntent = vaultJoin.firstScope;
           }
-        } else {
-          firstScopeIntent = this.firstSyncEntryAnswered?.firstScope;
+          if (entryCancel.signal.aborted) return true;
+        } finally {
+          this.endEntryCancellation();
         }
-        // 自动入口同样登记：后续手动/自动入口不再重放这些询问。
-        this.firstSyncEntryAnswered = {
-          vaultName: this.app.vault.getName(),
-          accountId: this.state?.boundAccountId ?? "",
-          ...(firstScopeIntent ? { firstScope: firstScopeIntent } : {}),
-        };
         this.diag.log("execute", `auto sync started — trigger=${trigger}`);
         dispatched = true;
         await this.dispatchSyncRun({
@@ -8304,13 +8224,13 @@ export default class EasySyncPlugin extends Plugin {
       if (typeof data[KEY_STATUS_ICON] === "boolean") {
         this.statusIcon = data[KEY_STATUS_ICON];
       }
-      // Explicit saved booleans win: a device that turned the switch off
-      // stays off. A missing key keeps the product default (on since
-      // 2026-11-24); an unknown saved threshold still falls back to 8 MiB.
+      // Explicit saved booleans win; existing data without the key keeps the
+      // old default-on (2026-12-29 default-off only applies to fresh installs,
+      // where data === null). An unknown threshold still falls back to 8 MiB.
       this.lanAccelerationEnabled =
         typeof data[KEY_LAN_ACCELERATION] === "boolean"
           ? data[KEY_LAN_ACCELERATION]
-          : DEFAULT_LAN_ACCELERATION_ENABLED;
+          : true;
       this.lanAccelerationThresholdMb = normalizeLanAccelerationThresholdMb(
         data[KEY_LAN_ACCELERATION_THRESHOLD_MB],
       );
@@ -8318,14 +8238,10 @@ export default class EasySyncPlugin extends Plugin {
         this.acknowledgedRules = data[KEY_ACKNOWLEDGED_RULES]
           .filter((ruleId): ruleId is string => typeof ruleId === "string");
       }
-      if (
-        typeof data[KEY_VAULT_CLOUD_CLIENT_WARNING_SNOOZE_DATE] === "string"
-      ) {
-        this.vaultCloudClientWarningSnoozeDate =
-          data[KEY_VAULT_CLOUD_CLIENT_WARNING_SNOOZE_DATE];
-      }
+      this.vaultSyncConflictController.hydrateSnoozeDate(
+        data[KEY_VAULT_CLOUD_CLIENT_WARNING_SNOOZE_DATE],
+      );
       if (typeof data[KEY_SYNC_PLUGIN_FILES] === "boolean") this.syncPluginFiles = data[KEY_SYNC_PLUGIN_FILES];
-      if (typeof data[KEY_DIAG_LOG] === "boolean") this.diagLogEnabled = data[KEY_DIAG_LOG];
       if (typeof data[KEY_SYNC_EDITOR] === "boolean") this.syncEditorSettings = data[KEY_SYNC_EDITOR];
       if (typeof data[KEY_SYNC_APPEARANCE] === "boolean") this.syncAppearance = data[KEY_SYNC_APPEARANCE];
       if (typeof data[KEY_SYNC_THEMES] === "boolean") this.syncThemes = data[KEY_SYNC_THEMES];
@@ -8382,7 +8298,7 @@ export default class EasySyncPlugin extends Plugin {
       });
       this.syncDirection = readSyncDirection(data[KEY_SYNC_DIRECTION]);
     } else {
-      // P1-1：全新安装（`loadData()` 返回 null）按新账默认值运行。
+      // P1-1：全新安装（`loadData()` 返回 null）按新账默认值运行（含 2026-12-29 起新装默认关闭的局域网加速）。
       this.cloudSettings = EMPTY_CLOUD_SETTINGS;
       this.syncDirection = DEFAULT_SYNC_DIRECTION;
       this.rsAdoptionMarker = null;
@@ -8395,7 +8311,6 @@ export default class EasySyncPlugin extends Plugin {
     if (this.unloaded) return;
     this.applySyncPathSettings();
     this.applyMaxFileSize();
-    this.applyDiagnosticSetting();
     this.applyNotificationPopups();
     // 密码是否在本机：设置页渲染是同步的，读 SecretStorage 是异步的，所以在
     // 设置加载尾部探测一次（只在已配置 WebDAV 时读，OneDrive 用户零额外读取）。
@@ -8619,9 +8534,7 @@ export default class EasySyncPlugin extends Plugin {
     this.diag.log("lifecycle", "plugin cold start summary", summary);
     // Diagnostics-only, fire-and-forget: the JSONL window can roll a startup
     // line out under sync activity, while the bounded observation file keeps
-    // the last 40 sessions for "restart a few times and compare". Off means
-    // no file read, no write, no directory touch.
-    if (!this.diagLogEnabled) return;
+    // the last 40 sessions for "restart a few times and compare".
     const record = buildStartupTimingObservation(summary);
     void appendStartupTimingObservation(
       this.app.vault.adapter,
@@ -8654,7 +8567,6 @@ export default class EasySyncPlugin extends Plugin {
         this.autoSyncRestoreChangeDelaySeconds;
       data[KEY_AUTO_SYNC_ON_STARTUP] = this.autoSyncOnStartup;
       data[KEY_AUTO_SYNC_RESTORE_ON_STARTUP] = this.autoSyncRestoreOnStartup;
-      data[KEY_DIAG_LOG] = this.diagLogEnabled;
       this.writeSyncPathSettingsData(data, this.captureSyncPathSettings());
       data[KEY_AUTO_SYNC_PAUSED] = this.autoSyncPaused;
       if (this.localChangeWatermark.hasPendingChange) {
@@ -8677,7 +8589,7 @@ export default class EasySyncPlugin extends Plugin {
         this.lanAccelerationThresholdMb;
       data[KEY_ACKNOWLEDGED_RULES] = this.acknowledgedRules;
       data[KEY_VAULT_CLOUD_CLIENT_WARNING_SNOOZE_DATE] =
-        this.vaultCloudClientWarningSnoozeDate;
+        this.vaultSyncConflictController.getSnoozeDate();
       data[KEY_LAST_RESET_FACTS] = this.lastResetFacts;
       writeCloudSettings(data, this.cloudSettings, {
         provider: KEY_CLOUD_PROVIDER,
@@ -8980,19 +8892,19 @@ export default class EasySyncPlugin extends Plugin {
   }
 
   /**
-   * Dedicated cloud cleanup for a community plugin this device no longer
-   * holds locally. Gated on the device-local participation phase: active
-   * joins/restores/participations, in-flight exits and blocked restores
-   * never enter the transaction. Deletion is authorized by the remote catalog
-   * this call refreshes — planning against stale committed identities once
-   * produced a silent no-op reported as success (2026-09-15). When sync
-   * activity is in flight the refresh returns the current scope-validated
-   * catalog instead of re-listing, and the executor transaction re-verifies
-   * every identity before deleting. Records the cleanup marker that keeps the
-   * row hidden until the bundle reappears, and reports completion or blockage
-   * through the notice center.
+   * Dedicated cloud cleanup for a community plugin this device no longer holds
+   * locally. Gated on the device-local participation phase: active joins/
+   * restores/participations, in-flight exits and blocked restores never enter
+   * the transaction. Deletion is authorized by the remote catalog this call
+   * refreshes — planning against stale committed identities once produced a
+   * silent no-op reported as success (2026-09-15). `expectedCloudBinding`
+   * (manager queue path) fails closed with a diagnostic log before planning
+   * when the binding is missing or changed; `deferJoinSyncRound` lets the
+   * manager batch start one tail round after its queue settles. Records the
+   * cleanup marker and reports completion or blockage through the notice
+   * center.
    */
-  async runCommunityPluginCloudCleanup(pluginId: string): Promise<boolean> {
+  async runCommunityPluginCloudCleanup(pluginId: string, options: CommunityPluginCloudCleanupOptionsV1 = {}): Promise<boolean> {
     await this.ensureStateLoaded();
     const state = this.state;
     const executor = this.syncExecutor;
@@ -9018,9 +8930,16 @@ export default class EasySyncPlugin extends Plugin {
     }
     let cleanupCompleted = false;
     try {
+      if (options.expectedCloudBinding !== undefined && (
+        !isCommunityPluginCloudCleanupBindingCurrentV1(options.expectedCloudBinding, state.boundAccountId, state.remoteScope)
+        || !await this.checkAccountBinding({ suppressNotice: true })
+      )) {
+        this.diag?.warn("state", "community plugin cloud cleanup skipped: cloud binding changed while queued", { pluginId });
+        return false;
+      }
       const expectedParticipation = state.getCommunityPluginParticipation?.();
       const expectedPhase = expectedParticipation?.pluginsById[pluginId]?.phase;
-      if (this.isCommunityPluginCloudCleanupBlockedPhase(expectedPhase)) {
+      if (isCommunityPluginCloudCleanupBlockedPhaseV1(expectedPhase)) {
         return false;
       }
       let evidenceEntries: RemoteFileEntry[];
@@ -9061,7 +8980,7 @@ export default class EasySyncPlugin extends Plugin {
         || executor.hasActivityInFlight === true
         || JSON.stringify(currentParticipation)
           !== JSON.stringify(expectedParticipation)
-        || this.isCommunityPluginCloudCleanupBlockedPhase(
+        || isCommunityPluginCloudCleanupBlockedPhaseV1(
           currentParticipation?.pluginsById[pluginId]?.phase,
         )
       ) {
@@ -9169,19 +9088,9 @@ export default class EasySyncPlugin extends Plugin {
       // 完成，但本机索引消费删除墓碑、基线收敛不应等下一个间隔轮。走现役一次
       // 性动作的立即同步尾（忙/锁/首同步未定时回退脏标记调度），与采用行
       // 「下载并同步」同形。必须在放锁之后调用：持锁时它只会退成脏标记调度。
-      if (cleanupCompleted) this.startCommunityPluginJoinNow();
+      // 管理页批量排队路径传 deferJoinSyncRound，由队列排空后统一触发一轮。
+      if (cleanupCompleted && options.deferJoinSyncRound !== true) this.startCommunityPluginJoinNow();
     }
-  }
-
-  /** 清理入口与刷新后复验共用：这些阶段绝不允许进入云端清理事务。 */
-  private isCommunityPluginCloudCleanupBlockedPhase(
-    phase: string | undefined,
-  ): boolean {
-    return phase === "join-requested"
-      || phase === "restoring"
-      || phase === "participating"
-      || phase === "exit-requested"
-      || phase === "blocked";
   }
 
   /**
@@ -10390,18 +10299,18 @@ export default class EasySyncPlugin extends Plugin {
   }
 
   /**
-   * User-facing join tail for one-shot explicit actions (adoption
-   * 「下载并同步」): start one manual sync round right away so the download
-   * begins immediately, instead of waiting for the next automatic round
+   * Immediate sync tail for one-shot explicit actions (adoption
+   * 「下载并同步」), the manager close flush, and the manager cloud-cleanup
+   * batch once its queue settles (2026-12-29.10): start one manual sync round
+   * right away instead of waiting for the next automatic round
    * (2026-09-09 用户反馈：点击后处理不立即开始，要等下次甚至重启后的同步).
-   * Manager toggles no longer use this tail per toggle — they defer to the
-   * dirty hint and the manager close flush (2026-09-09 批量反馈).
+   * Manager toggles defer to the dirty hint and close flush (2026-09-09 批量反馈).
    * The manual path is unaffected by `autoSyncPaused` and the sync interval.
    * Falls back to the ordinary dirty-hint scheduling while the executor is
    * busy, the operation lock is held, or the very first sync has not settled
    * yet (join handling there belongs to the in-flight/startup flow).
    */
-  private startCommunityPluginJoinNow(): void {
+  startCommunityPluginJoinNow(): void {
     if (
       this.opLock !== null
       || !this.syncExecutor
@@ -11561,15 +11470,6 @@ export default class EasySyncPlugin extends Plugin {
       && this.state.hasCompleteRemoteFolderIndex;
   }
 
-  /** Apply diagnostic logging setting. Public so settings-tab can call it. */
-  applyDiagnosticSetting(): void {
-    if (this.diagLogEnabled) {
-      this.diag.enableAll();
-    } else {
-      this.diag.clear();
-    }
-  }
-
   /** Apply the notification popups level to the notice center. Public so
    *  settings-tab can call it; also applied after loadSyncSettings. */
   applyNotificationPopups(): void {
@@ -11721,7 +11621,7 @@ export default class EasySyncPlugin extends Plugin {
     // One log snapshot and one frozen state/history snapshot feed every
     // section: sections must not re-read live state, otherwise two rows of the
     // same report can disagree.
-    const diagSnapshot = await this.diag.snapshot(500);
+    const diagSnapshot = await this.diag.snapshot(500, selectReportEvidenceEntries);
 
     const renderCtx: DiagnosticReportRenderContext = {
       lines,
@@ -11759,6 +11659,8 @@ export default class EasySyncPlugin extends Plugin {
       // `entries` keeps the historical 500-entry contract; `runSummaries` is
       // the pre-window bypass that lets the report show more than one round.
       diagAll: diagSnapshot.entries,
+      diagEvidence: diagSnapshot.reportEntries,
+      diagWindowEntryCount: diagSnapshot.windowEntryCount,
       runSummaries: diagSnapshot.runSummaries,
       remoteScopeRecoverySummary: reportFacts.remoteScopeRecoverySummary,
     };
@@ -12352,34 +12254,33 @@ export default class EasySyncPlugin extends Plugin {
     }
     lines.push("");
 
-    // Diagnostics-only section: the observation file only exists when logging
-    // was on, so a diagnostics-off report stays byte-for-byte unchanged.
-    if (this.diagLogEnabled) {
-      const startupRecords = await readStartupTimingObservations(
-        this.app.vault.adapter,
-        this.startupLogsDir(),
-      );
-      lines.push(...formatStartupTimingSection(startupRecords));
-      lines.push("");
-    }
+    const startupRecords = await readStartupTimingObservations(
+      this.app.vault.adapter,
+      this.startupLogsDir(),
+    );
+    lines.push(...formatStartupTimingSection(startupRecords));
+    lines.push("");
   }
 
   /** 诊断报告区块：云客户端同步环境（宿主侧位置判定＋日志窗口计数）。 */
   private renderDiagnosticEnvironmentSection(
     ctx: DiagnosticReportRenderContext,
   ): void {
-    // 计数按实际读到的窗口算：日志关闭但磁盘还有旧分段时，那些异常仍是证据。
-    const counts = ctx.diagAll.length > 0
-      ? countJournalAndLockErrors(ctx.diagAll)
+    // 计数按实际读到的完整可读窗口算。
+    const counts = ctx.diagWindowEntryCount > 0
+      ? countJournalAndLockErrors(ctx.diagEvidence)
       : { journalIntegrity: 0, lockErrors: 0 };
+    const sources = detectVaultSyncConflictSources(
+      this.app.vault,
+      this.platformFacts,
+      this.app,
+      this.manifest.id,
+    );
     ctx.lines.push(
       ...formatCloudClientEnvironmentSection({
-        environment: detectVaultCloudClientEnvironment(
-          this.app.vault,
-          this.platformFacts,
-        ),
-        diagnosticsEnabled: this.diagLogEnabled,
-        windowEntryCount: ctx.diagAll.length,
+        environment: sources.path,
+        syncPlugins: sources.plugins,
+        windowEntryCount: ctx.diagWindowEntryCount,
         journalIntegrityCount: counts.journalIntegrity,
         lockErrorCount: counts.lockErrors,
       }),
@@ -12668,7 +12569,7 @@ export default class EasySyncPlugin extends Plugin {
    */
   private renderDiagnosticRecoverySection(ctx: DiagnosticReportRenderContext): void {
     const {
-      diagAll,
+      diagEvidence,
       fmt,
       lines,
       mutationRecoveryDisplay,
@@ -12684,7 +12585,7 @@ export default class EasySyncPlugin extends Plugin {
     // the 500-entry window, and the only copy when they already rolled out.
     const latestRunSummary = runSummaries[runSummaries.length - 1];
     const latestAutomaticHandlingSummary = latestRunSummary?.automatic
-      ?? findLatestAutomaticHandlingSummary(diagAll);
+      ?? findLatestAutomaticHandlingSummary(diagEvidence);
     const currentRecoverySummary = {
       ...summarizeMutationRecovery(reportState?.mutationLedger ?? []),
       v2Quarantined:
@@ -12731,7 +12632,7 @@ export default class EasySyncPlugin extends Plugin {
       autoSyncPaused: this.autoSyncPaused,
     };
     const latestSharedProtocolProfileSummary =
-      findLatestSharedProtocolProfileSummary(diagAll);
+      findLatestSharedProtocolProfileSummary(diagEvidence);
     lines.push("## V2／V3 协议组合核对");
     lines.push("");
     if (latestSharedProtocolProfileSummary) {
@@ -12779,7 +12680,7 @@ export default class EasySyncPlugin extends Plugin {
       lines.push("```");
     } else if (!ledgerEmpty) {
       lines.push("");
-      lines.push("*暂无结构化自动处理摘要；开启诊断日志并完成一轮同步后再生成报告。*");
+      lines.push("*暂无结构化自动处理摘要；完成一轮同步后再生成报告。*");
     }
     lines.push("");
   }
@@ -12787,7 +12688,7 @@ export default class EasySyncPlugin extends Plugin {
   /**
    * 诊断报告区块：最近几轮的阶段、请求与传输摘要。
    *
-   * 只把「日志开没开、轮次摘要、日志窗口」三件事实交给投影；空态的写法
+   * 只把「轮次摘要、日志窗口」两件事实交给投影；空态的写法
    * （一行说清 vs 四段「暂无」）在投影里统一。
    */
   private renderDiagnosticRunSummarySection(ctx: DiagnosticReportRenderContext): void {
@@ -12795,8 +12696,6 @@ export default class EasySyncPlugin extends Plugin {
       ...formatRunSummarySection({
         runSummaries: ctx.runSummaries,
         entries: ctx.diagAll,
-        diagnosticsEnabled: this.diagLogEnabled,
-        lifecycleLoggingEnabled: this.diag.isEnabled("lifecycle"),
         time: ctx.fmt,
         size: ctx.formatSize,
       }),
@@ -12805,23 +12704,23 @@ export default class EasySyncPlugin extends Plugin {
 
   /** 诊断报告区块：近期异常日志与重置前档案摘录（报告的原始证据面）。 */
   private async renderDiagnosticAnomaliesSection(ctx: DiagnosticReportRenderContext): Promise<void> {
-    const { diagAll, fmtShort, lines, resetFacts } = ctx;
+    const { diagEvidence, fmtShort, lines, resetFacts } = ctx;
     // S5b: LAN step/result lines are diagnostic evidence too — otherwise a
     // user-exported report cannot say whether the local network was ever
     // tried. They are per-file and far more numerous than warnings, so only
     // the newest lane window enters the shared 200-row cap; without this a
     // busy LAN round would push every real warning out of the report.
     const lanLogWindow = new Set(
-      diagAll
+      diagEvidence
         .filter(isLanDiagnosticLogEntry)
         .slice(-LAN_DIAGNOSTIC_LOG_LIMIT),
     );
-    const diagEntries = diagAll
+    const diagEntries = diagEvidence
       .filter((e) => e.lvl === "warn" || e.lvl === "error"
         || (e.cat === "onedrive" && e.lvl === "log" && e.msg.includes("downloadFile"))
         || (isLanDiagnosticLogEntry(e) && lanLogWindow.has(e))
       )
-      .slice(-200);
+      .slice(-REPORT_ANOMALY_LOG_LIMIT);
     lines.push("## 近期异常日志");
     lines.push("");
     if (diagEntries.length === 0) {

@@ -334,6 +334,51 @@ body.is-mobile .easy-sync-webdav-config-actions .easy-sync-modal-footer button.m
   overscroll-behavior: contain;
 }
 
+/* 反馈写信弹窗沿用设置行样式；仅把“问题描述”行改为标题在上、输入框占满
+   行宽（其余行/开关/按钮全部是宿主 Setting 与控件原样）。 */
+
+/* 宿主输入框聚焦是向外扩的 2px box-shadow、按钮是 3px，真正裁切层是滚动
+   容器 .modal-content；四边按段内最大环宽留 3px，避免首末行/贴边控件被裁。 */
+.easy-sync-feedback-compose-modal .modal-content {
+  padding-block: 3px;
+  padding-inline: 3px;
+}
+
+/* 行内容已向内让出环宽，标题同步让 3px 保持左缘对齐。 */
+.easy-sync-feedback-compose-modal .modal-title {
+  padding-inline: 3px;
+}
+.easy-sync-settings-modal .easy-sync-feedback-message-setting {
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--size-4-2);
+}
+
+.easy-sync-settings-modal .easy-sync-feedback-message-setting .setting-item-info {
+  width: 100%;
+  margin-inline-end: 0;
+}
+
+.easy-sync-settings-modal .easy-sync-feedback-message-setting .setting-item-control {
+  width: 100%;
+}
+
+.easy-sync-settings-modal .easy-sync-feedback-message-setting textarea {
+  width: 100%;
+  min-height: 108px;
+  resize: none;
+  box-sizing: border-box;
+}
+
+/* 截图行的附件 chip 行挂在说明列下方；空时不占位。 */
+.easy-sync-settings-modal .easy-sync-exclusion-chips {
+  margin-top: var(--size-4-2);
+}
+
+.easy-sync-settings-modal .easy-sync-exclusion-chips:empty {
+  display: none;
+}
+
 /* One-line intro under a modal title. The host lays modal content out as a
    column flex on phones, where a long row list squeezes shrinkable children
    to zero height and the line silently disappears; keep its own box, the same
@@ -2666,6 +2711,15 @@ body:not(.is-mobile) .modal.mod-settings .easy-sync-settings-tab {
   flex: 0 0 auto;
 }
 
+/* 平板形态的根页导航行加高（2026-12-29 用户反馈：平板根目录的选项行太矮，
+   手指难点中）。宿主 mod-list 导航行约 33px 高，低于舒适触控热区；这里只
+   抬高设置根页的导航行（1.13+ 声明式与 1.11.4–1.12.x 回退根页共用），子页、
+   桌面与手机形态保持原值。判定沿用宿主按视口给出的 body.is-mobile.is-tablet，
+   不另写宽度查询；52px 与插件列表行同档，位于 44px 最小触控热区之上。 */
+body.is-mobile.is-tablet .modal.mod-settings .easy-sync-settings-tab:not(.easy-sync-settings-legacy-page) .setting-group.mod-list .setting-item {
+  min-height: 52px;
+}
+
 /* 支持组是设置目录里的最后一组：紧接第三组，用宿主正常的组间距，不单独隔开。 */
 
 /* 页脚组：贴底；32px 上内边距保证与支持组有呼吸。 */
@@ -3079,16 +3133,18 @@ body.is-mobile .easy-sync-transfer-rate.is-mobile-footer {
 
 /* ═══ 找回弹框（文件版本找回刀三之一） ═══
    外壳＝宿主官方侧栏式弹框（mod-sidebar-layout）：宿主隐藏标题栏、手机全屏。
+   平板与桌面一样保留宿主侧栏式弹框的居中尺寸（body.is-tablet 不命中下面的
+   手机全屏规则），也只有手机（body.is-phone）走单栏切换。
    .easy-sync-recovery-shell 只做宿主类缺席时的尺寸兜底；宿主的
    .modal.mod-sidebar-layout 选择器更具体，生效时以宿主为准，两者不打架。
-   内容铺满；桌面＝双栏（列表｜详情）；手机＝单栏切换（列表／详情）。
+   内容铺满；桌面与平板＝双栏（列表｜详情）；手机＝单栏切换（列表／详情）。
    类名一律 easy-sync-recovery-*；颜色只用宿主变量。 */
 .easy-sync-recovery-shell {
   width: min(90vw, 1100px);
   height: min(80vh, 800px);
 }
 
-body.is-mobile .easy-sync-recovery-shell {
+body.is-phone .easy-sync-recovery-shell {
   width: 100%;
   height: 100%;
 }
@@ -3115,6 +3171,20 @@ body.is-mobile .easy-sync-recovery-shell {
   padding: var(--size-4-2) var(--size-4-4);
   padding-inline-end: var(--size-4-10);
   border-bottom: 1px solid var(--background-modifier-border);
+}
+
+/* 平板沿用桌面头部，但宿主在移动端形态把关闭 × 放大（图标 --icon-l 24px＋
+   双侧 --size-2-2 内衬＝32px）且右距为 --page-side-padding（16px），从右缘占
+   48px，桌面 40px 右留白会压住头部动作排。按宿主关闭按钮的实际占位换算，再
+   留 4px 呼吸位（2026-12-30 真机反馈：平板动作排与关闭 × 重叠一小部分）。 */
+body.is-mobile.is-tablet .easy-sync-recovery-header {
+  padding-inline-end: calc(
+    var(--page-side-padding, var(--size-4-4)) +
+    var(--icon-l, var(--size-4-6)) +
+    var(--size-2-2) +
+    var(--size-2-2) +
+    var(--size-4-1)
+  );
 }
 
 .easy-sync-recovery-header-main {
@@ -3348,33 +3418,33 @@ body.is-mobile .easy-sync-recovery-shell {
 
 /* 手机端：标题与路径由宿主标题槽承担（不随详情态翻面，整条隐藏）；
    内容区头部只在详情态出现（放"显示变更＋复制＋恢复"这排动作）。 */
-body.is-mobile .easy-sync-recovery-header-title {
+body.is-phone .easy-sync-recovery-header-title {
   display: none;
 }
 
-body.is-mobile .easy-sync-recovery-header {
+body.is-phone .easy-sync-recovery-header {
   display: none;
 }
 
-body.is-mobile .easy-sync-recovery-header.is-detail-open {
+body.is-phone .easy-sync-recovery-header.is-detail-open {
   display: flex;
 }
 
 /* 手机端：布局容器只留左右内距——纵向空隙（分割线与内容之间）按 2026-10-20
    用户定案不保留；左右 16px 仍在。 */
-body.is-mobile .easy-sync-recovery-layout {
+body.is-phone .easy-sync-recovery-layout {
   padding-block: 0;
 }
 
 /* 手机端单栏：头部两行；列表与详情互斥，切换不加动画。 */
-body.is-mobile .easy-sync-recovery-header {
+body.is-phone .easy-sync-recovery-header {
   flex-direction: column;
   align-items: stretch;
   /* 内容头部在宿主标题槽之下，关闭 × 不占这一排：右侧回到 16px，与内容列对齐。 */
   padding-inline-end: var(--size-4-4);
 }
 
-body.is-mobile .easy-sync-recovery-header-actions {
+body.is-phone .easy-sync-recovery-header-actions {
   margin-left: 0;
   /* 四控件同排是临界布局：iPhone 393pt 只剩约 12px 余量，安卓更窄或界面
      字号更大时「恢复为副本」会被挤到第二行左侧。手机端间距收一档。 */
@@ -3383,25 +3453,25 @@ body.is-mobile .easy-sync-recovery-header-actions {
 
 /* 宿主按钮默认横向内距 12px；手机端收到 8px，给中文四控件同排留出余量。
    flex-wrap 保留：英文长文案或更窄屏幕仍可自然换行。 */
-body.is-mobile .easy-sync-recovery-header-actions button {
+body.is-phone .easy-sync-recovery-header-actions button {
   padding-inline: var(--size-4-2);
 }
 
-body.is-mobile .easy-sync-recovery-layout {
+body.is-phone .easy-sync-recovery-layout {
   flex-direction: column;
 }
 
-body.is-mobile .easy-sync-recovery-list-pane {
+body.is-phone .easy-sync-recovery-list-pane {
   flex: 1 1 auto;
 }
 
-body.is-mobile
+body.is-phone
   .easy-sync-recovery-layout.is-detail-open
   .easy-sync-recovery-list-pane {
   display: none;
 }
 
-body.is-mobile
+body.is-phone
   .easy-sync-recovery-layout:not(.is-detail-open)
   .easy-sync-recovery-detail-pane {
   display: none;

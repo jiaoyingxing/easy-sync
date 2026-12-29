@@ -11,10 +11,9 @@ import {
   applyLocalFileNameLimitToPlanItems,
   applySelfSyncBundleResolutionV2,
   generateFileDecisionPlanStepsV2,
-  isObsidianManagedConfigPath,
   type SelfSyncBundleResolutionV2,
 } from "./file-decision-planner-v2";
-import { describeError, normalizeVaultPathKey } from "../obsidian-compat";
+import { describeError, isObsidianManagedConfigPath, normalizeVaultPathKey } from "../obsidian-compat";
 import type { RemoteNamingPolicy } from "./provider-naming-policy";
 import {
   planFolderStateFromViewStepsV2,
@@ -185,6 +184,8 @@ interface CanonicalPlanFactsV2 {
    * one-way and legacy callers.
    */
   allowSamePathSharedFolderReview?: boolean;
+  /** Stable-id providers may fold empty remote directory descendants into a locally deleted folder's delete. */
+  allowEmptyDescendantFolderDelete?: boolean;
 }
 
 /** One path-identity folder rename that is executed file by file. */
@@ -1182,6 +1183,7 @@ function* composeCanonicalActionsStepsV2(
       (input.syncDirection ?? DEFAULT_SYNC_DIRECTION) !== "one-way",
     allowCaseOnlyFolderRename: input.allowCaseOnlyFolderRename,
     allowSamePathSharedFolderReview: input.allowSamePathSharedFolderReview,
+    allowEmptyDescendantFolderDelete: input.allowEmptyDescendantFolderDelete,
   });
   // Path-identity providers cannot move a collection. Rewrite a pure local
   // folder rename into target creates plus per-file remote moves before any
@@ -2014,9 +2016,12 @@ function applyFolderPlanItemV2(args: {
     && item.remoteId
   ) {
     const anchor = state.folderAnchorByRemoteId.get(item.remoteId);
+    const remoteNode = state.remoteNodeById.get(item.remoteId);
+    const anchorlessEmptyDescendant = item.type === "delete-remote" && item.emptyDeleteUnderActiveHint === true && !anchor;
     if (
-      !anchor
+      (!anchor && !anchorlessEmptyDescendant)
       || isProtectedFolderDeletePath(item.path, configDir)
+      || (anchorlessEmptyDescendant && (remoteNode?.kind !== "folder" || !remoteNode.parentId || !remoteNode.eTag))
     ) {
       deferredItems.push(toDeferredFolderPlanItem(
         item.path,
@@ -2024,7 +2029,6 @@ function applyFolderPlanItemV2(args: {
       ));
       return;
     }
-    const remoteNode = state.remoteNodeById.get(item.remoteId);
     deleteItems.push({
       type: item.type === "delete-remote"
         ? SyncActionType.DeleteRemoteFolder
@@ -2039,11 +2043,11 @@ function applyFolderPlanItemV2(args: {
         && item.impact.folders > 0,
       folder: {
         remoteId: item.remoteId,
-        remoteETag: remoteNode?.eTag ?? anchor.remoteETag,
-        parentRemoteId: remoteNode?.parentId ?? anchor.parentRemoteId,
+        remoteETag: remoteNode?.eTag ?? anchor?.remoteETag,
+        parentRemoteId: remoteNode?.parentId ?? anchor?.parentRemoteId,
         parentPath: parentFolderPath(item.path),
         sourceParentRemoteId: remoteNode?.parentId
-          ?? anchor.parentRemoteId,
+          ?? anchor?.parentRemoteId,
       },
     });
     return;

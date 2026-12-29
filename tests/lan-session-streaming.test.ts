@@ -770,6 +770,23 @@ describe("LanPeerSession liveness", () => {
     expect(session.getHealth(6_000).healthy).toBe(false);
   });
 
+  it("isBusy only while a request or payload is in flight", async () => {
+    const dc = new FakeDataChannel();
+    const session = new LanPeerSession(
+      new FakePeerConnection() as unknown as RTCPeerConnection,
+      dc as unknown as RTCDataChannel,
+    );
+    expect(session.isBusy()).toBe(false);
+    const pending = session.requestToSink(
+      { ...HINT, size: 256 * 1024 },
+      new RecordingSink(),
+    );
+    expect(session.isBusy()).toBe(true);
+    session.close();
+    await expect(pending).rejects.toThrow();
+    expect(session.isBusy()).toBe(false);
+  });
+
   it("counts running transfers as liveness while pongs lag", async () => {
     const dc = new FakeDataChannel();
     let clock = 1_000;

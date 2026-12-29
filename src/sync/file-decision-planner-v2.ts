@@ -14,6 +14,7 @@
 
 import {
   isEasySyncSelfSyncFilePath,
+  isObsidianManagedConfigPath,
   isPathOverSizeLimit,
   normalizeVaultPathKey,
   type HostPlatformFacts,
@@ -169,66 +170,6 @@ export function remoteContentMatchesBase(
       && remote.size === base.size
       && remote.sha256Hash.toLowerCase() === base.hash,
   );
-}
-
-const OBSIDIAN_MANAGED_CONFIG_FILES = new Set([
-  "app.json",
-  "appearance.json",
-  "hotkeys.json",
-  "core-plugins.json",
-  "community-plugins.json",
-  "bookmarks.json",
-]);
-
-export function isObsidianManagedConfigPath(
-  path: string,
-  configDir: string,
-): boolean {
-  // These files are live host-owned state. Their absence is not a durable
-  // delete signal, so the present side restores the missing side.
-  const normalizedDir = normalizeVaultPathKey(configDir)
-    .replace(/^\/+|\/+$/g, "");
-  const normalizedPath = normalizeVaultPathKey(path);
-  if (!normalizedDir || !normalizedPath.startsWith(`${normalizedDir}/`)) return false;
-  return OBSIDIAN_MANAGED_CONFIG_FILES.has(
-    normalizedPath.slice(normalizedDir.length + 1),
-  );
-}
-
-/**
- * The config-whitelist owner surface that is a *directory subtree* rather than
- * a single managed file: the 「主题与代码片段」row of the sync-scope settings
- * (`docs/topics/同步范围边界.md` 功能矩阵, `<configDir>/themes/` +
- * `<configDir>/snippets/`). It travels with the managed config files because
- * both are one row each on the same settings screen, so a mode rule that keeps
- * 「配置」 untouched has to cover them together (2026-10-12 review: leaving
- * these two out made one-way mode revert local CSS edits and hide new snippets
- * from uploads).
- */
-const CONFIG_WHITELIST_DIRECTORIES: ReadonlySet<string> = new Set([
-  "themes",
-  "snippets",
-]);
-
-/**
- * True for a path inside a whitelisted config *directory* subtree, including
- * the directory itself (folder plan items target the directory path exactly).
- * Matches on the normalized relative remainder, so `<configDir>/themes/x.css`
- * counts while a vault-level `themes/x.css` does not.
- */
-export function isObsidianConfigWhitelistDirectoryPath(
-  path: string,
-  configDir: string,
-): boolean {
-  const normalizedDir = normalizeVaultPathKey(configDir)
-    .replace(/^\/+|\/+$/g, "");
-  const normalizedPath = normalizeVaultPathKey(path);
-  if (!normalizedDir || !normalizedPath.startsWith(`${normalizedDir}/`)) {
-    return false;
-  }
-  const remainder = normalizedPath.slice(normalizedDir.length + 1);
-  const firstSegment = remainder.split("/")[0];
-  return CONFIG_WHITELIST_DIRECTORIES.has(firstSegment);
 }
 
 /**
@@ -441,8 +382,9 @@ export function* generateFileDecisionPlanStepsV2(
   // Both sides feed one size gate: the scan reports local files it refused to
   // read, and the remote index reports cloud files this device refuses to
   // fetch. A path over the ceiling is out of scope on either side, so it never
-  // reaches a delete/conflict/rename decision; the final loop still emits the
-  // zero-action summary row the sync view folds.
+  // reaches a delete/conflict/rename decision; functional objects (EasySync
+  // bundle, community plugin files, managed config) are exempt; the final loop
+  // still emits the zero-action summary row the sync view folds.
   const sizeGated = new Set(skippedLarge);
   processed = 0;
   for (const entry of remoteEntries) {

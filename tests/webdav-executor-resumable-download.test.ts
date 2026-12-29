@@ -52,6 +52,7 @@ const DESKTOP_FACTS: HostPlatformFacts = {
   isAndroidApp: false,
   isDesktop: true,
   isMobile: false,
+  isTablet: false,
 };
 
 const MOBILE_APP_FACTS: HostPlatformFacts = {
@@ -61,6 +62,7 @@ const MOBILE_APP_FACTS: HostPlatformFacts = {
   isAndroidApp: true,
   isDesktop: false,
   isMobile: true,
+  isTablet: false,
 };
 
 type ResumableImpl = (

@@ -1,6 +1,6 @@
 import { SyncActionType, type SyncPlanItem } from "./types";
 import { isTextFile } from "./base-content-cache";
-import { isObsidianManagedConfigPath } from "./file-decision-planner-v2";
+import { isObsidianManagedConfigPath } from "../obsidian-compat";
 
 /** User choices that authorize otherwise manual sync actions. */
 export interface AutomaticHandlingPolicy {

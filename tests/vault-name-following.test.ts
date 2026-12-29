@@ -1,10 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { RemoteError, RemoteErrorType } from "../src/remote/errors";
 import type { DriveItem } from "../src/sync/provider-types";
 import type { SyncProviderV2 } from "../src/sync/sync-provider";
 import type { SyncScope } from "../src/sync/types";
 import {
   VaultNameFollowingController,
+  acquireFirstRemoteScopeForRound,
   cloneVaultNameRegistry,
   createVaultNameEntry,
   createVaultNameRegistry,
@@ -882,6 +883,175 @@ describe("vault name following", () => {
 
     await expect(controller.inspectFirstSyncVaultName("Fresh"))
       .resolves.toMatchObject({ kind: "resume-incomplete" });
+  });
+
+  it("reuses the reviewed plan's cloud folder identity instead of re-admitting its name", async () => {
+    const naming = new FakeNaming();
+    naming.seedFolder("vault-a", "Fresh");
+    naming.seedChildren("vault-a", [
+      { name: "files", folder: true },
+      { name: ".easy-sync", folder: true },
+    ]);
+    // Any non-protocol control state would make name admission refuse this scaffold.
+    naming.seedChildren("vault-a/.easy-sync", [{ name: "baseline.json" }]);
+    const restoreOptions: unknown[] = [];
+    const provider = fakeProvider(naming) as unknown as {
+      restoreVaultScopeByIdentity: (name: string, scope: {
+        driveId: string;
+        vaultFolderId: string;
+        filesRootId: string;
+      }, options?: unknown) => Promise<{
+        driveId: string;
+        vaultFolderId: string;
+        filesRootId: string;
+      }>;
+    };
+    provider.restoreVaultScopeByIdentity = async (_name, scope, options) => {
+      restoreOptions.push(options);
+      return { ...scope };
+    };
+    const controller = new VaultNameFollowingController(
+      provider as never,
+      () => "Fresh",
+      makeStore(null).store,
+    );
+
+    await expect(controller.acquireFirstRemoteScope("Fresh", "existing"))
+      .resolves.toEqual({ kind: "name-unavailable", reason: "not-joinable" });
+    await expect(acquireFirstRemoteScopeForRound({
+      provider: provider as never,
+      controller,
+      vaultName: "Fresh",
+      intent: undefined,
+      rsAdoptionPending: false,
+      pendingScope: {
+        driveId: "drive",
+        vaultFolderId: "vault-a",
+        filesRootId: "files-a",
+      },
+    })).resolves.toEqual({
+      driveId: "drive",
+      vaultFolderId: "vault-a",
+      filesRootId: "files-a",
+    });
+    expect(restoreOptions).toEqual([{ allowCaseOnlyVaultName: true }]);
+  });
+
+  it("never falls back to name admission when the pending scope identity is gone", async () => {
+    const naming = new FakeNaming();
+    naming.seedFolder("vault-a", "Fresh");
+    const provider = fakeProvider(naming) as unknown as {
+      restoreVaultScopeByIdentity: () => Promise<never>;
+    };
+    provider.restoreVaultScopeByIdentity = async () => {
+      throw new Error("folder gone");
+    };
+    const controller = new VaultNameFollowingController(
+      provider as never,
+      () => "Fresh",
+      makeStore(null).store,
+    );
+    const acquire = vi.spyOn(controller, "acquireFirstRemoteScope");
+
+    await expect(acquireFirstRemoteScopeForRound({
+      provider: provider as never,
+      controller,
+      vaultName: "Fresh",
+      intent: undefined,
+      rsAdoptionPending: false,
+      pendingScope: {
+        driveId: "drive",
+        vaultFolderId: "vault-a",
+        filesRootId: "files-a",
+      },
+    })).rejects.toThrow("folder gone");
+    expect(acquire).not.toHaveBeenCalled();
+  });
+
+  it("resumes a first-sync scaffold that only gained plugin-owned LAN signaling artifacts", async () => {
+    const naming = new FakeNaming();
+    const registry = createVaultNameRegistry();
+    registry.vaults["vault-a"] = entry("Fresh", {});
+    naming.seedRegistry(registry);
+    naming.seedFolder("vault-a", "Fresh");
+    naming.seedChildren("vault-a", [
+      { name: "files", folder: true },
+      { name: ".easy-sync", folder: true },
+    ]);
+    naming.seedChildren("vault-a/.easy-sync", [
+      { name: "lan-pairing-v1.json" },
+      { name: "lan-presence", folder: true },
+      { name: "lan-signal", folder: true },
+    ]);
+    const provider = fakeProvider(naming) as unknown as {
+      initVaultScope: (name: string) => Promise<unknown>;
+    };
+    provider.initVaultScope = async () => ({
+      driveId: "drive",
+      vaultFolderId: "vault-a",
+      filesRootId: "files-a",
+    });
+    const controller = new VaultNameFollowingController(
+      provider as never,
+      () => "Fresh",
+      makeStore(null).store,
+    );
+
+    await expect(controller.inspectFirstSyncVaultName("Fresh"))
+      .resolves.toMatchObject({ kind: "resume-incomplete" });
+    await expect(controller.acquireFirstRemoteScope("Fresh", "existing"))
+      .resolves.toMatchObject({ kind: "ready" });
+  });
+
+  it("still treats LAN artifacts alongside other control state as blocking", async () => {
+    const naming = new FakeNaming();
+    const registry = createVaultNameRegistry();
+    registry.vaults["vault-a"] = entry("Fresh", {});
+    naming.seedRegistry(registry);
+    naming.seedFolder("vault-a", "Fresh");
+    naming.seedChildren("vault-a", [
+      { name: "files", folder: true },
+      { name: ".easy-sync", folder: true },
+    ]);
+    naming.seedChildren("vault-a/.easy-sync", [
+      { name: "lan-pairing-v1.json" },
+      { name: "baseline.json" },
+    ]);
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => "Fresh",
+      makeStore(null).store,
+    );
+
+    await expect(controller.inspectFirstSyncVaultName("Fresh"))
+      .resolves.toMatchObject({
+        kind: "unavailable",
+        detail: { reason: "abnormal-folder" },
+      });
+  });
+
+  it("does not let LAN artifacts make an unregistered folder with files resumable", async () => {
+    const naming = new FakeNaming();
+    naming.seedFolder("vault-a", "Fresh");
+    naming.seedChildren("vault-a", [
+      { name: "files", folder: true },
+      { name: ".easy-sync", folder: true },
+    ]);
+    naming.seedChildren("vault-a/files", [{ name: "note.md" }]);
+    naming.seedChildren("vault-a/.easy-sync", [
+      { name: "lan-pairing-v1.json" },
+    ]);
+    const controller = new VaultNameFollowingController(
+      fakeProvider(naming),
+      () => "Fresh",
+      makeStore(null).store,
+    );
+
+    await expect(controller.inspectFirstSyncVaultName("Fresh"))
+      .resolves.toMatchObject({
+        kind: "unavailable",
+        detail: { reason: "unregistered-folder", name: "Fresh" },
+      });
   });
 
   it("does not claim an unregistered same-name directory that already holds files", async () => {

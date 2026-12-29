@@ -189,7 +189,7 @@ describe("D1 raw Error projection", () => {
     expect(text).toContain('"message": "nested boom"');
     // Lock-class evidence embedded in a raw Error is counted too, not lost to
     // `JSON.stringify(rawError) === "{}"`.
-    expect(text).toContain("**本机文件锁错误（近期 500 条日志内）**: 1 条");
+    expect(text).toContain("**本机文件锁错误（近期可读日志窗口内）**: 1 条");
 
     // The report formatter itself also handles the in-memory raw Error shape
     // (e.g. when the disk write failed and the buffer is the only copy).
@@ -520,7 +520,6 @@ function makeReportPlugin(): {
   const plugin = new EasySyncPlugin();
   plugin.app.vault.getName = () => "诊断快照测试库";
   plugin.manifest.version = "1.8.0";
-  plugin.diagLogEnabled = false;
   const write = vi.fn().mockResolvedValue(undefined);
   plugin.app.vault.adapter.write = write;
   plugin.app.vault.adapter.readBinary = vi
@@ -530,7 +529,12 @@ function makeReportPlugin(): {
   vi.spyOn(plugin as never, "getCommunityPluginInventory")
     .mockResolvedValue([]);
   plugin.diag = {
-    snapshot: vi.fn().mockResolvedValue({ entries: [], runSummaries: [] }),
+    snapshot: vi.fn().mockResolvedValue({
+      entries: [],
+      runSummaries: [],
+      reportEntries: [],
+      windowEntryCount: 0,
+    }),
     isEnabled: vi.fn().mockReturnValue(false),
     log: vi.fn(),
     warn: vi.fn(),
@@ -617,7 +621,12 @@ describe("D3 report snapshot consistency", () => {
     // background round finishes "mid-report".
     plugin.diag.snapshot = vi.fn(async () => {
       live.switchTo(successData);
-      return { entries: [], runSummaries: [] };
+      return {
+        entries: [],
+        runSummaries: [],
+        reportEntries: [],
+        windowEntryCount: 0,
+      };
     });
 
     await plugin.generateDiagnosticReport();
@@ -759,7 +768,12 @@ describe("D3 report snapshot consistency", () => {
     plugin.state = liveState.state as never;
     plugin.diag.snapshot = vi.fn(async () => {
       liveState.switchTo(live);
-      return { entries: [], runSummaries: [] };
+      return {
+        entries: [],
+        runSummaries: [],
+        reportEntries: [],
+        windowEntryCount: 0,
+      };
     });
 
     await plugin.generateDiagnosticReport();
@@ -858,39 +872,30 @@ describe("D3 report snapshot consistency", () => {
   });
 });
 
-// ---- D5: enabled but empty diagnostics ------------------------------------
+// ---- D5: always-on diagnostics with an empty log window -------------------
 
-describe("D5 enabled-but-empty diagnostics wording", () => {
-  it("says logging is enabled with an empty window, not that it is disabled", () => {
-    const enabledEmpty = describeMissingRunSummaries({
+describe("D5 empty-window wording with diagnostics always on", () => {
+  it("says the log window is empty without claiming logging is off", () => {
+    const emptyWindow = describeMissingRunSummaries({
       roundCount: 0,
-      diagnosticsEnabled: true,
       hasLogEntries: false,
     });
-    expect(enabledEmpty).toContain("诊断日志已开启");
-    expect(enabledEmpty).toContain("日志窗口为空");
-    expect(enabledEmpty).not.toContain("诊断日志未开启");
-
-    expect(describeMissingRunSummaries({
-      roundCount: 0,
-      diagnosticsEnabled: false,
-      hasLogEntries: false,
-    })).toContain("诊断日志未开启");
+    expect(emptyWindow).toContain("日志窗口为空");
+    expect(emptyWindow).not.toContain("诊断日志未开启");
+    expect(emptyWindow).not.toContain("诊断日志已开启");
   });
 
-  it("keeps the enabled-empty wording in the run-summary section", () => {
+  it("keeps the empty-window wording in the run-summary section", () => {
     const lines = formatRunSummarySection({
       runSummaries: [],
       entries: [],
-      diagnosticsEnabled: true,
-      lifecycleLoggingEnabled: true,
       time: reportTime,
       size: (bytes?: number) => `${bytes ?? 0}B`,
     });
     const text = lines.join("\n");
-    expect(text).toContain("诊断日志已开启");
     expect(text).toContain("日志窗口为空");
     expect(text).not.toContain("诊断日志未开启");
+    expect(text).not.toContain("诊断日志已开启");
   });
 });
 
@@ -961,8 +966,6 @@ describe("P3 latest-round detail stays on the latest round", () => {
     const text = formatRunSummarySection({
       runSummaries: rounds,
       entries,
-      diagnosticsEnabled: true,
-      lifecycleLoggingEnabled: true,
       time: runSummaryFormat.time,
       size: runSummaryFormat.size,
     }).join("\n");
@@ -992,8 +995,6 @@ describe("P3 latest-round detail stays on the latest round", () => {
     const text = formatRunSummarySection({
       runSummaries: rounds,
       entries,
-      diagnosticsEnabled: true,
-      lifecycleLoggingEnabled: true,
       time: runSummaryFormat.time,
       size: runSummaryFormat.size,
     }).join("\n");
