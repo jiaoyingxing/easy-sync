@@ -203,6 +203,50 @@ export function createEasySyncModalFooter(
   return parentEl.createDiv(classes.join(" "));
 }
 
+interface EasySyncModalFormShellOptions {
+  /** Modal-specific root class for geometry / content selectors. */
+  readonly rootClassName: string;
+  /** Keep the divider above the buttons when interactive content sits above. */
+  readonly dividedFooter?: boolean;
+}
+
+interface EasySyncModalFormShell {
+  readonly formEl: HTMLDivElement;
+  readonly statusEl: HTMLDivElement;
+  readonly actionsEl: HTMLDivElement;
+  readonly footerEl: HTMLDivElement;
+  readonly keyboardInsetDispose: () => void;
+}
+
+/**
+ * Shared two-section shell for long-form modals (WebDAV config, feedback compose):
+ * scrolling form section + fixed status row + fixed action section with the
+ * shared footer. Host content padding stays on `.modal` (desktop) and
+ * `.modal-content` (phone); the shared CSS reserves the focus-ring width only on
+ * the form scroll segment and keeps the footer outside the scroll area. The
+ * form section is wired to `bindModalKeyboardInset` here so callers only dispose it.
+ */
+export function createEasySyncModalFormShell(
+  modal: Pick<Modal, "modalEl" | "contentEl">,
+  options: EasySyncModalFormShellOptions,
+): EasySyncModalFormShell {
+  modal.modalEl.addClass("easy-sync-modal-form-shell", options.rootClassName);
+  modal.contentEl.empty();
+  const formEl = modal.contentEl.createDiv({
+    cls: "easy-sync-modal-form-section easy-sync-modal-form-section--form",
+  });
+  const statusEl = modal.contentEl.createDiv("easy-sync-modal-form-status");
+  statusEl.setAttribute("aria-live", "polite");
+  const actionsEl = modal.contentEl.createDiv({
+    cls: "easy-sync-modal-form-section easy-sync-modal-form-section--actions",
+  });
+  const footerEl = createEasySyncModalFooter(actionsEl, {
+    divided: options.dividedFooter === true,
+  });
+  const keyboardInsetDispose = bindModalKeyboardInset(formEl);
+  return { formEl, statusEl, actionsEl, footerEl, keyboardInsetDispose };
+}
+
 type EasySyncFooterButtonVariant =
   | "cta"
   | "destructive"

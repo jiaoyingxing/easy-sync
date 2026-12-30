@@ -506,7 +506,7 @@ describe("WebDAV 单向模式（2026-11-28 B：保留删除确认）", () => {
     // 切到单向后：路径身份云端的说明句是「云端删除会先请你确认」，
     // 不是 OneDrive 的「删除会同步到本机」。
     const oneWayPlugin = webdavPlugin();
-    (oneWayPlugin as unknown as { syncDirection: string }).syncDirection = "one-way";
+    oneWayPlugin.syncDirection = "one-way";
     const oneWay = fakeSetting();
     renderSyncModeRow(oneWay.setting, i18n.t.bind(i18n), oneWayPlugin);
     expect(oneWay.hintText()).toBe(
@@ -533,7 +533,7 @@ describe("WebDAV 单向模式（2026-11-28 B：保留删除确认）", () => {
     // 坐标时 `readCloudSettings` 会退回 onedrive，此处按同样口径走通用文案。
     const i18n = new I18n("zh-cn");
     const plugin = webdavPlugin();
-    (plugin as unknown as { cloudSettings: unknown }).cloudSettings = {
+    plugin.cloudSettings = {
       provider: "webdav",
       webdav: null,
     };

@@ -457,18 +457,18 @@ const confirmDeleteItem: SyncPlanItem = {
     binary: false,
   },
   reason: "reason.fileDeletedFromRemote",
-} as unknown as SyncPlanItem;
+};
 
 const transientItem: SyncPlanItem = {
   type: SyncActionType.RetryLater,
   path: "note.md",
   reason: "reason.circuitBreaker.network",
-} as unknown as SyncPlanItem;
+};
 
 const uploadItem: SyncPlanItem = {
   type: SyncActionType.Upload,
   path: "other.md",
-} as unknown as SyncPlanItem;
+};
 
 describe("planner-derived decision rows land with the plan", () => {
   // ---- 主钉子（先红后绿）------------------------------------------------
@@ -569,7 +569,7 @@ describe("planner-derived decision rows land with the plan", () => {
       parentRemoteId: TEST_SYNC_SCOPE.filesRootId,
       parentPath: "",
     },
-  } as unknown as SyncPlanItem;
+  };
   const folderConfirmationRow = {
     ...autoFolderItem,
     requiresConfirmation: true,
@@ -839,7 +839,7 @@ describe("planner-derived decision rows land with the plan", () => {
       ...conflictItem,
       local: { ...conflictItem.local!, hash: "c".repeat(64) },
       decisionToken: undefined,
-    } as unknown as SyncPlanItem;
+    };
     const { executor, hooks, conflicts } = makeCallLevelExecutor({
       conflicts: [existingConflict],
     });
@@ -855,7 +855,7 @@ describe("planner-derived decision rows land with the plan", () => {
     const existingConflict = {
       ...conflictItem,
       decisionToken: undefined,
-    } as unknown as SyncPlanItem;
+    };
     const { executor } = makeCallLevelExecutor({
       conflicts: [existingConflict],
     });
@@ -880,11 +880,11 @@ describe("planner-derived decision rows land with the plan", () => {
   });
 
   it("keeps a legacy row with no recorded facts fail-closed at the guard", () => {
-    const bareRow = {
+    const bareRow: SyncPlanItem = {
       type: SyncActionType.ConfirmLocalDelete,
       path: "gone.md",
       reason: "reason.fileDeletedFromRemote",
-    } as unknown as SyncPlanItem;
+    };
     const { executor } = makeCallLevelExecutor({ deletes: [bareRow] });
     const notice = vi.fn();
     (executor as never as { notice: unknown }).notice = notice;

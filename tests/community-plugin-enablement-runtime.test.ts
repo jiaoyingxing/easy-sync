@@ -4483,7 +4483,7 @@ describe("community plugin enablement runtime", () => {
       ".obsidian/plugins/calendar/main.js",
       ".obsidian/plugins/calendar/manifest.json",
     ]);
-    const driftLog = (diag.log as unknown as ReturnType<typeof vi.fn>)
+    const driftLog = vi.mocked(diag.log)
       .mock.calls
       .find((call) => String(call[1]).includes("identity drift deferred"));
     expect(driftLog).toBeDefined();
@@ -4580,7 +4580,7 @@ describe("community plugin enablement runtime", () => {
 
     expect(result.errors).toBeGreaterThan(0);
     expect(result.identityBlockedErrors).toBe(result.errors);
-    const logText = (diag.error as unknown as ReturnType<typeof vi.fn>)
+    const logText = vi.mocked(diag.error)
       .mock.calls
       .map((call) => String(call[1]))
       .join("\n");
@@ -4682,7 +4682,7 @@ describe("community plugin enablement runtime", () => {
 
       const result = await executor.run("manual");
 
-      const logText = (diag.error as unknown as ReturnType<typeof vi.fn>)
+      const logText = vi.mocked(diag.error)
         .mock.calls
         .map((call) => String(call[1]))
         .join("\n");
@@ -4811,15 +4811,14 @@ describe("community plugin enablement runtime", () => {
 
       const result = await executor.run("manual");
 
-      const logText = (diag.error as unknown as ReturnType<typeof vi.fn>)
+      const logText = vi.mocked(diag.error)
         .mock.calls
         .map((call) => String(call[1]))
         .join("\n");
       expect(result.deferred).toBe(1);
       expect(result.identityBlockedErrors ?? 0).toBe(0);
       expect(logText).not.toContain("identity is ambiguous: terminal");
-      const reconcile = state.reconcilePendingIssues as unknown as
-        ReturnType<typeof vi.fn>;
+      const reconcile = vi.mocked(state.reconcilePendingIssues);
       const issues = reconcile.mock.calls.flatMap((call) =>
         call[0] as Array<{ path: string; reason?: string }>);
       const issue = issues.find((candidate) =>
@@ -4882,7 +4881,7 @@ describe("community plugin enablement runtime", () => {
 
     expect(result.errors).toBeGreaterThan(0);
     expect(result.identityBlockedErrors).toBe(result.errors);
-    const logText = (diag.error as unknown as ReturnType<typeof vi.fn>)
+    const logText = vi.mocked(diag.error)
       .mock.calls
       .map((call) => String(call[1]))
       .join("\n");

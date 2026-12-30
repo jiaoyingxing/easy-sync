@@ -552,8 +552,7 @@ describe("buildSettingDefinitions", () => {
     // 同步范围：无排除＝留空（不下发 displayValue）；有排除＝「排除 {n} 项」。
     expect(bareRows[0].displayValue).toBeUndefined();
     const withExclusions = createMockPlugin();
-    (withExclusions as unknown as { excludedFolders: string[] }).excludedFolders =
-      ["Private/日记"];
+    withExclusions.excludedFolders = ["Private/日记"];
     const rows = rowsOf(withExclusions);
     expect(rows[0].displayValue).toBe(
       t("settings.rootNav.value.excluded", { count: 1 }),
@@ -575,8 +574,7 @@ describe("buildSettingDefinitions", () => {
     expect(rows[3].displayValue).toBe("1.4.0");
     expect(rows[3].status).toBeUndefined();
     const withUpdate = createMockPlugin();
-    (withUpdate as unknown as { getUpdatePromptState: () => unknown }).getUpdatePromptState =
-      () => ({ latest: "1.5.5", current: "1.4.0" });
+    withUpdate.getUpdatePromptState = () => ({ latest: "1.5.5", current: "1.4.0" });
     const updateRows = rowsOf(withUpdate);
     expect(updateRows[3].displayValue).toBe(t("updateCheck.chip"));
     expect(updateRows[3].status).toBe("warning");
@@ -642,12 +640,8 @@ describe("buildLoginPage", () => {
         configFingerprint: computeWebDavConfigFingerprint(coordinates, 1),
       },
     };
-    const writable = plugin as unknown as {
-      cloudSettings: unknown;
-      hasSavedWebDavPassword: boolean;
-    };
-    writable.cloudSettings = { provider: "webdav", webdav: connection };
-    writable.hasSavedWebDavPassword = true;
+    plugin.cloudSettings = { provider: "webdav", webdav: connection };
+    plugin.hasSavedWebDavPassword = true;
 
     // WebDAV 活动且已连接：根级值写云端名，不亮警示（不再显示 OneDrive 未登录）。
     const connected = buildLoginPage(t, plugin);
@@ -667,7 +661,7 @@ describe("buildLoginPage", () => {
     ).toBe(t("settings.loginPage.value.webdavConnected"));
 
     // 密码不在本机＝没连接：值退回「未登录」并亮警示（用户 2026-11-28 拍板）。
-    writable.hasSavedWebDavPassword = false;
+    plugin.hasSavedWebDavPassword = false;
     const disconnected = buildLoginPage(t, plugin);
     expect((disconnected as { displayValue?: string }).displayValue)
       .toBe(t("settings.loginPage.value.loggedOut"));
@@ -742,7 +736,7 @@ describe("buildLoginPage", () => {
 
     // 单向：分组不可见；定义与渲染入口仍在（双向即恢复）。
     const oneWay = createMockPlugin();
-    (oneWay as unknown as { syncDirection: string }).syncDirection = "one-way";
+    oneWay.syncDirection = "one-way";
     const oneWayGroup = handlingGroup(oneWay);
     expect(oneWayGroup).toBeDefined();
     expect(oneWayGroup?.visible?.()).toBe(false);
@@ -758,9 +752,6 @@ describe("buildLoginPage", () => {
   it("opens the sync panel from the whole root row, not a button", () => {
     // 2026-11-10 用户反馈：未登录也必须能看到这条出口（不再有可见谓词）。
     const plugin = createMockPlugin();
-    const openSyncPanelFromSettings = (plugin as unknown as {
-      openSyncPanelFromSettings: ReturnType<typeof vi.fn>;
-    }).openSyncPanelFromSettings;
     const i18n = new I18n("zh-cn");
     const t = i18n.t.bind(i18n);
     const root = buildRootSettingDefinitions(t, plugin) as unknown as Array<{
@@ -792,7 +783,7 @@ describe("buildLoginPage", () => {
     ).toBe(true);
 
     (rowEl as unknown as { onclick: () => void }).onclick();
-    expect(openSyncPanelFromSettings).toHaveBeenCalledTimes(1);
+    expect(plugin.openSyncPanelFromSettings).toHaveBeenCalledTimes(1);
 
     // 键盘 Enter／空格与点击同效（整行＝按钮）。
     const click = vi.fn();
@@ -1176,7 +1167,7 @@ describe("declarative reset button", () => {
   it("calls resetSyncState only after the confirm modal is accepted", async () => {
     const plugin = createMockPlugin();
     const resetSyncState = vi.fn().mockResolvedValue(undefined);
-    (plugin as unknown as { resetSyncState: unknown }).resetSyncState = resetSyncState;
+    plugin.resetSyncState = resetSyncState;
     const i18n = new I18n("zh-cn");
     const defs = buildSettingDefinitions(i18n.t.bind(i18n), plugin);
     const resetItem = findResetItem(defs);
@@ -1379,7 +1370,7 @@ describe("declarative completeness", () => {
 
     // Update available -> 「新版本」 chip on the name; the button hands off to
     // the host plugin page via openUpdatePage().
-    (plugin as unknown as { getUpdatePromptState: () => unknown }).getUpdatePromptState =
+    plugin.getUpdatePromptState =
       () => ({ latest: "1.5.5", current: "1.5.4" });
     const withUpdate = new Setting({} as HTMLElement) as never;
     const chip: {
@@ -1468,15 +1459,14 @@ describe("declarative local-only reversal row (件③)", () => {
 
     // 单向但没有被忽略的条目：保持零动作干净态。
     const empty = createMockPlugin();
-    (empty as unknown as { syncDirection: string }).syncDirection = "one-way";
+    empty.syncDirection = "one-way";
     const emptyItem = findReversalItem(buildSettingDefinitions(t, empty));
     expect(emptyItem?.visible?.()).toBe(false);
 
     // 单向且有被忽略的条目：出现，说明带计数。
     const oneWay = createMockPlugin();
-    (oneWay as unknown as { syncDirection: string }).syncDirection = "one-way";
-    (oneWay as unknown as { getIgnoredLocalOnlyCount: () => number })
-      .getIgnoredLocalOnlyCount = () => 6;
+    oneWay.syncDirection = "one-way";
+    oneWay.getIgnoredLocalOnlyCount = () => 6;
     const item = findReversalItem(buildSettingDefinitions(t, oneWay));
     expect(item?.visible?.()).toBe(true);
     expect(item?.desc).toBe(
@@ -1486,11 +1476,9 @@ describe("declarative local-only reversal row (件③)", () => {
 
   it("wires the button to clearing the ignore memory and refreshing the host", async () => {
     const plugin = createMockPlugin();
-    (plugin as unknown as { syncDirection: string }).syncDirection = "one-way";
-    (plugin as unknown as { getIgnoredLocalOnlyCount: () => number })
-      .getIgnoredLocalOnlyCount = () => 3;
-    const clearLocalOnlyIgnores = plugin.clearLocalOnlyIgnores as unknown as
-      ReturnType<typeof vi.fn>;
+    plugin.syncDirection = "one-way";
+    plugin.getIgnoredLocalOnlyCount = () => 3;
+    const clearLocalOnlyIgnores = vi.mocked(plugin.clearLocalOnlyIgnores);
     const i18n = new I18n("zh-cn");
     const refresh = vi.fn();
     const item = findReversalItem(

@@ -142,7 +142,7 @@ async function compressImage(file: File): Promise<Uint8Array> {
     if (decoded.width <= 0 || decoded.height <= 0) {
       throw new FeedbackImageError("decode", "image has no dimensions");
     }
-    const canvas = activeDocument.createElement("canvas");
+    const canvas = createEl("canvas");
     const context = canvas.getContext("2d");
     if (!context) {
       throw new FeedbackImageError("decode", "canvas 2d context is unavailable");

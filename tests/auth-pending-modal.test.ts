@@ -1,14 +1,15 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { AuthPendingModal } from "../src/ui/auth-pending-modal";
-import type { AuthModule } from "../src/auth/auth-module";
+import { createMockElement } from "./__mocks__/obsidian";
 import { functionBody } from "./helpers/source-scope";
 
-function makeModal(loggedIn: boolean, show: ReturnType<typeof vi.fn>) {
-  const auth = {
-    authState: { isLoggedIn: loggedIn },
-    browserAttemptSucceeded: loggedIn,
-  } as unknown as AuthModule;
+interface FakeAuthState {
+  browserAttemptFailed?: boolean;
+  browserAttemptSucceeded?: boolean;
+}
+
+function makeModal(auth: FakeAuthState, show: ReturnType<typeof vi.fn>) {
   const modal = new AuthPendingModal(
     {} as never,
     "pending-title",
@@ -19,7 +20,10 @@ function makeModal(loggedIn: boolean, show: ReturnType<typeof vi.fn>) {
     undefined,
     undefined,
     {
-      auth,
+      auth: {
+        browserAttemptFailed: auth.browserAttemptFailed ?? false,
+        browserAttemptSucceeded: auth.browserAttemptSucceeded ?? false,
+      },
       noticeCenter: { show },
       t: ((key: string) => key) as never,
     },
@@ -27,17 +31,34 @@ function makeModal(loggedIn: boolean, show: ReturnType<typeof vi.fn>) {
   return modal;
 }
 
+/** Let the modal create its own message element while keeping a handle on it,
+ *  so the failure rewrite is observed through the element the production code
+ *  actually holds (no private-field splice). */
+function interceptMessageElement(modal: AuthPendingModal) {
+  const messageEl = createMockElement();
+  const setText = vi.spyOn(messageEl, "setText");
+  const createEl = vi.spyOn(modal.contentEl, "createEl");
+  createEl.mockImplementation((tag: string) =>
+    tag === "p" ? messageEl : createMockElement(),
+  );
+  return { messageEl, setText, createEl };
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
 describe("AuthPendingModal auto-completion", () => {
   it("auto-closes with a success notice once login completes — no manual recheck", async () => {
+    vi.useFakeTimers();
     const show = vi.fn();
-    const modal = makeModal(true, show);
+    const modal = makeModal({ browserAttemptSucceeded: true }, show);
     let settled: { action: string } | null = null;
     void modal.awaitAction().then((result) => {
       settled = result;
     });
 
-    (modal as unknown as { onAuthTick: () => void }).onAuthTick();
-    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(1000);
 
     expect(show).toHaveBeenCalledWith(expect.objectContaining({
       key: "settings-login-success",
@@ -46,52 +67,37 @@ describe("AuthPendingModal auto-completion", () => {
   });
 
   it("keeps waiting while the redirect has not landed", async () => {
+    vi.useFakeTimers();
     const show = vi.fn();
-    const modal = makeModal(false, show);
+    const modal = makeModal({}, show);
     let settled: { action: string } | null = null;
     void modal.awaitAction().then((result) => {
       settled = result;
     });
 
-    (modal as unknown as { onAuthTick: () => void }).onAuthTick();
-    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(1000);
 
     expect(show).not.toHaveBeenCalled();
     expect(settled).toBeNull();
+    modal.close();
   });
 
   it("does not confirm success from isLoggedIn alone while /me is still pending", async () => {
     // The token is stored before `/me` binds the account, so isLoggedIn flips
     // first. Only the settled success signal may close the modal and announce
     // success; otherwise a later `/me` failure would leave no failure exit.
+    vi.useFakeTimers();
     const show = vi.fn();
-    const auth = {
-      authState: { isLoggedIn: true, accountId: "" },
-      browserAttemptFailed: false,
-      browserAttemptSucceeded: false,
-    } as unknown as AuthModule;
-    const modal = new AuthPendingModal(
-      {} as never,
-      "pending-title",
-      "pending-message",
-      "复制登录链接",
-      "重新打开登录页面",
-      "取消登录",
-      undefined,
-      undefined,
-      {
-        auth,
-        noticeCenter: { show },
-        t: ((key: string) => key) as never,
-      },
+    const modal = makeModal(
+      { browserAttemptFailed: false, browserAttemptSucceeded: false },
+      show,
     );
     let settled: { action: string } | null = null;
     void modal.awaitAction().then((result) => {
       settled = result;
     });
 
-    (modal as unknown as { onAuthTick: () => void }).onAuthTick();
-    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(1000);
 
     expect(show).not.toHaveBeenCalled();
     expect(settled).toBeNull();
@@ -111,65 +117,44 @@ describe("AuthPendingModal auto-completion", () => {
 
 describe("AuthPendingModal browser-attempt failure", () => {
   function makeFailedModal(show: ReturnType<typeof vi.fn>) {
-    const auth = {
-      authState: { isLoggedIn: false },
-      browserAttemptFailed: true,
-    } as unknown as AuthModule;
-    const modal = new AuthPendingModal(
-      {} as never,
-      "pending-title",
-      "pending-message",
-      "复制登录链接",
-      "重新打开登录页面",
-      "取消登录",
-      undefined,
-      undefined,
-      {
-        auth,
-        noticeCenter: { show },
-        t: ((key: string) => key) as never,
-      },
+    return makeModal(
+      { browserAttemptFailed: true, browserAttemptSucceeded: false },
+      show,
     );
-    return modal;
   }
 
   it("surfaces the failure once with a notice and the rewritten waiting text — modal stays open for retry", async () => {
+    vi.useFakeTimers();
     const show = vi.fn();
     const modal = makeFailedModal(show);
     let settled: { action: string } | null = null;
+    const { setText } = interceptMessageElement(modal);
     void modal.awaitAction().then((result) => {
       settled = result;
     });
-    // Substitute the message element AFTER `awaitAction()` opened the modal:
-    // the host runs `onOpen()` from `open()` (and the test double now mirrors
-    // that), so a stub installed beforehand would be replaced by the real one.
-    const messageEl = { setText: vi.fn() };
-    (modal as unknown as { messageEl: unknown }).messageEl = messageEl;
 
-    const tick = () => (modal as unknown as { onAuthTick: () => void }).onAuthTick();
-    tick();
-    await Promise.resolve();
-    tick();
-    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.advanceTimersByTimeAsync(1000);
 
     expect(show).toHaveBeenCalledTimes(1);
     expect(show).toHaveBeenCalledWith(expect.objectContaining({
       key: "auth-pending-failed",
       priority: expect.any(Number),
     }));
-    expect(messageEl.setText).toHaveBeenCalledTimes(1);
-    expect(messageEl.setText).toHaveBeenCalledWith("settings.account.pendingFailed");
+    expect(setText).toHaveBeenCalledTimes(1);
+    expect(setText).toHaveBeenCalledWith("settings.account.pendingFailed");
     expect(settled).toBeNull();
+    modal.close();
   });
 
   it("keeps the success path untouched when no failure is flagged", async () => {
+    vi.useFakeTimers();
     const show = vi.fn();
-    const modal = makeModal(false, show);
-    (modal as unknown as { messageEl: unknown }).messageEl = { setText: vi.fn() };
+    const modal = makeModal({}, show);
 
-    (modal as unknown as { onAuthTick: () => void }).onAuthTick();
-    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(1000);
 
     expect(show).not.toHaveBeenCalled();
+    modal.close();
   });
 });

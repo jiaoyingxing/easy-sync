@@ -1883,7 +1883,7 @@ describe("replaced-identity upload state-only rebind", () => {
           },
           ancestorHash: null,
         },
-      } as unknown as SyncPlanItem);
+      });
     }
 
     const state = makeActiveV2State(

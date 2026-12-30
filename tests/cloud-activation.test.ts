@@ -133,7 +133,7 @@ describe("F3-c 激活：切换活动云端", () => {
 
   it("已是目标云端时是空操作，不写盘", async () => {
     const harness = makeHarness({ provider: "webdav" });
-    const saveData = harness.plugin.saveData as unknown as ReturnType<typeof vi.fn>;
+    const saveData = vi.mocked(harness.plugin.saveData);
     await expect(
       internals(harness.plugin).switchActiveCloud("webdav"),
     ).resolves.toBe(true);
@@ -204,7 +204,7 @@ describe("F3-c WebDAV 方向的入口确认", () => {
     const confirm = vi
       .spyOn(harness.plugin, "confirmCloudActivation")
       .mockResolvedValue(false);
-    const saveData = harness.plugin.saveData as unknown as ReturnType<typeof vi.fn>;
+    const saveData = vi.mocked(harness.plugin.saveData);
 
     await harness.plugin.openWebDavConfig();
 

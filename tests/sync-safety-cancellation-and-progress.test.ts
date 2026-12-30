@@ -24,6 +24,7 @@ import type {
   RemoteFileEntry,
   RemoteFolderEntry,
   SyncPlan,
+  SyncDecisionToken,
   SyncPlanItem,
   SyncScope,
 } from "../src/sync/types";
@@ -1217,16 +1218,16 @@ describe("reviewed decisions rebuilt from current local facts (P3)", () => {
     remote: { exists: true, driveId: remote.driveId, eTag: remote.eTag },
     ancestorHash: base.hash,
   };
-  const conflictItem = {
+  const conflictItem: SyncPlanItem = {
     type: SyncActionType.Conflict,
     path: "note.md",
     local,
     remote,
     reason: "reason.bothSidesModified",
     decisionToken: conflictToken,
-  } as unknown as SyncPlanItem;
-  const deleteToken = {
-    version: 1 as const,
+  };
+  const deleteToken: SyncDecisionToken = {
+    version: 1,
     vaultName: "testVault",
     accountId: "account-id",
     scope,
@@ -1234,14 +1235,14 @@ describe("reviewed decisions rebuilt from current local facts (P3)", () => {
     remote: { exists: false },
     ancestorHash: base.hash,
   };
-  const remoteDeleteItem = {
+  const remoteDeleteItem: SyncPlanItem = {
     type: SyncActionType.ConfirmLocalDelete,
     path: "note.md",
     local,
     remote: undefined,
     reason: "reason.fileDeletedFromRemote",
     decisionToken: deleteToken,
-  } as unknown as SyncPlanItem;
+  };
 
   function makeReviewScanner(inspection: unknown): LocalScanner {
     return {

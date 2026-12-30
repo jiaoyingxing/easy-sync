@@ -142,6 +142,94 @@ body.is-phone .easy-sync-modal-footer.is-fixed {
   padding: 8px 0 2px;
 }
 
+/* 长表单两段式共享壳（2026-12-30）：WebDAV 配置与反馈写信共用。
+   结构由 createEasySyncModalFormShell 建：表单滚动段 → 状态行 → 动作段底栏。
+   宿主内衬保持原样（桌面在 .modal、手机在 .modal-content，各 16px），
+   壳不写 .modal-content 的 padding；焦点环内衬只补在真正裁切的表单滚动段，
+   环宽由 --easy-sync-modal-form-ring 控制（纯输入框 2px；混排按钮 3px）。 */
+.easy-sync-modal-form-shell {
+  --easy-sync-modal-form-ring: var(--input-border-width-focus, 2px);
+  display: flex;
+  flex-direction: column;
+  max-height: var(--easy-sync-modal-max-height);
+  overflow: hidden;
+}
+
+.easy-sync-modal-form-shell .modal-content {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.easy-sync-modal-form-shell .modal-title {
+  padding-inline: var(--easy-sync-modal-form-ring);
+}
+
+.easy-sync-modal-form-section {
+  min-width: 0;
+}
+
+/* 表单段是唯一的滚动面；四边按段内最大环宽内衬，首末行与左右贴边控件
+   的外扩焦点环都由这一层留出。 */
+.easy-sync-modal-form-section--form {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-block: var(--easy-sync-modal-form-ring);
+  padding-inline: var(--easy-sync-modal-form-ring);
+}
+
+/* 状态行固定于表单与动作段之间：预留一行高度，出现文字时不顶动底栏。 */
+.easy-sync-modal-form-status {
+  flex: 0 0 auto;
+  min-height: 1.4em;
+  padding: 4px 2px 0;
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+  line-height: 1.4;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.easy-sync-modal-form-status.is-error {
+  color: var(--text-error);
+}
+
+/* 动作段在滚动区外：底栏不随表单内容滚动。桌面保持块级让宿主底栏占满整行
+   并右对齐；手机切 flex 供两键并排。手机长表单例外挂在共享段类上，使用本壳
+   的弹框自动跟随，不按弹框根类各写一份。 */
+.easy-sync-modal-form-section--actions {
+  flex: 0 0 auto;
+}
+
+body.is-mobile .easy-sync-modal-form-section--actions {
+  display: flex;
+}
+
+body.is-phone .easy-sync-modal-form-section--actions .easy-sync-modal-footer,
+body.is-mobile .easy-sync-modal-form-section--actions .easy-sync-modal-footer {
+  flex: 1 1 auto;
+  flex-direction: row;
+  align-items: center;
+}
+
+body.is-phone .easy-sync-modal-form-section--actions .easy-sync-modal-footer button,
+body.is-mobile .easy-sync-modal-form-section--actions .easy-sync-modal-footer button {
+  flex: 1 1 0;
+  width: auto;
+  min-width: 0;
+}
+
+body.is-phone .easy-sync-modal-form-section--actions .easy-sync-modal-footer button.mod-cancel,
+body.is-mobile .easy-sync-modal-form-section--actions .easy-sync-modal-footer button.mod-cancel {
+  margin-top: 0;
+}
+
 /* 确认框编号行（2026-10-31）：多条动作/规则才用 ol；单动作保持一句，
    零文件动作保持段落。槽位顺序＝message → lines → steps → warning。 */
 .easy-sync-confirm-steps {
@@ -162,117 +250,13 @@ body.is-phone .easy-sync-modal-footer.is-fixed {
   width: min(620px, calc(100vw - 24px));
 }
 
-/* WebDAV 配置弹窗（C2）。
-
-   形状是**一个普通弹窗**：不撑满屏宽、不撑满屏高，正常居中、左右留边。
-   骨架照 Resojot 服务商弹窗：内容区列 flex，表单段自己滚，动作段是它的
-   兄弟、在滚动区外面（不是 sticky——sticky 会让底栏浮在字段上方）。
-
-   2026-11-22 用户第三次纠正后整体重做，前几版的三处错误分别在这里说清：
-   ① 宽度：宿主手机端把 `.modal` 设成 `--dialog-width: 100vw`，所以卡片撑满
-      两边的观感来自宿主，不是我们。这里显式收回成一个卡片宽度。
-   ② 内衬：曾写 `padding-inline: 2px` 覆盖宿主的 `.modal-content`
-      `padding: 16px`，于是内容左右只剩 2px、贴着屏幕边。宿主 16px 内衬
-      留在 `.modal-content`；环宽补到真正裁切的表单滚动段上（见下），
-      两层各管各的。
-   ③ 键盘：不再补「整个键盘高度」。那只在输入框正好贴底时才对，其余情况会
-      留下大片空白（用户截图里的空洞）。改为按**实际被遮挡量**算并自己滚动，
-      见 `bindModalKeyboardInset` 的说明。 */
-.easy-sync-webdav-config-modal {
-  display: flex;
-  flex-direction: column;
-  max-height: var(--easy-sync-modal-max-height);
-  overflow: hidden;
-}
-
-/* 手机端收回卡片宽度：宿主给的是 100vw（通栏）。取一档与 Resojot 服务商
-   弹窗相称的中央卡片，左右留出可点空白。选择器带 `.modal` 前缀——宿主宽度
-   规则是双类选择器，单类名压不过。 */
+/* WebDAV 配置弹窗（C2）的两段式骨架已迁到共享长表单壳
+   （`.easy-sync-modal-form-shell`）。这里只保留它的移动形态卡片宽度：
+   宿主手机端 `.modal` 为 100vw（通栏），显式收回为与 Resojot 服务商弹窗
+   相称的中央卡片（选择器带 `.modal` 前缀——宿主宽度规则是双类选择器）。 */
 body.is-mobile .modal.easy-sync-webdav-config-modal {
   --dialog-width: min(100vw - var(--size-4-6), 480px);
   width: min(calc(100vw - var(--size-4-6)), 480px);
-}
-
-.easy-sync-webdav-config-modal .modal-content {
-  display: flex;
-  flex: 1 1 auto;
-  flex-direction: column;
-  min-height: 0;
-  overflow: hidden;
-  /* 宿主的 16px 内衬照用。焦点环宽度不在这里补——真裁切发生在表单滚动段
-     （overflow 按 padding box 裁），环宽必须补在那一个元素上，见下。 */
-  padding-inline: var(--size-4-4);
-}
-
-/* 表单段：唯一的滚动面。焦点环内衬落在**这里**：滚动容器按自己的 padding
-   box 裁切，外扩 2px 的聚焦环会不会被切取决于这一层**四边**的内衬——挂在
-   外层 `.modal-content` 上够不到（2026-11-22 真机：环的左右两缘被裁）。
-   上下两缘同理：首行／末行的输入框分别贴着滚动段顶／底边，环的竖向两缘
-   会各被裁掉 2px（2026-11-23 用户截图），所以 `padding-block` 也按环宽留。
-   常量内衬只让卡片多 4px；键盘余量仍只能交给共享类
-   `.easy-sync-keyboard-inset`，不能写成 `padding-bottom`（那会跟着键盘
-   高度参与文档流、把内容驱动高度的卡片顶高）。 */
-.easy-sync-webdav-config-form {
-  display: flex;
-  flex: 1 1 auto;
-  flex-direction: column;
-  min-height: 0;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  padding-block: var(--input-border-width-focus, 2px);
-  padding-inline: var(--input-border-width-focus, 2px);
-}
-
-/* 校验/提交状态行（2026-11-28）：弹窗内唯一常驻反馈——验证中写「正在验证
-   连接…」，失败写原因。预留一行高度，文字出现时不把底栏顶下去。错误色只复用
-   宿主 token，不自绘图标。 */
-.easy-sync-webdav-config-status {
-  flex: 0 0 auto;
-  min-height: 1.4em;
-  padding: 4px 2px 0;
-  color: var(--text-muted);
-  font-size: var(--font-ui-small);
-  line-height: 1.4;
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
-
-.easy-sync-webdav-config-status.is-error {
-  color: var(--text-error);
-}
-
-/* 动作段：滚动区之外的兄弟，占自己的高度，永不覆盖字段。
-   按钮排布手机端改两键并排（见下），safe-area 内边距仍归宿主。 */
-body.is-mobile .easy-sync-webdav-config-actions {
-  flex: 0 0 auto;
-  display: flex;
-}
-
-/* 手机端底栏两键并排（2026-11-22 目测拍板，同日早前「按钮按宿主走」被本次
-   推翻：竖排把保存／取消叠成两行，长表单里费高度又看着眼花）。写法照 Resojot
-   服务商壳 2026-11-06 的三件套：容器改回 row（宿主手机端是 column-reverse，
-   改回 row 后取消按 DOM 次序落左边、保存在右）、按钮同行等宽（flex 1 1 0 +
-   width auto，抵掉宿主整宽）、取消的竖排 margin-top 归零。范围钉在本弹窗
-   动作段——其它弹框维持宿主竖排，不随本条变。 */
-body.is-phone .easy-sync-webdav-config-actions .easy-sync-modal-footer,
-body.is-mobile .easy-sync-webdav-config-actions .easy-sync-modal-footer {
-  /* 动作段是 row flex（上方规则），底栏会被收成内容宽（实测 148px／段宽 414px）；
-     补这条让它占满整行，下面的按钮等分才有意义。 */
-  flex: 1 1 auto;
-  flex-direction: row;
-  align-items: center;
-}
-
-body.is-phone .easy-sync-webdav-config-actions .easy-sync-modal-footer button,
-body.is-mobile .easy-sync-webdav-config-actions .easy-sync-modal-footer button {
-  flex: 1 1 0;
-  width: auto;
-  min-width: 0;
-}
-
-body.is-phone .easy-sync-webdav-config-actions .easy-sync-modal-footer button.mod-cancel,
-body.is-mobile .easy-sync-webdav-config-actions .easy-sync-modal-footer button.mod-cancel {
-  margin-top: 0;
 }
 
 /* 软键盘余量：`--easy-sync-keyboard-inset` 由 TS 按「聚焦字段实际被盖住多少」
@@ -316,8 +300,9 @@ body.is-mobile .easy-sync-webdav-config-actions .easy-sync-modal-footer button.m
  *
  * 取值照 Resojot 服务商录入弹窗同一思路——它的表单区 `padding-right: 2px`
  * 就是给这圈环留的。关键是不用 `--size-4-2` 那类整档间距：整档会把行文本
- * 相对标题右移，凭空造一处新的不齐。内衬落在**滚动段** `.easy-sync-webdav-config-form`
- * 上（见上方骨架条目），因为裁切发生在那一个元素。 */
+ * 相对标题右移，凭空造一处新的不齐。内衬落在滚动段
+ * `.easy-sync-modal-form-section--form` 上（见共享长表单壳条目），因为裁切
+ * 发生在那一个元素。 */
 
 /* ---- Settings Modals ---- */
 
@@ -334,36 +319,28 @@ body.is-mobile .easy-sync-webdav-config-actions .easy-sync-modal-footer button.m
   overscroll-behavior: contain;
 }
 
-/* 反馈写信弹窗沿用设置行样式；仅把“问题描述”行改为标题在上、输入框占满
-   行宽（其余行/开关/按钮全部是宿主 Setting 与控件原样）。 */
-
-/* 宿主输入框聚焦是向外扩的 2px box-shadow、按钮是 3px，真正裁切层是滚动
-   容器 .modal-content；四边按段内最大环宽留 3px，避免首末行/贴边控件被裁。 */
-.easy-sync-feedback-compose-modal .modal-content {
-  padding-block: 3px;
-  padding-inline: 3px;
+/* 反馈写信弹窗：共用长表单两段式壳；表单内含按钮（3px 焦点环），故把共享
+   壳的环宽变量覆盖为 3px（WebDAV 表单纯输入框保持默认 2px）。 */
+.easy-sync-feedback-compose-modal {
+  --easy-sync-modal-form-ring: 3px;
 }
 
-/* 行内容已向内让出环宽，标题同步让 3px 保持左缘对齐。 */
-.easy-sync-feedback-compose-modal .modal-title {
-  padding-inline: 3px;
-}
-.easy-sync-settings-modal .easy-sync-feedback-message-setting {
+.easy-sync-feedback-compose-modal .easy-sync-feedback-message-setting {
   flex-direction: column;
   align-items: stretch;
   gap: var(--size-4-2);
 }
 
-.easy-sync-settings-modal .easy-sync-feedback-message-setting .setting-item-info {
+.easy-sync-feedback-compose-modal .easy-sync-feedback-message-setting .setting-item-info {
   width: 100%;
   margin-inline-end: 0;
 }
 
-.easy-sync-settings-modal .easy-sync-feedback-message-setting .setting-item-control {
+.easy-sync-feedback-compose-modal .easy-sync-feedback-message-setting .setting-item-control {
   width: 100%;
 }
 
-.easy-sync-settings-modal .easy-sync-feedback-message-setting textarea {
+.easy-sync-feedback-compose-modal .easy-sync-feedback-message-setting textarea {
   width: 100%;
   min-height: 108px;
   resize: none;
@@ -371,11 +348,11 @@ body.is-mobile .easy-sync-webdav-config-actions .easy-sync-modal-footer button.m
 }
 
 /* 截图行的附件 chip 行挂在说明列下方；空时不占位。 */
-.easy-sync-settings-modal .easy-sync-exclusion-chips {
+.easy-sync-feedback-compose-modal .easy-sync-exclusion-chips {
   margin-top: var(--size-4-2);
 }
 
-.easy-sync-settings-modal .easy-sync-exclusion-chips:empty {
+.easy-sync-feedback-compose-modal .easy-sync-exclusion-chips:empty {
   display: none;
 }
 
@@ -607,14 +584,14 @@ body:not(.is-mobile) .easy-sync-plugin-search {
   overflow-wrap: anywhere;
 }
 
-body.is-mobile .easy-sync-empty-folder-modal .setting-item {
+body.is-phone .easy-sync-empty-folder-modal .setting-item {
   align-items: stretch;
   flex-direction: column;
   gap: var(--size-4-2);
 }
 
-body.is-mobile .easy-sync-empty-folder-modal .setting-item-control,
-body.is-mobile .easy-sync-empty-folder-modal .setting-item-control button {
+body.is-phone .easy-sync-empty-folder-modal .setting-item-control,
+body.is-phone .easy-sync-empty-folder-modal .setting-item-control button {
   width: 100%;
 }
 
@@ -697,12 +674,14 @@ body.is-mobile .easy-sync-empty-folder-modal .setting-item-control button {
 
 /* ---- Conflict Detail Modal ---- */
 
-.easy-sync-conflict-detail {
+.modal-content.easy-sync-conflict-detail {
   display: flex;
   flex-direction: column;
   max-height: var(--easy-sync-modal-max-height);
-  padding: 4px;
   overflow: hidden; /* ponytail: single scroll surface — only .easy-sync-conflict-body scrolls */
+  /* 宿主内衬原样保留（桌面 .modal / 手机 .modal-content 各 16px）；带
+     .modal-content 前缀压过宿主手机端 .is-phone .modal-content 的
+     overflow:auto，避免外层产生第二个滚动面。 */
 }
 
 /* Scrollable body — takes remaining space, single scroll surface */
@@ -1144,6 +1123,11 @@ body.is-mobile .easy-sync-conflict-detail .easy-sync-modal-footer button {
   padding-left: var(--size-4-1);
   padding-right: var(--size-4-1);
   white-space: nowrap;
+}
+
+body.is-phone .easy-sync-conflict-detail .easy-sync-modal-footer button.mod-cancel,
+body.is-mobile .easy-sync-conflict-detail .easy-sync-modal-footer button.mod-cancel {
+  margin-top: 0;
 }
 
 /* Content-detail fixed-footer action colors (2026-10-25「颜色＝后果」): the

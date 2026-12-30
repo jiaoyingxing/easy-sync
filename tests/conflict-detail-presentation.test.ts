@@ -389,6 +389,22 @@ describe("conflict detail presentation", () => {
     expect(styles).not.toContain(".easy-sync-conflict-actions .easy-sync-detail-action-local");
   });
 
+  it("keeps the comparison shell single-scroll on phones and cancels in line", () => {
+    // 2026-12-30 弹框规范自查：.easy-sync-conflict-detail 挂在 .modal-content
+    // 上，单类名会被宿主手机端 `.is-phone .modal-content { overflow:auto;
+    // padding:16px }` 压掉——外层出现第二个滚动面、内衬多套一层；改成
+    // .modal-content.easy-sync-conflict-detail 并去掉自带 padding，复用宿主内衬。
+    const styles = readFileSync("styles.css", "utf8");
+    const shell = styles.match(
+      /\.modal-content\.easy-sync-conflict-detail\s*\{([^}]*)\}/su,
+    )?.[1] ?? "";
+    expect(shell).toContain("overflow: hidden");
+    expect(shell).not.toMatch(/(?:^|[;\s])padding\s*:/u);
+    expect(styles).toMatch(
+      /body\.is-phone \.easy-sync-conflict-detail \.easy-sync-modal-footer button\.mod-cancel[\s\S]*?margin-top:\s*0/u,
+    );
+  });
+
   it("defers only oversized remote downloads and keeps one shared download path", () => {
     const source = readFileSync("src/ui/conflict-detail-modal.ts", "utf8");
 

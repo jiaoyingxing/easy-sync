@@ -178,6 +178,18 @@ describe("VaultSyncConflictController", () => {
     expect(noticeShow).not.toHaveBeenCalled();
   });
 
+  it("stays silent when an uninstalled sync plugin left a stale enabled record", async () => {
+    const app = makeApp({
+      enabled: ["nutstore-sync"],
+    });
+    const { controller, noticeShow } = makeController(app);
+
+    await controller.warnIfNeeded("manual");
+
+    expect(modalControl.instances).toHaveLength(0);
+    expect(noticeShow).not.toHaveBeenCalled();
+  });
+
   it("names built-in Obsidian Sync when the core plugin is enabled", async () => {
     const { controller } = makeController(makeApp({ builtInSync: true }));
 
@@ -189,7 +201,10 @@ describe("VaultSyncConflictController", () => {
   it("silences both warning carriers for the persisted local day", async () => {
     const now = new Date();
     const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
-    const app = makeApp({ enabled: ["nutstore-sync"] });
+    const app = makeApp({
+      enabled: ["nutstore-sync"],
+      names: { "nutstore-sync": "Nutstore Sync" },
+    });
     const { controller, noticeShow } = makeController(app);
     controller.hydrateSnoozeDate(today);
 
@@ -200,7 +215,10 @@ describe("VaultSyncConflictController", () => {
   });
 
   it("persists today's date when the modal's snooze action is used", async () => {
-    const app = makeApp({ enabled: ["nutstore-sync"] });
+    const app = makeApp({
+      enabled: ["nutstore-sync"],
+      names: { "nutstore-sync": "Nutstore Sync" },
+    });
     const { controller, saveSyncSettings } = makeController(app);
 
     await controller.warnIfNeeded("manual");

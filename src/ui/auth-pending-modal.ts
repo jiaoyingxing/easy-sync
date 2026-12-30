@@ -19,7 +19,6 @@ import {
   compatSetInterval,
   IntervalHandle,
 } from "../obsidian-compat";
-import type { AuthModule } from "../auth/auth-module";
 import {
   addEasySyncFooterButton,
   createEasySyncModalFooter,
@@ -36,7 +35,7 @@ type PendingModalResult =
   | { action: "dismiss" };
 
 interface AuthPendingModalDeps {
-  auth: AuthModule;
+  auth: { browserAttemptFailed: boolean; browserAttemptSucceeded: boolean };
   noticeCenter: Pick<EasySyncNoticeCenter, "show">;
   t: (key: string) => string;
 }

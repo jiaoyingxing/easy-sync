@@ -27,7 +27,10 @@ interface EnabledVaultSyncPlugin {
 }
 
 export interface VaultSyncPluginDetection {
-  /** Whether the current vault's enabled community-plugin set was readable. */
+  /**
+   * Whether the current vault's enabled community-plugin set and installed
+   * plugin manifests were both readable.
+   */
   communityAssessable: boolean;
   /** Whether the built-in Obsidian Sync enablement was readable. */
   builtInSyncAssessable: boolean;
@@ -166,7 +169,10 @@ export function detectVaultCloudClientEnvironment(
   return { assessable: true, detected: false, service: null, signature: null };
 }
 
-function readEnabledCommunityPluginIds(app: unknown): Set<string> | null {
+function readEnabledCommunityPluginState(app: unknown): {
+  enabledIds: Set<string>;
+  manifests: Record<string, unknown>;
+} | null {
   if (!isRecord(app) || !isRecord(app.plugins)) return null;
   const enabled = app.plugins.enabledPlugins;
   if (!enabled || typeof enabled !== "object") return null;
@@ -174,11 +180,16 @@ function readEnabledCommunityPluginIds(app: unknown): Set<string> | null {
     [Symbol.iterator]?: unknown;
   };
   if (typeof iterable[Symbol.iterator] !== "function") return null;
+  const manifests = app.plugins.manifests;
+  if (!isRecord(manifests)) return null;
   try {
-    return new Set(
-      [...(enabled as Iterable<unknown>)]
-        .filter((id): id is string => typeof id === "string"),
-    );
+    return {
+      enabledIds: new Set(
+        [...(enabled as Iterable<unknown>)]
+          .filter((id): id is string => typeof id === "string"),
+      ),
+      manifests,
+    };
   } catch {
     return null;
   }
@@ -208,14 +219,10 @@ function readBuiltInSyncEnabled(app: unknown): boolean | undefined {
 }
 
 function readPluginDisplayName(
-  app: unknown,
-  id: string,
+  manifest: Record<string, unknown>,
   fallbackName: string,
 ): string {
-  if (!isRecord(app) || !isRecord(app.plugins)) return fallbackName;
-  const manifests = app.plugins.manifests;
-  if (!isRecord(manifests) || !isRecord(manifests[id])) return fallbackName;
-  const name = manifests[id].name;
+  const name = manifest.name;
   return typeof name === "string" && name.trim().length > 0
     ? name.trim()
     : fallbackName;
@@ -225,28 +232,36 @@ function readPluginDisplayName(
  * Detect enabled vault-wide sync plugins from Obsidian's plugin registry.
  * Only an explicit, stable ID allowlist is matched; unknown plugins are
  * ignored. The current EasySync id is excluded defensively.
+ *
+ * `enabledPlugins` is persisted from community-plugins.json and can retain an
+ * id after the plugin is uninstalled (or its folder is removed outside
+ * Obsidian), while the plugin list the user sees is built from `manifests`.
+ * Requiring a manifest keeps a stale enabled record from reporting a plugin
+ * that is no longer installed.
  */
 export function detectEnabledVaultSyncPlugins(
   app: unknown,
   selfPluginId?: string,
 ): VaultSyncPluginDetection {
-  const enabledIds = readEnabledCommunityPluginIds(app);
+  const community = readEnabledCommunityPluginState(app);
   const builtInSyncEnabled = readBuiltInSyncEnabled(app);
   const plugins: EnabledVaultSyncPlugin[] = [];
   if (builtInSyncEnabled === true) {
     plugins.push({ id: "sync", name: "Obsidian Sync" });
   }
-  if (enabledIds) {
+  if (community) {
     for (const entry of VAULT_SYNC_PLUGIN_ALLOWLIST) {
-      if (entry.id === selfPluginId || !enabledIds.has(entry.id)) continue;
+      if (entry.id === selfPluginId || !community.enabledIds.has(entry.id)) continue;
+      const manifest = community.manifests[entry.id];
+      if (!isRecord(manifest)) continue;
       plugins.push({
         id: entry.id,
-        name: readPluginDisplayName(app, entry.id, entry.fallbackName),
+        name: readPluginDisplayName(manifest, entry.fallbackName),
       });
     }
   }
   return {
-    communityAssessable: enabledIds !== null,
+    communityAssessable: community !== null,
     builtInSyncAssessable: builtInSyncEnabled !== undefined,
     plugins,
   };

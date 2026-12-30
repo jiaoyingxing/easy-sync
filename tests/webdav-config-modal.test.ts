@@ -120,7 +120,7 @@ describe("WebDavConfigModal", () => {
       "settings.cloudConfig.save",
     ]);
     expect(buttonInstances[1].buttonEl.classList.contains("mod-cta")).toBe(true);
-
+    expect(["easy-sync-modal-form-shell", "easy-sync-webdav-config-modal"].every((cls) => modal.modalEl.classList.contains(cls))).toBe(true);
     const allText = `${modal.contentEl.textContent ?? ""} ${modal.titleEl.textContent ?? ""}`;
     // 状态行只在提交时出现；初始界面不写「正在验证连接」。
     expect(allText).not.toContain("正在验证连接");
@@ -404,10 +404,10 @@ describe("WebDavConfigModal keyboard and shape", () => {
 
   it("is wired into the WebDAV config modal and disposed with it", () => {
     const modalSource = readSource("src/ui/webdav-config-modal.ts");
-    // 签名只收滚动段：弹窗实例不参与判定（平台门看宿主平台事实，滚动范围看
-    // 传入元素的盒模型），2026-11-22 review 去掉了空转的 `modal` 参数。
-    expect(modalSource).toMatch(/bindModalKeyboardInset\(formEl\)/u);
-    expect(modalSource).toContain("bindModalKeyboardInset,");
+    // 长表单共享壳内部接 bindModalKeyboardInset(formEl)；WebDAV 只消费返回的
+    // 卸载函数并在 onClose 调用，不再自己拼滚动段骨架。
+    expect(modalSource).toMatch(/createEasySyncModalFormShell\(this/u);
+    expect(modalSource).not.toContain("bindModalKeyboardInset");
     expect(modalSource).toContain("keyboardInsetDispose?.()");
   });
 
@@ -422,7 +422,7 @@ describe("WebDavConfigModal keyboard and shape", () => {
       /body\.is-mobile \.easy-sync-webdav-config-modal[^{]*\{[^}]*var\(--keyboard-height/su,
     );
     const stylesForFooter = styles.match(
-      /\.easy-sync-webdav-config-actions[^{]*\{([^}]*)\}/su,
+      /\.easy-sync-modal-form-section--actions\s*\{([^}]*)\}/su,
     )?.[1] ?? "";
     expect(stylesForFooter).not.toMatch(/position:\s*(sticky|absolute|fixed)/u);
   });
@@ -438,23 +438,20 @@ describe("WebDavConfigModal keyboard and shape", () => {
   });
 
   it("keeps the host content padding instead of swallowing it", () => {
-    // 曾写 `padding-inline: 2px`，把宿主的 16px 内衬整条盖掉，内容贴屏幕边。
+    // 2026-12-30 共享长表单壳：.modal-content 不写 padding（宿主桌面 .modal／手机 .modal-content 各 16px），表单段用环宽变量，WebDAV 默认 2px。
     const styles = readSource("styles.css");
-    const content = styles.match(
-      /\.easy-sync-webdav-config-modal \.modal-content\s*\{([^}]*)\}/su,
-    )?.[1] ?? "";
-    expect(content).toMatch(/padding-inline:\s*var\(--size-4-4\)/u);
-    expect(content).not.toContain("--input-border-width-focus");
-    // 真裁切发生在表单滚动段（overflow 按 padding box 裁）：环宽内衬必须挂在
-    // 那一层——2026-11-21 的修复挂在 .modal-content 上，重做把滚动面下移到
-    // 表单段后没跟着搬，真机上环的左右两缘被裁（2026-11-22 用户报）。
-    const form = styles.match(/\.easy-sync-webdav-config-form\s*\{([^}]*)\}/su)?.[1] ?? "";
-    expect(form).toMatch(/padding-inline:\s*var\(--input-border-width-focus/u);
-    // 上下两缘：首行／末行的输入框贴着滚动段顶／底边，环的竖向两缘同样
-    // 会被裁（2026-11-23 用户截图），四边都按环宽留。
-    expect(form).toMatch(/padding-block:\s*var\(--input-border-width-focus/u);
-    // 键盘余量由共享锚承担；本规则不得再写 padding-bottom（会顶高卡片），
-    // padding-block 的 2px 常量内衬不在此列。
+    const content = styles.match(/\.easy-sync-modal-form-shell \.modal-content\s*\{([^}]*)\}/su)?.[1] ?? "";
+    expect(content).not.toMatch(/(?:^|[;\s])padding(?:-block|-inline)?\s*:/u);
+    expect(content).toContain("overflow: hidden");
+    const title = styles.match(/\.easy-sync-modal-form-shell \.modal-title\s*\{([^}]*)\}/su)?.[1] ?? "";
+    expect(title).toMatch(/padding-inline:\s*var\(--easy-sync-modal-form-ring\)/u);
+    const shell = styles.match(/\.easy-sync-modal-form-shell\s*\{([^}]*)\}/su)?.[1] ?? "";
+    expect(shell).toMatch(/--easy-sync-modal-form-ring:\s*var\(--input-border-width-focus,\s*2px\)/u);
+    // 真裁切发生在共享表单滚动段（overflow 按 padding box 裁）：环宽内衬四边都留，
+    // 键盘余量只能走共享锚，本规则不得再写 padding-bottom。
+    const form = styles.match(/\.easy-sync-modal-form-section--form\s*\{([^}]*)\}/su)?.[1] ?? "";
+    expect(form).toMatch(/padding-inline:\s*var\(--easy-sync-modal-form-ring\)/u);
+    expect(form).toMatch(/padding-block:\s*var\(--easy-sync-modal-form-ring\)/u);
     expect(form).not.toMatch(/padding-bottom/u);
     expect(form).not.toContain("--easy-sync-tail-pad");
   });
@@ -466,7 +463,7 @@ describe("WebDavConfigModal keyboard and shape", () => {
     // 内容宽，实测 148px／段宽 414px）、按钮同行等宽、取消的竖排 margin-top
     // 归零。范围钉在本弹窗动作段——其它弹框维持宿主竖排，不受本条影响。
     const styles = readSource("styles.css");
-    const scope = ".easy-sync-webdav-config-actions .easy-sync-modal-footer";
+    const scope = ".easy-sync-modal-form-section--actions .easy-sync-modal-footer";
     const row = styles.match(
       new RegExp(`body\\.is-phone ${scope.replace(/\./g, "\\.")}[^{]*\\{([^}]*)\\}`, "su"),
     )?.[1] ?? "";
@@ -494,28 +491,31 @@ describe("WebDavConfigModal keyboard and shape", () => {
 
   it("keeps the two-section skeleton so the footer can never cover a field", () => {
     // 2026-11-21 用户手机截图：底栏浮在字段上方盖住「根路径」。
-    // 根因是底栏被放进滚动区再用 sticky 浮起来。正确形状是 Resojot 的两段式：
-    // 表单段自己滚，动作段是它的兄弟、在滚动区外面。
+    // 根因是底栏被放进滚动区再用 sticky 浮起来。两段式骨架现由共享长表单壳
+    // 统一构建：表单段自己滚，动作段是它的兄弟、在滚动区外面。
+    // 共享壳把底栏与动作段绑在一起：任何弹框都不应再把 footer 塞回 contentEl 或
+    // 表单滚动段；动作段自身也不能用 sticky/absolute/fixed 浮在字段上。
     const modalSource = readSource("src/ui/webdav-config-modal.ts");
-    expect(modalSource).toContain('createDiv("easy-sync-webdav-config-form")');
-    expect(modalSource).toContain('createDiv("easy-sync-webdav-config-actions")');
+    expect(modalSource).toContain("createEasySyncModalFormShell(this");
+    expect(modalSource).not.toContain("easy-sync-webdav-config-form");
+    expect(modalSource).not.toContain("easy-sync-webdav-config-actions");
     // 四个字段一律进表单段，不能有任何一行漏在滚动区外或落回 contentEl。
     for (const field of ["urlField", "usernameField", "passwordField", "rootPrefixField"]) {
       expect(modalSource).toMatch(
         new RegExp(`this\\.${field} = this\\.addTextRow\\(\\s*formEl,`, "u"),
       );
     }
-    // 底栏挂在动作段上，不是 contentEl、也不是表单段。
-    expect(modalSource).toMatch(/createEasySyncModalFooter\(actionsEl\)/u);
+    // 底栏由共享壳挂到动作段，WebDAV 自身不再拼骨架。
+    expect(modalSource).not.toContain("createEasySyncModalFooter(");
 
-    // CSS 侧：底栏绝不能是 sticky / absolute —— 那就是「盖住字段」的成因。
+    // CSS 侧：共享动作段绝不能是 sticky / absolute —— 那就是「盖住字段」的成因。
     const styles = readSource("styles.css");
     const footerRule = styles.match(
-      /\.easy-sync-webdav-config-actions[^{]*\{([^}]*)\}/su,
+      /\.easy-sync-modal-form-section--actions[^{]*\{([^}]*)\}/su,
     )?.[1] ?? "";
     expect(footerRule).not.toMatch(/position:\s*(sticky|absolute|fixed)/u);
     expect(styles).not.toMatch(
-      /\.easy-sync-webdav-config-modal[^{]*\.easy-sync-modal-footer\s*\{[^}]*position:\s*(sticky|absolute|fixed)/su,
+      /\.easy-sync-modal-form-shell[^{]*\.easy-sync-modal-footer\s*\{[^}]*position:\s*(sticky|absolute|fixed)/su,
     );
   });
 

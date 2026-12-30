@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   FeedbackImageError,
@@ -40,5 +41,16 @@ describe("feedback images", () => {
     const file = new File([new Uint8Array([1])], "anim.gif", { type: "image/gif" });
     await expect(prepareFeedbackImage(file)).rejects.toSatisfy((error: unknown) =>
       error instanceof FeedbackImageError && error.kind === "unsupported");
+  });
+
+  it("creates the compression canvas through Obsidian's createEl helper", () => {
+    // 商店审核 SOURCE CODE Warning（obsidianmd/prefer-create-el）：不能再走
+    // activeDocument.createElement("canvas")。
+    const source = readFileSync(
+      new URL("../src/feedback/feedback-images.ts", import.meta.url),
+      "utf8",
+    );
+    expect(source).toContain('createEl("canvas")');
+    expect(source).not.toMatch(/createElement\s*\(\s*["']canvas["']/u);
   });
 });

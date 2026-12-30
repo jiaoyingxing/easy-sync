@@ -13,7 +13,7 @@ type Host = Parameters<typeof tryAutomaticConflictResolution>[0];
 function guardedCall(
   syncDirection: string,
   path: string,
-  reason: string,
+  reason: NonNullable<SyncPlanItem["reason"]>,
   local: boolean,
   remote: boolean,
 ): { calls: string[]; run: () => Promise<unknown> } {
@@ -38,11 +38,11 @@ function guardedCall(
     t: (key: string) => key,
     notice: () => undefined,
   } as unknown as Host;
-  const item = {
+  const item: SyncPlanItem = {
     type: SyncActionType.Conflict,
     path,
     reason,
-    ...(local ? { local: { path, hash: "hash", size: 1, mtime: 1 } } : {}),
+    ...(local ? { local: { path, hash: "hash", size: 1, mtime: 1, binary: false } } : {}),
     ...(remote
       ? {
         remote: {
@@ -56,7 +56,7 @@ function guardedCall(
         },
       }
       : {}),
-  } as unknown as SyncPlanItem;
+  };
   const run = async (): Promise<unknown> => await tryAutomaticConflictResolution(
     host,
     item,

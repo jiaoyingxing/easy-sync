@@ -29,9 +29,8 @@ import {
 } from "obsidian";
 import {
   addEasySyncFooterButton,
-  bindModalKeyboardInset,
   bindModalKeyboardDismissal,
-  createEasySyncModalFooter,
+  createEasySyncModalFormShell,
   EasySyncModal,
 } from "./easy-sync-modal";
 import {
@@ -133,17 +132,17 @@ export class WebDavConfigModal extends EasySyncModal<boolean> {
   }
 
   onOpen(): void {
-    const { contentEl } = this;
     const { t } = this.options;
-    contentEl.empty();
-    this.modalEl.addClass("easy-sync-webdav-config-modal");
     this.titleEl.setText(t("settings.webdav.config.title"));
 
     // 两段式骨架（照 Resojot 服务商弹窗）：表单段自己滚动，动作段是它的
     // **兄弟**、在滚动区外面。底栏绝不能放进滚动区再用 sticky 浮起来——
     // 键盘一弹底栏就盖住最后一行，字段还会从它底下滑过去（2026-11-21
     // 用户手机截图）。
-    const formEl = contentEl.createDiv("easy-sync-webdav-config-form");
+    const { formEl, statusEl, footerEl, keyboardInsetDispose } =
+      createEasySyncModalFormShell(this, {
+        rootClassName: "easy-sync-webdav-config-modal",
+      });
 
     // 裸 Setting 行直接铺在表单段：与宿主自家弹窗（删除确认／授权）同形，
     // 透明底＋行间细分线；不再包 SettingGroup（那会给整块铺底色）。
@@ -211,13 +210,10 @@ export class WebDavConfigModal extends EasySyncModal<boolean> {
 
     // 状态行：验证中与失败原因都留在这里，不再只靠会消失的 Notice。
     // 预留一行高度（styles.css 的 min-height），出现文字时卡片不跳。
-    const statusEl = contentEl.createDiv("easy-sync-webdav-config-status");
-    statusEl.setAttribute("aria-live", "polite");
     this.statusEl = statusEl;
 
     // 动作段在滚动区外面：它占自己的高度，卡片再矮也不会盖住字段。
-    const actionsEl = contentEl.createDiv("easy-sync-webdav-config-actions");
-    const footer = createEasySyncModalFooter(actionsEl);
+    const footer = footerEl;
     const cancel = addEasySyncFooterButton(footer, {
       label: t("settings.cloudConfig.cancel"),
       onClick: () => {
@@ -242,7 +238,7 @@ export class WebDavConfigModal extends EasySyncModal<boolean> {
     // 这里不再重复调用。
     // 手机软键盘：按「聚焦字段实际被盖住多少」给表单滚动段补滚动余量。
     // 弹窗本身位置与尺寸始终不动（2026-11-22 用户要求）。
-    this.keyboardInsetDispose = bindModalKeyboardInset(formEl);
+    this.keyboardInsetDispose = keyboardInsetDispose;
     this.keyboardDispose = bindModalKeyboardDismissal(this);
   }
 

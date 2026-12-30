@@ -288,12 +288,12 @@ describe("ordinary folder rename collision pending-row contract", () => {
         toPath: "发布成稿",
         occupantKind: row.occupantKind,
       };
-      const item = {
+      const item: SyncPlanItem = {
         type: SyncActionType.FolderDeferred,
         path: row.movedBy === "remote" ? facts.fromPath : facts.toPath,
         reason: "reason.folder.rename-target-occupied",
         folderRenameTargetOccupied: facts,
-      } as unknown as SyncPlanItem;
+      };
       for (const language of ["zh-cn", "en"] as const) {
         const i18n = new I18n(language);
         const issue = buildPendingIssueFromPlanItem(
@@ -344,7 +344,7 @@ describe("ordinary folder rename collision pending-row contract", () => {
       vaultFolderId: "vault",
       filesRootId: "root",
     };
-    const item = (occupantKind: OccupantKind) => ({
+    const item = (occupantKind: OccupantKind): SyncPlanItem => ({
       type: SyncActionType.FolderDeferred,
       path: "Published",
       reason: "reason.folder.rename-target-occupied",
@@ -354,7 +354,7 @@ describe("ordinary folder rename collision pending-row contract", () => {
         toPath: "Published",
         occupantKind,
       },
-    }) as unknown as SyncPlanItem;
+    });
     const digest = (occupantKind: OccupantKind) => canonicalPlanDigestV2({
       items: [item(occupantKind)],
       lastTotalFiles: 1,

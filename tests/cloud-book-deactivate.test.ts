@@ -145,7 +145,7 @@ describe("F3-a 停用：只切活动云端", () => {
 
   it("已经是 OneDrive 时什么也不做（幂等，不写盘）", async () => {
     const harness = makeHarness({ provider: "onedrive", connection: null });
-    const saveData = harness.plugin.saveData as unknown as ReturnType<typeof vi.fn>;
+    const saveData = vi.mocked(harness.plugin.saveData);
     await expect(
       internals(harness.plugin).deactivateCloudAndRestoreOneDrive(),
     ).resolves.toBe(false);

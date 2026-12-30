@@ -32,7 +32,10 @@ const scope: SyncScope = { ...TEST_SYNC_SCOPE, accountId: "account-id" };
 
 function makeExecutor() {
   const state = makeActiveV2State([], []);
-  const reconcilePendingIssues = vi.fn(async () => undefined);
+  const reconcilePendingIssues = vi.fn(async (
+    _issues: Array<{ path: string; actionType: string; issueCode?: string }>,
+    _resolved: string[],
+  ) => undefined);
   const prunePendingIssues = vi.fn(async () => undefined);
   Object.assign(state as unknown as Record<string, unknown>, {
     reconcilePendingIssues,
@@ -58,13 +61,13 @@ const deferredFolderItem: SyncPlanItem = {
   type: SyncActionType.FolderDeferred,
   path: "F",
   reason: "reason.folder.remote-subtree-changed",
-} as unknown as SyncPlanItem;
+};
 
 const transientItem: SyncPlanItem = {
   type: SyncActionType.RetryLater,
   path: "note.md",
   reason: "reason.circuitBreaker.network",
-} as unknown as SyncPlanItem;
+};
 
 const plan = (items: SyncPlanItem[]): SyncPlan => ({
   items,
@@ -80,10 +83,7 @@ describe("planner-derived pending rows land with the plan", () => {
     await prune(plan([deferredFolderItem]));
 
     expect(reconcilePendingIssues).toHaveBeenCalledTimes(1);
-    const [issues, resolved] = reconcilePendingIssues.mock.calls[0] as unknown as [
-      Array<{ path: string; actionType: string; issueCode?: string }>,
-      string[],
-    ];
+    const [issues, resolved] = reconcilePendingIssues.mock.calls[0];
     expect(issues).toHaveLength(1);
     expect(issues[0]).toMatchObject({
       path: "F",
@@ -111,7 +111,7 @@ describe("planner-derived pending rows land with the plan", () => {
     await prune(plan([{
       type: SyncActionType.Upload,
       path: "note.md",
-    } as unknown as SyncPlanItem]));
+    }]));
 
     expect(reconcilePendingIssues).not.toHaveBeenCalled();
   });
@@ -217,7 +217,7 @@ describe("planner-derived rows retire by exact (path, issueCode)", () => {
       type: SyncActionType.RetryLater,
       path: "F",
       reason: "reason.circuitBreaker.network",
-    } as unknown as SyncPlanItem]));
+    }]));
 
     expect(state.pendingIssues).toEqual([]);
   });
@@ -232,7 +232,7 @@ describe("planner-derived rows retire by exact (path, issueCode)", () => {
       type: SyncActionType.FolderDeferred,
       path: "F",
       reason: "reason.folder.local-subtree-changed",
-    } as unknown as SyncPlanItem]));
+    }]));
 
     expect(state.pendingIssues.map((issue) => issue.issueCode)).toEqual([
       "local-subtree-changed",
@@ -248,7 +248,7 @@ describe("planner-derived rows retire by exact (path, issueCode)", () => {
     await prune(plan([{
       type: SyncActionType.Upload,
       path: "other.md",
-    } as unknown as SyncPlanItem]));
+    }]));
 
     expect(state.pendingIssues).toEqual([]);
   });
@@ -265,7 +265,7 @@ describe("planner-derived rows retire by exact (path, issueCode)", () => {
       type: SyncActionType.RetryLater,
       path: "F",
       reason: "reason.circuitBreaker.network",
-    } as unknown as SyncPlanItem]));
+    }]));
 
     expect(state.pendingIssues).toEqual([
       expect.objectContaining({ path: "F", actionType: SyncActionType.FolderDeferred }),
@@ -279,7 +279,7 @@ describe("planner-derived rows retire by exact (path, issueCode)", () => {
       pendingIssue("F", SyncActionType.FolderDeferred),
     ], []);
 
-    await prune(plan([{ type: SyncActionType.Upload, path: "other.md" } as unknown as SyncPlanItem]));
+    await prune(plan([{ type: SyncActionType.Upload, path: "other.md" }]));
 
     expect(state.pendingIssues).toEqual([]);
   });
@@ -293,7 +293,7 @@ describe("planner-derived rows retire by exact (path, issueCode)", () => {
       pendingIssue("hot.m4a", SyncActionType.RetryLater, "transfer-remote-moving"),
     ], []);
 
-    await prune(plan([{ type: SyncActionType.Upload, path: "other.md" } as unknown as SyncPlanItem]));
+    await prune(plan([{ type: SyncActionType.Upload, path: "other.md" }]));
 
     expect(state.pendingIssues.map((issue) => issue.issueCode)).toEqual([
       "transfer-network",
@@ -309,7 +309,7 @@ describe("planner-derived rows retire by exact (path, issueCode)", () => {
       pendingIssue("", SyncActionType.FolderDeferred, "cloud-only-records-unreadable"),
     ], []);
 
-    await prune(plan([{ type: SyncActionType.Upload, path: "other.md" } as unknown as SyncPlanItem]));
+    await prune(plan([{ type: SyncActionType.Upload, path: "other.md" }]));
 
     expect(state.pendingIssues.map((issue) => issue.issueCode)).toEqual([
       undefined,
@@ -325,7 +325,7 @@ describe("planner-derived rows retire by exact (path, issueCode)", () => {
     ], []);
 
     await prune(
-      plan([{ type: SyncActionType.Upload, path: "other.md" } as unknown as SyncPlanItem]),
+      plan([{ type: SyncActionType.Upload, path: "other.md" }]),
       [protectPathRecord("F")],
     );
 

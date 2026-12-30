@@ -389,7 +389,7 @@ describe("receipted renameRemote destination-spelling rebase", () => {
     expect(rebase.receipt.checkpoint.remoteDeletes).toEqual([sourcePath]);
 
     // Audit line only — the settlement is invisible elsewhere.
-    const audit = diag.log as unknown as ReturnType<typeof vi.fn>;
+    const audit = vi.mocked(diag.log);
     expect(audit.mock.calls.some((call) =>
       call[0] === "state"
       && String(call[1]).includes(

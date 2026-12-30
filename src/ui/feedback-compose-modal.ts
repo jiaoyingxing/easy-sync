@@ -18,8 +18,7 @@ import {
 import {
   addEasySyncFooterButton,
   bindModalKeyboardDismissal,
-  bindModalKeyboardInset,
-  createEasySyncModalFooter,
+  createEasySyncModalFormShell,
   EasySyncModal,
 } from "./easy-sync-modal";
 import {
@@ -98,11 +97,17 @@ export class FeedbackComposeModal extends EasySyncModal<boolean> {
   onOpen(): void {
     const { contentEl } = this;
     const { report, t } = this.options;
-    contentEl.empty();
-    this.modalEl.addClass("easy-sync-settings-modal", "easy-sync-feedback-compose-modal");
     this.setTitle(t("feedback.compose.title"));
 
-    const messageSetting = new Setting(contentEl)
+    // 两段式共享壳：表单段自己滚，动作段是它的兄弟、在滚动区外面，底栏
+    // 不随内容滚走或被键盘/字段顶动；状态行固定在两者之间。
+    const { formEl, statusEl, footerEl, keyboardInsetDispose } =
+      createEasySyncModalFormShell(this, {
+        rootClassName: "easy-sync-feedback-compose-modal",
+        dividedFooter: true,
+      });
+
+    const messageSetting = new Setting(formEl)
       .setName(t("feedback.compose.messageTitle"))
       .addTextArea((textArea) => {
         this.messageInput = textArea;
@@ -116,7 +121,7 @@ export class FeedbackComposeModal extends EasySyncModal<boolean> {
       });
     messageSetting.settingEl.addClass("easy-sync-feedback-message-setting");
 
-    const screenshotsSetting = new Setting(contentEl)
+    const screenshotsSetting = new Setting(formEl)
       .setName(t("feedback.compose.screenshotsTitle"))
       .setDesc(t("feedback.compose.screenshotsDesc"))
       .addButton((button) => {
@@ -131,7 +136,7 @@ export class FeedbackComposeModal extends EasySyncModal<boolean> {
     this.chipsEl = screenshotsSetting.infoEl.createDiv("easy-sync-exclusion-chips");
 
     this.reportChecked = report !== null;
-    new Setting(contentEl)
+    new Setting(formEl)
       .setName(t("feedback.compose.attachReport"))
       .setDesc(t("feedback.compose.privacyNote"))
       .addToggle((toggle) => {
@@ -145,15 +150,13 @@ export class FeedbackComposeModal extends EasySyncModal<boolean> {
           });
       });
 
-    const status = contentEl.createDiv("easy-sync-webdav-config-status");
-    status.setAttribute("aria-live", "polite");
-    status.hidden = true;
-    this.statusEl = status;
+    statusEl.hidden = true;
+    this.statusEl = statusEl;
     if (this.options.reportFailed) {
       this.setStatus(t("feedback.compose.error.reportFailed"), true);
     }
 
-    const footer = createEasySyncModalFooter(contentEl, { divided: true });
+    const footer = footerEl;
     const cancel = addEasySyncFooterButton(footer, {
       label: t("confirm.cancel"),
       onClick: () => {
@@ -170,7 +173,7 @@ export class FeedbackComposeModal extends EasySyncModal<boolean> {
     });
     this.sendButton = send;
 
-    const fileInput = contentEl.createEl("input");
+    const fileInput = formEl.createEl("input");
     fileInput.type = "file";
     fileInput.accept = "image/png,image/jpeg,image/webp";
     fileInput.multiple = true;
@@ -191,7 +194,7 @@ export class FeedbackComposeModal extends EasySyncModal<boolean> {
     contentEl.addEventListener("paste", onPaste as EventListener);
     this.pasteDispose = () => contentEl.removeEventListener("paste", onPaste as EventListener);
 
-    this.keyboardInsetDispose = bindModalKeyboardInset(contentEl);
+    this.keyboardInsetDispose = keyboardInsetDispose;
     this.keyboardDispose = bindModalKeyboardDismissal(this);
     this.renderScreenshots();
     this.updateSendAvailability();

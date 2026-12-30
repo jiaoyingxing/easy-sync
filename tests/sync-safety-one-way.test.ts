@@ -240,7 +240,7 @@ describe("one-way outbound suppression (仅接收片①)", () => {
         remote: { exists: true, driveId: remote.driveId, eTag: remote.eTag },
         ancestorHash: base.hash,
       },
-    } as unknown as SyncPlanItem;
+    };
     const uploadFile = vi.fn().mockResolvedValue({
       id: "uploaded-note",
       eTag: "etag-uploaded",
@@ -1191,7 +1191,7 @@ describe("one-way local-only copy (仅接收片②)", () => {
         remote: { exists: true, driveId: remote.driveId, eTag: remote.eTag },
         ancestorHash: base.hash,
       },
-    } as unknown as SyncPlanItem;
+    };
 
     function makeRowHarness(direction?: "one-way") {
       const removePendingConflict = vi.fn().mockResolvedValue(undefined);

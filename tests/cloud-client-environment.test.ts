@@ -180,9 +180,45 @@ describe("detectEnabledVaultSyncPlugins", () => {
     ]);
   });
 
+  it("ignores a stale enabled record once the plugin has no installed manifest", () => {
+    const app = {
+      plugins: {
+        enabledPlugins: new Set(["nutstore-sync"]),
+        // Obsidian's plugin list is built from manifests; an uninstalled
+        // plugin can leave its id behind in community-plugins.json.
+        manifests: {},
+      },
+      internalPlugins: { plugins: { sync: { enabled: false } } },
+    };
+
+    expect(detectEnabledVaultSyncPlugins(app, "easy-sync")).toEqual({
+      communityAssessable: true,
+      builtInSyncAssessable: true,
+      plugins: [],
+    });
+  });
+
+  it("reports unreadable community state when manifests cannot be read", () => {
+    const app = {
+      plugins: {
+        enabledPlugins: new Set(["nutstore-sync"]),
+      },
+      internalPlugins: { plugins: { sync: { enabled: false } } },
+    };
+
+    expect(detectEnabledVaultSyncPlugins(app, "easy-sync")).toEqual({
+      communityAssessable: false,
+      builtInSyncAssessable: true,
+      plugins: [],
+    });
+  });
+
   it("reads the built-in Sync plugin through getPluginById as a fallback", () => {
     const app = {
-      plugins: { enabledPlugins: new Set<string>() },
+      plugins: {
+        enabledPlugins: new Set<string>(),
+        manifests: {},
+      },
       internalPlugins: {
         getPluginById(id: string) {
           return id === "sync" ? { enabled: true } : null;

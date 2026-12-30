@@ -1406,7 +1406,7 @@ describe("V1 to V2 controlled production activation", () => {
       harness.remoteItemState.findIndex((item) => item.id === "folder-snippets"),
       1,
     );
-    const rmdir = harness.rawAdapter.rmdir as unknown as ReturnType<typeof vi.fn>;
+    const rmdir = vi.mocked(harness.rawAdapter.rmdir);
     const rmdirImpl = rmdir.getMockImplementation()!;
     rmdir.mockImplementation(async (path: string, recursive = false) => {
       if (path === ".obsidian/snippets") throw new Error("directory not empty");

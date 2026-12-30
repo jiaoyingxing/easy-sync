@@ -1063,6 +1063,11 @@ describe("sync view status copy and scrolling layout", () => {
     );
     expect(modalSource).toContain("addDropdown(");
     expect(modalSource).not.toContain('contentEl.createEl("h3"');
+    // 2026-12-30 弹框规范自查：空文件夹弹框只在手机端叠行/按钮整宽（与宿主
+    // .is-phone 规则同形）；写成 body.is-mobile 会把平板也压成手机布局。
+    const styles = readSourceFile("styles.css");
+    expect(styles).toContain("body.is-phone .easy-sync-empty-folder-modal .setting-item {");
+    expect(styles).not.toContain("body.is-mobile .easy-sync-empty-folder-modal");
     expect(modalSource).toContain('.setDesc(this.t("delete.restoreFolderDescription"))');
     expect(zh.t("syncView.emptyFolder.bind")).toBe("应用");
     expect(zh.t("syncView.emptyFolder.delete")).toBe("删除云端文件夹");
