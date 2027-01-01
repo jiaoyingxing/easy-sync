@@ -1,5 +1,12 @@
 import { describeError } from "../obsidian-compat";
-import { sameSyncScope, type RemoteFileEntry, type SyncScope } from "./types";
+import type { RemoteCommunityPluginCatalogV1 } from "./community-plugin-remote-catalog";
+import type { SyncProgressStore } from "./sync-progress";
+import {
+  sameSyncScope,
+  SyncActionType,
+  type RemoteFileEntry,
+  type SyncScope,
+} from "./types";
 
 /**
  * LocalStorage marker recording a completed cloud cleanup for one plugin.
@@ -8,7 +15,7 @@ import { sameSyncScope, type RemoteFileEntry, type SyncScope } from "./types";
  * a main-side sweep drops it once the plugin's complete bundle reappears in
  * the cloud, silently un-hiding the row (2026-09-09: 重现即展示, 无需专门提示).
  */
-export const COMMUNITY_PLUGIN_CLOUD_CLEANUP_MARKER_KEY =
+const COMMUNITY_PLUGIN_CLOUD_CLEANUP_MARKER_KEY =
   "easy-sync-community-plugin-cloud-cleanup-v1";
 
 const CLEANUP_FILE_NAMES = new Set(["main.js", "manifest.json", "styles.css"]);
@@ -91,6 +98,13 @@ export function normalizeCommunityPluginCloudCleanupMarkersV1(
     .map(([pluginId, cleanedAt]) => ({ pluginId, cleanedAt }));
 }
 
+/** Narrow view of Obsidian's plugin-local storage used by the cleanup
+ *  markers; keeps this module independent of the host App type. */
+interface CommunityPluginCloudCleanupMarkerStorageV1 {
+  loadLocalStorage?(key: string): unknown;
+  saveLocalStorage?(key: string, value: unknown): void;
+}
+
 interface CommunityPluginCloudCleanupMarkerSweepV1 {
   remaining: CommunityPluginCloudCleanupMarkerV1[];
   /** Plugins whose marker is dropped because their complete bundle reappeared
@@ -138,6 +152,60 @@ export function planCommunityPluginCloudCleanupMarkerSweepV1(input: Readonly<{
     remaining.push(marker);
   }
   return { remaining, resurrectedPluginIds };
+}
+
+export function readCommunityPluginCloudCleanupMarkersV1(
+  storage: CommunityPluginCloudCleanupMarkerStorageV1,
+): { pluginId: string; cleanedAt: number }[] {
+  if (typeof storage.loadLocalStorage !== "function") return [];
+  const raw: unknown = storage.loadLocalStorage(
+    COMMUNITY_PLUGIN_CLOUD_CLEANUP_MARKER_KEY,
+  );
+  if (!Array.isArray(raw)) return [];
+  return normalizeCommunityPluginCloudCleanupMarkersV1(
+    raw.filter(
+      (entry): entry is { pluginId: string; cleanedAt: number } =>
+        typeof entry === "object"
+        && entry !== null
+        && typeof (entry as { pluginId?: unknown }).pluginId === "string"
+        && typeof (entry as { cleanedAt?: unknown }).cleanedAt === "number",
+    ),
+  );
+}
+
+export function writeCommunityPluginCloudCleanupMarkersV1(
+  storage: CommunityPluginCloudCleanupMarkerStorageV1,
+  markers: readonly { pluginId: string; cleanedAt: number }[],
+): void {
+  if (typeof storage.saveLocalStorage !== "function") return;
+  storage.saveLocalStorage(
+    COMMUNITY_PLUGIN_CLOUD_CLEANUP_MARKER_KEY,
+    normalizeCommunityPluginCloudCleanupMarkersV1(markers),
+  );
+}
+
+/**
+ * Silent reappearance sweep against explicit reappearance evidence. The
+ * evidence contract differs per caller: the manager-open delta-fresh refresh
+ * passes every complete entry (a fresh enumeration IS current server truth);
+ * the round-end path passes only entries whose bundle facts postdate the
+ * cleanup (see `planCommunityPluginCloudCleanupIndexReappearanceV1`). Dropping
+ * the cleanup marker un-hides the row so the user can re-join; callers only
+ * log the returned ids (no dedicated notice, 2026-09-09 用户拍板).
+ */
+export function sweepCommunityPluginCloudCleanupMarkersV1(
+  storage: CommunityPluginCloudCleanupMarkerStorageV1,
+  reappearedPluginIds: readonly string[],
+): string[] {
+  const markers = readCommunityPluginCloudCleanupMarkersV1(storage);
+  if (markers.length === 0) return [];
+  const sweep = planCommunityPluginCloudCleanupMarkerSweepV1({
+    markers,
+    reappearedPluginIds,
+  });
+  if (sweep.resurrectedPluginIds.length === 0) return [];
+  writeCommunityPluginCloudCleanupMarkersV1(storage, sweep.remaining);
+  return sweep.resurrectedPluginIds;
 }
 
 /**
@@ -212,6 +280,124 @@ export interface CommunityPluginCloudCleanupOptionsV1 {
     boundAccountId: string;
     scope: SyncScope;
   }> | null;
+  /** Manager queue batch identity: the first cleanup in one queue drain
+   *  refreshes the fresh full catalog enumeration and later items reuse that
+   *  batch snapshot while still re-verifying every object at its path before
+   *  deleting. Absent for direct calls, which always refresh per request. */
+  catalogBatchId?: string;
+}
+
+export const COMMUNITY_PLUGIN_CLEANUP_CATALOG_BATCH_MAX_AGE_MS = 60_000;
+
+export interface CommunityPluginCloudCleanupCatalogBatchV1 {
+  id: string;
+  catalog: RemoteCommunityPluginCatalogV1;
+  refreshedAt: number;
+}
+
+/** Reuse the batch's fresh full catalog only while it is the same batch, the
+ *  same cloud scope, not marked stale, and inside the bounded freshness
+ *  window. Anything else falls back to a fresh enumeration. */
+export function selectCommunityPluginCloudCleanupBatchCatalogV1(input: Readonly<{
+  cached: CommunityPluginCloudCleanupCatalogBatchV1 | null;
+  batchId?: string;
+  now: number;
+  scope: SyncScope | null;
+}>): RemoteCommunityPluginCatalogV1 | null {
+  const { cached, batchId, now, scope } = input;
+  if (!batchId || !cached || !scope) return null;
+  if (cached.id !== batchId || cached.catalog.stale) return null;
+  if (!sameSyncScope(cached.catalog.scope, scope)) return null;
+  if (now - cached.refreshedAt > COMMUNITY_PLUGIN_CLEANUP_CATALOG_BATCH_MAX_AGE_MS) {
+    return null;
+  }
+  return cached.catalog;
+}
+
+/** Resolve the catalog evidence for one cleanup request: reuse the batch's
+ *  fresh enumeration while it is valid, otherwise run the caller's fresh
+ *  refresh and keep it only as a trusted non-stale batch snapshot. */
+export async function resolveCommunityPluginCloudCleanupCatalogV1(input: Readonly<{
+  cached: CommunityPluginCloudCleanupCatalogBatchV1 | null;
+  batchId?: string;
+  scope: SyncScope | null;
+  refresh: () => Promise<RemoteCommunityPluginCatalogV1 | null>;
+  /** Most recent fresh full enumeration (e.g. the manager-open refresh); only
+   *  used to seed a new queue batch inside the bounded freshness window. */
+  recentCatalog?: RemoteCommunityPluginCatalogV1 | null;
+  recentCatalogRefreshedAt?: number;
+}>): Promise<{
+  catalog: RemoteCommunityPluginCatalogV1 | null;
+  batch: CommunityPluginCloudCleanupCatalogBatchV1 | null;
+}> {
+  const now = Date.now();
+  let effectiveCached = input.cached;
+  if (
+    input.batchId
+    && effectiveCached?.id !== input.batchId
+    && input.recentCatalog
+    && input.recentCatalogRefreshedAt
+    && input.recentCatalogRefreshedAt > 0
+    && now - input.recentCatalogRefreshedAt >= 0
+    && now - input.recentCatalogRefreshedAt
+      <= COMMUNITY_PLUGIN_CLEANUP_CATALOG_BATCH_MAX_AGE_MS
+  ) {
+    effectiveCached = {
+      id: input.batchId,
+      catalog: input.recentCatalog,
+      refreshedAt: input.recentCatalogRefreshedAt,
+    };
+  }
+  const reused = selectCommunityPluginCloudCleanupBatchCatalogV1({
+    cached: effectiveCached,
+    batchId: input.batchId,
+    now,
+    scope: input.scope,
+  });
+  if (reused) return { catalog: reused, batch: effectiveCached };
+  const catalog = await input.refresh();
+  const batch = input.batchId && catalog && !catalog.stale
+    ? { id: input.batchId, catalog, refreshedAt: now }
+    : input.cached;
+  return { catalog, batch };
+}
+
+type CommunityPluginCloudCleanupProgressStoreV1 = Pick<
+  SyncProgressStore,
+  | "state"
+  | "markStarted"
+  | "setPhase"
+  | "setProgress"
+  | "completeCurrentItem"
+  | "addCompletedFile"
+  | "finish"
+>;
+
+/** Enter the shared progress display for one cleanup request (after the
+ *  lock/binding/phase gates, before the fresh catalog refresh). */
+export function beginCommunityPluginCloudCleanupProgress(
+  progressStore: CommunityPluginCloudCleanupProgressStoreV1 | undefined,
+  notify?: () => void,
+): void {
+  if (!progressStore) return;
+  progressStore.markStarted("communityPluginCleanup");
+  progressStore.setPhase("checking");
+  notify?.();
+}
+
+/** Close the cleanup progress activity; idempotent so every exit path can call
+ *  it before presenting its result notice. */
+export function finishCommunityPluginCloudCleanupProgress(
+  progressStore: CommunityPluginCloudCleanupProgressStoreV1 | undefined,
+  notify?: () => void,
+): void {
+  if (
+    !progressStore
+    || progressStore.state.activityKind !== "communityPluginCleanup"
+    || progressStore.state.phase === "done"
+  ) return;
+  progressStore.finish();
+  notify?.();
 }
 
 export function isCommunityPluginCloudCleanupBindingCurrentV1(
@@ -278,51 +464,98 @@ export function planCommunityPluginCloudCleanupV1(input: Readonly<{
   return { pluginId: input.pluginId, objects };
 }
 
+interface CommunityPluginCloudCleanupSettledEventV1 {
+  path: string;
+  size: number;
+  outcome: "deleted" | "skipped" | "blocked" | "failed";
+  reason?: string;
+  error?: string;
+}
+
+interface CommunityPluginCloudCleanupObserverV1 {
+  onSettled?(event: CommunityPluginCloudCleanupSettledEventV1): void;
+}
+
 /**
  * Delete each planned object with path-verified identity, If-Match and
  * read-back. Every object's identity is checked against the metadata of the
  * item living AT ITS PATH right now: a remembered id that no longer matches
- * the path (stale evidence) stops the transaction as blocked instead of
- * being treated as "already absent" — the path, not the id, is what the user
- * asked to clean. Already-absent paths are skipped, so an interrupted run is
- * naturally re-entrant: re-planning from fresh evidence continues where the
- * previous run stopped. Any mismatch stops the whole cleanup as blocked —
- * this transaction never touches ordinary sync paths.
+ * the path (stale evidence) blocks the cleanup instead of being treated as
+ * "already absent" — the path, not the id, is what the user asked to clean.
+ * Already-absent paths are skipped, so an interrupted run is naturally
+ * re-entrant: re-planning from fresh evidence continues where the previous
+ * run stopped.
+ *
+ * The three phases keep their safety boundary while cutting round trips:
+ * every planned path is preflighted before any delete (a mismatch therefore
+ * blocks with zero deletes), verified objects delete in parallel under their
+ * own If-Match, and every reported delete is read back in parallel. Any
+ * mismatch or failure stops the whole cleanup as blocked — this transaction
+ * never touches ordinary sync paths.
  */
 export async function executeCommunityPluginCloudCleanupV1(input: Readonly<{
   plan: CommunityPluginCloudCleanupPlanV1;
   transport: CommunityPluginCloudCleanupTransportV1;
+  observer?: CommunityPluginCloudCleanupObserverV1;
 }>): Promise<CommunityPluginCloudCleanupResultV1> {
-  let deleted = 0;
-  for (const object of input.plan.objects) {
-    let current: CommunityPluginCloudCleanupPathMetadataV1 | null = null;
+  const objects = input.plan.objects;
+  const observer = input.observer;
+  if (objects.length === 0) return { status: "completed", deleted: 0 };
+  const settle = (
+    object: CommunityPluginCloudCleanupObjectV1,
+    outcome: CommunityPluginCloudCleanupSettledEventV1["outcome"],
+    extra: Pick<CommunityPluginCloudCleanupSettledEventV1, "reason" | "error"> = {},
+  ): void => {
+    observer?.onSettled?.({
+      path: object.path,
+      size: object.size,
+      outcome,
+      ...extra,
+    });
+  };
+  const preflight = await Promise.all(objects.map(async (object) => {
     try {
-      current = await input.transport.getFileMetadataByPath(object.path);
-    } catch (error) {
       return {
-        status: "failed",
-        deleted,
-        path: object.path,
-        error: describeError(error),
-      };
+        object,
+        current: await input.transport.getFileMetadataByPath(object.path),
+      } as const;
+    } catch (error) {
+      return { object, error } as const;
     }
-    if (current === null) continue;
-    if (current.remoteId !== object.remoteId) {
+  }));
+  const toDelete: CommunityPluginCloudCleanupObjectV1[] = [];
+  for (const entry of preflight) {
+    if ("error" in entry) {
+      const error = describeError(entry.error);
+      settle(entry.object, "failed", { error });
+      return { status: "failed", deleted: 0, path: entry.object.path, error };
+    }
+    if (entry.current === null) {
+      settle(entry.object, "skipped");
+      continue;
+    }
+    if (entry.current.remoteId !== entry.object.remoteId) {
+      settle(entry.object, "blocked", { reason: "evidence-stale" });
       return {
         status: "blocked",
-        deleted,
-        path: object.path,
+        deleted: 0,
+        path: entry.object.path,
         reason: "evidence-stale",
       };
     }
-    if ((current.eTag ?? "") !== object.eTag) {
+    if ((entry.current.eTag ?? "") !== entry.object.eTag) {
+      settle(entry.object, "blocked", { reason: "remote-changed" });
       return {
         status: "blocked",
-        deleted,
-        path: object.path,
+        deleted: 0,
+        path: entry.object.path,
         reason: "remote-changed",
       };
     }
+    toDelete.push(entry.object);
+  }
+  if (toDelete.length === 0) return { status: "completed", deleted: 0 };
+  const deleted = await Promise.all(toDelete.map(async (object) => {
     try {
       await input.transport.deleteItem(
         input.transport.vaultName,
@@ -330,41 +563,203 @@ export async function executeCommunityPluginCloudCleanupV1(input: Readonly<{
         object.eTag,
         object.remoteId,
       );
+      return { object, ok: true } as const;
     } catch (error) {
+      return { object, ok: false, error } as const;
+    }
+  }));
+  const verified = await Promise.all(deleted.map(async (entry) => {
+    if (!entry.ok) {
       return {
-        status: "blocked",
-        deleted,
-        path: object.path,
-        reason: "delete-failed",
-        error: describeError(error),
+        object: entry.object,
+        outcome: "delete-failed" as const,
+        error: entry.error,
       };
     }
-    let verify: CommunityPluginCloudCleanupPathMetadataV1 | null = null;
     try {
-      verify = await input.transport.getFileMetadataByPath(object.path);
-    } catch {
+      const verify = await input.transport.getFileMetadataByPath(entry.object.path);
+      return verify === null
+        ? { object: entry.object, outcome: "deleted" as const }
+        : { object: entry.object, outcome: "read-back-failed" as const };
+    } catch (error) {
       // The transport returns null only for a confirmed 404 and rethrows every
       // other failure. An escaping error therefore means the path's absence
       // is unproven — reporting the row as a completed deletion would leave
       // an orphan in the cloud while claiming success.
       return {
-        status: "blocked",
-        deleted,
-        path: object.path,
-        reason: "read-back-failed",
+        object: entry.object,
+        outcome: "read-back-failed" as const,
+        error,
       };
     }
-    if (verify !== null) {
-      return {
-        status: "blocked",
-        deleted,
-        path: object.path,
-        reason: "read-back-failed",
-      };
+  }));
+  let deletedCount = 0;
+  let firstBlock: {
+    path: string;
+    reason: "delete-failed" | "read-back-failed";
+    error?: string;
+  } | null = null;
+  for (const entry of verified) {
+    if (entry.outcome === "deleted") {
+      deletedCount++;
+      settle(entry.object, "deleted");
+      continue;
     }
-    deleted++;
+    const error = "error" in entry && entry.error !== undefined
+      ? describeError(entry.error)
+      : undefined;
+    settle(entry.object, "blocked", {
+      reason: entry.outcome,
+      ...(error !== undefined ? { error } : {}),
+    });
+    firstBlock ??= {
+      path: entry.object.path,
+      reason: entry.outcome,
+      ...(error !== undefined ? { error } : {}),
+    };
   }
-  return { status: "completed", deleted };
+  if (firstBlock) {
+    return { status: "blocked", deleted: deletedCount, ...firstBlock };
+  }
+  return { status: "completed", deleted: deletedCount };
+}
+
+interface CommunityPluginCloudCleanupDiagV1 {
+  log(category: string, message: string, data?: unknown): void;
+  warn(category: string, message: string, data?: unknown): void;
+}
+
+/**
+ * Executor-facing cleanup runner: plans from the caller's fresh catalog
+ * evidence, executes the transaction, and reports the shared progress activity
+ * (phase, per-object rows, finish) without the executor owning any of these
+ * rules. The executor still supplies the provider transport (file delete uses
+ * the provider's known-file fast path).
+ */
+export async function runCommunityPluginCloudCleanupV1(input: Readonly<{
+  pluginId: string;
+  configDir: string;
+  remoteEntries: readonly RemoteFileEntry[];
+  vaultName: string;
+  transport: {
+    getFileMetadataByPath(
+      path: string,
+    ): Promise<CommunityPluginCloudCleanupPathMetadataV1 | null>;
+    deleteItem(
+      vaultName: string,
+      path: string,
+      eTag: string | undefined,
+      remoteId: string,
+    ): Promise<unknown>;
+  };
+  progressStore?: CommunityPluginCloudCleanupProgressStoreV1;
+  notifyProgress?: () => void;
+  diag?: CommunityPluginCloudCleanupDiagV1;
+}>): Promise<CommunityPluginCloudCleanupResultV1> {
+  const { pluginId, progressStore, notifyProgress } = input;
+  if (
+    progressStore
+    && progressStore.state.activityKind !== "communityPluginCleanup"
+  ) {
+    beginCommunityPluginCloudCleanupProgress(progressStore, notifyProgress);
+  }
+  try {
+    const plan = planCommunityPluginCloudCleanupV1({
+      pluginId,
+      configDir: input.configDir,
+      remoteEntries: input.remoteEntries,
+    });
+    input.diag?.log(
+      "execute",
+      "community plugin cloud cleanup planned from fresh catalog evidence",
+      {
+        schemaVersion: 1,
+        pluginId,
+        evidenceEntries: input.remoteEntries.length,
+        plannedPaths: plan.objects.map((object) => object.path),
+      },
+    );
+    if (plan.objects.length === 0) return { status: "completed", deleted: 0 };
+    const total = plan.objects.length;
+    let settled = 0;
+    const settledPaths = new Set<string>();
+    if (progressStore) {
+      progressStore.setPhase("executing");
+      progressStore.setProgress(
+        0,
+        total,
+        plan.objects[0].path,
+        SyncActionType.DeleteRemote,
+      );
+      notifyProgress?.();
+    }
+    const observer: CommunityPluginCloudCleanupObserverV1 = {
+      onSettled(event) {
+        settled++;
+        settledPaths.add(event.path);
+        if (progressStore) {
+          progressStore.completeCurrentItem();
+          progressStore.addCompletedFile({
+            path: event.path,
+            status: event.outcome === "deleted"
+              ? "delete"
+              : event.outcome === "skipped"
+                ? "skip"
+                : "error",
+            actionType: SyncActionType.DeleteRemote,
+            fileSize: event.size,
+            ...(event.outcome === "blocked" || event.outcome === "failed"
+              ? { failedAt: Date.now() }
+              : {}),
+          });
+          const nextPath = plan.objects.find((object) =>
+            !settledPaths.has(object.path)
+          )?.path ?? "";
+          progressStore.setProgress(
+            settled,
+            total,
+            nextPath,
+            SyncActionType.DeleteRemote,
+          );
+        }
+        notifyProgress?.();
+      },
+    };
+    const result = await executeCommunityPluginCloudCleanupV1({
+      plan,
+      transport: {
+        vaultName: input.vaultName,
+        getFileMetadataByPath: (path) =>
+          input.transport.getFileMetadataByPath(path),
+        deleteItem: (vaultName, path, eTag, remoteId) =>
+          input.transport.deleteItem(vaultName, path, eTag, remoteId),
+      },
+      observer,
+    });
+    if (result.status === "completed") {
+      input.diag?.log("execute", "community plugin cloud cleanup completed", {
+        schemaVersion: 1,
+        pluginId,
+        deleted: result.deleted,
+      });
+    } else {
+      input.diag?.warn(
+        "execute",
+        `community plugin cloud cleanup ${result.status}`,
+        {
+          schemaVersion: 1,
+          pluginId,
+          deleted: result.deleted,
+          reason: result.status === "blocked" ? result.reason : undefined,
+          path: result.path,
+          error: result.error,
+        },
+      );
+    }
+    return result;
+  } finally {
+    finishCommunityPluginCloudCleanupProgress(progressStore, notifyProgress);
+  }
 }
 
 function isSafePluginId(value: string): boolean {

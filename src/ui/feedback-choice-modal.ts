@@ -1,5 +1,6 @@
 /**
- * Feedback chooser opened from the settings footer's "Feedback" link.
+ * Feedback chooser opened from the sidebar toolbar or the settings footer's
+ * "Feedback" entry.
  * Shape and option rows follow the login-method chooser (same shared
  * `buildOptionButton` rows, no footer): the three rows are the exits.
  */

@@ -62,6 +62,7 @@ import {
   isAnySyncActivityRunning,
   isDeferredFileProgress,
   isPreExecutionSyncPhase,
+  isProgressResultsVisible,
   resolveRoundProgressCurrent,
   type RemoteScopeRecoveryVerificationProgress,
   type SyncProgressState,
@@ -97,6 +98,7 @@ import {
 import { formatFileSize } from "./file-comparison-modal";
 import { EmptyFolderResolutionModal } from "./empty-folder-resolution-modal";
 import { ConflictDetailModal } from "./conflict-detail-modal";
+import { resolveConflictActionPresentation } from "./conflict-detail-presentation";
 import { ConfigSyncModal } from "./config-sync-modal";
 import { openFeedbackFlow } from "./feedback-controller";
 import { MutationRecoveryResolutionModal } from "./mutation-recovery-resolution-modal";
@@ -2384,8 +2386,7 @@ export class EasySyncSyncView extends ItemView {
       && (progress.total > 0 || progress.completedFiles.length > 0)
       && resolveSyncViewProgressPanelVisibility({
         bodyMode: this.renderedBodyMode,
-        sideActionResultsVisible: progress.activityKind === "sideAction"
-          && (sideActionRunning || progress.completedFiles.length > 0),
+        sideActionResultsVisible: isProgressResultsVisible(progress, sideActionRunning),
         isRunning,
         progressTotal: progress.total,
       });
@@ -2761,8 +2762,7 @@ export class EasySyncSyncView extends ItemView {
       + pendingDeletes.length + adoptionRows.length
       + this.plugin.getLocalOnlyRows().filter((entry) =>
         !this.plugin.syncExecutor?.isSideActionQueued(entry.targetPath)).length;
-    const sideActionResultsVisible = progress.activityKind === "sideAction"
-      && (sideActionRunning || progress.completedFiles.length > 0);
+    const sideActionResultsVisible = isProgressResultsVisible(progress, sideActionRunning);
     const mutationRecovery = this.plugin.getMutationRecoveryDisplayState();
     if (!mutationRecovery) {
       this.recoveryDetailsKey = null;
@@ -7257,7 +7257,6 @@ export class EasySyncSyncView extends ItemView {
     const pathEl = summary.createSpan("easy-sync-tree-path");
     configureFilePath(details, pathEl, item.path, true);
     summary.createSpan("easy-sync-tree-chip").setText(t("syncView.fileStatus.conflict"));
-
     const body = details.createDiv("easy-sync-tree-item-body");
     body.createDiv("easy-sync-item-reason").setText(
       item.reason ? t(item.reason) : t("syncView.conflict.defaultReason"),
@@ -7286,13 +7285,13 @@ export class EasySyncSyncView extends ItemView {
         );
       }
     }
-
     const actions = body.createDiv("easy-sync-item-actions");
+    const sideActions = resolveConflictActionPresentation({ hasLocal: Boolean(item.local), hasRemote: Boolean(item.remote) });
     if (options.showKeepActions !== false) {
-      this.createActionChip(actions, t("syncView.conflict.keepLocal"), "accent", () => {
+      this.createActionChip(actions, t(sideActions.keepLocal.labelKey), sideActions.keepLocal.chipTone, () => {
         void this.runItemAction(actions, () => this.plugin.resolveConflictKeepLocal(item.path));
       });
-      this.createActionChip(actions, t("syncView.conflict.keepRemote"), "accent", () => {
+      this.createActionChip(actions, t(sideActions.keepRemote.labelKey), sideActions.keepRemote.chipTone, () => {
         void this.runItemAction(actions, () => this.plugin.resolveConflictKeepRemote(item.path));
       });
     }

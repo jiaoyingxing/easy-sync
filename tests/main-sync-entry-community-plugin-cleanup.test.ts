@@ -1407,3 +1407,129 @@ describe("round-end community-plugin adoption reconcile", () => {
     expect(join).toHaveBeenCalledWith("calendar", true);
   });
 });
+
+describe("community plugin cleanup catalog batch reuse", () => {
+  const SCOPE = {
+    accountId: "account-1",
+    driveId: "drive-1",
+    vaultFolderId: "vault-1",
+    filesRootId: "files-1",
+  };
+
+  function makeBatchPlugin() {
+    const plugin = makePlugin();
+    attachParticipationState(
+      plugin,
+      {
+        schemaVersion: 1,
+        kind: "device-community-plugin-participation",
+        scopeEnabled: true,
+        pluginsById: {
+          calendar: { pluginId: "calendar", phase: "never-participated" },
+        },
+      },
+    );
+    const state = plugin.state as never as {
+      boundAccountId?: string;
+      remoteScope?: unknown;
+    };
+    state.boundAccountId = "account-1";
+    state.remoteScope = SCOPE;
+    vi.spyOn(plugin as never, "checkAccountBinding").mockResolvedValue(true);
+    plugin.app.loadLocalStorage = vi.fn().mockReturnValue(null);
+    plugin.app.saveLocalStorage = vi.fn() as never;
+    const catalog = {
+      version: 1,
+      complete: true,
+      stale: false,
+      revision: 5,
+      observedAt: 1,
+      sourceDigest: "a".repeat(64),
+      scope: { ...SCOPE },
+      entries: [{
+        pluginId: "calendar",
+        bundleState: "complete",
+        bundleDigest: "b".repeat(64),
+        members: [{
+          path: ".obsidian/plugins/calendar/main.js",
+          remoteId: "id:main",
+          parentId: "folder",
+          size: 10,
+          mtime: 1,
+          eTag: "etag:main",
+          cTag: "ctag:main",
+          sha256Hash: null,
+          quickXorHash: null,
+        }],
+      }],
+    };
+    const refresh = vi.fn().mockResolvedValue(catalog);
+    plugin.refreshCommunityPluginRemoteCatalog = refresh;
+    plugin.syncExecutor = {
+      isRunning: false,
+      hasActivityInFlight: false,
+      runCommunityPluginCloudCleanup: vi.fn().mockResolvedValue({
+        status: "completed",
+        deleted: 1,
+      }),
+    } as never;
+    plugin.noticeCenter = {
+      show: vi.fn(),
+      clear: vi.fn(),
+      dispose: vi.fn(),
+    } as never;
+    plugin.commitCommunityPluginParticipationCommand =
+      vi.fn().mockResolvedValue(undefined) as never;
+    plugin.persistCommunityPluginAdoptionCommand =
+      vi.fn().mockResolvedValue(undefined) as never;
+    plugin.startCommunityPluginJoinNow = vi.fn() as never;
+    plugin.updateSyncPathSettings = vi.fn().mockResolvedValue(undefined) as never;
+    return { plugin, refresh };
+  }
+
+  const options = (catalogBatchId: string) => ({
+    deferJoinSyncRound: true,
+    expectedCloudBinding: {
+      boundAccountId: "account-1",
+      scope: { ...SCOPE },
+    },
+    catalogBatchId,
+  });
+
+  it("reuses one fresh catalog refresh per queue batch and refreshes again for a new batch", async () => {
+    const { plugin, refresh } = makeBatchPlugin();
+    await expect(plugin.runCommunityPluginCloudCleanup(
+      "calendar",
+      options("batch-1"),
+    )).resolves.toBe(true);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    await expect(plugin.runCommunityPluginCloudCleanup(
+      "tasks",
+      options("batch-1"),
+    )).resolves.toBe(true);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    await expect(plugin.runCommunityPluginCloudCleanup(
+      "calendar",
+      options("batch-2"),
+    )).resolves.toBe(true);
+    expect(refresh).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps refreshing per request without a batch id and leaves the shared progress finished", async () => {
+    const { plugin, refresh } = makeBatchPlugin();
+    const plain = {
+      deferJoinSyncRound: true,
+      expectedCloudBinding: {
+        boundAccountId: "account-1",
+        scope: { ...SCOPE },
+      },
+    };
+    await expect(plugin.runCommunityPluginCloudCleanup("calendar", plain))
+      .resolves.toBe(true);
+    await expect(plugin.runCommunityPluginCloudCleanup("calendar", plain))
+      .resolves.toBe(true);
+    expect(refresh).toHaveBeenCalledTimes(2);
+    expect(plugin.progressStore.state.activityKind).toBe("communityPluginCleanup");
+    expect(plugin.progressStore.state.phase).toBe("done");
+  });
+});

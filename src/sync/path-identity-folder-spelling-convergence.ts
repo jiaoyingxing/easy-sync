@@ -15,7 +15,7 @@ import type { LocalFileEntry, LocalFolderEntry } from "./types";
 
 /** One path-identity folder whose anchored path spelling disappeared because
  *  both sides already use the same new spelling. */
-export interface PathIdentityFolderSpellingConvergenceV2 {
+interface PathIdentityFolderSpellingConvergenceV2 {
   readonly anchorId: string;
   readonly oldRoot: string;
   readonly newRoot: string;
@@ -145,10 +145,11 @@ export function derivePathIdentityFolderSpellingConvergencesV2(
  * local side. Any mismatch rejects the whole rebind. No remote node is added,
  * removed or rewritten.
  */
-export function applyPathIdentityFolderSpellingConvergenceV2(
+function applyPathIdentityFolderSpellingConvergenceV2(
   envelope: SyncStateEnvelopeV2,
   reviewed: Readonly<PathIdentityFolderSpellingConvergenceV2>,
   confirmedAt: number,
+  nextCommitSeq = envelope.meta.commitSeq + 1,
 ): PathIdentityFolderSpellingConvergenceResultV2 {
   const reject = (
     reason: Extract<
@@ -172,7 +173,6 @@ export function applyPathIdentityFolderSpellingConvergenceV2(
     || rootAtPath.node.parentId !== current.parentRemoteId
   ) return reject("source-changed");
 
-  const nextCommitSeq = envelope.meta.commitSeq + 1;
   const nextFolderAnchors: Record<string, FolderAnchorV2> = {
     ...envelope.folderAnchors.byAnchorId,
   };
@@ -262,6 +262,37 @@ export function applyPathIdentityFolderSpellingConvergenceV2(
     convergedFileAnchors,
     envelope: next,
   };
+}
+
+/** Apply every reviewed path-identity re-claim in order; any rejection voids
+ *  the whole batch so a later root never commits alone. All reviews belong to
+ *  one state commit, so every rebind confirms the same next commit sequence. */
+export function applyPathIdentityFolderSpellingReviewsV2(
+  envelope: SyncStateEnvelopeV2,
+  reviews: readonly PathIdentityFolderSpellingConvergenceV2[],
+  confirmedAt: number,
+): {
+  envelope: SyncStateEnvelopeV2;
+  folderAnchors: number;
+  fileAnchors: number;
+} | null {
+  let current = envelope;
+  let folderAnchors = 0;
+  let fileAnchors = 0;
+  const nextCommitSeq = envelope.meta.commitSeq + 1;
+  for (const review of reviews) {
+    const applied = applyPathIdentityFolderSpellingConvergenceV2(
+      current,
+      review,
+      confirmedAt,
+      nextCommitSeq,
+    );
+    if (applied.status !== "accepted") return null;
+    current = applied.envelope;
+    folderAnchors += applied.convergedFolderAnchors;
+    fileAnchors += applied.convergedFileAnchors;
+  }
+  return { envelope: current, folderAnchors, fileAnchors };
 }
 
 function subtreeShapeMatches(

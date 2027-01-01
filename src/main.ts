@@ -377,12 +377,16 @@ import {
   planCommunityPluginLocalReconciliation,
 } from "./sync/community-plugin-local-reconciliation";
 import {
-  COMMUNITY_PLUGIN_CLOUD_CLEANUP_MARKER_KEY,
+  beginCommunityPluginCloudCleanupProgress,
+  finishCommunityPluginCloudCleanupProgress,
   isCommunityPluginCloudCleanupBindingCurrentV1,
   isCommunityPluginCloudCleanupBlockedPhaseV1,
-  normalizeCommunityPluginCloudCleanupMarkersV1,
   planCommunityPluginCloudCleanupIndexReappearanceV1,
-  planCommunityPluginCloudCleanupMarkerSweepV1,
+  readCommunityPluginCloudCleanupMarkersV1,
+  resolveCommunityPluginCloudCleanupCatalogV1,
+  sweepCommunityPluginCloudCleanupMarkersV1,
+  writeCommunityPluginCloudCleanupMarkersV1,
+  type CommunityPluginCloudCleanupCatalogBatchV1,
   type CommunityPluginCloudCleanupOptionsV1,
 } from "./sync/community-plugin-cloud-cleanup-v1";
 import { StartupPerformanceTracker } from "./startup-performance";
@@ -1309,6 +1313,13 @@ export default class EasySyncPlugin extends Plugin {
    *  only; the persisted catalog keeps its own `lastRefreshFailedAt`). */
   private communityPluginCatalogRefreshConsecutiveFailures = 0;
   private communityPluginCatalogLastRefreshFailureAt = 0;
+  /** When the last delta-fresh full enumeration completed; a queue batch may
+   *  seed from it only inside the bounded freshness window. */
+  private communityPluginCatalogLastFreshEnumerationAt = 0;
+  /** Manager queue batch's fresh catalog snapshot (first item refreshes; the
+   *  rest of that queue drain reuses it while per-object path checks run). */
+  private communityPluginCleanupCatalogBatch:
+    CommunityPluginCloudCleanupCatalogBatchV1 | null = null;
 
   /** Set to true after state.load() completes. Public so settings-tab
    *  can guard the "Reset" button with it. */
@@ -1744,6 +1755,7 @@ export default class EasySyncPlugin extends Plugin {
         this.updateStatusBar();
         // 侧栏动作的字节进度也按每块触发：同样只走轻量数字补丁。
         this.syncView?.renderProgress();
+        this.syncPanelController.handleCommunityPluginCloudCleanupProgress();
         // Same visible-page/1s gate as the status-bar path: this callback
         // fires per transport chunk, and a hidden settings page must not be
         // rebuilt for each one.
@@ -4798,13 +4810,15 @@ export default class EasySyncPlugin extends Plugin {
   private shouldSuppressSyncNotice(): boolean {
     const leftSidebar = this.app.workspace.leftSplit;
     if (!leftSidebar) return false;
+    const activeDoc = typeof activeDocument !== "undefined" ? activeDocument : null;
     const easySyncViewVisibleInLeftSidebar = this.app.workspace
       .getLeavesOfType(SYNC_VIEW_TYPE)
       .some((leaf) => {
         const parent = leaf.parent;
         const belongsToLeftSidebar = parent === leftSidebar
           || parent.parent === leftSidebar;
-        return belongsToLeftSidebar && leaf.view.containerEl.isShown();
+        return belongsToLeftSidebar && leaf.view.containerEl.isShown()
+          && (activeDoc === null || leaf.view.containerEl.ownerDocument === activeDoc);
       });
     return shouldSuppressSyncNoticeForVisibleSidebar({
       leftSidebarCollapsed: leftSidebar.collapsed,
@@ -4822,6 +4836,7 @@ export default class EasySyncPlugin extends Plugin {
       return;
     }
     if (this.syncExecutor?.isRunning) this.renderSyncNoticeProgress();
+    else this.syncPanelController.handleCommunityPluginCloudCleanupProgress();
   }
 
   private beginSyncNotice(): void {
@@ -8929,6 +8944,11 @@ export default class EasySyncPlugin extends Plugin {
       return showBusy();
     }
     let cleanupCompleted = false;
+    const notifyProgress = (): void => {
+      this.updateStatusBar();
+      this.syncView?.renderProgress();
+      this.syncPanelController.handleCommunityPluginCloudCleanupProgress();
+    };
     try {
       if (options.expectedCloudBinding !== undefined && (
         !isCommunityPluginCloudCleanupBindingCurrentV1(options.expectedCloudBinding, state.boundAccountId, state.remoteScope)
@@ -8942,9 +8962,19 @@ export default class EasySyncPlugin extends Plugin {
       if (isCommunityPluginCloudCleanupBlockedPhaseV1(expectedPhase)) {
         return false;
       }
+      beginCommunityPluginCloudCleanupProgress(this.progressStore, notifyProgress);
       let evidenceEntries: RemoteFileEntry[];
       try {
-        const catalog = await this.refreshCommunityPluginRemoteCatalog();
+        const resolved = await resolveCommunityPluginCloudCleanupCatalogV1({
+          cached: this.communityPluginCleanupCatalogBatch,
+          batchId: options.catalogBatchId,
+          scope: state.remoteScope,
+          refresh: () => this.refreshCommunityPluginRemoteCatalog(),
+          recentCatalog: this.getCurrentRemoteCommunityPluginCatalog(),
+          recentCatalogRefreshedAt: this.communityPluginCatalogLastFreshEnumerationAt,
+        });
+        this.communityPluginCleanupCatalogBatch = resolved.batch;
+        const catalog = resolved.catalog;
         if (!catalog || catalog.stale) {
           throw new Error("no trusted remote catalog evidence for cloud cleanup");
         }
@@ -8955,6 +8985,7 @@ export default class EasySyncPlugin extends Plugin {
           ? remoteCommunityPluginCatalogEntryEntries(entry)
           : [];
       } catch (error) {
+        finishCommunityPluginCloudCleanupProgress(this.progressStore, notifyProgress);
         this.diag?.warn(
           "state",
           "community plugin cloud cleanup stopped before planning: no fresh catalog evidence",
@@ -9001,6 +9032,7 @@ export default class EasySyncPlugin extends Plugin {
         { entries: evidenceEntries },
       );
       if (result.status === "failed") {
+        finishCommunityPluginCloudCleanupProgress(this.progressStore, notifyProgress);
         this.noticeCenter.show({
           key: `cloud-cleanup:failed:${pluginId}`,
           message: this.i18n.t("notice.communityPlugins.cloudCleanupFailed", {
@@ -9012,6 +9044,7 @@ export default class EasySyncPlugin extends Plugin {
         return false;
       }
       if (result.status === "blocked") {
+        finishCommunityPluginCloudCleanupProgress(this.progressStore, notifyProgress);
         this.noticeCenter.show({
           key: `cloud-cleanup:blocked:${pluginId}`,
           message: this.i18n.t("notice.communityPlugins.cloudCleanupBlocked", {
@@ -9022,9 +9055,9 @@ export default class EasySyncPlugin extends Plugin {
         });
         return false;
       }
-      const markers = this.readCommunityPluginCloudCleanupMarkers();
+      const markers = readCommunityPluginCloudCleanupMarkersV1(this.app);
       markers.push({ pluginId, cleanedAt: Date.now() });
-      this.writeCommunityPluginCloudCleanupMarkers(markers);
+      writeCommunityPluginCloudCleanupMarkersV1(this.app, markers);
       // 下面的后处理仍在清理锁内：如果先放锁，刚并发提交的 request-join
       // 会被这里旧的 confirm-excluded 覆盖，用户的重加入意图静默丢失。
       try {
@@ -9073,6 +9106,7 @@ export default class EasySyncPlugin extends Plugin {
         );
       }
       cleanupCompleted = true;
+      finishCommunityPluginCloudCleanupProgress(this.progressStore, notifyProgress);
       this.noticeCenter.show({
         key: `cloud-cleanup:done:${pluginId}`,
         message: this.i18n.t("notice.communityPlugins.cloudCleanupDone", {
@@ -9083,6 +9117,8 @@ export default class EasySyncPlugin extends Plugin {
       });
       return true;
     } finally {
+      finishCommunityPluginCloudCleanupProgress(this.progressStore, notifyProgress);
+      this.communityPluginCatalogLastFreshEnumerationAt = 0;
       this.releaseOpLock();
       // 清理成功即触发一轮同步（2026-09-16 用户拍板）：云端删除由清理事务直接
       // 完成，但本机索引消费删除墓碑、基线收敛不应等下一个间隔轮。走现役一次
@@ -9115,24 +9151,6 @@ export default class EasySyncPlugin extends Plugin {
     }, undefined, options);
   }
 
-  private readCommunityPluginCloudCleanupMarkers():
-    { pluginId: string; cleanedAt: number }[] {
-    if (typeof this.app.loadLocalStorage !== "function") return [];
-    const raw: unknown = this.app.loadLocalStorage(
-      COMMUNITY_PLUGIN_CLOUD_CLEANUP_MARKER_KEY,
-    );
-    if (!Array.isArray(raw)) return [];
-    return normalizeCommunityPluginCloudCleanupMarkersV1(
-      raw.filter((
-        entry,
-      ): entry is { pluginId: string; cleanedAt: number } =>
-        isRecord(entry)
-        && typeof entry.pluginId === "string"
-        && typeof entry.cleanedAt === "number"
-      ),
-    );
-  }
-
   /**
    * Read-only view of persisted cloud-cleanup markers for the settings UI:
    * rows of cleaned plugins stay hidden until the sweep drops the marker
@@ -9141,47 +9159,23 @@ export default class EasySyncPlugin extends Plugin {
    */
   getCommunityPluginCloudCleanupMarkers():
     readonly { pluginId: string; cleanedAt: number }[] {
-    return this.readCommunityPluginCloudCleanupMarkers();
+    return readCommunityPluginCloudCleanupMarkersV1(this.app);
   }
 
-  private writeCommunityPluginCloudCleanupMarkers(
-    markers: readonly { pluginId: string; cleanedAt: number }[],
-  ): void {
-    if (typeof this.app.saveLocalStorage !== "function") return;
-    this.app.saveLocalStorage(
-      COMMUNITY_PLUGIN_CLOUD_CLEANUP_MARKER_KEY,
-      normalizeCommunityPluginCloudCleanupMarkersV1(markers),
-    );
-  }
-
-  /**
-   * Silent reappearance sweep against explicit reappearance evidence. The
-   * evidence contract differs per caller: the manager-open delta-fresh
-   * refresh passes every complete entry (a fresh enumeration IS current
-   * server truth); the round-end path passes only entries whose bundle
-   * facts postdate the cleanup (see
-   * `planCommunityPluginCloudCleanupIndexReappearanceV1`). Dropping the
-   * cleanup marker here un-hides the row so the user can re-join; no
-   * dedicated notice is shown (2026-09-09 用户拍板：重现即展示, 无需为重现
-   * 专门提示).
-   */
   private sweepCommunityPluginCloudCleanupMarkers(
     reappearedPluginIds: readonly string[],
   ): void {
-    const markers = this.readCommunityPluginCloudCleanupMarkers();
-    if (markers.length === 0) return;
-    const sweep = planCommunityPluginCloudCleanupMarkerSweepV1({
-      markers,
+    const dropped = sweepCommunityPluginCloudCleanupMarkersV1(
+      this.app,
       reappearedPluginIds,
-    });
-    if (sweep.resurrectedPluginIds.length === 0) return;
-    this.writeCommunityPluginCloudCleanupMarkers(sweep.remaining);
+    );
+    if (dropped.length === 0) return;
     this.diag?.log(
       "state",
       "community plugin cleanup markers dropped on bundle reappearance evidence",
       {
         schemaVersion: 1,
-        pluginIds: sweep.resurrectedPluginIds,
+        pluginIds: dropped,
       },
     );
   }
@@ -10521,12 +10515,12 @@ export default class EasySyncPlugin extends Plugin {
    *  plugin on this device. */
   private clearCommunityPluginCloudCleanupMarker(pluginId: string): void {
     try {
-      const markers = this.readCommunityPluginCloudCleanupMarkers();
+      const markers = readCommunityPluginCloudCleanupMarkersV1(this.app);
       const remaining = markers.filter((marker) =>
         marker.pluginId !== pluginId
       );
       if (remaining.length !== markers.length) {
-        this.writeCommunityPluginCloudCleanupMarkers(remaining);
+        writeCommunityPluginCloudCleanupMarkersV1(this.app, remaining);
       }
     } catch (error) {
       this.diag.warn(
@@ -11184,6 +11178,7 @@ export default class EasySyncPlugin extends Plugin {
     await state.setRemoteCommunityPluginCatalog(catalog);
     this.communityPluginCatalogRefreshConsecutiveFailures = 0;
     this.communityPluginCatalogLastRefreshFailureAt = 0;
+    this.communityPluginCatalogLastFreshEnumerationAt = Date.now();
     // Fresh enumeration: every complete entry is current server truth,
     // so all of them count as reappearance evidence for the sweep.
     this.sweepCommunityPluginCloudCleanupMarkers(
@@ -11295,7 +11290,7 @@ export default class EasySyncPlugin extends Plugin {
     this.sweepCommunityPluginCloudCleanupMarkers(
       planCommunityPluginCloudCleanupIndexReappearanceV1({
         entries: next.entries,
-        markers: this.readCommunityPluginCloudCleanupMarkers(),
+        markers: readCommunityPluginCloudCleanupMarkersV1(this.app),
       }),
     );
     // Sidebar adoption memory (slice 2): reconcile this device's pending
@@ -11370,7 +11365,7 @@ export default class EasySyncPlugin extends Plugin {
         platformFacts,
         localBundleFacts,
         cleanupMarkerPluginIds:
-          this.readCommunityPluginCloudCleanupMarkers().map((marker) =>
+          readCommunityPluginCloudCleanupMarkersV1(this.app).map((marker) =>
             marker.pluginId
           ),
         isMobile: this.platformFacts.isMobileApp,

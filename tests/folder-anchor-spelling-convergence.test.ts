@@ -1191,3 +1191,158 @@ describe("moved-parent folder anchor convergence round (OneDrive)", () => {
       .toEqual(["file-a", "folder-books", "folder-new-parent"]);
   }, 120_000);
 });
+
+async function setupTwoMovedParentHarness() {
+  const oldParentA = "初稿";
+  const oldChildA = `${oldParentA}/202612`;
+  const oldParentB = "扩展稿";
+  const oldChildB = `${oldParentB}/202612`;
+  const newParent = "202612";
+  const newChildA = `${newParent}/初稿`;
+  const newChildB = `${newParent}/扩展稿`;
+  const hashB = "b".repeat(64);
+  const harness = makeHarness({
+    base: [
+      { path: `${oldChildA}/a.md`, hash: hashA, size, eTag: "etag-old-a" },
+      { path: `${oldChildB}/b.md`, hash: hashB, size, eTag: "etag-old-b" },
+    ],
+    local: [
+      { path: `${oldChildA}/a.md`, hash: hashA, size, mtime: 1, binary: false },
+      { path: `${oldChildB}/b.md`, hash: hashB, size, mtime: 1, binary: false },
+    ],
+    localFolders: [
+      { path: oldParentA },
+      { path: oldChildA },
+      { path: oldParentB },
+      { path: oldChildB },
+    ],
+    remoteItems: [
+      remoteFolderItem("folder-old-parent-a", oldParentA, scope.filesRootId),
+      remoteFolderItem("folder-child-a", "202612", "folder-old-parent-a"),
+      remoteFileItem("file-a", "a.md", "folder-child-a"),
+      remoteFolderItem("folder-old-parent-b", oldParentB, scope.filesRootId),
+      remoteFolderItem("folder-child-b", "202612", "folder-old-parent-b"),
+      {
+        ...remoteFileItem("file-b", "b.md", "folder-child-b"),
+        file: { hashes: { sha256Hash: hashB } },
+      },
+    ],
+    initialFiles: {
+      [`${oldChildA}/a.md`]: "0123456789",
+      [`${oldChildB}/b.md`]: "abcdefghij",
+    },
+    remoteFileContents: {
+      [`${oldChildA}/a.md`]: "0123456789",
+      [`${oldChildB}/b.md`]: "abcdefghij",
+    },
+  });
+  await harness.state.load();
+  expect((await harness.executor.run("manual", {}, false, undefined, {
+    activateV2State: true,
+  })).success).toBe(true);
+
+  harness.files.delete(`${oldChildA}/a.md`);
+  harness.files.delete(`${oldChildB}/b.md`);
+  harness.localEntryState.length = 0;
+  harness.localFolderPaths.clear();
+  harness.localFolderPaths.add(newParent);
+  harness.localFolderPaths.add(newChildA);
+  harness.localFolderPaths.add(newChildB);
+  harness.localEntryState.push(
+    { path: `${newChildA}/a.md`, hash: hashA, size, mtime: 1, binary: false },
+    { path: `${newChildB}/b.md`, hash: hashB, size, mtime: 1, binary: false },
+  );
+  harness.files.set(`${newChildA}/a.md`, "0123456789");
+  harness.files.set(`${newChildB}/b.md`, "abcdefghij");
+  harness.remoteItemState.length = 0;
+  harness.remoteItemState.push(
+    remoteFolderItem("folder-new-parent", newParent, scope.filesRootId),
+    remoteFolderItem("folder-child-a", "初稿", "folder-new-parent"),
+    remoteFileItem("file-a", "a.md", "folder-child-a"),
+    remoteFolderItem("folder-child-b", "扩展稿", "folder-new-parent"),
+    {
+      ...remoteFileItem("file-b", "b.md", "folder-child-b"),
+      file: { hashes: { sha256Hash: hashB } },
+    },
+  );
+  await harness.state.setRemoteState(
+    [
+      {
+        path: `${newChildA}/a.md`,
+        driveId: "file-a",
+        parentId: "folder-child-a",
+        size,
+        mtime: 1,
+        eTag: "etag-new-a",
+        cTag: "ctag-new-a",
+        sha256Hash: hashA,
+      },
+      {
+        path: `${newChildB}/b.md`,
+        driveId: "file-b",
+        parentId: "folder-child-b",
+        size,
+        mtime: 1,
+        eTag: "etag-new-b",
+        cTag: "ctag-new-b",
+        sha256Hash: hashB,
+      },
+    ],
+    "https://graph.example/delta-current",
+    harness.state.getCommittedV2Envelope()!.scope,
+    [
+      {
+        path: newParent,
+        driveId: "folder-new-parent",
+        parentId: scope.filesRootId,
+        name: newParent,
+        eTag: "etag-folder-new-parent",
+        cTag: "ctag-folder-new-parent",
+      },
+      {
+        path: newChildA,
+        driveId: "folder-child-a",
+        parentId: "folder-new-parent",
+        name: "初稿",
+        eTag: "etag-folder-child-a",
+        cTag: "ctag-folder-child-a",
+      },
+      {
+        path: newChildB,
+        driveId: "folder-child-b",
+        parentId: "folder-new-parent",
+        name: "扩展稿",
+        eTag: "etag-folder-child-b",
+        cTag: "ctag-folder-child-b",
+      },
+    ],
+  );
+  return harness;
+}
+
+describe("moved-parent folder anchor convergence round with sibling roots", () => {
+  it("rebinds two sibling roots in one commit", async () => {
+    const harness = await setupTwoMovedParentHarness();
+    const round = await harness.executor.run("manual");
+    expect(round).toMatchObject({
+      success: true,
+      uploaded: 0,
+      downloaded: 0,
+      deleted: 0,
+      foldersMoved: 0,
+      foldersDeleted: 0,
+      deferred: 0,
+      conflicts: 0,
+      errors: 0,
+    });
+    const envelope = harness.state.getCommittedV2Envelope()!;
+    expect(envelope.folderAnchors!.byAnchorId["folder:folder-child-a"])
+      .toMatchObject({ lastPath: "202612/初稿", parentRemoteId: "folder-new-parent" });
+    expect(envelope.folderAnchors!.byAnchorId["folder:folder-child-b"])
+      .toMatchObject({ lastPath: "202612/扩展稿", parentRemoteId: "folder-new-parent" });
+    expect(envelope.folderAnchors!.byAnchorId["folder:folder-old-parent-a"])
+      .toBeUndefined();
+    expect(envelope.folderAnchors!.byAnchorId["folder:folder-old-parent-b"])
+      .toBeUndefined();
+  }, 120_000);
+});

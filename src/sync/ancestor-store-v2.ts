@@ -19,6 +19,11 @@ export interface AncestorStoreV2Paths {
 /**
  * SHA-256 content-addressed, strict UTF-8 ancestor storage.
  *
+ * A leading UTF-8 BOM is valid UTF-8 and is preserved as part of the bytes:
+ * Obsidian keeps the BOM when it rewrites a note's line endings, so rejecting
+ * it here would leave BOM notes without an ancestor baseline for one-way
+ * line-ending equivalence. Other non-canonical byte sequences stay rejected.
+ *
  * The content-addressed object files are the only authority: `getText` and
  * `has` verify the exact bytes, and `sweep` lists the object directory. The
  * retired `ancestor-manifest-v2` inventory is no longer written or read; old
@@ -31,7 +36,7 @@ export class AncestorStoreV2 {
   ) {}
 
   async putText(content: string | ArrayBuffer): Promise<string | null> {
-    const bytes = toStrictUtf8Bytes(content);
+    const bytes = toAncestorUtf8Bytes(content);
     if (!bytes || bytes.byteLength > MAX_ANCESTOR_BYTES) return null;
     const hash = await sha256Hex(bytes);
     const target = this.pathFor(hash);
@@ -44,7 +49,7 @@ export class AncestorStoreV2 {
     const next = `${this.paths.directory}/.${hash}.next`;
     await this.removeIfExists(next);
     try {
-      await this.adapter.write(next, new TextDecoder().decode(bytes));
+      await this.adapter.write(next, decodeAncestorUtf8(bytes));
     } catch (error) {
       // Adapter writes can complete durably before the platform reports a
       // failure. Continue only when the exact staged bytes can be proven.
@@ -136,6 +141,29 @@ export class AncestorStoreV2 {
   private async removeIfExists(path: string): Promise<void> {
     if (await this.adapter.exists(path)) await this.adapter.remove(path);
   }
+}
+
+/**
+ * Ancestor storage bytes: canonical UTF-8 including an optional leading BOM,
+ * or null when the bytes are not valid canonical UTF-8. Unlike
+ * `toStrictUtf8Bytes`, this preserves a BOM so the stored object's SHA-256
+ * still matches the caller's base hash.
+ */
+function toAncestorUtf8Bytes(content: string | ArrayBuffer): ArrayBuffer | null {
+  if (typeof content === "string") return new TextEncoder().encode(content).buffer;
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(content);
+    const encoded = new TextEncoder().encode(text).buffer;
+    if (!sameBytes(content, encoded)) return null;
+    return encoded;
+  } catch {
+    return null;
+  }
+}
+
+/** Decode verified ancestor bytes while retaining a leading BOM character. */
+function decodeAncestorUtf8(bytes: ArrayBuffer): string {
+  return new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
 }
 
 /** Canonical strict-UTF-8 bytes, or null when the bytes are not canonical UTF-8. */

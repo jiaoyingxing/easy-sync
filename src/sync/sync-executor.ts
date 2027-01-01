@@ -452,6 +452,7 @@ import {
   type AutomaticHandlingPolicy,
 } from "./automatic-handling-policy";
 import { localOnlyCopyPathV1 } from "./local-only-copies";
+import { decodeUtf8, resolveLineEndingEquivalentPaths } from "./line-ending-equivalence";
 import type { RetainedEmptyCollectionV1 } from "./retained-empty-collections";
 import type { PendingPathIdentityFolderMoveV1 } from "./pending-path-identity-folder-moves";
 import { markPlanDeferredByRecovery, pathIdentityFolderMoveContinuationKeys, retireStalledPathIdentityFolderMoveContinuations } from "./path-identity-folder-move-auto-finalize";
@@ -502,8 +503,7 @@ import {
 import { mergeCommunityPluginManifestObservations } from "./community-plugin-display-facts";
 import { isIndexedDbConnectionLostMessage, presentKnownError, webDavFailureReasonKey } from "../i18n/error-presentation";
 import {
-  executeCommunityPluginCloudCleanupV1,
-  planCommunityPluginCloudCleanupV1,
+  runCommunityPluginCloudCleanupV1,
   type CommunityPluginCloudCleanupResultV1,
 } from "./community-plugin-cloud-cleanup-v1";
 import {
@@ -515,6 +515,7 @@ import {
 import {
   CommunityPluginBundleDowngradeError,
   DownloadRemoteVersionChangedError,
+  describeThrownValue,
   IncrementalRemoteHierarchyError,
   bundleMemberOf,
   failedUploadObservationRetryDelayMs,
@@ -772,33 +773,6 @@ export function projectSyncRunPhaseSummaryCounts(
     skippedLarge: result.skippedLarge,
     skippedIgnored: result.skippedIgnored,
   };
-}
-
-/** Strict UTF-8 decode; null when the bytes are not valid text. */
-function decodeUtf8(content: ArrayBuffer): string | null {
-  try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(content);
-  } catch {
-    return null;
-  }
-}
-
-/** Stable, human-readable text for values stored in error slots.
- *  Preserves primitive formatting exactly and JSON-serializes objects. */
-function describeThrownValue(value: unknown): string {
-  if (typeof value === "string") return value;
-  if (
-    typeof value === "number"
-    || typeof value === "boolean"
-    || typeof value === "bigint"
-  ) return String(value);
-  try {
-    const serialized = JSON.stringify(value);
-    if (serialized !== undefined) return serialized;
-  } catch {
-    // circular or otherwise unserializable — fall through
-  }
-  return Object.prototype.toString.call(value);
 }
 
 /**
@@ -9129,12 +9103,10 @@ export class SyncExecutor {
 
   /**
    * Dedicated cloud cleanup transaction for a community plugin this device
-   * has exited. Plans ONLY from the caller's fresh catalog evidence — the
-   * committed snapshot's identities can be stale, and planning from them
-   * once produced a silent no-op "success" (2026-09-15: identities checked
-   * by id alone, deleted=0 reported as completed). Never touches ordinary
-   * sync planning or the generic delete paths (Q3: the dedicated cleanup口子
-   * is the only consumer).
+   * has exited. The main-side orchestrator owns the participation/binding
+   * gates and fresh catalog evidence; this method forwards the provider
+   * transport (known-file delete fast path) and the shared progress store to
+   * the cleanup runner.
    */
   async runCommunityPluginCloudCleanup(
     pluginId: string,
@@ -9144,28 +9116,12 @@ export class SyncExecutor {
     if (!scope) {
       return { status: "failed", deleted: 0, error: "no active sync scope" };
     }
-    const plan = planCommunityPluginCloudCleanupV1({
+    return await runCommunityPluginCloudCleanupV1({
       pluginId,
       configDir: getConfigDir(this.scanner.vault),
       remoteEntries: evidence.entries,
-    });
-    this.diag?.log(
-      "execute",
-      "community plugin cloud cleanup planned from fresh catalog evidence",
-      {
-        schemaVersion: 1,
-        pluginId,
-        evidenceEntries: evidence.entries.length,
-        plannedPaths: plan.objects.map((object) => object.path),
-      },
-    );
-    if (plan.objects.length === 0) {
-      return { status: "completed", deleted: 0 };
-    }
-    const result = await executeCommunityPluginCloudCleanupV1({
-      plan,
+      vaultName: this.vaultName,
       transport: {
-        vaultName: this.vaultName,
         getFileMetadataByPath: async (path) => {
           const metadata = await this.provider.getFileMetadata(
             this.vaultName,
@@ -9176,30 +9132,12 @@ export class SyncExecutor {
             : null;
         },
         deleteItem: (vaultName, path, eTag, driveId) =>
-          this.provider.deleteItem(vaultName, path, eTag, driveId),
+          this.provider.deleteItem(vaultName, path, eTag, driveId, "file"),
       },
+      progressStore: this.progressStore,
+      notifyProgress: this.onProgressUpdate,
+      diag: this.diag,
     });
-    if (result.status === "completed") {
-      this.diag?.log("execute", "community plugin cloud cleanup completed", {
-        schemaVersion: 1,
-        pluginId,
-        deleted: result.deleted,
-      });
-    } else {
-      this.diag?.warn(
-        "execute",
-        `community plugin cloud cleanup ${result.status}`,
-        {
-          schemaVersion: 1,
-          pluginId,
-          deleted: result.deleted,
-          reason: result.status === "blocked" ? result.reason : undefined,
-          path: result.path,
-          error: result.error,
-        },
-      );
-    }
-    return result;
   }
 
   private async detectCompletedCommunityPluginRestores(
@@ -13448,6 +13386,7 @@ export class SyncExecutor {
         syncDirection: this.syncDirection,
         pathIdentityRemoteDeletesNeedConfirmation: this.providerUsesPathIdentity(),
         baselineReconstructionIncomplete: false,
+        resolveLineEndingEquivalentPaths: (items) => this.lineEndingEquivalentPaths(items),
         pendingContentComparisons:
           [...reconstructionComparisons.values()].map((item) => ({
             path: item.path,
@@ -14037,6 +13976,18 @@ export class SyncExecutor {
     return { terminated: null };
   }
 
+  /** 单向计划挂点：找出仅换行风格不同于基线的文本路径，交给 finalize 免留副本。 */
+  private async lineEndingEquivalentPaths(
+    items: readonly SyncPlanItem[],
+  ): Promise<ReadonlySet<string>> {
+    if (this.syncDirection !== "one-way") return new Set();
+    return resolveLineEndingEquivalentPaths(items, {
+      baseEntries: this.state.baseSnapshot ?? [],
+      getBaseContent: (path) => this.state.getBaseContent(path),
+      readLocalBytes: (path) => this.scanner.vault.adapter.readBinary(path),
+    });
+  }
+
   /** Canonical content verification and candidate rebinding of
    *  runStep15FinalizeCanonicalContent — moved verbatim; the rebound
    *  canonical state returns to the caller in the outcome. */
@@ -14074,6 +14025,7 @@ export class SyncExecutor {
         syncDirection: this.syncDirection,
         pathIdentityRemoteDeletesNeedConfirmation: this.providerUsesPathIdentity(),
         baselineReconstructionIncomplete,
+        resolveLineEndingEquivalentPaths: (items) => this.lineEndingEquivalentPaths(items),
         pendingContentComparisons: this.state.pendingConflicts.map(
           (item) => ({
             path: item.path,
@@ -14782,6 +14734,7 @@ export class SyncExecutor {
         syncDirection: this.syncDirection,
         pathIdentityRemoteDeletesNeedConfirmation: this.providerUsesPathIdentity(),
         baselineReconstructionIncomplete: false,
+        resolveLineEndingEquivalentPaths: (items) => this.lineEndingEquivalentPaths(items),
         pendingContentComparisons: this.state.pendingConflicts.map(
           (item) => ({
             path: item.path,
@@ -15200,6 +15153,7 @@ export class SyncExecutor {
         syncDirection: this.syncDirection,
         pathIdentityRemoteDeletesNeedConfirmation: this.providerUsesPathIdentity(),
         baselineReconstructionIncomplete: false,
+        resolveLineEndingEquivalentPaths: (items) => this.lineEndingEquivalentPaths(items),
         pendingContentComparisons: this.state.pendingConflicts.map(
           (item) => ({
             path: item.path,
@@ -27417,22 +27371,22 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
           // hash. If the local file still matches it and the remote path is
           // still absent, the local delete provably never ran; abandoning the
           // intent is zero-write and lets ordinary planning re-decide.
-          if (
-            localStillExpected
-            && intent.expectedLocal.exists
-            && !intent.expectedRemote.exists
-            && remoteStillExpected
-          ) {
+          if (localStillExpected && intent.expectedLocal.exists
+            && !intent.expectedRemote.exists && remoteStillExpected) {
             this.diag?.warn(
               "execute",
               `deleteLocal settled as not applied — ${intent.path}`,
             );
             return "not-applied";
           }
-          return null;
+          // Local already erased before the receipt could commit: fall through
+          // to the ordinary deleteLocal checkpoint below.
+          if (!intent.expectedLocal.exists || intent.expectedRemote.exists
+            || !remoteStillExpected || local.status !== "missing") return null;
+        } else {
+          if (await this.provider.getDriveItemMetadataById(remoteId) !== null) return null;
+          if (localStillExpected) return "not-applied";
         }
-        if (await this.provider.getDriveItemMetadataById(remoteId) !== null) return null;
-        if (localStillExpected) return "not-applied";
       }
     }
     if (intent.action === "download" && localStillExpected) {
@@ -27599,6 +27553,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       if (local.status !== "missing") return null;
       checkpoint.baseRemovals.push(intent.path);
       checkpoint.pendingDeleteRemovals.push(intent.path);
+      checkpoint.pendingConflictRemovals.push(intent.path);
       return checkpoint;
     }
     if (intent.action !== "renameRemote") {
@@ -30098,6 +30053,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       syncDirection: this.syncDirection,
       pathIdentityRemoteDeletesNeedConfirmation: this.providerUsesPathIdentity(),
       baselineReconstructionIncomplete: false,
+      resolveLineEndingEquivalentPaths: (items) => this.lineEndingEquivalentPaths(items),
       pendingContentComparisons: [],
       resolveRemoteContentHash: async (item, progress) => {
         const remote = item.remote!;
@@ -33601,6 +33557,7 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
       syncDirection: this.syncDirection,
       pathIdentityRemoteDeletesNeedConfirmation: this.providerUsesPathIdentity(),
       baselineReconstructionIncomplete: false,
+      resolveLineEndingEquivalentPaths: (items) => this.lineEndingEquivalentPaths(items),
       pendingContentComparisons: [],
       resolveRemoteContentHash: async (item, progress) => {
         const remote = item.remote!;
@@ -38123,7 +38080,6 @@ error: e, result, operationEpoch, recoveryRecordsAtStart: round.facts.recoveryRe
             });
             const checkpoint = emptyMutationCheckpoint();
             checkpoint.baseRemovals.push(path);
-            checkpoint.remoteDeletes.push(path);
             checkpoint.pendingConflictRemovals.push(path);
             return checkpoint;
           });

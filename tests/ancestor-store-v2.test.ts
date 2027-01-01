@@ -111,6 +111,18 @@ describe("AncestorStoreV2", () => {
     expect([...files.keys()].filter((path) => path.endsWith(".txt"))).toHaveLength(2);
   });
 
+  it("preserves a leading UTF-8 BOM and its exact bytes", async () => {
+    const { adapter, files } = makeAdapter();
+    const store = new AncestorStoreV2(adapter, ancestorPaths);
+    const bomText = "\uFEFFline1\r\nline2\r\n";
+    const hash = await store.putText(new TextEncoder().encode(bomText).buffer);
+
+    expect(hash).toMatch(/^[a-f0-9]{64}$/);
+    expect(hash).toBe(await store.putText(bomText));
+    expect(await store.getText(hash!)).toBe(bomText);
+    expect(files.get(`${ancestorPaths.directory}/${hash}.txt`)).toBe(bomText);
+  });
+
   it("rejects invalid UTF-8 and oversized text without publishing an object", async () => {
     const { adapter, files } = makeAdapter();
     const store = new AncestorStoreV2(adapter, ancestorPaths);

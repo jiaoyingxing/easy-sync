@@ -216,6 +216,7 @@ describe("community plugin cleanup confirm row visibility", () => {
         boundAccountId: "account-1",
         scope: SCOPE,
       },
+      catalogBatchId: expect.any(String),
     });
     expect(startSync).toHaveBeenCalledTimes(1);
   });
@@ -313,6 +314,7 @@ describe("community plugin cleanup confirm row visibility", () => {
     expect(cleanup).toHaveBeenCalledWith("calendar", {
       deferJoinSyncRound: true,
       expectedCloudBinding: null,
+      catalogBatchId: expect.any(String),
     });
     expect((modal as unknown as {
       cleanedPluginIds: Set<string>;
@@ -329,7 +331,10 @@ describe("community plugin cleanup confirm row visibility", () => {
     await vi.waitFor(() => expect(cleanup).toHaveBeenCalledTimes(1));
     expect(cleanup).toHaveBeenLastCalledWith(
       "calendar",
-      expect.objectContaining({ deferJoinSyncRound: true }),
+      expect.objectContaining({
+        deferJoinSyncRound: true,
+        catalogBatchId: expect.any(String),
+      }),
     );
     expect((modal as unknown as {
       cleanedPluginIds: Set<string>;
@@ -355,6 +360,40 @@ describe("community plugin cleanup confirm row visibility", () => {
       cleanedPluginIds: Set<string>;
     }).cleanedPluginIds.has("tasks")).toBe(false);
     expect(startSync).toHaveBeenCalledTimes(1);
+  });
+
+  it("shares one catalog batch id across a queue drain and starts a new one after idle", async () => {
+    const resolvers: Array<(ok: boolean) => void> = [];
+    const { modal, cleanup } = createCleanupModal(
+      () => new Promise<boolean>((resolve) => resolvers.push(resolve)),
+    );
+    const first = confirm(modal, "calendar");
+    const second = confirm(modal, "tasks");
+    await vi.waitFor(() => expect(cleanup).toHaveBeenCalledTimes(1));
+    const firstBatchId = (cleanup.mock.calls[0]![1] as {
+      catalogBatchId: string;
+    }).catalogBatchId;
+    resolvers.shift()!(true);
+    await vi.waitFor(() => expect(cleanup).toHaveBeenCalledTimes(2));
+    const secondBatchId = (cleanup.mock.calls[1]![1] as {
+      catalogBatchId: string;
+    }).catalogBatchId;
+    expect(secondBatchId).toBe(firstBatchId);
+    resolvers.shift()!(true);
+    await Promise.all([first, second]);
+    await vi.waitFor(() => expect(
+      (modal as never as { activeCleanupCatalogBatchId: string | null })
+        .activeCleanupCatalogBatchId,
+    ).toBeNull());
+
+    const third = confirm(modal, "other");
+    await vi.waitFor(() => expect(cleanup).toHaveBeenCalledTimes(3));
+    const thirdBatchId = (cleanup.mock.calls[2]![1] as {
+      catalogBatchId: string;
+    }).catalogBatchId;
+    expect(thirdBatchId).not.toBe(firstBatchId);
+    resolvers.shift()!(true);
+    await third;
   });
 });
 

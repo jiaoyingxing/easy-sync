@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 import {
   collectSyncHistoryDeferredFacts,
   isAnySyncActivityRunning,
+  isCommunityPluginCloudCleanupProgressActive,
+  isProgressResultsVisible,
   resolveRoundProgressCurrent,
   syncProgressPercent,
   SyncProgressStore,
@@ -647,5 +649,38 @@ describe("legacy history deferred rows", () => {
       files: [legacyFolder, realFailure],
     });
     expect(facts.rows).toEqual([legacyFolder]);
+  });
+});
+
+describe("community plugin cleanup progress activity", () => {
+  it("stays active through checking/executing and closes on finish while keeping result rows", () => {
+    const progress = new SyncProgressStore();
+    progress.markStarted("communityPluginCleanup");
+    progress.setPhase("checking");
+    expect(isCommunityPluginCloudCleanupProgressActive(progress.state)).toBe(true);
+    expect(isProgressResultsVisible(progress.state, false)).toBe(true);
+
+    progress.setPhase("executing");
+    progress.setProgress(1, 3, ".obsidian/plugins/calendar/main.js", SyncActionType.DeleteRemote);
+    progress.addCompletedFile({
+      path: ".obsidian/plugins/calendar/main.js",
+      status: "delete",
+      actionType: SyncActionType.DeleteRemote,
+    });
+    expect(isCommunityPluginCloudCleanupProgressActive(progress.state)).toBe(true);
+
+    progress.finish();
+    expect(isCommunityPluginCloudCleanupProgressActive(progress.state)).toBe(false);
+    expect(isProgressResultsVisible(progress.state, false)).toBe(true);
+  });
+
+  it("does not confuse side-action result visibility with cleanup activity", () => {
+    const progress = new SyncProgressStore();
+    progress.markStarted("sideAction");
+    progress.setPhase("executing");
+    expect(isProgressResultsVisible(progress.state, false)).toBe(false);
+    expect(isProgressResultsVisible(progress.state, true)).toBe(true);
+    progress.finish();
+    expect(isProgressResultsVisible(progress.state, false)).toBe(false);
   });
 });

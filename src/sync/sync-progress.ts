@@ -137,7 +137,7 @@ extends RemoteScopeRecoveryVerificationProgress {
 
 export interface SyncProgressState {
   /** Which user-visible workflow owns the current progress/result snapshot. */
-  activityKind?: "fullSync" | "sideAction" | "mutationRecovery";
+  activityKind?: "fullSync" | "sideAction" | "mutationRecovery" | "communityPluginCleanup";
   phase: SyncPhase;
   /** Epoch ms when the current contiguous phase started; a repeated setPhase
    *  with the same phase keeps it. Drives the counter's elapsed reading and the
@@ -187,6 +187,32 @@ const MAX_SUCCESS_FILE_RECORDS = 100;
 
 function isProgressActivityRunning(state: Readonly<SyncProgressState>): boolean {
   return state.startedAt > 0 && state.phase !== "done";
+}
+
+/** Whether a community-plugin cloud cleanup is currently reporting progress
+ *  through the shared store. */
+export function isCommunityPluginCloudCleanupProgressActive(
+  state: Readonly<SyncProgressState>,
+): boolean {
+  return state.activityKind === "communityPluginCleanup"
+    && isProgressActivityRunning(state);
+}
+
+/** Whether the progress panel should treat this activity's completed rows as
+ *  visible results: side actions show while running or after they settle;
+ *  cloud cleanup shows while running or once it produced rows. */
+export function isProgressResultsVisible(
+  state: Readonly<SyncProgressState>,
+  sideActionRunning: boolean,
+): boolean {
+  if (state.activityKind === "sideAction") {
+    return sideActionRunning || state.completedFiles.length > 0;
+  }
+  return state.activityKind === "communityPluginCleanup"
+    && (
+      isCommunityPluginCloudCleanupProgressActive(state)
+      || state.completedFiles.length > 0
+    );
 }
 
 export function isAnySyncActivityRunning(
@@ -621,7 +647,7 @@ export class SyncProgressStore {
 
   /** Mark the sync as started */
   markStarted(
-    activityKind: "fullSync" | "sideAction" | "mutationRecovery" = "fullSync",
+    activityKind: "fullSync" | "sideAction" | "mutationRecovery" | "communityPluginCleanup" = "fullSync",
   ): void {
     this.provisionalPaths.clear();
     this.visibleContinuationHold = false;

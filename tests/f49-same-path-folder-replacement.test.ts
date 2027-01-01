@@ -4,7 +4,7 @@
 // 不删任何替代对象，下一轮零动作。
 //
 // 现场来源：GitHub issue #36 第二次报告（判例 F49）；复现与修法见
-// docs/temp/20261211-094921 F49 执行期文件夹延后修法（观测回流与规划补口）.md
+// docs/archive/2026-12/20261211-094921 F49 执行期文件夹延后修法（观测回流与规划补口）.md
 
 import { describe, expect, it, vi } from "vitest";
 import {

@@ -338,6 +338,7 @@ export interface FinalizeCanonicalPlanInputV2 {
   pathIdentityRemoteDeletesNeedConfirmation?: boolean;
   pendingContentComparisons?: readonly PendingContentComparisonV2[];
   verifiedRemoteContentHashesById?: ReadonlyMap<string, string>;
+  resolveLineEndingEquivalentPaths?: (items: readonly SyncPlanItem[]) => Promise<ReadonlySet<string>>; // 单向：仅换行差异免留副本
   /**
    * Optional planner-time ordering for EasySync self-sync bundle conflicts.
    * The executor supplies local/remote manifest versions and (for equal
@@ -400,7 +401,6 @@ interface SealCanonicalPlanInputV2 {
    *  unconsumed (file records carry their own token). */
   decisionScope?: LocalDeleteDecisionScopeV1;
 }
-
 /**
  * Build the complete action candidate directly from canonical V2 state.
  *
@@ -2969,7 +2969,7 @@ export async function finalizeCanonicalPlanCandidateV2(
   // 文件级口径即 `autoDeleteLocalFiles = true` 的等效行为；路径身份云端
   // （WebDAV）例外：保留确认行，见下方 2026-11-28 B。
   if (oneWay) {
-    items = applyOneWayLocalOnlyCopyPlan(items, input.configDir);
+    items = applyOneWayLocalOnlyCopyPlan(items, input.configDir, "easy-sync", await input.resolveLineEndingEquivalentPaths?.(items));
     items = applyOneWayLocalDeletedPullBackPlan(items, input.configDir);
     items = suppressOutboundUserContentActions(items, input.configDir);
     // W2b-2：身份账本未确认时，单向的「云端删除强制跟随」同样不成立——该模式

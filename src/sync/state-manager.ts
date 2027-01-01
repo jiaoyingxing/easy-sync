@@ -115,11 +115,10 @@ import {
 } from "./folder-state-reducer-v2";
 import { rebindPathIdentityFolderAnchorsV2 } from "./folder-anchor-rebind-v2";
 import {
-  applyConvergedFolderAnchorSpellingV2,
+  applyConvergedFolderSpellingReviewsV2,
   deriveConvergedFolderAnchorSpellingsV2,
   deriveMovedFolderAnchorRebindsV2,
   deriveSameDestinationFolderAnchorRebindsV2,
-  type ConvergedFolderAnchorSpellingV2,
 } from "./folder-anchor-spelling-convergence";
 import {
   collectPathOnlyFileAnchorRemovalCandidatesV2,
@@ -151,9 +150,8 @@ import {
   type RemoteIdentityDisputeStoreV1,
 } from "./remote-identity-disputes";
 import {
-  applyPathIdentityFolderSpellingConvergenceV2,
+  applyPathIdentityFolderSpellingReviewsV2,
   derivePathIdentityFolderSpellingConvergencesV2,
-  type PathIdentityFolderSpellingConvergenceV2,
 } from "./path-identity-folder-spelling-convergence";
 import type {
   SharedFolderIdentityResolutionSnapshotV1,
@@ -10447,7 +10445,8 @@ export class StateManager {
    * and its CAS guards; the executor owns the transaction and the hint's
    * eventual removal. `findOccupiedTargetMoveSelfHealBindingsV2` owns the
    * facts; this method owns the clean-state gate and pins the selection to the
-   * committed envelope snapshot it evaluated.
+   * committed envelope snapshot it evaluated. Active plan review does not
+   * block this read-only selection; the other clean-state gates still do.
    */
   async selectOccupiedTargetMoveSelfHealBindings(input: {
     scope: Readonly<SyncScope>;
@@ -10490,7 +10489,7 @@ export class StateManager {
     if (select(envelope, this.localFileMoveHints).length === 0) {
       return { status: "none", bindings: [] };
     }
-    if (await this.confirmedDescendantEvidenceBlocked(input.scope)) {
+    if (await this.confirmedDescendantEvidenceBlocked(input.scope, { allowActivePlanReview: true })) {
       return { status: "blocked", bindings: [], reason: "state-not-clean" };
     }
     const latest = this.v2Envelope;
@@ -11881,9 +11880,7 @@ export class StateManager {
     );
   }
 
-  private async confirmedDescendantEvidenceBlocked(
-    scope: Readonly<SyncScope>,
-  ): Promise<boolean> {
+  private async confirmedDescendantEvidenceBlocked(scope: Readonly<SyncScope>, options?: { allowActivePlanReview?: boolean }): Promise<boolean> {
     const envelope = this.v2Envelope;
     return (
       !envelope
@@ -11894,7 +11891,7 @@ export class StateManager {
       || this.mutationLedger.length > 0
       || this.data[KEY_V2_RECOVERY_QUARANTINE].length > 0
       || Boolean(envelope.remoteScopeRecovery)
-      || Boolean(this.data[KEY_PLAN_REVIEW_ACTIVE])
+      || (!options?.allowActivePlanReview && Boolean(this.data[KEY_PLAN_REVIEW_ACTIVE]))
       || Boolean(this.data[KEY_SYNC_SCOPE_EXPANSION])
       || this.activeV2MigrationHold !== null
       || this.v2CorruptRecoveryHold !== null
@@ -17015,61 +17012,6 @@ function clearPlanReviewData(current: PluginData): PluginData {
   };
 }
 
-/** Apply every reviewed path-identity re-claim in order; any rejection voids
- *  the whole batch so a later root never commits alone. */
-function applyPathIdentityFolderSpellingReviewsV2(
-  envelope: SyncStateEnvelopeV2,
-  reviews: readonly PathIdentityFolderSpellingConvergenceV2[],
-  confirmedAt: number,
-): {
-  envelope: SyncStateEnvelopeV2;
-  folderAnchors: number;
-  fileAnchors: number;
-} | null {
-  let current = envelope;
-  let folderAnchors = 0;
-  let fileAnchors = 0;
-  for (const review of reviews) {
-    const applied = applyPathIdentityFolderSpellingConvergenceV2(
-      current,
-      review,
-      confirmedAt,
-    );
-    if (applied.status !== "accepted") return null;
-    current = applied.envelope;
-    folderAnchors += applied.convergedFolderAnchors;
-    fileAnchors += applied.convergedFileAnchors;
-  }
-  return { envelope: current, folderAnchors, fileAnchors };
-}
-
-/** Apply every reviewed spelling convergence in order; any rejection voids
- *  the whole batch so a later root never commits alone. */
-function applyConvergedFolderSpellingReviewsV2(
-  envelope: SyncStateEnvelopeV2,
-  reviews: readonly ConvergedFolderAnchorSpellingV2[],
-  confirmedAt: number,
-): {
-  envelope: SyncStateEnvelopeV2;
-  folderAnchors: number;
-  fileAnchors: number;
-} | null {
-  let current = envelope;
-  let folderAnchors = 0;
-  let fileAnchors = 0;
-  for (const review of reviews) {
-    const applied = applyConvergedFolderAnchorSpellingV2(
-      current,
-      review,
-      confirmedAt,
-    );
-    if (applied.status !== "accepted") return null;
-    current = applied.envelope;
-    folderAnchors += applied.convergedFolderAnchors;
-    fileAnchors += applied.convergedFileAnchors;
-  }
-  return { envelope: current, folderAnchors, fileAnchors };
-}
 
 function samePendingIssues(left: PendingIssue[], right: PendingIssue[]): boolean {
   return left.length === right.length

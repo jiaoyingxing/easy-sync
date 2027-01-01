@@ -558,7 +558,7 @@ describe("occupied target file move self-heal", () => {
     });
   });
 
-  it("keeps the relation while a reviewed plan is paused and completes after confirmation", async () => {
+  it("keeps the relation while a persisted reviewed plan is paused and completes after confirmation", async () => {
     const { harness, remoteContents, priorAEtag, priorBEtag } = await activateAB(
       "alpha",
       "old-beta",
@@ -568,8 +568,18 @@ describe("occupied target file move self-heal", () => {
       .toBe(true);
     installUploadWriteback(harness, remoteContents);
 
+    let reviewedPlan: SyncPlan | null = null;
     const paused = await runRound(harness, {
-      onConfirmThreshold: async () => false,
+      onConfirmThreshold: async (plan) => {
+        reviewedPlan = plan;
+        await harness.state.setPlanReviewBundle(
+          plan.items,
+          plan.canonicalReview!.counts,
+          plan.scope!,
+          plan.canonicalIdentity,
+        );
+        return false;
+      },
     });
 
     expect(paused.result).toMatchObject({
@@ -588,18 +598,76 @@ describe("occupied target file move self-heal", () => {
     expect(harness.remoteItemState.find((item) => item.id === "file-b")?.eTag)
       .toBe(priorBEtag);
 
-    const resumed = await runRound(harness);
-    expect(resumed.result).toMatchObject({
+    expect(reviewedPlan).not.toBeNull();
+    expect(reviewedPlan!.items.map((item) => [item.type, item.path])).toEqual([
+      [SyncActionType.Upload, "B/doc.md"],
+      [SyncActionType.DeleteRemote, "A/doc.md"],
+    ]);
+    expect(harness.state.planReviewActive).toBe(true);
+    const authorization = harness.state.planReviewAuthorization!;
+    expect(authorization).toMatchObject({
+      revision: harness.state.planReviewRevision,
+      canonicalIdentity: reviewedPlan!.canonicalIdentity,
+    });
+    const reviewedRevision = harness.state.planReviewRevision;
+    expect(authorization.canonicalIdentity).toEqual(reviewedPlan!.canonicalIdentity);
+
+    const confirmationReviews = vi.fn(async (plan: SyncPlan) => {
+      await harness.state.setPlanReviewBundle(
+        plan.items,
+        plan.canonicalReview!.counts,
+        plan.scope!,
+        plan.canonicalIdentity,
+      );
+      return false;
+    });
+    const confirmed = await harness.executor.run(
+      "manual",
+      { onConfirmThreshold: confirmationReviews },
+      true,
+      authorization,
+    );
+
+    expect(confirmationReviews).not.toHaveBeenCalled();
+    expect(confirmed).toMatchObject({
       success: true,
       uploaded: 1,
       deleted: 1,
       deferred: 0,
       errors: 0,
     });
-    expect(resumed.hints).toEqual([]);
-    expect(resumed.ledger).toEqual([
+    expect(confirmed.runFacts?.planReviewPaused).not.toBe(true);
+    expect(harness.state.planReviewActive).toBe(false);
+    expect(harness.state.planReviewRevision).toBe(reviewedRevision);
+    expect(harness.state.planReviewCanonicalIdentity).toBeNull();
+
+    expect(harness.state.localFileMoveHints).toEqual([]);
+    expect(harness.state.mutationLedger).toEqual([]);
+    expect(harness.state.deletionLedgerEntries).toEqual([
       expect.objectContaining({ remoteId: "file-a", path: "A/doc.md" }),
     ]);
+    expect(harness.state.pendingIssues).toEqual([]);
+    expect(harness.state.pendingConflicts).toEqual([]);
+    expect(harness.mutations.uploadFile).toHaveBeenCalledOnce();
+    expect(harness.mutations.uploadFile.mock.calls[0]![1]).toBe("B/doc.md");
+    expect(harness.mutations.uploadFile.mock.calls[0]![4]).toBe(priorBEtag);
+    expect(harness.mutations.deleteItem).toHaveBeenCalledOnce();
+    expect(harness.mutations.deleteItem.mock.calls[0]![1]).toBe("A/doc.md");
+    expect(harness.mutations.deleteItem.mock.calls[0]![2]).toBe(priorAEtag);
+    expect(harness.remoteItemState.filter((item) => item.file).map((item) => item.id))
+      .toEqual(["file-b"]);
+    expect(harness.remoteItemState.find((item) => item.id === "file-b")
+      ?.file?.hashes?.sha256Hash)
+      .toBe(await sha256Hex(new TextEncoder().encode("alpha").buffer));
+    expect(remoteContents["B/doc.md"]).toBe("alpha");
+    const anchors = Object.values(
+      harness.state.getCommittedV2Envelope()!.anchors.byAnchorId,
+    );
+    expect(anchors.some((anchor) => anchor.remoteId === "file-a")).toBe(false);
+    expect(anchors.find((anchor) => anchor.remoteId === "file-b")).toMatchObject({
+      lastPath: "B/doc.md",
+      contentHash: await sha256Hex(new TextEncoder().encode("alpha").buffer),
+    });
     expect((await runRound(harness)).result).toMatchObject({
       uploaded: 0,
       deleted: 0,

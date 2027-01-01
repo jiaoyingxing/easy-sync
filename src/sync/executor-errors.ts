@@ -211,3 +211,21 @@ export function failedUploadObservationRetryDelayMs(
     ? Math.max(scheduleDelayMs, retryAfterMs)
     : null;
 }
+
+/** Stable, human-readable text for values stored in error slots.
+ *  Preserves primitive formatting exactly and JSON-serializes objects. */
+export function describeThrownValue(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (
+    typeof value === "number"
+    || typeof value === "boolean"
+    || typeof value === "bigint"
+  ) return String(value);
+  try {
+    const serialized = JSON.stringify(value);
+    if (serialized !== undefined) return serialized;
+  } catch {
+    // circular or otherwise unserializable — fall through
+  }
+  return Object.prototype.toString.call(value);
+}

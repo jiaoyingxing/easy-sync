@@ -553,6 +553,107 @@ describe("V1 to V2 controlled production activation", () => {
     expect(harness.mutations.deleteItem).not.toHaveBeenCalled();
   });
 
+  it("settles a conflict-derived deleteLocal intent whose local copy was already erased", async () => {
+    const harness = makeHarness();
+    await harness.state.load();
+    expect((await harness.executor.run(
+      "manual",
+      {},
+      false,
+      undefined,
+      { activateV2State: true },
+    )).success).toBe(true);
+    harness.remoteItemState.splice(
+      harness.remoteItemState.findIndex((item) => item.id === "file-a"),
+      1,
+    );
+    const modifiedBytes = new TextEncoder().encode("locally modified");
+    const modifiedHash = await sha256Hex(modifiedBytes);
+    const modified: LocalFileEntry = {
+      ...localA,
+      hash: modifiedHash,
+      size: modifiedBytes.byteLength,
+    };
+    await harness.state.addPendingConflict({
+      type: SyncActionType.Conflict,
+      path: localA.path,
+      local: modified,
+      reason: "reason.remoteDeletedLocalModified",
+    });
+    const intent: MutationIntentV1 = {
+      version: 1,
+      operationId: "delete-local-conflict-keep-remote-erased",
+      planRevision: 1,
+      scope,
+      action: "deleteLocal",
+      path: localA.path,
+      expectedLocal: {
+        exists: true,
+        hash: modifiedHash,
+        size: modified.size,
+      },
+      expectedRemote: { exists: false },
+      createdAt: 10,
+    };
+    await harness.state.beginMutationIntent(intent);
+    harness.localEntryState.splice(0);
+
+    const result = await harness.executor.run("manual");
+
+    expect(result).toMatchObject({ success: true, errors: 0 });
+    expect(harness.state.mutationLedger).toEqual([]);
+    expect(harness.state.pendingConflicts.map((item) => item.path))
+      .not.toContain(localA.path);
+    expect(harness.state.baseSnapshot.some((entry) => entry.path === localA.path))
+      .toBe(false);
+    expect(harness.fileManager.trashFile).not.toHaveBeenCalled();
+    expect(harness.mutations.deleteItem).not.toHaveBeenCalled();
+  });
+
+  it("accepts the keep-remote deleteLocal receipt and settles the conflict in one action", async () => {
+    const harness = makeHarness();
+    await harness.state.load();
+    expect((await harness.executor.run(
+      "manual",
+      {},
+      false,
+      undefined,
+      { activateV2State: true },
+    )).success).toBe(true);
+    harness.remoteItemState.splice(
+      harness.remoteItemState.findIndex((item) => item.id === "file-a"),
+      1,
+    );
+    const modifiedBytes = new TextEncoder().encode("locally modified");
+    const modifiedHash = await sha256Hex(modifiedBytes);
+    harness.files.set(localA.path, "locally modified");
+    harness.localEntryState[0] = {
+      ...localA,
+      hash: modifiedHash,
+      size: modifiedBytes.byteLength,
+      mtime: 5,
+    };
+
+    const planned = await harness.executor.run("manual");
+    expect(planned.conflicts).toBe(1);
+    expect(harness.state.pendingConflicts.map((item) => item.path))
+      .toContain(localA.path);
+
+    await harness.executor.resolveConflictKeepRemote(localA.path);
+
+    expect(harness.localEntryState.some((entry) => entry.path === localA.path))
+      .toBe(false);
+    expect(harness.state.mutationLedger).toEqual([]);
+    expect(harness.state.pendingConflicts.map((item) => item.path))
+      .not.toContain(localA.path);
+    expect(harness.state.baseSnapshot.some((entry) => entry.path === localA.path))
+      .toBe(false);
+    expect(harness.diag.warn).not.toHaveBeenCalledWith(
+      "execute",
+      expect.stringContaining("Mutation receipt evidence is invalid"),
+    );
+  });
+
   it("deletes a local folder only after its remote-deleted children and a second local empty check", async () => {
     const harness = makeHarness();
     await harness.state.load();

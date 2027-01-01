@@ -153,23 +153,64 @@ export function suppressOutboundUserContentActions(
  * reason），且只对不在排除三块内的路径生效：排除块继续按双向运行。其余出站动作
  * 仍由 {@link suppressOutboundUserContentActions} 丢弃，所以抑制与改写都发生在
  * 决策令牌绑定与审阅影响计数之前。
+ *
+ * `lineEndingEquivalentPaths`（仅换行风格差异，见 line-ending-equivalence）不进入
+ * 留副本：有基线 Upload 直接丢弃（本机 LF 保留，基线/云端不动）；两端都改的
+ * Conflict 改写为普通 Download（只交付云端新版，不保存等价旧文本副本）；云端已删
+ * 的 remoteDeletedLocalModified 改写为普通 ConfirmLocalDelete（按未修改跟随云端
+ * 删除，沿用现役单向删除跟随/路径身份确认规则）。
  */
 export function applyOneWayLocalOnlyCopyPlan(
   items: readonly SyncPlanItem[],
   configDir: string,
   pluginId = "easy-sync",
+  lineEndingEquivalentPaths?: ReadonlySet<string>,
 ): SyncPlanItem[] {
-  return items.map((item) => {
-    if (isExcludedFromOneWaySyncPath(item.path, configDir, pluginId)) return item;
+  return items.flatMap((item) => {
+    if (isExcludedFromOneWaySyncPath(item.path, configDir, pluginId)) return [item];
+    if (lineEndingEquivalentPaths?.has(item.path)) {
+      if (
+        item.type === SyncActionType.Upload
+        && item.remote
+        && item.baseEtag
+        && item.local
+      ) return [];
+      if (
+        item.type === SyncActionType.Conflict
+        && item.reason === PLAN_REASON.bothSidesModified
+        && item.local
+        && item.remote
+      ) {
+        return [{
+          type: SyncActionType.Download,
+          path: item.path,
+          local: item.local,
+          remote: item.remote,
+        }];
+      }
+      if (
+        item.type === SyncActionType.Conflict
+        && item.reason === PLAN_REASON.remoteDeletedLocalModified
+        && item.local
+        && !item.remote
+      ) {
+        return [{
+          type: SyncActionType.ConfirmLocalDelete,
+          path: item.path,
+          local: item.local,
+          reason: PLAN_REASON.fileDeletedFromRemote,
+        }];
+      }
+    }
     const kind = localOnlyCopyKindForOneWayItem(item);
-    if (!kind || !item.local || !item.remote) return item;
-    return {
+    if (!kind || !item.local || !item.remote) return [item];
+    return [{
       type: SyncActionType.Download,
       path: item.path,
       local: item.local,
       remote: item.remote,
       localOnlyCopyKind: kind,
-    };
+    }];
   });
 }
 

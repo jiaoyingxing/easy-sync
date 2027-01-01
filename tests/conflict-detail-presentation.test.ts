@@ -7,6 +7,7 @@ import {
 import {
   canOfferConflictKeepBoth,
   conflictHasMissingLocalSide,
+  resolveConflictActionPresentation,
   shouldAutoLoadRemoteComparison,
   summarizeConflictDetail,
 } from "../src/ui/conflict-detail-presentation";
@@ -370,12 +371,100 @@ describe("conflict detail presentation", () => {
     expect(types).not.toContain("hasMergeConflicts?: boolean");
   });
 
+  it("names one-sided conflict actions by their operation and hides the overwrite sentence", () => {
+    const zh = new I18n("zh-cn");
+    const en = new I18n("en");
+    const both = resolveConflictActionPresentation({
+      hasLocal: true,
+      hasRemote: true,
+    });
+    expect(both).toEqual({
+      keepLocal: {
+        labelKey: "syncView.conflict.keepLocal",
+        chipTone: "accent",
+        detailVariant: null,
+        detailClassName: "easy-sync-detail-action-local",
+      },
+      keepRemote: {
+        labelKey: "syncView.conflict.keepRemote",
+        chipTone: "accent",
+        detailVariant: null,
+        detailClassName: "easy-sync-detail-action-remote",
+      },
+      showKeepConsequence: true,
+    });
+    expect(zh.t(both.keepLocal.labelKey)).toBe("保留本机");
+    expect(zh.t(both.keepRemote.labelKey)).toBe("保留云端");
+    expect(en.t(both.keepLocal.labelKey)).toBe("Keep local");
+    expect(en.t(both.keepRemote.labelKey)).toBe("Keep cloud");
+
+    const localOnly = resolveConflictActionPresentation({
+      hasLocal: true,
+      hasRemote: false,
+    });
+    expect(localOnly).toEqual({
+      keepLocal: {
+        labelKey: "syncView.mutationResolution.action.upload",
+        chipTone: "accent",
+        detailVariant: "cta",
+        detailClassName: null,
+      },
+      keepRemote: {
+        labelKey: "syncView.mutationResolution.action.deleteLocal",
+        chipTone: "warning",
+        detailVariant: "destructive-primary",
+        detailClassName: null,
+      },
+      showKeepConsequence: false,
+    });
+    expect(zh.t(localOnly.keepLocal.labelKey)).toBe("上传本机文件");
+    expect(zh.t(localOnly.keepRemote.labelKey)).toBe("删除本机文件");
+    expect(en.t(localOnly.keepLocal.labelKey)).toBe("Upload local file");
+    expect(en.t(localOnly.keepRemote.labelKey)).toBe("Delete local file");
+
+    const remoteOnly = resolveConflictActionPresentation({
+      hasLocal: false,
+      hasRemote: true,
+    });
+    expect(remoteOnly).toEqual({
+      keepLocal: {
+        labelKey: "syncView.mutationResolution.action.deleteRemote",
+        chipTone: "warning",
+        detailVariant: "destructive-primary",
+        detailClassName: null,
+      },
+      keepRemote: {
+        labelKey: "syncView.mutationResolution.action.download",
+        chipTone: "accent",
+        detailVariant: "cta",
+        detailClassName: null,
+      },
+      showKeepConsequence: false,
+    });
+    expect(zh.t(remoteOnly.keepLocal.labelKey)).toBe("删除云端文件");
+    expect(zh.t(remoteOnly.keepRemote.labelKey)).toBe("下载云端文件");
+    expect(en.t(remoteOnly.keepLocal.labelKey)).toBe("Delete cloud file");
+    expect(en.t(remoteOnly.keepRemote.labelKey)).toBe("Download cloud file");
+
+    const neither = resolveConflictActionPresentation({
+      hasLocal: false,
+      hasRemote: false,
+    });
+    expect(neither.keepLocal.labelKey).toBe("syncView.conflict.keepLocal");
+    expect(neither.keepRemote.labelKey).toBe("syncView.conflict.keepRemote");
+    expect(neither.showKeepConsequence).toBe(true);
+  });
+
   it("colors only the conflict detail keep-local and keep-remote buttons", () => {
     const source = readFileSync("src/ui/conflict-detail-modal.ts", "utf8");
     const styles = readFileSync("styles.css", "utf8");
 
-    expect(source).toContain('className: "easy-sync-detail-action-local"');
-    expect(source).toContain('className: "easy-sync-detail-action-remote"');
+    expect(source).toContain("resolveConflictActionPresentation");
+    expect(source).toContain("t(actionPresentation.keepLocal.labelKey)");
+    expect(source).toContain("t(actionPresentation.keepRemote.labelKey)");
+    expect(source).toContain("...sideStyle(actionPresentation.keepLocal)");
+    expect(source).toContain("...sideStyle(actionPresentation.keepRemote)");
+    expect(source).toContain("consequence ? `${summary} ${consequence}` : summary");
     expect(source).toContain("this.renderFileComparisonActions([");
     // 2026-10-30 弹框共享件：固定动作排容器＝共享底栏 is-fixed 变体。
     expect(styles).toMatch(
@@ -524,10 +613,16 @@ describe("cross-path identity conflict presentation", () => {
 
   it("keeps every cross-path button on an existing key", () => {
     const source = readFileSync("src/ui/conflict-detail-modal.ts", "utf8");
+    const presentation = readFileSync(
+      "src/ui/conflict-detail-presentation.ts",
+      "utf8",
+    );
     // The three keep buttons are shared with the ordinary conflict surface;
     // no cross-path variant may introduce its own labels.
     expect(source).toContain('t("syncView.conflict.keepBoth")');
-    expect(source).toContain('t("syncView.conflict.keepLocal")');
-    expect(source).toContain('t("syncView.conflict.keepRemote")');
+    expect(source).toContain("resolveConflictActionPresentation");
+    expect(presentation).toContain('labelKey: "syncView.conflict.keepLocal"');
+    expect(presentation).toContain('labelKey: "syncView.conflict.keepRemote"');
+    expect(source).toContain("showKeepConsequence");
   });
 });

@@ -312,4 +312,69 @@ describe("SyncPanelController", () => {
     expect(renderProgress).toHaveBeenCalledOnce();
     expect(schedule).toHaveBeenCalledOnce();
   });
+
+  it("schedules the progress notice for cleanup activity and clears it when finished", () => {
+    const { controller, progress, clear } = makeController({
+      getSyncExecutor: () => ({ isRunning: false }),
+    });
+    const schedule = vi
+      .spyOn(controller, "scheduleSyncNoticeUpdate")
+      .mockImplementation(() => {});
+    progress.state = progressState({
+      activityKind: "communityPluginCleanup",
+      phase: "executing",
+      current: 1,
+      total: 3,
+      startedAt: 1,
+    });
+
+    controller.handleCommunityPluginCloudCleanupProgress();
+    expect(schedule).toHaveBeenCalledOnce();
+    expect(clear).not.toHaveBeenCalled();
+
+    schedule.mockClear();
+    progress.state = progressState({
+      activityKind: "communityPluginCleanup",
+      phase: "done",
+      startedAt: 1,
+    });
+    controller.handleCommunityPluginCloudCleanupProgress();
+    expect(clear).toHaveBeenCalledWith("sync-progress");
+    expect(schedule).not.toHaveBeenCalled();
+  });
+
+  it("renders the cleanup progress notice through the existing action-progress copy", () => {
+    const i18n = new I18n("zh-cn");
+    const progress = {
+      ...makeController().progress,
+      state: progressState({
+        activityKind: "communityPluginCleanup",
+        phase: "executing",
+        current: 1,
+        total: 3,
+        currentFile: ".obsidian/plugins/calendar/manifest.json",
+        currentActionType: SyncActionType.DeleteRemote,
+        startedAt: 1,
+        phaseStartedAt: 1,
+      }),
+    };
+    const { controller, show } = makeController({
+      getI18n: () => i18n,
+      getSyncExecutor: () => ({ isRunning: false }),
+      getProgressStore: () => progress,
+    });
+
+    controller.renderSyncNoticeProgress();
+
+    expect(show).toHaveBeenCalledWith(expect.objectContaining({
+      key: "sync-progress",
+      priority: NOTICE_PRIORITY.progress,
+      durationMs: 0,
+      category: "ambient",
+    }));
+    const request = show.mock.calls[0]![0] as {
+      message: (native: boolean) => unknown;
+    };
+    expect(request.message(false)).toBe("☁️ 正在删除云端文件 1/3");
+  });
 });

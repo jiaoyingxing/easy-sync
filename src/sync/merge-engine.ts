@@ -7,6 +7,7 @@
  */
 
 import { computeDiff, type DiffLine } from "../diff-engine";
+import { normalizeLineEndings } from "./line-ending-equivalence";
 const MERGE_MAX_TOTAL_LINES = 20_000;
 
 interface MergeResult {
@@ -218,8 +219,4 @@ function hunksOverlap(left: Hunk, right: Hunk): boolean {
   if (leftInsert) return left.baseStart >= right.baseStart && left.baseStart <= right.baseEnd;
   if (rightInsert) return right.baseStart >= left.baseStart && right.baseStart <= left.baseEnd;
   return left.baseStart <= right.baseEnd && right.baseStart <= left.baseEnd;
-}
-
-function normalizeLineEndings(content: string): string {
-  return content.replace(/\r\n?/g, "\n");
 }

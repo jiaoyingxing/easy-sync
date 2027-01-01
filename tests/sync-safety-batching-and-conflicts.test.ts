@@ -3193,11 +3193,12 @@ describe("Conflict resolution actions report standalone transfer progress", () =
       .toBeLessThan(recordCloudDeletion.mock.invocationCallOrder[0]);
     expect(recordCloudDeletion.mock.invocationCallOrder[0])
       .toBeLessThan(commitMutationCheckpoint.mock.invocationCallOrder[0]);
-    // 归约照常提交：删锚点、删远端镜像、摘掉冲突行。
+    // 归约照常提交：删锚点、摘掉冲突行；云端对象已不存在，deleteLocal 收据
+    // 不带远端删除（普通文件恢复证据门只接受该形状）。
     expect(recordMutationReceipt).toHaveBeenCalledWith(expect.objectContaining({
       checkpoint: expect.objectContaining({
         baseRemovals: [path],
-        remoteDeletes: [path],
+        remoteDeletes: [],
         pendingConflictRemovals: [path],
       }),
     }));

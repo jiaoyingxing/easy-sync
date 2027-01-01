@@ -62,7 +62,7 @@ describe("被阻塞上传的两侧取证", () => {
       remoteMatchesIntendedLocal: false,
       mutations: 0,
     });
-    // 远端比意图创建更晚落盘 ⇒ 负数年龄＝不是「上传前那一版」。
+    // 远端 mtime（900）早于意图创建（1000）⇒ 正数年龄＝仍是「上传前那一版」。
     expect(evidence.payload.remoteMtimeOlderByMs).toBe(100);
   });
 

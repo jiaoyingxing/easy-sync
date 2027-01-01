@@ -13,7 +13,7 @@ import type { LocalFileEntry, LocalFolderEntry } from "./types";
 
 /** One stale folder anchor whose committed spelling can move to the spelling
  *  both sides already use, without any local or remote write. */
-export interface ConvergedFolderAnchorSpellingV2 {
+interface ConvergedFolderAnchorSpellingV2 {
   readonly anchorId: string;
   readonly remoteId: string;
   readonly fromPath: string;
@@ -575,6 +575,7 @@ export function applyConvergedFolderAnchorSpellingV2(
   envelope: SyncStateEnvelopeV2,
   reviewed: Readonly<ConvergedFolderAnchorSpellingV2>,
   confirmedAt: number,
+  nextCommitSeq = envelope.meta.commitSeq + 1,
 ): FolderAnchorSpellingConvergenceResultV2 {
   const reject = (
     reason: Extract<
@@ -599,7 +600,6 @@ export function applyConvergedFolderAnchorSpellingV2(
     || nfcPath(rootPath) !== nfcPath(reviewed.toPath)
   ) return reject("source-changed");
 
-  const nextCommitSeq = envelope.meta.commitSeq + 1;
   const nextFolderAnchors: Record<string, FolderAnchorV2> = {
     ...envelope.folderAnchors.byAnchorId,
   };
@@ -673,6 +673,37 @@ export function applyConvergedFolderAnchorSpellingV2(
     convergedFileAnchors,
     envelope: next,
   };
+}
+
+/** Apply every reviewed spelling convergence in order; any rejection voids
+ *  the whole batch so a later root never commits alone. All reviews belong to
+ *  one state commit, so every rebind confirms the same next commit sequence. */
+export function applyConvergedFolderSpellingReviewsV2(
+  envelope: SyncStateEnvelopeV2,
+  reviews: readonly ConvergedFolderAnchorSpellingV2[],
+  confirmedAt: number,
+): {
+  envelope: SyncStateEnvelopeV2;
+  folderAnchors: number;
+  fileAnchors: number;
+} | null {
+  let current = envelope;
+  let folderAnchors = 0;
+  let fileAnchors = 0;
+  const nextCommitSeq = envelope.meta.commitSeq + 1;
+  for (const review of reviews) {
+    const applied = applyConvergedFolderAnchorSpellingV2(
+      current,
+      review,
+      confirmedAt,
+      nextCommitSeq,
+    );
+    if (applied.status !== "accepted") return null;
+    current = applied.envelope;
+    folderAnchors += applied.convergedFolderAnchors;
+    fileAnchors += applied.convergedFileAnchors;
+  }
+  return { envelope: current, folderAnchors, fileAnchors };
 }
 
 function nfcPath(path: string): string {

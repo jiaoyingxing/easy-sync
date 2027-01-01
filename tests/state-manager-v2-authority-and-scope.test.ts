@@ -273,6 +273,40 @@ describe("StateManager V2 production controller", () => {
     )).toBe(false);
   });
 
+  it("publishes a BOM-bearing common text baseline to AncestorStoreV2", async () => {
+    const content = "\uFEFFnext common text\r\n";
+    const bytes = new TextEncoder().encode(content);
+    const hash = await sha256Hex(bytes);
+    const committed = envelope();
+    const node = committed.remoteIndex.itemsById[remoteA.driveId]!;
+    if (node.kind !== "file") throw new Error("fixture remote must be a file");
+    node.contentHash = hash;
+    node.size = bytes.byteLength;
+    node.eTag = "etag-bom-next";
+    const anchor = committed.anchors.byAnchorId["file:file-a"]!;
+    anchor.contentHash = hash;
+    anchor.size = bytes.byteLength;
+    anchor.remoteETag = node.eTag;
+    delete anchor.ancestorHash;
+    const harness = makeHarness({ committed });
+    const state = new StateManager(harness.plugin);
+    await state.load();
+
+    state.cacheBaseContent(remoteA.path, bytes.buffer);
+    const ancestorHashes = await state.upsertBaseEntries([{
+      path: remoteA.path,
+      hash,
+      size: bytes.byteLength,
+      eTag: node.eTag!,
+    }]);
+
+    expect(ancestorHashes).toEqual({ [remoteA.path]: hash });
+    expect(
+      harness.files.get(`${paths.ancestorsV2Dir}/${hash}.txt`),
+    ).toBe(content);
+    await expect(state.getBaseContent(remoteA.path)).resolves.toBe(content);
+  });
+
   it("keeps config-directory text out of AncestorStoreV2", async () => {
     const content = "{\"core\":true}\n";
     const bytes = new TextEncoder().encode(content);

@@ -193,6 +193,10 @@ export class ConfigSyncModal extends EasySyncModal {
   >();
   private cleanedPluginIds = new Set<string>();
   private pendingCommunityPluginCloudCleanupSync = false;
+  /** One fresh full catalog enumeration covers every cleanup confirmed during
+   *  the same queue drain; reset when the queue settles. */
+  private cleanupCatalogBatchSequence = 0;
+  private activeCleanupCatalogBatchId: string | null = null;
   private settingsUpdateQueue = new SequentialSettingsUpdateQueue();
   private unsubscribeCommunityPluginInventoryRevision: (() => void) | null =
     null;
@@ -1072,6 +1076,13 @@ export class ConfigSyncModal extends EasySyncModal {
         }
       : null;
     this.cleanedPluginIds.add(item.id);
+    if (!this.activeCleanupCatalogBatchId) {
+      this.cleanupCatalogBatchSequence =
+        (this.cleanupCatalogBatchSequence ?? 0) + 1;
+      this.activeCleanupCatalogBatchId =
+        `${Date.now()}-${this.cleanupCatalogBatchSequence}`;
+    }
+    const catalogBatchId = this.activeCleanupCatalogBatchId;
     if (!this.destroyed) {
       this.renderPluginListArea();
     }
@@ -1083,6 +1094,7 @@ export class ConfigSyncModal extends EasySyncModal {
             ok = await this.plugin.runCommunityPluginCloudCleanup(item.id, {
               deferJoinSyncRound: true,
               expectedCloudBinding,
+              catalogBatchId,
             });
           });
         } catch (error) {
@@ -1097,6 +1109,7 @@ export class ConfigSyncModal extends EasySyncModal {
         this.renderPluginListArea();
       }
       void this.settingsUpdateQueue.whenIdle().then(() => {
+        this.activeCleanupCatalogBatchId = null;
         this.flushPendingCommunityPluginCloudCleanupSync();
       });
     }

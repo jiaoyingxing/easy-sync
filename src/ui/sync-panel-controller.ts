@@ -20,7 +20,7 @@ import {
 } from "../obsidian-compat";
 import type { I18n } from "../i18n/index";
 import type { SyncExecutor, SyncResult } from "../sync/sync-executor";
-import { SyncProgressStore } from "../sync/sync-progress";
+import { isCommunityPluginCloudCleanupProgressActive, SyncProgressStore } from "../sync/sync-progress";
 import { SyncActionType, type SyncFileErrorFactV1 } from "../sync/types";
 import { NOTICE_PRIORITY, type EasySyncNoticeCenter } from "./notice-center";
 import {
@@ -255,8 +255,33 @@ export class SyncPanelController {
     if (this.syncNoticeFrame !== null) return;
     this.syncNoticeFrame = compatRequestAnimationFrame(() => {
       this.syncNoticeFrame = null;
-      if (this.syncExecutor?.isRunning) this.renderSyncNoticeProgress();
+      if (
+        this.syncExecutor?.isRunning
+        || isCommunityPluginCloudCleanupProgressActive(this.progressStore.state)
+      ) {
+        this.renderSyncNoticeProgress();
+      } else if (
+        this.progressStore.state.activityKind === "communityPluginCleanup"
+      ) {
+        this.syncNoticeSignature = null;
+        this.noticeCenter.clear(SYNC_PROGRESS_NOTICE_KEY);
+      }
     });
+  }
+
+  /** Keep the shared progress Notice in step with the cloud-cleanup activity.
+   *  Called synchronously from progress notifications (including the finish
+   *  callback) so a finished cleanup clears the progress Notice before the
+   *  caller shows its result Notice. */
+  handleCommunityPluginCloudCleanupProgress(): void {
+    const state = this.progressStore.state;
+    if (state.activityKind !== "communityPluginCleanup") return;
+    if (isCommunityPluginCloudCleanupProgressActive(state)) {
+      this.scheduleSyncNoticeUpdate();
+      return;
+    }
+    this.syncNoticeSignature = null;
+    this.noticeCenter.clear(SYNC_PROGRESS_NOTICE_KEY);
   }
 
   renderSyncNoticeProgress(): void {
@@ -310,7 +335,13 @@ export class SyncPanelController {
     // The Notice has no 1s tick of its own. A stage that is still inside its
     // readable window schedules one delayed re-render; counts, actions and
     // cancellation are already immediate and never wait here.
-    if (this.syncExecutor?.isRunning && presentation.kind === "stage") {
+    if (
+      (
+        this.syncExecutor?.isRunning
+        || isCommunityPluginCloudCleanupProgressActive(progress)
+      )
+      && presentation.kind === "stage"
+    ) {
       const delay = resolveSyncActivityRevealDelay(progress, now);
       if (delay > 0) {
         this.syncNoticeRevealTimer = window.setTimeout(() => {

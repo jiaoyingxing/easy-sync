@@ -34,10 +34,14 @@ import {
 import {
   canOfferConflictKeepBoth,
   conflictHasMissingLocalSide,
+  resolveConflictActionPresentation,
   shouldAutoLoadRemoteComparison,
   summarizeConflictDetail,
 } from "./conflict-detail-presentation";
-import type { ConflictDetailSummaryEvidence } from "./conflict-detail-presentation";
+import type {
+  ConflictDetailSummaryEvidence,
+  ConflictSideActionPresentation,
+} from "./conflict-detail-presentation";
 import {
   FileComparisonModal,
   formatFileSize,
@@ -170,16 +174,23 @@ export class ConflictDetailModal extends FileComparisonModal {
 
     // ---- Current comparison summary ----
     const reasonEl = body.createDiv("easy-sync-detail-reason");
+    const actionPresentation = resolveConflictActionPresentation({
+      hasLocal: Boolean(this.item.local),
+      hasRemote: Boolean(this.item.remote),
+    });
     // The ordinary consequence line ("the other side will be overwritten")
     // describes a single shared path. A cross-path conflict moves the file
     // instead, so it states where the result lands — the only fact the user
-    // cannot infer from the two rows above.
+    // cannot infer from the two rows above. A conflict missing one side has no
+    // overwrite either; its buttons name the actual operation instead.
     const consequence = movedTo
       ? t("conflictDetail.identityMovedConsequence", { path: movedTo })
-      : t("conflictDetail.keepConsequence");
+      : actionPresentation.showKeepConsequence
+        ? t("conflictDetail.keepConsequence")
+        : "";
     const setSummary = (evidence: ConflictDetailSummaryEvidence) => {
       const summary = summarizeConflictDetail(evidence, this.item.reason, t);
-      reasonEl.setText(`${summary} ${consequence}`);
+      reasonEl.setText(consequence ? `${summary} ${consequence}` : summary);
     };
     const setComparisonUnavailableOrReason = () => {
       setSummary(this.item.local && this.item.remote
@@ -812,11 +823,21 @@ export class ConflictDetailModal extends FileComparisonModal {
           })();
         },
       };
+    const sideStyle = (action: ConflictSideActionPresentation) =>
+      action.detailVariant
+        ? { variant: action.detailVariant }
+        : action.detailClassName
+          ? { className: action.detailClassName }
+          : {};
+    const actionPresentation = resolveConflictActionPresentation({
+      hasLocal: Boolean(this.item.local),
+      hasRemote: Boolean(this.item.remote),
+    });
     this.renderFileComparisonActions([
       alternativeAction,
       {
-        label: t("syncView.conflict.keepLocal"),
-        className: "easy-sync-detail-action-local",
+        label: t(actionPresentation.keepLocal.labelKey),
+        ...sideStyle(actionPresentation.keepLocal),
         onClick: () => {
           this.close();
           void (async () => {
@@ -826,8 +847,8 @@ export class ConflictDetailModal extends FileComparisonModal {
         },
       },
       {
-        label: t("syncView.conflict.keepRemote"),
-        className: "easy-sync-detail-action-remote",
+        label: t(actionPresentation.keepRemote.labelKey),
+        ...sideStyle(actionPresentation.keepRemote),
         onClick: () => {
           this.close();
           void (async () => {

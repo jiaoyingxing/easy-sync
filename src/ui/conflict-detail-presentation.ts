@@ -89,6 +89,97 @@ export type ConflictDetailSummaryEvidence =
   | { kind: "bytes-different-no-line-diff" }
   | { kind: "text-diff"; diff: DisplayDiffResult };
 
+type ConflictActionLabelKey =
+  | "syncView.conflict.keepLocal"
+  | "syncView.conflict.keepRemote"
+  | "syncView.mutationResolution.action.upload"
+  | "syncView.mutationResolution.action.download"
+  | "syncView.mutationResolution.action.deleteLocal"
+  | "syncView.mutationResolution.action.deleteRemote";
+
+export interface ConflictSideActionPresentation {
+  labelKey: ConflictActionLabelKey;
+  chipTone: "accent" | "warning";
+  detailVariant: "cta" | "destructive-primary" | null;
+  detailClassName:
+    | "easy-sync-detail-action-local"
+    | "easy-sync-detail-action-remote"
+    | null;
+}
+
+interface ConflictActionPresentation {
+  keepLocal: ConflictSideActionPresentation;
+  keepRemote: ConflictSideActionPresentation;
+  showKeepConsequence: boolean;
+}
+
+/**
+ * Name the two conflict decisions by what they actually do.
+ *
+ * Both sides present: the decision is which version wins, so the existing
+ * "保留本机 / 保留云端" wording and side tints stay. One side absent: "保留"
+ * would describe an empty side as if a file were kept; the action really
+ * uploads, downloads or deletes the only remaining copy, so the buttons reuse
+ * the mutation-resolution operation names and action-true variants. The
+ * generic "other side will be overwritten" sentence is also suppressed there
+ * because nothing is overwritten. Neither side present keeps the historical
+ * fallback for a stale row.
+ */
+export function resolveConflictActionPresentation(input: {
+  hasLocal: boolean;
+  hasRemote: boolean;
+}): ConflictActionPresentation {
+  if (input.hasLocal && !input.hasRemote) {
+    return {
+      keepLocal: {
+        labelKey: "syncView.mutationResolution.action.upload",
+        chipTone: "accent",
+        detailVariant: "cta",
+        detailClassName: null,
+      },
+      keepRemote: {
+        labelKey: "syncView.mutationResolution.action.deleteLocal",
+        chipTone: "warning",
+        detailVariant: "destructive-primary",
+        detailClassName: null,
+      },
+      showKeepConsequence: false,
+    };
+  }
+  if (!input.hasLocal && input.hasRemote) {
+    return {
+      keepLocal: {
+        labelKey: "syncView.mutationResolution.action.deleteRemote",
+        chipTone: "warning",
+        detailVariant: "destructive-primary",
+        detailClassName: null,
+      },
+      keepRemote: {
+        labelKey: "syncView.mutationResolution.action.download",
+        chipTone: "accent",
+        detailVariant: "cta",
+        detailClassName: null,
+      },
+      showKeepConsequence: false,
+    };
+  }
+  return {
+    keepLocal: {
+      labelKey: "syncView.conflict.keepLocal",
+      chipTone: "accent",
+      detailVariant: null,
+      detailClassName: "easy-sync-detail-action-local",
+    },
+    keepRemote: {
+      labelKey: "syncView.conflict.keepRemote",
+      chipTone: "accent",
+      detailVariant: null,
+      detailClassName: "easy-sync-detail-action-remote",
+    },
+    showKeepConsequence: true,
+  };
+}
+
 function summarizeConflictReason(
   reason: string | undefined,
   t: Translate,

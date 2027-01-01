@@ -2087,10 +2087,10 @@ describe("settings save call sites", () => {
   it("wraps every settings save with rollback and a failure notice (C10-5 同形)", () => {
     // C10-5 同形缺口(账本 §七):saveSyncSettings 调用失败时必须回滚内存与控件并
     // 提示，而不是 unhandled rejection 且其后的 apply*/渲染被跳过。
-    // 现役拆两处承接（2026-12-12 按页拆分后）：模式行在 settings/sync-mode.ts，
-    // 规则行在 settings/rule-row.ts；诊断开关已随诊断日志常开移除（2026-12-29）。
+    // 现役拆两处承接（2026-12-12 按页拆分后）：模式行在 src/ui/settings/sync-mode.ts，
+    // 规则行在 src/ui/settings/rule-row.ts；诊断开关已随诊断日志常开移除（2026-12-29）。
     // 页面行（通知／滑条×2／启动后立即同步／自动处理×2／大文件排除／移动端状态图标）
-    // 在 settings-page-rows.ts。旧命令式轨道已退场；1.11.4–1.12.x 由回退渲染器复用定义树与行模块。
+    // 在 src/ui/settings-page-rows.ts。旧命令式轨道已退场；1.11.4–1.12.x 由回退渲染器复用定义树与行模块。
     const writeSourceFiles = [
       "src/ui/settings/sync-mode.ts",
       "src/ui/settings/rule-row.ts",

@@ -610,6 +610,13 @@ describe("shared sidebar detail controls", () => {
 
     const conflictBody = functionBody(source, "private renderConflictItem(");
     expect(conflictBody).toContain("options.showKeepActions !== false");
+    expect(conflictBody).toContain("resolveConflictActionPresentation");
+    expect(conflictBody).toContain("sideActions.keepLocal.labelKey");
+    expect(conflictBody).toContain("sideActions.keepRemote.labelKey");
+    expect(conflictBody).toContain("sideActions.keepLocal.chipTone");
+    expect(conflictBody).toContain("sideActions.keepRemote.chipTone");
+    expect(conflictBody).not.toContain("syncView.conflict.keepLocal");
+    expect(conflictBody).not.toContain("syncView.conflict.keepRemote");
     expect(conflictBody).toContain("syncView.conflict.viewDetail");
   });
 
