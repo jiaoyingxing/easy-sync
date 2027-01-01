@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
   "policy": {
-    "currentPublicRelease": "1.8.9",
-    "directUpgradeBaseline": "1.8.9",
+    "currentPublicRelease": "1.8.10",
+    "directUpgradeBaseline": "1.8.10",
     "currentRuntimeProfile": "v2-with-local-layout-v2",
     "historicalMigrationFloor": "1.1.3",
     "unpublishedBuildsArePermanentInputs": false,
